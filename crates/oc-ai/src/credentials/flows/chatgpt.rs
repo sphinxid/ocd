@@ -208,7 +208,7 @@ impl OAuthMethod for ChatGptTokenSharing {
 
     async fn authorize(&self, _answer: FormAnswer, scope: CancellationToken) -> FlowResult<AuthorizeResult> {
         let host_id = self.host_id().await?;
-        let pkce = pkce::openai_pkce();
+        let pkce = pkce::base64_pkce(32);
         let state = pkce::random_state();
         let nonce = pkce::random_state();
         // Each issued client only accepts its own ChatGPT account. Signing in while connected adds another account,

@@ -540,12 +540,19 @@ fn mantle(model_id: &str, s: &mut Settings, kind: &str) -> Result<LanguageModel>
     }
 }
 
+/// Google's API key (`Auth.apiKey([...])`): the explicit key, else the first set of its environment variables.
+pub(crate) fn google_credential(api_key: Option<String>) -> Credential {
+    ["GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"]
+        .into_iter()
+        .fold(Credential::optional(api_key, "apiKey"), |loaded, name| loaded.or_else(Credential::env(name)))
+}
+
 fn google(model_id: &str, s: &mut Settings, interactions: bool) -> Result<LanguageModel> {
     let api_key = s.string("apiKey");
     let base = s.string("baseURL");
     let mut d = Defaults::from(s);
     d.provider_options = std::mem::take(&mut s.rest);
-    let credential = Credential::optional(api_key, "apiKey").or_else(Credential::env("GOOGLE_GENERATIVE_AI_API_KEY"));
+    let credential = google_credential(api_key);
     let base_route = if interactions { gi::route() } else { gemini::route() };
     let route = d.apply(base_route).base_url(base).auth(auth::header("x-goog-api-key", credential));
     model(route, model_id)

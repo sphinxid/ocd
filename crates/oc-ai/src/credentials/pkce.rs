@@ -12,8 +12,6 @@ pub struct Pkce {
     pub challenge: String,
 }
 
-const VERIFIER_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
-
 /// `Buffer.toString("base64url")` (no padding).
 pub fn base64url(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
@@ -36,19 +34,8 @@ pub fn challenge(verifier: &str) -> String {
     base64url(&Sha256::digest(verifier.as_bytes()))
 }
 
-/// OpenAI/ChatGPT verifier: 43 chars of `A-Za-z0-9-._~` chosen by `byte % 66`.
-pub fn verifier_from_bytes(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| VERIFIER_CHARS[(*b as usize) % VERIFIER_CHARS.len()] as char).collect()
-}
-
-/// OpenAI/ChatGPT PKCE (`generatePKCE`).
-pub fn openai_pkce() -> Pkce {
-    let verifier = verifier_from_bytes(&random_bytes(43));
-    let challenge = challenge(&verifier);
-    Pkce { verifier, challenge }
-}
-
-/// PKCE whose verifier is base64url of `bytes` random bytes (GitLab/Poe: 32, Snowflake: 48).
+/// `OauthLoopback.pkce(bytes)`: the verifier is base64url of `bytes` random bytes (32 for ChatGPT, OpenAI, GitLab
+/// and Poe since 2.4.6; 48 for Snowflake).
 pub fn base64_pkce(bytes: usize) -> Pkce {
     let verifier = base64url(&random_bytes(bytes));
     let challenge = challenge(&verifier);

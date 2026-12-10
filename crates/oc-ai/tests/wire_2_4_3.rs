@@ -141,9 +141,9 @@ async fn muse_commentary_after_a_tool_call_drops_its_phase() {
                     "type": "message", "id": "msg_before", "role": "assistant", "status": "completed", "phase": "commentary",
                     "content": [{"type": "output_text", "text": "Reading the schematic."}]
                 }),
-                json!({"type": "function_call", "id": "fc_call_a", "call_id": "call_a", "name": "execute", "arguments": "{}"}),
+                json!({"type": "function_call", "id": "fc_call_a", "call_id": "call_a", "name": "execute", "arguments": "{}", "status": "completed"}),
                 after,
-                json!({"type": "function_call", "id": "fc_call_b", "call_id": "call_b", "name": "execute", "arguments": "{\"code\":\"1\"}"}),
+                json!({"type": "function_call", "id": "fc_call_b", "call_id": "call_b", "name": "execute", "arguments": "{\"code\":\"1\"}", "status": "completed"}),
                 json!({"type": "function_call_output", "call_id": "call_a", "output": "Bad input"}),
                 json!({"type": "function_call_output", "call_id": "call_b", "output": "1"}),
             ][..],

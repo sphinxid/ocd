@@ -183,7 +183,7 @@ async fn streams_responses_custom_calls_as_json_argument_deltas() {
     replay.messages = vec![response.message];
     replay.tools = vec![ToolEntry::Tool(run_tool(lark()))];
     let replayed = compile_body(&replay).await.unwrap();
-    assert_eq!(replayed["input"][0], json!({"type": "custom_tool_call", "id": "ctc_1", "call_id": "call_1", "name": "run", "input": "ZZ\"1\n"}));
+    assert_eq!(replayed["input"][0], json!({"type": "custom_tool_call", "id": "ctc_1", "call_id": "call_1", "name": "run", "input": "ZZ\"1\n", "status": "completed"}));
 }
 
 /// freeform-tools.test.ts "parses a Responses custom call that arrives only when done".
@@ -247,28 +247,28 @@ async fn replays_history_the_way_each_tool_is_declared_in_the_current_request() 
     assert_eq!(
         replayed(responses(), lark(), custom.clone(), "input").await,
         vec![
-            json!({"type": "custom_tool_call", "id": "ctc_1", "call_id": "call_1", "name": "run", "input": "ZZ123"}),
+            json!({"type": "custom_tool_call", "id": "ctc_1", "call_id": "call_1", "name": "run", "input": "ZZ123", "status": "completed"}),
             json!({"type": "custom_tool_call_output", "call_id": "call_1", "output": "\"ok\""}),
         ]
     );
     assert_eq!(
         replayed(responses(), None, custom.clone(), "input").await,
         vec![
-            json!({"type": "function_call", "call_id": "call_1", "name": "run", "arguments": "{\"code\":\"ZZ123\"}"}),
+            json!({"type": "function_call", "call_id": "call_1", "name": "run", "arguments": "{\"code\":\"ZZ123\"}", "status": "completed"}),
             json!({"type": "function_call_output", "call_id": "call_1", "output": "\"ok\""}),
         ]
     );
     assert_eq!(
         replayed(responses(), lark(), json!({"itemId": "fc_1"}), "input").await,
         vec![
-            json!({"type": "custom_tool_call", "call_id": "call_1", "name": "run", "input": "ZZ123"}),
+            json!({"type": "custom_tool_call", "call_id": "call_1", "name": "run", "input": "ZZ123", "status": "completed"}),
             json!({"type": "custom_tool_call_output", "call_id": "call_1", "output": "\"ok\""}),
         ]
     );
     assert_eq!(
         replayed(responses(), None, json!({"itemId": "fc_1"}), "input").await,
         vec![
-            json!({"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "run", "arguments": "{\"code\":\"ZZ123\"}"}),
+            json!({"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "run", "arguments": "{\"code\":\"ZZ123\"}", "status": "completed"}),
             json!({"type": "function_call_output", "call_id": "call_1", "output": "\"ok\""}),
         ]
     );

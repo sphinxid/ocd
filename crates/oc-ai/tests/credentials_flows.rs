@@ -100,17 +100,14 @@ fn free_port() -> u16 {
 fn pkce_and_state_formats() {
     // RFC 7636 appendix B.
     assert_eq!(pkce::challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
-    let charset = |c: char| c.is_ascii_alphanumeric() || "-._~".contains(c);
-    let openai = pkce::openai_pkce();
-    assert_eq!(openai.verifier.len(), 43);
-    assert!(openai.verifier.chars().all(charset));
-    assert_eq!(openai.challenge, pkce::challenge(&openai.verifier));
-    assert_eq!(openai.challenge.len(), 43);
-    assert_eq!(pkce::verifier_from_bytes(&[0, 65, 66, 255]), "A~A5");
+    // 2.4.6 (#68640): every loopback login (ChatGPT and OpenAI included) takes `OauthLoopback.pkce()`, a base64url
+    // verifier of 32 random bytes.
     let urlsafe = |s: &str| s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     let gitlab = pkce::base64_pkce(32);
     assert_eq!(gitlab.verifier.len(), 43);
     assert!(urlsafe(&gitlab.verifier));
+    assert_eq!(gitlab.challenge, pkce::challenge(&gitlab.verifier));
+    assert_eq!(gitlab.challenge.len(), 43);
     assert_eq!(pkce::base64_pkce(48).verifier.len(), 64);
     let state = pkce::random_state();
     assert_eq!(state.len(), 43);

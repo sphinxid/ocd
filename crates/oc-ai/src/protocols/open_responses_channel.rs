@@ -417,7 +417,17 @@ fn comparable(value: &Value) -> Value {
 
 /// `invariant`: everything except the type tag, the input and the continuation pointer.
 fn invariant(request: &Object) -> Value {
-    Value::Object(request.iter().filter(|(k, _)| !matches!(k.as_str(), "type" | "input" | "previous_response_id")).map(|(k, v)| (k.clone(), v.clone())).collect())
+    let mut rest: Object = request
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "type" | "input" | "previous_response_id" | "max_output_tokens"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    // The budget bounds this response, not the chain, so its value may change. Its presence is chain state: a
+    // delta that omits it inherits the checkpoint value, so removing it needs a full request.
+    if request.contains_key("max_output_tokens") {
+        rest.insert("max_output_tokens".into(), Value::Bool(true));
+    }
+    Value::Object(rest)
 }
 
 /// `incremental`: the input items after the checkpoint's request and output, when those are a prefix.
@@ -657,6 +667,68 @@ mod tests {
         // No new items: full.
         let mut same = driver(json!({"type": "response.create", "model": "m", "input": [user, replay], "store": false}), None);
         assert_eq!(same.create(Some(&checkpoint)).unwrap().mode, ChannelMode::Full);
+    }
+
+    #[test]
+    fn continues_with_a_changed_max_output_tokens() {
+        let first_input = json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "First"}]});
+        let request = json!({"type": "response.create", "model": "gpt-5.2", "store": false, "max_output_tokens": 256000, "input": [first_input]});
+        let mut first = driver(request, None);
+        let create = first.create(None).unwrap();
+        let saved = complete(&mut first, &create, "resp_1", json!([])).unwrap();
+        let next = json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Second"}]});
+        let mut continued = driver(
+            json!({"type": "response.create", "model": "gpt-5.2", "store": false, "max_output_tokens": 255999, "input": [first_input, next]}),
+            None,
+        );
+        let create = continued.create(Some(&saved)).unwrap();
+        assert_eq!(create.mode, ChannelMode::Incremental);
+        let message: Value = serde_json::from_str(&create.message).unwrap();
+        assert_eq!(message["previous_response_id"], "resp_1");
+        assert_eq!(message["max_output_tokens"], 255999);
+        assert_eq!(message["input"], json!([next]));
+    }
+
+    #[test]
+    fn uses_a_full_request_when_max_output_tokens_presence_changes() {
+        let first_input = json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "First"}]});
+        let next = json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Second"}]});
+        let appended = json!([first_input, next]);
+        let with_limit = json!({"type": "response.create", "model": "gpt-5.2", "store": false, "max_output_tokens": 256000, "input": [first_input]});
+        let without_limit = json!({"type": "response.create", "model": "gpt-5.2", "store": false, "input": [first_input]});
+        let save = |request: &Value| {
+            let mut d = driver(request.clone(), None);
+            let create = d.create(None).unwrap();
+            complete(&mut d, &create, "resp_1", json!([])).unwrap()
+        };
+        let saved_with = save(&with_limit);
+        let saved_without = save(&without_limit);
+        let with_input = |request: &Value| {
+            let mut r = request.clone();
+            r["input"] = appended.clone();
+            r
+        };
+
+        let removed = driver(with_input(&without_limit), None).create(Some(&saved_with)).unwrap();
+        assert_eq!(removed.mode, ChannelMode::Full);
+        let body: Value = serde_json::from_str(&removed.message).unwrap();
+        assert_eq!(body["input"], appended);
+        assert!(body.get("previous_response_id").is_none());
+        assert!(body.get("max_output_tokens").is_none());
+
+        let added = driver(with_input(&with_limit), None).create(Some(&saved_without)).unwrap();
+        assert_eq!(added.mode, ChannelMode::Full);
+        let body: Value = serde_json::from_str(&added.message).unwrap();
+        assert_eq!(body["max_output_tokens"], 256000);
+        assert_eq!(body["input"], appended);
+        assert!(body.get("previous_response_id").is_none());
+
+        let absent = driver(with_input(&without_limit), None).create(Some(&saved_without)).unwrap();
+        assert_eq!(absent.mode, ChannelMode::Incremental);
+        let body: Value = serde_json::from_str(&absent.message).unwrap();
+        assert_eq!(body["previous_response_id"], "resp_1");
+        assert_eq!(body["input"], json!([next]));
+        assert!(body.get("max_output_tokens").is_none());
     }
 
     #[test]

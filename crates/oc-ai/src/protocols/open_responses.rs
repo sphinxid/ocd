@@ -473,6 +473,7 @@ fn lower_messages(request: &LLMRequest, adapter: &Adapter) -> Result<Vec<Value>,
                                 o.insert("name".into(), json!(c.name));
                                 let header = c.provider_metadata.as_ref().and_then(|pm| pm.get(&key)).and_then(|m| m.get("header"));
                                 o.insert("input".into(), json!(freeform::to_raw(custom, &c.input, header)));
+                                o.insert("status".into(), json!("completed"));
                                 input.push(Value::Object(o));
                                 called_tool = true;
                                 continue;
@@ -488,6 +489,9 @@ fn lower_messages(request: &LLMRequest, adapter: &Adapter) -> Result<Vec<Value>,
                             }
                             let input_value = if c.input.is_null() { json!({}) } else { c.input.clone() };
                             o.insert("arguments".into(), json!(encode(&input_value)));
+                            // Responses returns calls as completed; replaying them the same way keeps continuation
+                            // prefixes matching.
+                            o.insert("status".into(), json!("completed"));
                             input.push(Value::Object(o));
                             called_tool = true;
                         }

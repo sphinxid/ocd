@@ -457,7 +457,7 @@ async fn decides_through_system_one_with_typesafe_image_assets() {
             "state": ["Ticket:", { "ticket": "Please refund the duplicate charge." }, "<image-1>"],
             "assets": { "<image-1>": { "type": "image", "format": "png", "data_base64": "AQID" } },
             "questions": {
-                "department": { "type": "choice", "instructions": "Which team should handle this?", "criteria": { "billing": "Payments and refunds", "technical": null } },
+                "department": { "type": "choice", "instructions": "Which team should handle this?", "criteria": { "billing": "Payments and refunds", "technical": "" } },
                 "urgency": { "type": "score", "instructions": "How urgent is this?", "criteria": ["Can wait", "Needs attention: Same day", "Blocking"] },
                 "refund": { "type": "noul", "instructions": "Is the customer asking for a refund?" },
             },
@@ -483,7 +483,7 @@ async fn sends_a_lone_input_object_and_maps_boolean_choices_back() {
     assert_eq!(sent.header("authorization"), Some("Bearer opencode-key"));
     assert_eq!(
         sent.json(),
-        json!({ "model": "jev-1.13", "state": { "ticket": "hello" }, "questions": { "greeting": { "type": "choice", "instructions": "Is this a greeting?", "criteria": { "true": null, "false": null } } } })
+        json!({ "model": "jev-1.13", "state": { "ticket": "hello" }, "questions": { "greeting": { "type": "choice", "instructions": "Is this a greeting?", "criteria": { "true": "", "false": "" } } } })
     );
 }
 
@@ -667,7 +667,12 @@ async fn decides_through_openai_decisions() {
                 { "type": "input_image", "image_url": "data:image/png;base64,AQID" },
                 { "type": "input_image", "image_url": "https://assets.test/receipt.jpg" },
             ] }],
-            "questions": questions(),
+            "questions": [
+                { "name": "department", "type": "choice", "instructions": "Which team should handle this?",
+                  "choices": [{ "value": "billing", "description": "Payments and refunds" }, { "value": "technical", "description": "" }] },
+                questions()[1],
+                questions()[2],
+            ],
         })
     );
 }

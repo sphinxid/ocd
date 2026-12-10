@@ -179,8 +179,8 @@ async fn responses_video_by_provider() {
         {"role": "tool", "content": [{"type": "tool-result", "id": "call_text", "name": "read", "result": {"type": "text", "value": "plain result"}}]},
     ]);
     let meta_input = json!([
-        {"type": "function_call", "call_id": "call_video", "name": "record", "arguments": "{}"},
-        {"type": "function_call", "call_id": "call_text", "name": "read", "arguments": "{}"},
+        {"type": "function_call", "call_id": "call_video", "name": "record", "arguments": "{}", "status": "completed"},
+        {"type": "function_call", "call_id": "call_text", "name": "read", "arguments": "{}", "status": "completed"},
         {"type": "function_call_output", "call_id": "call_video", "output": "Video attached in the following user message."},
         {"type": "function_call_output", "call_id": "call_text", "output": "plain result"},
         {"type": "message", "role": "user", "content": [{"type": "input_video", "video_url": "https://example.com/clip.mp4"}]},

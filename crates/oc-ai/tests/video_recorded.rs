@@ -6,8 +6,8 @@
 //! from the provider's CDN reaches the CDN's server.
 //!
 //! The fixtures under `tests/fixtures/video/` are upstream's, with large base64 payloads (the downloaded videos and
-//! Google's inline video `data`) cut to their first 48 bytes, enough for type sniffing. Upstream has no Seedance
-//! recording (`seedance-video.recorded.test.ts` has no fixture), so that case is not ported.
+//! Google's inline video `data`) cut to their first 48 bytes, enough for type sniffing. Upstream had no Seedance
+//! recording (`seedance-video.recorded.test.ts` had no fixture, and 2.4.6 deleted it), so that case is not ported.
 
 #[path = "common/http_mock.rs"]
 mod http_mock;
