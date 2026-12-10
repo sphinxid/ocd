@@ -4,7 +4,7 @@ use super::http::{first_text_content, mcp_call};
 use super::{ProviderError, ProviderInfo, SearchProvider, SearchResult, WebSearchStore, js_date_parse};
 use async_trait::async_trait;
 use regex::Regex;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::sync::{Arc, LazyLock};
 
 pub const ENDPOINT: &str = "https://mcp.exa.ai/mcp";
@@ -26,14 +26,6 @@ impl ExaProvider {
     }
 }
 
-fn decode(result: &Value) -> Result<Option<String>, String> {
-    first_text_content(result, |item| match item.get("_meta") {
-        None => Ok(()),
-        Some(Value::Object(meta)) if meta.get("searchTime").is_some_and(Value::is_number) => Ok(()),
-        Some(_) => Err("[\"_meta\"]\n  Expected { readonly searchTime: number }".into()),
-    })
-}
-
 #[async_trait]
 impl SearchProvider for ExaProvider {
     fn info(&self) -> ProviderInfo {
@@ -52,7 +44,7 @@ impl SearchProvider for ExaProvider {
             "web_search_exa",
             json!({ "query": query, "numResults": 8 }),
             &[],
-            decode,
+            first_text_content,
         )
         .await?;
         Ok(text.flatten().map(|text| parse_results(&text)).unwrap_or_default())

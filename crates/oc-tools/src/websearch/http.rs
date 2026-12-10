@@ -177,7 +177,7 @@ fn tool_status(result: &Value) -> Result<Option<Vec<String>>, String> {
 }
 
 /// Validate `{content: Array<{type:"text", text: string}>}` and return the first non-empty text.
-pub(crate) fn first_text_content(result: &Value, extra: impl Fn(&serde_json::Map<String, Value>) -> Result<(), String>) -> Result<Option<String>, String> {
+pub(crate) fn first_text_content(result: &Value) -> Result<Option<String>, String> {
     let content = result
         .get("content")
         .and_then(Value::as_array)
@@ -190,7 +190,6 @@ pub(crate) fn first_text_content(result: &Value, extra: impl Fn(&serde_json::Map
         if !object.get("text").is_some_and(Value::is_string) {
             return Err("[\"text\"]\n  Expected string".into());
         }
-        extra(object)?;
     }
     Ok(content
         .iter()

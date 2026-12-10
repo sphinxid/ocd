@@ -31,9 +31,6 @@ impl FirecrawlProvider {
 pub fn parse_search_response(text: &str) -> Option<Vec<SearchResult>> {
     let value: Value = serde_json::from_str(text).ok()?;
     let object = value.as_object()?;
-    if !object.get("success").is_some_and(Value::is_boolean) {
-        return None;
-    }
     let web = object.get("data")?.as_object()?.get("web")?.as_array()?;
     web.iter()
         .map(|item| {
@@ -69,7 +66,7 @@ impl SearchProvider for FirecrawlProvider {
             "firecrawl_search",
             json!({ "query": query, "limit": 8 }),
             &headers,
-            |result| first_text_content(result, |_| Ok(())),
+            |result| first_text_content(result),
         )
         .await?;
         Ok(text.flatten().and_then(|text| parse_search_response(&text)).unwrap_or_default())

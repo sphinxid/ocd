@@ -980,6 +980,10 @@ pub fn rejects_unknown_query(url: &Url) -> bool {
     if ZOHO.is_match(&host) {
         return true;
     }
+    // Dropbox MCP returns 429, which the configured-URL retry does not cover.
+    if host == "mcp.dropbox.com" {
+        return true;
+    }
     // Loopback servers run on this machine (Figma Desktop's Dev Mode MCP returns 404), so they are not
     // hosted Code Mode servers.
     static LOOPBACK: std::sync::LazyLock<regex::Regex> =
@@ -1010,13 +1014,14 @@ mod query_tests {
             "https://gmailmcp.googleapis.com/mcp/v1",
             "https://mcp.zohomcp.com/x",
             "https://zohomcp.eu/x",
+            "https://mcp.dropbox.com/mcp",
             "http://localhost:3845/mcp",
             "http://127.0.0.1:3845/mcp",
             "http://[::1]:3845/mcp",
         ] {
             assert!(rejects_unknown_query(&Url::parse(url).unwrap()), "{url}");
         }
-        for url in ["https://mcp.example.com/mcp", "https://googleapis.com.evil.example/x", "http://10.0.0.1/mcp", "https://notzohomcp.com/x"] {
+        for url in ["https://mcp.example.com/mcp", "https://googleapis.com.evil.example/x", "http://10.0.0.1/mcp", "https://notzohomcp.com/x", "https://dropbox.com/mcp", "https://x.mcp.dropbox.com/mcp"] {
             assert!(!rejects_unknown_query(&Url::parse(url).unwrap()), "{url}");
         }
     }

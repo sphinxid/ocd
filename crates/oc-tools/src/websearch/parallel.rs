@@ -4,7 +4,7 @@ use super::http::{first_text_content, mcp_call, optional_string, required_string
 use super::{ProviderError, ProviderInfo, SearchProvider, SearchResult, WebSearchStore, js_date_parse};
 use async_trait::async_trait;
 use parking_lot::RwLock;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub const ENDPOINT: &str = "https://search.parallel.ai/mcp";
@@ -27,47 +27,13 @@ impl ParallelProvider {
     }
 }
 
-fn nullable_array<'a>(object: &'a Map<String, Value>, key: &str) -> Result<Option<&'a Vec<Value>>, String> {
-    match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Array(items)) => Ok(Some(items)),
-        Some(_) => Err(format!("[\"{key}\"]\n  Expected array | null")),
-    }
-}
-
-/// Validate the MCP output (`content` + `structuredContent: SearchResponse`) and map results.
+/// Validate the MCP output (`content` + `structuredContent` with only `results` checked) and map results.
 pub fn decode(result: &Value) -> Result<Vec<SearchResult>, String> {
-    first_text_content(result, |_| Ok(()))?;
+    first_text_content(result)?;
     let structured = result
         .get("structuredContent")
         .and_then(Value::as_object)
         .ok_or_else(|| "[\"structuredContent\"]\n  Missing key".to_string())?;
-    required_string(structured, "search_id")?;
-    required_string(structured, "session_id")?;
-    if let Some(warnings) = nullable_array(structured, "warnings")? {
-        for warning in warnings {
-            let warning = warning.as_object().ok_or("[\"warnings\"]\n  Expected object")?;
-            let kind = required_string(warning, "type")?;
-            if !["spec_validation_warning", "input_validation_warning", "warning"].contains(&kind.as_str()) {
-                return Err("[\"warnings\"][\"type\"]\n  Expected a valid warning type".into());
-            }
-            required_string(warning, "message")?;
-            match warning.get("detail") {
-                None | Some(Value::Null) | Some(Value::Object(_)) => {}
-                Some(_) => return Err("[\"detail\"]\n  Expected object | null".into()),
-            }
-        }
-    }
-    if let Some(usage) = nullable_array(structured, "usage")? {
-        for item in usage {
-            let item = item.as_object().ok_or("[\"usage\"]\n  Expected object")?;
-            required_string(item, "name")?;
-            let integer = item.get("count").and_then(Value::as_f64).is_some_and(|n| n.fract() == 0.0);
-            if !integer {
-                return Err("[\"count\"]\n  Expected an integer".into());
-            }
-        }
-    }
     let results = structured
         .get("results")
         .and_then(Value::as_array)

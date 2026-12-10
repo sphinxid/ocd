@@ -136,7 +136,7 @@ impl SearchProvider for TinyFishProvider {
             "search",
             json!({ "query": query }),
             &headers,
-            |result| first_text_content(result, |_| Ok(())),
+            |result| first_text_content(result),
         )
         .await?;
         Ok(text.flatten().and_then(|text| parse_search_response(&text)).unwrap_or_default())

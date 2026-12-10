@@ -602,7 +602,14 @@ fn firecrawl_and_tinyfish_text_payloads() {
             SearchResult { url: "https://b".into(), ..Default::default() },
         ]
     );
-    assert!(firecrawl::parse_search_response(r#"{"data":{"web":[]}}"#).is_none());
+    // 2.4.6 (#68638): `success` is no longer required.
+    assert_eq!(firecrawl::parse_search_response(r#"{"data":{"web":[]}}"#).unwrap(), vec![]);
+    assert_eq!(
+        firecrawl::parse_search_response(r#"{"data":{"web":[{"url":"https://c","title":"C"}]}}"#).unwrap(),
+        vec![SearchResult { url: "https://c".into(), title: Some("C".into()), ..Default::default() }]
+    );
+    assert!(firecrawl::parse_search_response(r#"{"success":true}"#).is_none());
+    assert!(firecrawl::parse_search_response(r#"{"data":{"web":[{"title":"no url"}]}}"#).is_none());
     assert!(firecrawl::parse_search_response("plain text").is_none());
     let tf = r#"{"query":"q","results":[{"position":1,"url":"https://e","title":"E","snippet":""}]}"#;
     assert_eq!(
@@ -639,6 +646,23 @@ fn parallel_decode_validates_structured_content() {
     );
     let missing = serde_json::json!({"content": []});
     assert!(parallel::decode(&missing).is_err());
+    // 2.4.6 (#68638): only `results` is checked; `search_id`, `session_id`, `warnings` and `usage` may be anything.
+    let lenient = serde_json::json!({
+        "content": [{"type": "text", "text": "search results"}],
+        "structuredContent": {
+            "warnings": [{"type": "something_new", "message": 1}],
+            "usage": "n/a",
+            "results": [{"url": "https://a", "excerpts": ["one"]}]
+        }
+    });
+    assert_eq!(
+        parallel::decode(&lenient).unwrap(),
+        vec![SearchResult { url: "https://a".into(), content: Some("one".into()), ..Default::default() }]
+    );
+    let no_results = serde_json::json!({"content": [], "structuredContent": {"search_id": "s", "session_id": "x"}});
+    assert!(parallel::decode(&no_results).is_err());
+    let no_content = serde_json::json!({"structuredContent": {"results": []}});
+    assert!(parallel::decode(&no_content).is_err());
 }
 
 #[test]
@@ -781,6 +805,112 @@ async fn exa_sends_key_as_query_parameter() {
         serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"web_search_exa","arguments":{"query":"effect typescript","numResults":8}}})
     );
     assert_eq!(requests[0].headers["accept"], "application/json, text/event-stream");
+}
+
+/// The lenient bodies compared side by side with upstream 2.4.6's plugins (run in Bun on its checkout with its
+/// websearch test fixture): each gives what 2.4.6 gives. 2.4.5 returned nothing for `firecrawl.no_success` and failed
+/// `parallel.only_results`, `parallel.odd_extras` and `exa.odd_meta`.
+#[tokio::test]
+async fn lenient_bodies_match_upstream_2_4_6() {
+    fn sse(result: serde_json::Value) -> String {
+        format!("event: message\ndata: {}\n\n", serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": result}))
+    }
+    fn text(t: &str) -> serde_json::Value {
+        serde_json::json!({"content": [{"type": "text", "text": t}]})
+    }
+    let exa_text = "Title: Effect\nURL: https://effect.website\nPublished: N/A\nText: Docs";
+    let with = |mut value: serde_json::Value, key: &str, extra: serde_json::Value| {
+        value[key] = extra;
+        value
+    };
+    let exa = |meta: serde_json::Value| {
+        sse(serde_json::json!({"content": [{"type": "text", "text": exa_text, "_meta": meta}]}))
+    };
+    let effect = SearchResult {
+        url: "https://effect.website".into(),
+        title: Some("Effect".into()),
+        content: Some("Docs".into()),
+        published: None,
+    };
+    let cases: Vec<(&str, &str, String, Result<Vec<SearchResult>, ()>)> = vec![
+        ("firecrawl.no_success", "firecrawl",
+         sse(text(r#"{"data":{"web":[{"url":"https://a","title":"A","description":"D"}]}}"#)),
+         Ok(vec![SearchResult { url: "https://a".into(), title: Some("A".into()), content: Some("D".into()), published: None }])),
+        ("firecrawl.success", "firecrawl",
+         sse(text(r#"{"success":true,"data":{"web":[{"url":"https://a","title":null,"description":""}]}}"#)),
+         Ok(vec![SearchResult { url: "https://a".into(), ..Default::default() }])),
+        ("firecrawl.no_data", "firecrawl", sse(text(r#"{"success":true}"#)), Ok(vec![])),
+        ("parallel.only_results", "parallel",
+         sse(with(text("r"), "structuredContent", serde_json::json!({"results": [{"url": "https://p", "title": null, "excerpts": ["one", "two"]}]}))),
+         Ok(vec![SearchResult { url: "https://p".into(), content: Some("one\n\ntwo".into()), ..Default::default() }])),
+        ("parallel.odd_extras", "parallel",
+         sse(with(text("r"), "structuredContent", serde_json::json!({"search_id": 1, "warnings": [{"type": "new", "message": 2}], "usage": "x",
+             "results": [{"url": "https://p", "publish_date": "2025-01-02", "excerpts": []}]}))),
+         Ok(vec![SearchResult { url: "https://p".into(), published: Some(1_735_776_000_000), ..Default::default() }])),
+        ("parallel.no_results", "parallel",
+         sse(with(text("r"), "structuredContent", serde_json::json!({"search_id": "s", "session_id": "x"}))), Err(())),
+        ("exa.odd_meta", "exa", exa(serde_json::json!({"searchTime": "slow", "requestId": 7})), Ok(vec![effect.clone()])),
+        ("exa.meta", "exa", exa(serde_json::json!({"searchTime": 12})), Ok(vec![effect.clone()])),
+    ];
+    for (name, provider, body, expected) in cases {
+        let server = mock(200, body, "").await;
+        let store = Arc::new(FakeStore::default());
+        let client = reqwest::Client::new();
+        let result = match provider {
+            "firecrawl" => FirecrawlProvider::new(client, store, ua()).with_endpoint(server.url.clone()).execute("q").await,
+            "parallel" => ParallelProvider::new(client, store, ua()).with_endpoint(server.url.clone()).execute("q").await,
+            _ => ExaProvider::new(client, store).with_endpoint(format!("{}/mcp", server.url)).execute("q").await,
+        };
+        assert_eq!(result.map_err(|_| ()), expected, "{name}");
+    }
+}
+
+/// 2.4.6 (#68638): Exa's `_meta` is not checked, so an unexpected one no longer discards the results.
+#[tokio::test]
+async fn exa_ignores_an_unexpected_meta() {
+    let payload = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1,
+        "result": {"content": [{
+            "type": "text",
+            "text": "Title: Effect\nURL: https://effect.website\nPublished: N/A\nText: Docs",
+            "_meta": {"searchTime": "slow", "requestId": 7}
+        }]}
+    });
+    let server = mock(200, format!("event: message\ndata: {payload}\n\n"), "").await;
+    let provider = ExaProvider::new(reqwest::Client::new(), Arc::new(FakeStore::default())).with_endpoint(format!("{}/mcp", server.url));
+    assert_eq!(
+        provider.execute("effect").await.unwrap(),
+        vec![SearchResult { url: "https://effect.website".into(), title: Some("Effect".into()), content: Some("Docs".into()), published: None }]
+    );
+}
+
+/// 2.4.6 (#68638): a Firecrawl search payload without `success` still gives its results.
+#[tokio::test]
+async fn firecrawl_reads_a_payload_without_success() {
+    let inner = r#"{"data":{"web":[{"url":"https://a","title":"A","description":"D"}]}}"#;
+    let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": inner}]}}).to_string();
+    let server = mock(200, body, "").await;
+    let provider = FirecrawlProvider::new(reqwest::Client::new(), Arc::new(FakeStore::default()), ua()).with_endpoint(server.url.clone());
+    assert_eq!(
+        provider.execute("q").await.unwrap(),
+        vec![SearchResult { url: "https://a".into(), title: Some("A".into()), content: Some("D".into()), published: None }]
+    );
+}
+
+/// 2.4.6 (#68638): Parallel's `structuredContent` needs only `results`.
+#[tokio::test]
+async fn parallel_reads_structured_content_with_only_results() {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1,
+        "result": {
+            "content": [{"type": "text", "text": "search results"}],
+            "structuredContent": {"results": [{"url": "https://effect.website", "title": null, "excerpts": []}]}
+        }
+    })
+    .to_string();
+    let server = mock(200, body, "").await;
+    let provider = ParallelProvider::new(reqwest::Client::new(), Arc::new(FakeStore::default()), ua()).with_endpoint(server.url.clone());
+    assert_eq!(provider.execute("effect").await.unwrap(), vec![SearchResult { url: "https://effect.website".into(), ..Default::default() }]);
 }
 
 #[tokio::test]
