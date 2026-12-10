@@ -90,6 +90,8 @@ pub fn settings() -> Vec<(&'static str, &'static str, &'static str, Vec<Value>, 
     v.push(("Input", "Large pastes", "prompt.paste", vec![json!("compact"), json!("full")], vec![], json!("compact")));
     let (a, b) = onoff();
     v.push(("Input", "Image previews", "prompt.image_preview", a, b, json!(false)));
+    let (a, b) = onoff();
+    v.push(("Input", "Shortcut hints", "prompt.hints", a, b, json!(true)));
     v.push(("Input", "Leader timeout", "leader.timeout", vec![], vec![], json!(2000)));
     let (a, b) = onoff();
     v.push(("Alerts", "Notifications", "attention.notifications", a, b, json!(false)));
@@ -137,6 +139,7 @@ pub fn setting_description(path: &str) -> &'static str {
         "prompt.editor" => "Whether your editor's selection is added to prompts",
         "prompt.paste" => "Whether large pastes are summarized or shown in full",
         "prompt.image_preview" => "Whether attached images are previewed in the prompt",
+        "prompt.hints" => "Whether agent and command shortcuts are shown under the prompt",
         "leader.timeout" => "How long the leader key waits for the next key",
         "attention.notifications" => "Whether to notify when a session needs attention",
         "attention.sound" => "Whether a sound plays when a session needs attention",
@@ -213,6 +216,7 @@ pub fn setting_keywords(path: &str) -> &'static str {
         "prompt.editor" => "file context prompt context editor selection",
         "prompt.paste" => "paste summary clipboard pasted content",
         "prompt.image_preview" => "attachments clipboard images prompt",
+        "prompt.hints" => "footer hints keybind hints tab agents ctrl+p commands prompt",
         "leader.timeout" => "leader key shortcut timeout",
         "attention.notifications" => "system notifications desktop notifications alerts",
         "attention.sound" => "audio sound effects alerts",

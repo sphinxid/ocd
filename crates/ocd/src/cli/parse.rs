@@ -175,7 +175,7 @@ fn is_bool_literal(v: &str) -> bool {
 pub fn type_name(prim: Prim) -> &'static str {
     match prim {
         Prim::Bool => "boolean",
-        Prim::Str | Prim::NonEmpty | Prim::ServerUrl => "string",
+        Prim::Str | Prim::NonEmpty | Prim::ServerUrl | Prim::ServerHost => "string",
         Prim::Int(_) => "integer",
         Prim::Choice(_) => "choice",
         Prim::KeyValue => "key=value",
@@ -267,7 +267,28 @@ pub fn parse_prim(prim: Prim, value: &str) -> Result<PVal, String> {
         Prim::ServerUrl => parse_server_url(value)
             .map(PVal::Str)
             .map_err(|_| "Expected an HTTP(S) server URL without credentials, query parameters, or a fragment".to_string()),
+        Prim::ServerHost => {
+            infer_server_url(value).map(PVal::Str).map_err(|_| "Expected an http(s) server URL or a host such as example.com".to_string())
+        }
     }
+}
+
+/// `inferServerURL` (`services/service-urls.ts`, 2.4.6): a bare host gets `https://`, except loopback hosts, which
+/// get `http://` because local servers rarely have TLS (guessing `http://` for a remote host would send
+/// `OPENCODE_PASSWORD` in cleartext). A value with `://` must be an http(s) URL and is kept as it is; the check is
+/// for `://` because a URL parser reads `localhost:4096` as the scheme `localhost:`.
+pub fn infer_server_url(value: &str) -> Result<String, &'static str> {
+    const INVALID: &str = "Invalid server URL";
+    if value.contains("://") {
+        let url = url::Url::parse(value).map_err(|_| INVALID)?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(INVALID);
+        }
+        return Ok(value.to_string());
+    }
+    let url = url::Url::parse(&format!("http://{value}")).map_err(|_| INVALID)?;
+    let host = url.host_str().unwrap_or("");
+    Ok(format!("{}://{value}", if crate::commands::machine::is_loopback(host) { "http" } else { "https" }))
 }
 
 /// `parseServerURL` (`services/service-urls.ts`): an HTTP(S) URL without credentials, query or fragment, with its

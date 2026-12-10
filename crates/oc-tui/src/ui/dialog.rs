@@ -282,6 +282,8 @@ pub struct Opt {
     /// `DialogSelectChoice` under the new designs: a value the row changes, drawn as its footer: `‹ value ›` (cycles
     /// with ←/→) or `value ↵` (`true`: enter opens a picker) on the selected row, padded to the same width elsewhere.
     pub choice: Option<(String, bool)>,
+    /// The footer shows on every row even with `footer_active_only` (`/usage`'s Go rows).
+    pub footer_always: bool,
 }
 
 /// An option's `detail`.
@@ -1673,7 +1675,7 @@ fn select_lines(sel: &mut Select, w: usize, term_h: usize, term_w: usize, size: 
                     } else {
                         segs.push(pad(li - 1));
                     }
-                    let footer = if sel.footer_active_only && !active {
+                    let footer = if sel.footer_active_only && !active && !o.footer_always {
                         None
                     } else if flat {
                         o.search_footer.clone().or(o.category.clone()).or(o.footer.clone())
@@ -1863,7 +1865,7 @@ fn select_lines_nd(sel: &mut Select, w: usize, term_h: usize, term_w: usize, siz
                     }
                     let footer = if let Some((value, open)) = &o.choice {
                         Some(choice_text(value, active, *open))
-                    } else if sel.footer_active_only && !active {
+                    } else if sel.footer_active_only && !active && !o.footer_always {
                         None
                     } else if flat {
                         o.search_footer.clone().or(o.category.clone()).or(o.footer.clone())

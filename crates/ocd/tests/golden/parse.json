@@ -1032,7 +1032,7 @@
    "--server",
    "u"
   ],
-  "stdout": "HANDLER check {\"target\":{\"_id\":\"Option\",\"_tag\":\"None\"}} {\"server\":\"u\",\"standalone\":false}\n",
+  "stdout": "HANDLER check {\"target\":{\"_id\":\"Option\",\"_tag\":\"None\"}} {\"server\":\"https://u\",\"standalone\":false}\n",
   "stderr": "",
   "code": 0
  },
@@ -1062,7 +1062,7 @@
    "u",
    "--json"
   ],
-  "stdout": "HANDLER stats {\"days\":{\"_id\":\"Option\",\"_tag\":\"None\"},\"year\":{\"_id\":\"Option\",\"_tag\":\"None\"},\"all\":false,\"project\":{\"_id\":\"Option\",\"_tag\":\"None\"},\"models\":false,\"tools\":false,\"cost\":false,\"full\":false,\"limit\":5,\"json\":true} {\"server\":\"u\",\"standalone\":false}\n",
+  "stdout": "HANDLER stats {\"days\":{\"_id\":\"Option\",\"_tag\":\"None\"},\"year\":{\"_id\":\"Option\",\"_tag\":\"None\"},\"all\":false,\"project\":{\"_id\":\"Option\",\"_tag\":\"None\"},\"models\":false,\"tools\":false,\"cost\":false,\"full\":false,\"limit\":5,\"json\":true} {\"server\":\"https://u\",\"standalone\":false}\n",
   "stderr": "",
   "code": 0
  },
@@ -1082,7 +1082,7 @@
    "u",
    "server.info"
   ],
-  "stdout": "HANDLER api {\"request\":[\"server.info\"],\"data\":{\"_id\":\"Option\",\"_tag\":\"None\"},\"header\":[],\"param\":{\"_id\":\"Option\",\"_tag\":\"None\"}} {\"server\":\"u\",\"standalone\":false}\n",
+  "stdout": "HANDLER api {\"request\":[\"server.info\"],\"data\":{\"_id\":\"Option\",\"_tag\":\"None\"},\"header\":[],\"param\":{\"_id\":\"Option\",\"_tag\":\"None\"}} {\"server\":\"https://u\",\"standalone\":false}\n",
   "stderr": "",
   "code": 0
  },
@@ -1114,7 +1114,7 @@
    "--server",
    "u"
   ],
-  "stdout": "HANDLER logout {\"name\":\"x\"} {\"server\":\"u\",\"standalone\":false}\n",
+  "stdout": "HANDLER logout {\"name\":\"x\"} {\"server\":\"https://u\",\"standalone\":false}\n",
   "stderr": "",
   "code": 0
  },
@@ -1137,7 +1137,7 @@
    "--server",
    "u"
   ],
-  "stdout": "HANDLER import {\"file\":\"f.json\",\"directory\":{\"_id\":\"Option\",\"_tag\":\"None\"}} {\"server\":\"u\",\"standalone\":false}\n",
+  "stdout": "HANDLER import {\"file\":\"f.json\",\"directory\":{\"_id\":\"Option\",\"_tag\":\"None\"}} {\"server\":\"https://u\",\"standalone\":false}\n",
   "stderr": "",
   "code": 0
  },
@@ -1149,7 +1149,7 @@
    "--server",
    "u"
   ],
-  "stdout": "HANDLER list {\"format\":\"default\"} {\"server\":\"u\",\"standalone\":true}\n",
+  "stdout": "HANDLER list {\"format\":\"default\"} {\"server\":\"https://u\",\"standalone\":true}\n",
   "stderr": "",
   "code": 0
  },

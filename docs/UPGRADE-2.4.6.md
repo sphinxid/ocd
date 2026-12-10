@@ -174,6 +174,34 @@ Filled in as batches land.
   internal-flag interrupt, classify and models cases are ported. Side by side with the 2.4.6 binary (`codemode246`,
   docs/PARITY.md): classify, the decision models, the interrupt and function source identical; the catalog
   scenarios differ only in S4's system prompt line.
+- **S8** (done): slash autocomplete lists each command once (#68880): the aliases match through their own key,
+  a row shows the alias the search names (`/qu` lists `/quit`, `/resu` lists `/resume`), the pad width counts the
+  aliases and an alias match counts double; a command with arguments still inserts its own name. `prompt.hints`
+  (#68395) is in the TUI config schema (`prompt.hints`, the only key 2.4.6 adds there apart from `rich_media`'s, which
+  isn't ported) and in Settings → Input as "Shortcut hints" after "Image previews"; `false` hides "tab agents" and
+  "ctrl+p commands" under the prompt while the usage, goal and live items stay. `/usage` (#68413) lists the OpenCode
+  Go allowance first ("5-hour", "Weekly", "Monthly" under "OpenCode Go", "resets …", "N% used", red when limited,
+  selected first, enter opens nothing); with it, Console rows get the category "Console limits" and the header says
+  "Console limits reset …". `provider.go-access` (#68522, matched by name, so it works once S4's core class lands)
+  is handled like a Go limit: no notification or toast, the prompt comes back, no Go offer. Prompt history and stash
+  (#63056, the part a release build has) are rewritten through a temporary file and a rename, with the writes to one
+  path serialized; a server's file (`file:` without a path or an `@` mention) records `server`, the origin of the
+  client URL, unless it was recalled with one, and an entry without it reads as `server: ""`; `server` never reaches
+  the server, and a file under `<state>/prompt-media` goes without a `source`. The global `--server` (#68410) gives a
+  bare host `https://` (`http://` for a loopback host) and refuses a non-http(s) URL at parse time with upstream's
+  message; the CLI golden's six `--server u` cases now decode to `https://u`. Tests: upstream's autocomplete-mount,
+  prompt-footer, usage-limits, notifications, the history and persistence cases without videos (a random sequence of
+  rewrites and appends over blocked and free files, concurrent writers, saving and loading every kind of file for
+  each server), and server-connection's inference and error cases. Side by side with the 2.4.6 binary under the
+  guard: `--server` with `ftp://example.com` and `exa mple.com` (help and error identical, also on the root),
+  `localhost:1`, `127.0.0.1:1`, `[::1]:1`, `http://127.0.0.1:1` and `nohost.invalid:1` (the same URL tried each
+  time; the unreachable-host wording differs, as before); pty runs of `/qu`, `/resu` and `/` (the same rows; the
+  order of the description matches under `/resu` differs, as ocd's fuzzy ranking did before), Settings searched for
+  "hints" and toggled (same row, the same `cli.json`, hints gone from the footer), `/usage` against a mock Console with
+  a Go allowance (identical dialog), and history and stash files seeded with legacy entries, recalled, re-saved and
+  stashed by each binary (byte-identical files) and then read by the other (the same recalls and stash list). Left:
+  `rich_media` (videos kept in `<state>/prompt-media`, their pruning and re-reading on send) is not ported, so ocd
+  never writes there.
 - **S14** (done): the Code Mode REPL engine in `oc-codemode`, for S15 to host. `CodeMode::session` and
   `CodeMode::restore_session` start a session; `Session::eval` runs a cell (cells may overlap);
   `Session::bindings`, `Session::save` and `Session::unload` work on the session, and `SessionStore` is the

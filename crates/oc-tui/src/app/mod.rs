@@ -474,8 +474,8 @@ impl App {
             tx,
             quit: false,
             start: Instant::now(),
-            history: History::load(state.join("prompt-history.jsonl")),
-            stash: Stash::load(state.join("prompt-stash.jsonl")),
+            history: History { server: crate::state::prompt_server(&opts.url), ..History::load(state.join("prompt-history.jsonl")) },
+            stash: Stash { server: crate::state::prompt_server(&opts.url), ..Stash::load(state.join("prompt-stash.jsonl")) },
             models: ModelPrefs::load(state.join("model.json")),
             pins: SessionPins::load(state.join("session.json")),
             keyed: KeyedStore::new(&state, &channel),
@@ -1443,8 +1443,9 @@ impl App {
             }
             "session.execution.failed" => {
                 let msg = ev.data.pointer("/error/message").and_then(|m| m.as_str()).unwrap_or("Session failed").to_string();
-                // The free-limit and Go-limit notices in the transcript replace the toast and the notification.
-                let free_limit = matches!(ev.data.pointer("/error/type").and_then(|t| t.as_str()), Some("provider.free-limit" | "provider.go-limit"));
+                // The free-limit and Go notices in the transcript replace the toast and the notification.
+                let free_limit =
+                    matches!(ev.data.pointer("/error/type").and_then(|t| t.as_str()), Some("provider.free-limit" | "provider.go-limit" | "provider.go-access"));
                 if !free_limit {
                     crate::attention::notify(self, "error", &msg, None);
                     if ev.session_id().and_then(|s| self.store.session(s)).is_none_or(|s| s.parent_id.is_none()) {
@@ -1798,6 +1799,8 @@ mod catchup241_tests;
 mod catchup243_tests;
 #[cfg(test)]
 mod catchup245_tests;
+#[cfg(test)]
+mod catchup246_tests;
 #[cfg(test)]
 mod opentui094_tests;
 #[cfg(test)]

@@ -16,6 +16,45 @@ pub struct Info {
     pub budgets: Vec<Budget>,
 }
 
+/// `UsageLimits.Meter`: one window of the OpenCode Go allowance.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Meter {
+    /// How much of the window's allowance is used (0–100).
+    pub percent: f64,
+    /// Go refuses requests until the window resets.
+    pub limited: bool,
+    #[serde(rename = "resetsAt")]
+    pub resets_at: f64,
+}
+
+/// `UsageLimits.Go`: the OpenCode Go allowance of a workspace the member subscribes to Go in.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Go {
+    pub rolling: Meter,
+    pub weekly: Meter,
+    pub monthly: Meter,
+}
+
+/// `/usage`'s Go windows in order, with their titles (`GO_WINDOWS`).
+pub const GO_WINDOWS: [(&str, &str); 3] = [("rolling", "5-hour"), ("weekly", "Weekly"), ("monthly", "Monthly")];
+
+impl Info {
+    /// The workspace's Go allowance (`info.go`), when it reports one that reads.
+    pub fn go(&self) -> Option<Go> {
+        self.go.as_ref().and_then(|v| serde_json::from_value(v.clone()).ok())
+    }
+}
+
+impl Go {
+    pub fn meter(&self, window: &str) -> &Meter {
+        match window {
+            "weekly" => &self.weekly,
+            "monthly" => &self.monthly,
+            _ => &self.rolling,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Workspace {
     #[serde(default)]

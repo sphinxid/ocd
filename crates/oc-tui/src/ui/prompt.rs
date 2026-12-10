@@ -567,10 +567,9 @@ impl Editor {
                 let bs = ed.byte_of_display(s);
                 let be = ed.byte_of_display(e);
                 if bs < be && be <= ed.text.len() {
-                    let mut data = v.clone();
-                    if let Some(o) = data.as_object_mut() {
-                        o.remove("mention");
-                    }
+                    // The mention stays in its place (`info()` rewrites it there), so a recalled entry saved again
+                    // keeps its keys in order, as upstream's spread does.
+                    let data = v.clone();
                     let kind = if kind == ChipKind::File && data.get("uri").and_then(|u| u.as_str()).is_some_and(|u| u.starts_with("data:")) { ChipKind::Paste } else { kind };
                     ed.chips.push(Chip { start: bs, end: be, kind, data });
                 }

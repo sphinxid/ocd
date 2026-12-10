@@ -522,4 +522,43 @@ mod tests {
             }
         }
     }
+
+    /// `server-connection.test.ts` (2.4.6, #68410): a bare host gets a scheme, `https://` unless it is a loopback
+    /// host; a value with `://` must be http(s); anything else fails at parse time.
+    #[test]
+    fn server_flag_infers_the_scheme_of_a_bare_host() {
+        for (server, expected) in [
+            ("example.com", "https://example.com"),
+            ("example.com:8443/base", "https://example.com:8443/base"),
+            ("localhost:4096", "http://localhost:4096"),
+            ("127.0.0.1:4096", "http://127.0.0.1:4096"),
+            ("[::1]:4096", "http://[::1]:4096"),
+            ("http://example.com", "http://example.com"),
+            ("app.localhost.", "http://app.localhost."),
+            ("127.1:80", "http://127.1:80"),
+            ("HTTPS://Example.com/x/", "HTTPS://Example.com/x/"),
+        ] {
+            match run(&["--server", server, "session", "list"]) {
+                Outcome::Run(inv) => assert_eq!(inv.settings, Settings { server: Some(expected.into()), standalone: Some(false) }, "{server}"),
+                other => panic!("{server}: {other:?}"),
+            }
+            // The root's own flag too.
+            match run(&["--server", server]) {
+                Outcome::Run(inv) => assert_eq!(inv.input.str("server").as_deref(), Some(expected), "{server}"),
+                other => panic!("{server}: {other:?}"),
+            }
+        }
+        for server in ["ftp://example.com", "exa mple.com", "http://exa mple.com", "localhost://x", "http://"] {
+            for args in [vec!["--server", server, "session", "list"], vec!["--server", server]] {
+                match run(&args) {
+                    Outcome::Help { errors, requested: false, .. } => assert_eq!(
+                        errors.iter().map(|e| e.message()).collect::<Vec<_>>(),
+                        vec![format!("Invalid value for flag --server: \"{server}\". Expected an http(s) server URL or a host such as example.com")],
+                        "{args:?}"
+                    ),
+                    other => panic!("{args:?}: {other:?}"),
+                }
+            }
+        }
+    }
 }

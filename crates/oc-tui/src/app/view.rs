@@ -506,9 +506,11 @@ impl App {
                 [label(counts.scripts, "script"), label(counts.subagents, "subagent"), label(counts.shells, "shell")].into_iter().flatten().collect();
             let live = !items.is_empty();
             let goal = if sid.is_some() { self.goal_item(t) } else { None };
-            let command = kb.shortcut("command.palette.show");
+            // `prompt.hints: false` hides the agent and command palette hints (2.4.6, #68395).
+            let hints = self.config.bool("prompt.hints") != Some(false);
+            let command = if hints { kb.shortcut("command.palette.show") } else { String::new() };
             let (usage_ok, shortcuts_ok) = if status.is_empty() {
-                (false, term_w >= 44)
+                (false, hints && term_w >= 44)
             } else {
                 let w = term_w.saturating_sub(8);
                 let avail = w.saturating_sub(28.min(w / 2));

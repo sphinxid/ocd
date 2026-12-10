@@ -149,7 +149,7 @@ pub static INFO: LazyLock<Spec> = LazyLock::new(|| {
         ("terminal", s(vec![("title", Spec::Bool), ("copy", Spec::Lit(&["manual", "select"]))])),
         (
             "prompt",
-            s(vec![("editor", Spec::Bool), ("paste", Spec::Lit(&["compact", "full"])), ("image_preview", Spec::Bool)]),
+            s(vec![("editor", Spec::Bool), ("paste", Spec::Lit(&["compact", "full"])), ("image_preview", Spec::Bool), ("hints", Spec::Bool)]),
         ),
         (
             "session",

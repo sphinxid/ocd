@@ -15,6 +15,8 @@ use serde_json::json;
 pub const PURPOSE: &str = "usage";
 pub const MODEL_PURPOSE: &str = "usage-model";
 pub const SIDEBAR_ID: &str = "opencode.sidebar.limit";
+/// The value prefix of `/usage`'s Go rows (`go:<window>`).
+const GO_PREFIX: &str = "go:";
 
 
 /// `limitLabel`: how a model's limits read where they are short on space; nothing while there's plenty.
@@ -202,25 +204,41 @@ impl App {
         match state {
             Some(true) => {
                 let rows = self.usage_rows();
+                // The Go allowance comes first, above the Console limits (2.4.6, #68413).
+                let go = self.usage_info().and_then(|i| i.go());
                 // Under the new designs a muted line below the title: the workspace and the earliest reset.
                 let workspace = self.usage_info().and_then(|i| i.workspace.name.clone()).filter(|n| !n.is_empty());
                 let resets = rows.iter().map(|(_, u, _)| u.resets_at).fold(f64::INFINITY, f64::min);
-                let description = [workspace.map(|n| format!("Workspace: {n}")), (!rows.is_empty()).then(|| format!("Resets {}", ul::format_reset(resets)))]
+                let label = if go.is_some() { "Console limits reset" } else { "Resets" };
+                let description = [workspace.map(|n| format!("Workspace: {n}")), (!rows.is_empty()).then(|| format!("{label} {}", ul::format_reset(resets)))]
                     .into_iter()
                     .flatten()
                     .collect::<Vec<_>>()
                     .join(" · ");
-                let opts: Vec<Opt> = rows
-                    .iter()
-                    .map(|(m, u, level)| {
-                        let mut o = Opt::new(m.name.clone(), format!("{}/{}", m.provider_id, m.id));
-                        o.footer = Some(format!("{} left", ul::format_dollars(u.left)));
-                        if matches!(level, Level::Out | Level::Reached) {
+                let mut opts: Vec<Opt> = Vec::new();
+                if let Some(go) = &go {
+                    for (window, title) in ul::GO_WINDOWS {
+                        let meter = go.meter(window);
+                        let mut o = Opt::new(title, format!("{GO_PREFIX}{window}"));
+                        o.category = Some("OpenCode Go".into());
+                        o.description = Some(format!("resets {}", ul::format_reset(meter.resets_at)));
+                        o.footer = Some(format!("{}% used", meter.percent.round() as i64));
+                        o.footer_always = true;
+                        if meter.limited {
                             o.footer_color = Some(t.text.feedback.error.base);
                         }
-                        o
-                    })
-                    .collect();
+                        opts.push(o);
+                    }
+                }
+                opts.extend(rows.iter().map(|(m, u, level)| {
+                    let mut o = Opt::new(m.name.clone(), format!("{}/{}", m.provider_id, m.id));
+                    o.category = go.is_some().then(|| "Console limits".to_string());
+                    o.footer = Some(format!("{} left", ul::format_dollars(u.left)));
+                    if matches!(level, Level::Out | Level::Reached) {
+                        o.footer_color = Some(t.text.feedback.error.base);
+                    }
+                    o
+                }));
                 let Some(d) = self.dialogs.last_mut() else { return };
                 match d.sel() {
                     Some(sel) => {
@@ -259,8 +277,11 @@ impl App {
         }
     }
 
-    /// Enter on a `/usage` row: `DialogUsageModel`.
+    /// Enter on a `/usage` row: `DialogUsageModel`. The Go rows open nothing.
     pub(super) fn open_usage_model(&mut self, key: &str) {
+        if key.starts_with(GO_PREFIX) {
+            return;
+        }
         let mut d = Dialog::text(MODEL_PURPOSE, TextDialog::new("Usage", vec![]));
         d.data = json!(key);
         self.open_dialog(d);

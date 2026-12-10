@@ -975,22 +975,27 @@ impl App {
         let mut items: Vec<AcItem> = Vec::new();
         for c in self.commands() {
             let Some(name) = c.slash else { continue };
-            for n in std::iter::once(name).chain(c.aliases.iter().copied()) {
-                items.push(AcItem {
-                    display: format!("/{n}"),
-                    description: Some(c.description.clone().unwrap_or_else(|| c.title.clone())),
-                    value: c.id.clone(),
-                    kind: if c.args { "command-args".into() } else { "command".into() },
-                    data: json!({ "name": n }),
-                    ..Default::default()
-                });
-            }
+            // One row per command; the aliases match through their own key and the row shows the alias the
+            // search names (upstream #68880).
+            items.push(AcItem {
+                display: format!("/{name}"),
+                description: Some(c.description.clone().unwrap_or_else(|| c.title.clone())),
+                value: c.id.clone(),
+                kind: if c.args { "command-args".into() } else { "command".into() },
+                data: json!({ "name": name, "aliases": c.aliases }),
+                ..Default::default()
+            });
         }
         for c in self.loc().and_then(|l| l.commands.clone()).unwrap_or_default() {
             items.push(AcItem { display: format!("/{}", c.name), description: c.description.clone(), value: c.name.clone(), kind: "server".into(), data: json!({ "name": c.name }), ..Default::default() });
         }
         items.sort_by(|a, b| a.display.cmp(&b.display));
-        let max = items.iter().map(|i| crate::util::locale::width(&i.display)).max().unwrap_or(0);
+        // Pad for aliases too, since a row shows the alias the search matched.
+        let max = items
+            .iter()
+            .flat_map(|i| std::iter::once(crate::util::locale::width(&i.display)).chain(ac_aliases(i).into_iter().map(|a| crate::util::locale::width(&a) + 1)))
+            .max()
+            .unwrap_or(0);
         for i in items.iter_mut() {
             i.display = format!("{:<w$}", i.display, w = max + 2);
         }
@@ -1002,11 +1007,19 @@ impl App {
             .filter_map(|i| {
                 let d = dialog::fuzzy(query, i.display.trim().trim_start_matches('/'));
                 let s = i.description.as_deref().and_then(|x| dialog::fuzzy(query, x));
-                let best = d.unwrap_or(0.0).max(s.unwrap_or(0.0) * 0.5);
-                if d.is_none() && s.is_none() {
+                let aliases = ac_aliases(&i);
+                let a = if aliases.is_empty() { None } else { dialog::fuzzy(query, &aliases.join(" ")) };
+                if d.is_none() && s.is_none() && a.is_none() {
                     return None;
                 }
-                let bonus = if i.display.trim().starts_with(&format!("/{query}")) { 2.0 } else { 1.0 };
+                let best = d.unwrap_or(0.0).max(s.unwrap_or(0.0) * 0.5).max(a.unwrap_or(0.0));
+                let alias = matched_alias(&i, query);
+                let bonus = if i.display.trim().starts_with(&format!("/{query}")) || alias.is_some() { 2.0 } else { 1.0 };
+                let mut i = i;
+                if let Some(alias) = alias {
+                    let w = crate::util::locale::width(&i.display);
+                    i.display = format!("{:<w$}", format!("/{alias}"), w = w);
+                }
                 Some((best * bonus, i))
             })
             .collect();
@@ -1241,7 +1254,7 @@ impl App {
         let mut entry = self.editor.info();
         entry.mode = Some(if shell { "shell".into() } else { "normal".into() });
         let (files, agents, skills) = self.editor.api_parts();
-        let files = crate::util::paths::prompt_files_for_server(files, self.opts.local_server);
+        let files = crate::util::paths::prompt_files_for_server(files, self.opts.local_server, &crate::state::prompt_media_directory(&crate::util::paths::state_dir()));
         self.history.append(entry);
         self.editor = crate::ui::prompt::Editor::new();
         self.composer_reset();
@@ -2786,4 +2799,19 @@ mod paste_path_tests {
         assert_eq!(normalize_pasted_filepath("C:\\Users\\me\\a.png", true), "C:\\Users\\me\\a.png");
         assert_eq!(normalize_pasted_filepath("'/tmp/one\\ image.png'", false), "/tmp/one image.png");
     }
+}
+
+/// A slash row's aliases (`data.aliases`).
+fn ac_aliases(item: &AcItem) -> Vec<String> {
+    item.data.get("aliases").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
+}
+
+/// Slash commands list one row per command. When the search names an alias rather than the command, the row
+/// shows that alias, so typing /quit lists /quit, not /exit (upstream `matchedAlias`).
+fn matched_alias(item: &AcItem, search: &str) -> Option<String> {
+    let aliases = ac_aliases(item);
+    if aliases.is_empty() || item.display.starts_with(&format!("/{search}")) {
+        return None;
+    }
+    aliases.iter().find(|a| a.as_str() == search).or_else(|| aliases.iter().find(|a| a.starts_with(search))).cloned()
 }

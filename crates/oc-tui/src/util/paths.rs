@@ -80,14 +80,20 @@ pub fn path_to_file_url(p: &str) -> String {
 }
 
 /// `promptFilesForServer`: a pasted attachment keeps its captured bytes (a local server may not have the
-/// terminal's access to the file); its source path goes along as `source` only for a local server.
-pub fn prompt_files_for_server(files: Vec<serde_json::Value>, local_server: bool) -> Vec<serde_json::Value> {
+/// terminal's access to the file); its source path goes along as `source` only for a local server. `server` (where
+/// history or the stash recorded a server's file came from) stays in the TUI, and a file under `kept_dir`
+/// (`<state>/prompt-media`) is the TUI's own copy of a restored video, not a source, so it goes without one.
+pub fn prompt_files_for_server(files: Vec<serde_json::Value>, local_server: bool, kept_dir: &std::path::Path) -> Vec<serde_json::Value> {
     files
         .into_iter()
         .map(|mut f| {
-            let path = f.as_object_mut().and_then(|o| o.remove("path"));
+            let path = f.as_object_mut().and_then(|o| {
+                o.remove("server");
+                o.remove("path")
+            });
             if let Some(p) = path.as_ref().and_then(|p| p.as_str()).filter(|p| !p.is_empty())
                 && local_server
+                && std::path::Path::new(p).parent() != Some(kept_dir)
             {
                 f["source"] = serde_json::json!({ "type": "uri", "uri": path_to_file_url(p) });
             }
@@ -120,17 +126,36 @@ mod url_tests {
             json!({ "uri": "data:image/png;base64,Cg==", "name": "clipboard" }),
         ];
         assert_eq!(
-            prompt_files_for_server(files.clone(), true),
+            prompt_files_for_server(files.clone(), true, std::path::Path::new("/state/prompt-media")),
             vec![
                 json!({ "uri": "data:image/png;base64,AQID", "mention": mention, "name": "scrëen shot.png", "source": { "type": "uri", "uri": "file:///tmp/t/scr%C3%ABen%20shot.png" } }),
                 json!({ "uri": "data:image/png;base64,Cg==", "name": "clipboard" }),
             ]
         );
         assert_eq!(
-            prompt_files_for_server(files, false),
+            prompt_files_for_server(files, false, std::path::Path::new("/state/prompt-media")),
             vec![
                 json!({ "uri": "data:image/png;base64,AQID", "mention": mention, "name": "scrëen shot.png" }),
                 json!({ "uri": "data:image/png;base64,Cg==", "name": "clipboard" }),
+            ]
+        );
+    }
+
+    /// 2.4.6: `server` stays in the TUI, and a file under the kept videos' directory goes without a `source`.
+    #[test]
+    fn strips_the_server_and_leaves_kept_copies_without_a_source() {
+        let kept = std::path::Path::new("/state/prompt-media");
+        let files = vec![
+            json!({ "uri": "file:///srv/shot.png", "server": "https://devbox.example:4096" }),
+            json!({ "uri": "file:///state/prompt-media/ab.mp4", "path": "/state/prompt-media/ab.mp4" }),
+            json!({ "uri": "data:video/mp4;base64,AA", "path": "/state/prompt-media/sub/ab.mp4" }),
+        ];
+        assert_eq!(
+            prompt_files_for_server(files, true, kept),
+            vec![
+                json!({ "uri": "file:///srv/shot.png" }),
+                json!({ "uri": "file:///state/prompt-media/ab.mp4" }),
+                json!({ "uri": "data:video/mp4;base64,AA", "source": { "type": "uri", "uri": "file:///state/prompt-media/sub/ab.mp4" } }),
             ]
         );
     }
