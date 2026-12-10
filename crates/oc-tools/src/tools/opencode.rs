@@ -360,6 +360,61 @@ mod tests {
         assert!(!tools[5].options().pinned);
     }
 
+    // 2.4.6 (#68644): `type: "decision"` lists decision models, for the classify tool.
+    #[tokio::test]
+    async fn models_lists_decision_models() {
+        use crate::host::{PermissionError, PermissionRequest, ProviderSummary, SessionSummary, ToolHost};
+        struct Host(parking_lot::Mutex<Vec<Vec<String>>>);
+        #[async_trait::async_trait]
+        impl ToolHost for Host {
+            async fn ask_permission(&self, _request: PermissionRequest) -> Result<(), PermissionError> {
+                Ok(())
+            }
+            async fn session_get(&self, session_id: &str) -> Result<SessionSummary, String> {
+                Ok(SessionSummary { id: session_id.into(), parent_id: None, agent: None, model: None, directory: String::new() })
+            }
+            async fn providers_list(&self) -> Result<Vec<ProviderSummary>, String> {
+                Ok(vec![ProviderSummary { id: "test".into(), name: "Test".into() }])
+            }
+            async fn models_list(&self, types: &[String]) -> Result<Vec<ModelSummary>, String> {
+                self.0.lock().push(types.to_vec());
+                Ok(vec![model("test", "judge", None, 0.0)])
+            }
+        }
+        let tool = OpenCodeTool { kind: Kind2::Models };
+        let schema = tool.definition(&DefinitionContext::default()).input_schema;
+        assert_eq!(schema["properties"]["type"]["enum"], json!(["chat", "image", "video", "decision"]));
+        assert!(schema["properties"]["type"]["description"].as_str().unwrap().ends_with(
+            "\n\"decision\": a classifier that answers questions with probabilities, for the classify tool. It can't chat or call tools."
+        ));
+        assert!(tool.validate(&json!({ "type": "decision" })).is_empty());
+        assert_eq!(tool.validate(&json!({ "type": "audio" }))[0].message, "Expected \"chat\" | \"image\" | \"video\" | \"decision\"");
+        let host = Arc::new(Host(Default::default()));
+        let dir = std::env::temp_dir();
+        let ctx = ToolContext {
+            codemode: true,
+            parent_call_id: None,
+            calls: None,
+            session_id: "ses_test".into(),
+            message_id: "msg_test".into(),
+            call_id: "call_1".into(),
+            agent: "build".into(),
+            directory: dir.clone(),
+            worktree: dir,
+            project_id: "prj".into(),
+            workspace_id: None,
+            global: Arc::new(oc_util::Global::resolve()),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            stop: Default::default(),
+            progress: Arc::new(|_| {}),
+            config: Arc::new(crate::tool::ToolConfig::default()),
+            host: host.clone(),
+        };
+        let result = tool.execute(json!({ "type": "decision" }), ctx).await.unwrap();
+        assert_eq!(*host.0.lock(), vec![vec!["decision".to_string()]]);
+        assert_eq!(result.output.unwrap()["providers"][0]["models"][0]["id"], json!("test/judge"));
+    }
+
     #[test]
     fn worktree_create_trims() {
         let tool = OpenCodeTool { kind: Kind2::WorktreeCreate };

@@ -1160,9 +1160,9 @@ async fn registry_snapshot_and_execute() {
     let rules = vec![PermissionRule { action: "webfetch".into(), resource: "*".into(), effect: Effect::Deny }];
     let snapshot = registry.snapshot(&rules);
     let names: Vec<String> = snapshot.registered_definitions().into_iter().map(|d| d.name).collect();
-    // `generate_image` and `generate_video` are Code Mode tools since 2.4.3 (#66465).
+    // `generate_image` and `generate_video` are Code Mode tools since 2.4.3 (#66465), `classify` since it came (2.4.6).
     assert_eq!(names, vec!["edit", "glob", "grep", "patch", "question", "read", "shell", "skill", "subagent", "todowrite", "websearch", "write"]);
-    assert_eq!(snapshot.codemode.len(), 10);
+    assert_eq!(snapshot.codemode.len(), 11);
     let claude = DefinitionContext { model_id: Some("claude-sonnet".into()), shell: Some("/bin/bash".into()), ..Default::default() };
     let defs = snapshot.definitions(&claude, None);
     let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();

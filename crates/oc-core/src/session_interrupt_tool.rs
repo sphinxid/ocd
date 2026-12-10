@@ -1,5 +1,5 @@
-//! `opencode.tool.session-interrupt` (`tool/plugin/session-interrupt.ts`, 2.4.1+): with `full_codemode` on, Code Mode
-//! programs get `tools.opencode.session.interrupt({sessionID})`, which interrupts another session and stops its
+//! `opencode.tool.session-interrupt` (`tool/plugin/session-interrupt.ts`, 2.4.1+): Code Mode programs get
+//! `tools.opencode.session.interrupt({sessionID})` (only with `full_codemode` before 2.4.6, #68976), which interrupts another session and stops its
 //! background commands and subagents too. A session can't interrupt itself or a session above it.
 
 use std::sync::{Arc, Weak};
@@ -86,15 +86,19 @@ impl Tool for SessionInterruptTool {
         let target = input["sessionID"].as_str().unwrap_or_default().to_string();
         let leaf = format!("Unable to interrupt session {target}");
         let Some(app) = self.app.upgrade() else { return Err(ToolError::new(leaf)) };
-        let failed = |e: String| ToolError::with_cause(leaf.clone(), ErrorCause::Error(e));
-        app.sessions.get(&target).map_err(|e| failed(e.to_string()))?;
+        // `Session.NotFoundError` carries no message, so the failure reads as the leaf's.
+        let failed = |e: crate::session::SessionError| {
+            let message = if matches!(e, crate::session::SessionError::NotFound(_)) { String::new() } else { e.to_string() };
+            ToolError::with_cause(leaf.clone(), ErrorCause::Error(message))
+        };
+        app.sessions.get(&target).map_err(failed)?;
         // Interrupting the caller or a session above it would stop this call and the caller's own work.
         let mut current = Some(ctx.session_id.clone());
         while let Some(id) = current {
             if id == target {
                 return Err(ToolError::new("A session can't interrupt itself or a session above it"));
             }
-            current = app.sessions.get(&id).map_err(|e| failed(e.to_string()))?.parent_id;
+            current = app.sessions.get(&id).map_err(failed)?.parent_id;
         }
         stop(&app, &target).await;
         let text = format!("Interrupted session {target}.");

@@ -12211,7 +12211,7 @@
    "previous": "one~pinned",
    "current": "one",
    "budget": 50,
-   "text": "The Code Mode tool catalog has changed.\n\nThe following tool namespaces are no longer available and must not be used: `aa_pinned`."
+   "text": "The Code Mode tool catalog has changed.\n\nChanged tool listings supersede the previously listed ones:\n  - tools.orders.lookup({\n  id: string,\n}): Promise<{\n  id: string,\n  status: string,\n}> // Look up an order by ID\n\nThe following tool namespaces are no longer available and must not be used: `aa_pinned`."
   },
   {
    "previous": "one",
@@ -12499,7 +12499,7 @@
    "previous": "nested~nsDescribed",
    "current": "nested",
    "budget": 50,
-   "text": "The Code Mode tool catalog has changed.\n\nNew tools are available:\n- github (3 tools, 1 shown) // GitHub API\n  - tools.issues.get({\n  q: string,\n}): Promise<string> // Get issue"
+   "text": "The Code Mode tool catalog has changed.\n\nNew tools are available:\n- github (3 tools, 1 shown) // GitHub API\n  - tools.issues.get({\n  q: string,\n}): Promise<string> // Get issue\n\nChanged tool listings supersede the previously listed ones:\n  - tools.solo({\n  q: string,\n}): Promise<string>"
   },
   {
    "previous": "nested",
@@ -12595,7 +12595,7 @@
    "previous": "nested~newNamespace",
    "current": "nested",
    "budget": 50,
-   "text": "The Code Mode tool catalog has changed.\n\nThe following tool namespaces are no longer available and must not be used: `zz_new`."
+   "text": "The Code Mode tool catalog has changed.\n\nChanged tool listings supersede the previously listed ones:\n  - tools.solo({\n  q: string,\n}): Promise<string>\n\nThe following tool namespaces are no longer available and must not be used: `zz_new`."
   },
   {
    "previous": "nested",
@@ -12643,7 +12643,7 @@
    "previous": "nested~pinned",
    "current": "nested",
    "budget": 50,
-   "text": "The Code Mode tool catalog has changed.\n\nThe following tool namespaces are no longer available and must not be used: `aa_pinned`."
+   "text": "The Code Mode tool catalog has changed.\n\nChanged tool listings supersede the previously listed ones:\n  - tools.issues.get({\n  q: string,\n}): Promise<string> // Get issue\n  - tools.solo({\n  q: string,\n}): Promise<string>\n\nThe following tool namespaces are no longer available and must not be used: `aa_pinned`."
   },
   {
    "previous": "nested",
@@ -12883,7 +12883,7 @@
    "previous": "long~newNamespace",
    "current": "long",
    "budget": 50,
-   "text": "The Code Mode tool catalog has changed.\n\nThe following tool namespaces are no longer available and must not be used: `zz_new`."
+   "text": "The Code Mode tool catalog has changed.\n\nChanged tool listings supersede the previously listed ones:\n  - tools.alpha.two({\n  q: string,\n}): Promise<string> // Summary\n\nThe following tool namespaces are no longer available and must not be used: `zz_new`."
   },
   {
    "previous": "long",
@@ -12931,7 +12931,7 @@
    "previous": "long~pinned",
    "current": "long",
    "budget": 50,
-   "text": "The Code Mode tool catalog has changed.\n\nThe following tool namespaces are no longer available and must not be used: `aa_pinned`."
+   "text": "The Code Mode tool catalog has changed.\n\nChanged tool listings supersede the previously listed ones:\n  - tools.alpha.two({\n  q: string,\n}): Promise<string> // Summary\n\nThe following tool namespaces are no longer available and must not be used: `aa_pinned`."
   },
   {
    "previous": "long",
@@ -13027,7 +13027,7 @@
    "previous": "big~newNamespace",
    "current": "big",
    "budget": 50,
-   "text": "The Code Mode tool catalog has changed.\n\nThe following tool namespaces are no longer available and must not be used: `zz_new`."
+   "text": "The Code Mode tool catalog has changed.\n\nChanged tool listings supersede the previously listed ones:\n  - tools.bulk.tool01({\n  q: string,\n}): Promise<string> // Tool 1 word\n\nThe following tool namespaces are no longer available and must not be used: `zz_new`."
   },
   {
    "previous": "big",
@@ -13039,7 +13039,7 @@
    "previous": "big~newNamespace",
    "current": "big",
    "budget": 300,
-   "text": "The Code Mode tool catalog has changed.\n\nThe following tool namespaces are no longer available and must not be used: `zz_new`."
+   "text": "The Code Mode tool catalog has changed.\n\nChanged tool listings supersede the previously listed ones:\n  - tools.bulk.tool12({\n  q: string,\n}): Promise<string> // Tool 12 word word word word word\n  - tools.bulk.tool13({\n  q: string,\n}): Promise<string> // Tool 13 word word word word word word\n\nThe following tool namespaces are no longer available and must not be used: `zz_new`."
   },
   {
    "previous": "big",
@@ -13075,7 +13075,7 @@
    "previous": "big~pinned",
    "current": "big",
    "budget": 50,
-   "text": "The Code Mode tool catalog has changed.\n\nThe following tool namespaces are no longer available and must not be used: `aa_pinned`."
+   "text": "The Code Mode tool catalog has changed.\n\nChanged tool listings supersede the previously listed ones:\n  - tools.bulk.tool01({\n  q: string,\n}): Promise<string> // Tool 1 word\n\nThe following tool namespaces are no longer available and must not be used: `aa_pinned`."
   },
   {
    "previous": "big",
@@ -13087,7 +13087,7 @@
    "previous": "big~pinned",
    "current": "big",
    "budget": 300,
-   "text": "The Code Mode tool catalog has changed.\n\nThe following tool namespaces are no longer available and must not be used: `aa_pinned`."
+   "text": "The Code Mode tool catalog has changed.\n\nChanged tool listings supersede the previously listed ones:\n  - tools.bulk.tool13({\n  q: string,\n}): Promise<string> // Tool 13 word word word word word word\n\nThe following tool namespaces are no longer available and must not be used: `aa_pinned`."
   },
   {
    "previous": "big",
@@ -13183,7 +13183,7 @@
    "previous": "mixed~added",
    "current": "mixed",
    "budget": 300,
-   "text": "The Code Mode tool catalog has changed.\n\nThe following tools are no longer available and must not be called: tools.mid.zz_added."
+   "text": "The Code Mode tool catalog has changed.\n\nChanged tool listings supersede the previously listed ones:\n  - tools.bulk.tool06({\n  q: string,\n}): Promise<string> // Tool 6 word word word word word word\n\nThe following tools are no longer available and must not be called: tools.mid.zz_added."
   },
   {
    "previous": "mixed",
@@ -13231,7 +13231,7 @@
    "previous": "mixed~many",
    "current": "mixed",
    "budget": 300,
-   "text": "The Code Mode tool catalog has changed.\n\nThe following tools are no longer available and must not be called: tools.mid.bulk_00, tools.mid.bulk_01, tools.mid.bulk_02, tools.mid.bulk_03, tools.mid.bulk_04, tools.mid.bulk_05, tools.mid.bulk_06, tools.mid.bulk_07, tools.mid.bulk_08, tools.mid.bulk_09, tools.mid.bulk_10, tools.mid.bulk_11, tools.mid.bulk_12, tools.mid.bulk_13, tools.mid.bulk_14, tools.mid.bulk_15, tools.mid.bulk_16, tools.mid.bulk_17, tools.mid.bulk_18, tools.mid.bulk_19, tools.mid.bulk_20, tools.mid.bulk_21, tools.mid.bulk_22, tools.mid.bulk_23, tools.mid.bulk_24, tools.mid.bulk_25, tools.mid.bulk_26, tools.mid.bulk_27, tools.mid.bulk_28, tools.mid.bulk_29, tools.mid.bulk_30, tools.mid.bulk_31, tools.mid.bulk_32, tools.mid.bulk_33, tools.mid.bulk_34, tools.mid.bulk_35, tools.mid.bulk_36, tools.mid.bulk_37, tools.mid.bulk_38, tools.mid.bulk_39, tools.mid.bulk_40, tools.mid.bulk_41, tools.mid.bulk_42, tools.mid.bulk_43, tools.mid.bulk_44, tools.mid.bulk_45, tools.mid.bulk_46, tools.mid.bulk_47, tools.mid.bulk_48, tools.mid.bulk_49, tools.mid.bulk_50, tools.mid.bulk_51, tools.mid.bulk_52, tools.mid.bulk_53, tools.mid.bulk_54, tools.mid.bulk_55, tools.mid.bulk_56, tools.mid.bulk_57, tools.mid.bulk_58, tools.mid.bulk_59."
+   "text": "The Code Mode tool catalog has changed.\n\nChanged tool listings supersede the previously listed ones:\n  - tools.bulk.tool04({\n  q: string,\n}): Promise<string> // Tool 4 word word word word\n  - tools.bulk.tool05({\n  q: string,\n}): Promise<string> // Tool 5 word word word word word\n  - tools.bulk.tool06({\n  q: string,\n}): Promise<string> // Tool 6 word word word word word word\n  - tools.only({\n  q: string,\n}): Promise<string> // Only one\n  - tools.zeta.t11({\n  q: string,\n}): Promise<string> // Z 11\n  - tools.zeta.t12({\n  q: string,\n}): Promise<string> // Z 12\n  - tools.zeta.t13({\n  q: string,\n}): Promise<string> // Z 13\n\nThe following tools are no longer available and must not be called: tools.mid.bulk_00, tools.mid.bulk_01, tools.mid.bulk_02, tools.mid.bulk_03, tools.mid.bulk_04, tools.mid.bulk_05, tools.mid.bulk_06, tools.mid.bulk_07, tools.mid.bulk_08, tools.mid.bulk_09, tools.mid.bulk_10, tools.mid.bulk_11, tools.mid.bulk_12, tools.mid.bulk_13, tools.mid.bulk_14, tools.mid.bulk_15, tools.mid.bulk_16, tools.mid.bulk_17, tools.mid.bulk_18, tools.mid.bulk_19, tools.mid.bulk_20, tools.mid.bulk_21, tools.mid.bulk_22, tools.mid.bulk_23, tools.mid.bulk_24, tools.mid.bulk_25, tools.mid.bulk_26, tools.mid.bulk_27, tools.mid.bulk_28, tools.mid.bulk_29, tools.mid.bulk_30, tools.mid.bulk_31, tools.mid.bulk_32, tools.mid.bulk_33, tools.mid.bulk_34, tools.mid.bulk_35, tools.mid.bulk_36, tools.mid.bulk_37, tools.mid.bulk_38, tools.mid.bulk_39, tools.mid.bulk_40, tools.mid.bulk_41, tools.mid.bulk_42, tools.mid.bulk_43, tools.mid.bulk_44, tools.mid.bulk_45, tools.mid.bulk_46, tools.mid.bulk_47, tools.mid.bulk_48, tools.mid.bulk_49, tools.mid.bulk_50, tools.mid.bulk_51, tools.mid.bulk_52, tools.mid.bulk_53, tools.mid.bulk_54, tools.mid.bulk_55, tools.mid.bulk_56, tools.mid.bulk_57, tools.mid.bulk_58, tools.mid.bulk_59."
   },
   {
    "previous": "mixed",
@@ -13273,7 +13273,7 @@
    "previous": "mixed",
    "current": "mixed~removed",
    "budget": 300,
-   "text": "The Code Mode tool catalog has changed.\n\nThe following tool namespaces are no longer available and must not be used: `mid`."
+   "text": "The Code Mode tool catalog has changed.\n\nChanged tool listings supersede the previously listed ones:\n  - tools.zeta.t14({\n  q: string,\n}): Promise<string> // Z 14\n\nThe following tool namespaces are no longer available and must not be used: `mid`."
   },
   {
    "previous": "mixed~removed",
@@ -13321,13 +13321,13 @@
    "previous": "mixed",
    "current": "mixed~described",
    "budget": 300,
-   "text": "The Code Mode tool catalog has changed.\n\nChanged tool listings supersede the previously listed ones:\n  - tools.only({\n  q: string,\n}): Promise<string> // A changed description"
+   "text": "The Code Mode tool catalog has changed.\n\nChanged tool listings supersede the previously listed ones:\n  - tools.only({\n  q: string,\n}): Promise<string> // A changed description\n  - tools.zeta.t14({\n  q: string,\n}): Promise<string> // Z 14"
   },
   {
    "previous": "mixed~described",
    "current": "mixed",
    "budget": 300,
-   "text": "The Code Mode tool catalog has changed.\n\nChanged tool listings supersede the previously listed ones:\n  - tools.only({\n  q: string,\n}): Promise<string> // Only one"
+   "text": "The Code Mode tool catalog has changed.\n\nChanged tool listings supersede the previously listed ones:\n  - tools.only({\n  q: string,\n}): Promise<string> // Only one\n  - tools.bulk.tool06({\n  q: string,\n}): Promise<string> // Tool 6 word word word word word word"
   },
   {
    "previous": "mixed",
@@ -13363,19 +13363,19 @@
    "previous": "mixed~nsDescribed",
    "current": "mixed",
    "budget": 50,
-   "text": "The Code Mode tool catalog has changed.\n\nNew tools are available:\n- mid (1 tool, none shown) // Middle"
+   "text": "The Code Mode tool catalog has changed.\n\nNew tools are available:\n- mid (1 tool, none shown) // Middle\n\nChanged tool listings supersede the previously listed ones:\n  - tools.bulk.tool00({\n  q: string,\n}): Promise<string> // Tool 0"
   },
   {
    "previous": "mixed",
    "current": "mixed~nsDescribed",
    "budget": 300,
-   "text": "The Code Mode tool catalog has changed.\n\nNew tools are available:\n- mid (1 tool) // A changed namespace description\n  - tools.only({\n  q: string,\n}): Promise<string> // Only one"
+   "text": "The Code Mode tool catalog has changed.\n\nNew tools are available:\n- mid (1 tool) // A changed namespace description\n  - tools.only({\n  q: string,\n}): Promise<string> // Only one\n\nChanged tool listings supersede the previously listed ones:\n  - tools.zeta.t14({\n  q: string,\n}): Promise<string> // Z 14"
   },
   {
    "previous": "mixed~nsDescribed",
    "current": "mixed",
    "budget": 300,
-   "text": "The Code Mode tool catalog has changed.\n\nNew tools are available:\n- mid (1 tool) // Middle\n  - tools.only({\n  q: string,\n}): Promise<string> // Only one"
+   "text": "The Code Mode tool catalog has changed.\n\nNew tools are available:\n- mid (1 tool) // Middle\n  - tools.only({\n  q: string,\n}): Promise<string> // Only one\n\nChanged tool listings supersede the previously listed ones:\n  - tools.bulk.tool06({\n  q: string,\n}): Promise<string> // Tool 6 word word word word word word"
   },
   {
    "previous": "mixed",
@@ -13417,7 +13417,7 @@
    "previous": "mixed",
    "current": "mixed~nsRemoved",
    "budget": 300,
-   "text": "The Code Mode tool catalog has changed.\n\nThe following tool namespaces are no longer available and must not be used: `mid`."
+   "text": "The Code Mode tool catalog has changed.\n\nChanged tool listings supersede the previously listed ones:\n  - tools.zeta.t14({\n  q: string,\n}): Promise<string> // Z 14\n\nThe following tool namespaces are no longer available and must not be used: `mid`."
   },
   {
    "previous": "mixed~nsRemoved",
@@ -13459,7 +13459,7 @@
    "previous": "mixed~newNamespace",
    "current": "mixed",
    "budget": 50,
-   "text": "The Code Mode tool catalog has changed.\n\nThe following tool namespaces are no longer available and must not be used: `zz_new`."
+   "text": "The Code Mode tool catalog has changed.\n\nChanged tool listings supersede the previously listed ones:\n  - tools.bulk.tool00({\n  q: string,\n}): Promise<string> // Tool 0\n\nThe following tool namespaces are no longer available and must not be used: `zz_new`."
   },
   {
    "previous": "mixed",
@@ -13471,7 +13471,7 @@
    "previous": "mixed~newNamespace",
    "current": "mixed",
    "budget": 300,
-   "text": "The Code Mode tool catalog has changed.\n\nThe following tool namespaces are no longer available and must not be used: `zz_new`."
+   "text": "The Code Mode tool catalog has changed.\n\nChanged tool listings supersede the previously listed ones:\n  - tools.bulk.tool06({\n  q: string,\n}): Promise<string> // Tool 6 word word word word word word\n  - tools.zeta.t13({\n  q: string,\n}): Promise<string> // Z 13\n\nThe following tool namespaces are no longer available and must not be used: `zz_new`."
   },
   {
    "previous": "mixed",
@@ -13507,7 +13507,7 @@
    "previous": "mixed~pinned",
    "current": "mixed",
    "budget": 50,
-   "text": "The Code Mode tool catalog has changed.\n\nThe following tool namespaces are no longer available and must not be used: `aa_pinned`."
+   "text": "The Code Mode tool catalog has changed.\n\nChanged tool listings supersede the previously listed ones:\n  - tools.bulk.tool00({\n  q: string,\n}): Promise<string> // Tool 0\n\nThe following tool namespaces are no longer available and must not be used: `aa_pinned`."
   },
   {
    "previous": "mixed",
@@ -13519,7 +13519,7 @@
    "previous": "mixed~pinned",
    "current": "mixed",
    "budget": 300,
-   "text": "The Code Mode tool catalog has changed.\n\nThe following tool namespaces are no longer available and must not be used: `aa_pinned`."
+   "text": "The Code Mode tool catalog has changed.\n\nChanged tool listings supersede the previously listed ones:\n  - tools.bulk.tool06({\n  q: string,\n}): Promise<string> // Tool 6 word word word word word word\n\nThe following tool namespaces are no longer available and must not be used: `aa_pinned`."
   },
   {
    "previous": "mixed",

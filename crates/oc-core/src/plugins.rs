@@ -37,7 +37,7 @@ use crate::location::Location;
 
 /// Built-in (internal) plugin ids in activation order (`core/src/plugin/internal.ts` `pre`, the
 /// provider and web-search plugins, `post`), as `plugin.list` reports them.
-pub const BUILTIN_PLUGINS: [&str; 104] = [
+pub const BUILTIN_PLUGINS: [&str; 105] = [
     "opencode.tool.input.repair",
     "opencode.config.worktree",
     "opencode.config.mcp",
@@ -104,6 +104,8 @@ pub const BUILTIN_PLUGINS: [&str; 104] = [
     "opencode.tool.image-generate",
     // 2.4.1: on in releases (`generate_video`, while a video model is available).
     "opencode.tool.video-generate",
+    // 2.4.6: `classify` in Code Mode, while a decision model is available.
+    "opencode.tool.classify",
     "opencode.tools",
     // 2.4.1: adds `list_mcp_events` (2.3.0's `watch_mcp_event` behind the `mcp_events` flag before).
     "opencode.tools.mcp-events",
@@ -115,8 +117,8 @@ pub const BUILTIN_PLUGINS: [&str; 104] = [
     "opencode.tool.automation",
     // 2.4.5: the `cancel` tool for background work, added only with `full_codemode`.
     "opencode.tool.cancel",
-    // 2.4.3: the `cd` tool (`machines`). 2.4.1: machine paths (`machines`), `opencode.session.interrupt`
-    // (`full_codemode`) and session search (`sqlite_fts`); none adds a tool without its flag.
+    // 2.4.3: the `cd` tool (`machines`). 2.4.1: machine paths (`machines`), `opencode.session.interrupt` (a Code
+    // Mode tool, `full_codemode` until 2.4.6) and session search (`sqlite_fts`).
     "opencode.tool.cd",
     "opencode.tool.machine",
     "opencode.tool.session-interrupt",
@@ -157,7 +159,7 @@ pub const BUILTIN_PLUGINS: [&str; 104] = [
 ];
 
 /// Index of the first `post` internal plugin in [`BUILTIN_PLUGINS`].
-const POST_START: usize = 84;
+const POST_START: usize = 85;
 
 /// The ocd-native internal plugins in upstream order.
 pub fn internal_plugins() -> InternalPlugins {
@@ -259,6 +261,7 @@ pub fn tool_plugin(tool: &dyn Tool) -> Option<&'static str> {
         "grep" => "opencode.tool.grep",
         oc_tools::tools::image_generate::NAME => "opencode.tool.image-generate",
         oc_tools::tools::video_generate::NAME => "opencode.tool.video-generate",
+        oc_tools::tools::classify::NAME => oc_tools::tools::classify::PLUGIN_ID,
         "list_mcp_resources" | "read_mcp_resource" => "opencode.tools.mcp-resources",
         "question" => "opencode.tool.question",
         "read" => "opencode.tool.read",

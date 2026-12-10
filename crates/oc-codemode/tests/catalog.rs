@@ -1,6 +1,6 @@
-//! Catalog summarization and instruction texts against goldens produced by upstream core 2.4.5
+//! Catalog summarization and instruction texts against goldens produced by upstream core 2.4.6
 //! (`packages/core/src/codemode/{catalog,instructions}.ts`), regenerated with
-//! `bun tests/recorder/gen-catalog-golden.ts <opencode-2.4.5> tests/fixtures/catalog-golden.json <out>`.
+//! `bun tests/recorder/gen-catalog-golden.ts <opencode-2.4.6> tests/fixtures/catalog-golden.json <out>`.
 
 use oc_codemode::catalog::{lookup, render, summarize, update, CatalogEntry, Summary};
 use serde_json::Value as Json;
@@ -262,4 +262,34 @@ fn includes_pinned_entries_for_new_namespaces_beyond_the_update_budget() {
     assert!(text.contains("- notes (1 tool)"));
     assert!(text.contains(&format!("  - {sig} // Pinned")));
     assert!(!text.contains("none shown"));
+}
+
+// catalog.test.ts "says nothing when a new namespace leaves room for fewer listings" (2.4.6): listings that drop out
+// because another namespace came are left out of the update.
+#[test]
+fn says_nothing_when_a_new_namespace_leaves_room_for_fewer_listings() {
+    let alpha: Vec<CatalogEntry> = (0..20).map(|i| entry(&format!("alpha.tool{i}"), &format!("Tool {i}"), None, false)).collect();
+    let mut current = alpha.clone();
+    current.push(entry("beta.one", "One", None, false));
+    let text = update(&summarize(&alpha, Some(120)), &summarize(&current, Some(120)), &lookup(&current)).unwrap();
+    assert!(text.starts_with("The Code Mode tool catalog has changed.\n\nNew tools are available:\n- beta (1 tool"), "{text}");
+    assert!(!text.contains("alpha"), "{text}");
+}
+
+// instructions.test.ts "reports an existing tool's listing once it becomes pinned" (2.4.6, #68677): an existing tool
+// shown now but not before is listed as a changed listing.
+#[test]
+fn reports_an_existing_tools_listing_once_it_becomes_pinned() {
+    let signature = "tools.notes.echo({\n  text: string,\n}): Promise<string>";
+    let echo = entry("notes.echo", "Echo text", Some(signature), false);
+    let pinned = entry("notes.echo", "Echo text", Some(signature), true);
+    let initial = summarize(&[echo], None);
+    assert!(render(&initial).contains("- notes (1 tool, none shown)"));
+    let current = vec![pinned];
+    assert_eq!(
+        update(&initial, &summarize(&current, None), &lookup(&current)).as_deref(),
+        Some(
+            "The Code Mode tool catalog has changed.\n\nChanged tool listings supersede the previously listed ones:\n  - tools.notes.echo({\n  text: string,\n}): Promise<string> // Echo text"
+        )
+    );
 }

@@ -1,5 +1,6 @@
 //! Built-in tool implementations (`core/src/tool/plugin/*`).
 
+pub mod classify;
 pub mod code_mode;
 pub mod edit;
 pub mod glob;
@@ -83,7 +84,7 @@ pub struct Services {
 }
 
 /// Built-in tools in upstream registration order (`core/src/plugin/internal.ts`):
-/// patch, edit, glob, grep, generate_image, generate_video, opencode.*, MCP resource tools, question, read, shell, skill,
+/// patch, edit, glob, grep, generate_image, generate_video, classify, opencode.*, MCP resource tools, question, read, shell, skill,
 /// subagent, todowrite (kept only where `experimental.todo` is on, see oc-core), webfetch, websearch, write.
 pub fn builtin(services: &Services) -> (Vec<Arc<dyn crate::tool::Tool>>, Vec<crate::tool::Namespace>) {
     let mut tools: Vec<Arc<dyn crate::tool::Tool>> = vec![
@@ -95,6 +96,8 @@ pub fn builtin(services: &Services) -> (Vec<Arc<dyn crate::tool::Tool>>, Vec<cra
         Arc::new(image_generate::ImageGenerateTool::new(services.http.clone())),
         // Core keeps it only while a video model is available and `experimental.video_generate` isn't false.
         Arc::new(video_generate::VideoGenerateTool),
+        // Core keeps it only while a decision model is available (2.4.6).
+        Arc::new(classify::ClassifyTool),
     ];
     tools.extend(opencode::tools());
     tools.extend(mcp_resource::tools());

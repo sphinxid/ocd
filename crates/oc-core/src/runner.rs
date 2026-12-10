@@ -830,6 +830,14 @@ impl Engine {
         if !video_models || video_off {
             registry.remove(oc_tools::tools::video_generate::NAME);
         }
+        // `opencode.tool.classify` (2.4.6, #68644) registers `classify` only while a decision model is available.
+        let decision_models = match self.models.catalog_at(&location.entries, Some(key)).await {
+            Ok(catalog) => !catalog.available_models_of(&["decision".to_string()]).is_empty(),
+            Err(_) => false,
+        };
+        if !decision_models {
+            registry.remove(oc_tools::tools::classify::NAME);
+        }
         // Built-in tool plugins removed by configuration (`-opencode.tool.read`, `-*`, ...).
         if let Some(enabled) = self.app.plugins.enabled(key) {
             for (id, tool) in registry.list() {
@@ -884,9 +892,9 @@ impl Engine {
                 );
             }
         }
-        // `opencode.tool.session-interrupt` adds `opencode.session.interrupt` only with `full_codemode`.
-        if full_codemode(&location.entries)
-            && self.app.plugins.enabled(key).is_none_or(|enabled| enabled.iter().any(|e| e == crate::session_interrupt_tool::PLUGIN_ID))
+        // `opencode.tool.session-interrupt` adds `opencode.session.interrupt`, a Code Mode tool (2.4.6, #68976: without
+        // `full_codemode` too).
+        if self.app.plugins.enabled(key).is_none_or(|enabled| enabled.iter().any(|e| e == crate::session_interrupt_tool::PLUGIN_ID))
         {
             let tool = crate::session_interrupt_tool::SessionInterruptTool::new(&self.app);
             crate::plugins::insert_tools(&mut registry, crate::session_interrupt_tool::PLUGIN_ID, vec![tool]);

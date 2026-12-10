@@ -1118,7 +1118,7 @@ Tool definition (`packages/core/src/codemode/tool.ts:62-140`):
   Within `{ code }`, the only callable tools are those explicitly listed in the Code Mode catalog instructions or returned by the `search` function. Inside `{ code }`, ignore tools shown outside the Code Mode catalog. They are not available in the Code Mode runtime.
   Call tools through `tools` using only exact paths and signatures from the catalog. Do not infer or normalize tool names; preserve bracket notation such as `tools.<namespace>["tool-name"](input)`.
   Prefer an explicit `return`; if omitted, the final top-level expression becomes the result.
-  Await every call whose completion matters; pending calls are interrupted when execution ends. Run independent calls concurrently with `Promise.allSettled`.
+  Await every call whose completion matters; pending calls are interrupted when execution ends. Do as much as you can in one script: start independent calls together with `Promise.allSettled`, and run dependent steps in order.
   ```
 - `output`: `{ output: string, toolCalls: {tool, status: "running"|"completed"|"error", input?}[], error?: true, files: {data(base64), mime, name?}[] }`.
 - Result `content`: `[{type:"text", text: output}, ...files as data: URIs]`; `metadata: { toolCalls, error? }`.

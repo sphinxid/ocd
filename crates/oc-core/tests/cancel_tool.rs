@@ -1,8 +1,8 @@
 //! The `cancel` tool (`tool/plugin/cancel.ts`, 2.4.5, #68207) and the quiet job cancel behind it (`job.test.ts` "runs
 //! a job's cancel hook when it is cancelled, alone or with its session"): with `full_codemode` on, the model cancels
 //! its own background work by ID; a cancelled job leaves no `<background-result>`, no outbox row and no entry. Also
-//! `opencode.session.interrupt` (`tool/plugin/session-interrupt.ts`), the other tool `full_codemode` adds. Without the
-//! flag there is neither.
+//! `opencode.session.interrupt` (`tool/plugin/session-interrupt.ts`), a Code Mode tool `full_codemode` added until
+//! 2.4.6, which has it either way (#68976). Without the flag there is no `cancel`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -188,7 +188,9 @@ async fn the_cancel_tool_cancels_the_callers_own_background_work() {
         let registry = engine.base_registry(&location, &mcp).await;
         let names: Vec<String> = registry.list().into_iter().map(|(id, _)| id).collect();
         assert_eq!(names.iter().any(|n| n == "cancel"), expected, "{names:?}");
-        assert_eq!(names.iter().any(|n| n == "opencode_session_interrupt"), expected, "{names:?}");
+        // internal-flag.test.ts (2.4.6, #68976): `opencode.session.interrupt` is not gated on `full_codemode`.
+        assert!(names.iter().any(|n| n == "opencode_session_interrupt"), "{names:?}");
+        assert!(registry.snapshot(&[]).direct_tool("opencode_session_interrupt").is_none());
         if expected {
             let snapshot = registry.snapshot(&[]);
             assert!(snapshot.direct_tool("cancel").is_some() && snapshot.codemode_tool("cancel").is_none());
@@ -288,6 +290,9 @@ async fn the_cancel_tool_cancels_the_callers_own_background_work() {
     assert_eq!(call(&caller, &caller).await, refused);
     assert_eq!(call(&busy, &caller).await, refused);
     assert_eq!(call(&caller, "ses_missing").await, Err("Unable to interrupt session ses_missing".to_string()));
+    // A missing session's error has no message of its own, so a script sees the leaf too (as 2.4.6 shows it).
+    let missing = interrupt.execute(json!({ "sessionID": "ses_missing" }), context(&on, &caller)).await.unwrap_err();
+    assert_eq!(missing.model_message(), "Unable to interrupt session ses_missing");
     let target = session(None).await;
     let below = {
         let app = app.clone();

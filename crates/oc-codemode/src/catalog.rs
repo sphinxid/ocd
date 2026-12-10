@@ -345,7 +345,8 @@ fn fit(paths: &[&str], lookup: &dyn Fn(&str) -> Option<Listing>, budget: f64) ->
 }
 
 /// The instruction text when the catalog changes between steps (`update`): what changed for the model — namespaces
-/// and tools that came or went, and signatures it was shown that changed, even if they are no longer shown — when
+/// and tools that came or went, signatures it was shown that changed, even if they are no longer shown, and existing
+/// tools shown now but not before, such as newly pinned ones — when
 /// that is shorter than the whole catalog restated. `None` when nothing the model was told changed. `lookup` gives
 /// any current tool's listing.
 pub fn update(previous: &Summary, current: &Summary, lookup: &dyn Fn(&str) -> Option<Listing>) -> Option<String> {
@@ -366,12 +367,22 @@ pub fn update(previous: &Summary, current: &Summary, lookup: &dyn Fn(&str) -> Op
     let after: indexmap::IndexSet<&str> = current.namespaces.iter().flat_map(|n| n.tools.iter().map(String::as_str)).collect();
     let added: Vec<&str> = after.iter().copied().filter(|path| kept(path) && !before.contains(path)).collect();
     let removed: Vec<&str> = before.iter().copied().filter(|path| kept(path) && !after.contains(path)).collect();
+    // Existing tools shown now but not before (newly pinned ones, for one) are listed too (2.4.6, #68677).
+    let shown_before: HashSet<&str> = previous.namespaces.iter().flat_map(|n| n.entries.iter().map(|e| e.path.as_str())).collect();
     let changed: Vec<Listing> = previous
         .namespaces
         .iter()
         .flat_map(|n| n.entries.iter())
         .filter(|entry| kept(&entry.path) && after.contains(entry.path.as_str()))
         .filter_map(|entry| lookup(&entry.path).filter(|listing| listing.line != entry.line))
+        .chain(
+            current
+                .namespaces
+                .iter()
+                .flat_map(|n| n.entries.iter())
+                .filter(|entry| kept(&entry.path) && before.contains(entry.path.as_str()) && !shown_before.contains(entry.path.as_str()))
+                .cloned(),
+        )
         .collect();
 
     let mut parts = vec!["The Code Mode tool catalog has changed.".to_string()];

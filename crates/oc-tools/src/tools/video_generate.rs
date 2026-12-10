@@ -130,7 +130,7 @@ struct Input {
 }
 
 /// `Model.Ref.parse`: `providerID/modelID[#variant]`.
-fn parse_ref(input: &str) -> Option<(String, String)> {
+pub(crate) fn parse_ref(input: &str) -> Option<(String, String)> {
     let provider_end = input.find('/').filter(|i| *i > 0)?;
     let provider = &input[..provider_end];
     let rest = &input[provider_end + 1..];

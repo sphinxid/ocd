@@ -554,6 +554,12 @@ pub trait ToolHost: Send + Sync {
         Err(unsupported("image generation"))
     }
 
+    /// `Generate.decisions` at the session's location: a `Generate.DecisionRequest` JSON body in (text and JSON parts),
+    /// the `Generate.DecisionResult` JSON out; a failure is the generate error's message.
+    async fn generate_decisions(&self, _request: Value) -> Result<Value, String> {
+        Err(unsupported("decisions"))
+    }
+
     // ---------------------------------------------------------------- jobs
     /// `VideoGeneration.start` at the session's location: submits a `Generate.VideoRequest`-shaped request whose media
     /// are `{type: "bytes", data, mediaType}` or `{type: "url", url, mediaType?}`, and returns the video job's ID once

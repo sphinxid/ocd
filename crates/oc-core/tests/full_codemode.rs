@@ -294,8 +294,13 @@ async fn full_codemode_end_to_end() {
         assert!(!direct.contains(&"patch"), "{direct:?}");
         let paths: Vec<String> = listings(&selected.snapshot).into_iter().map(|l| l.path).filter(|p| !p.contains('.')).collect();
         // The media tools are Code Mode tools since 2.4.3 (#66465), with or without the flag. `all_flags` turns on
-        // `machines` too, which adds `cd` (2.4.5).
-        let expected: &[&str] = if dir == &off { &["cd", "generate_image", "generate_video", "hold"] } else { &["generate_image", "generate_video", "hold"] };
+        // `machines` too, which adds `cd` (2.4.5). `classify` (2.4.6) is there while a decision model is available, and
+        // the bundled catalog's free OpenCode models include one.
+        let expected: &[&str] = if dir == &off {
+            &["cd", "classify", "generate_image", "generate_video", "hold"]
+        } else {
+            &["classify", "generate_image", "generate_video", "hold"]
+        };
         assert_eq!(paths, expected);
         assert_eq!(
             selected.snapshot.direct_tool("read").unwrap().definition(&DefinitionContext::default()).description,

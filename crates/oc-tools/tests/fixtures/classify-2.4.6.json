@@ -1,0 +1,1397 @@
+{
+ "decode": [
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   },
+   "ok": {
+    "input": [
+     {
+      "type": "text",
+      "text": "x"
+     }
+    ],
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   }
+  },
+  {
+   "input": {
+    "input": {
+     "stars": 5
+    },
+    "questions": [
+     {
+      "type": "choice",
+      "name": "r",
+      "instructions": "i",
+      "choices": [
+       {
+        "value": 5
+       },
+       {
+        "value": "x"
+       },
+       {
+        "value": true
+       }
+      ]
+     }
+    ]
+   },
+   "ok": {
+    "input": [
+     {
+      "type": "json",
+      "value": {
+       "stars": 5
+      }
+     }
+    ],
+    "questions": [
+     {
+      "type": "choice",
+      "name": "r",
+      "instructions": "i",
+      "choices": [
+       {
+        "value": "5"
+       },
+       {
+        "value": "x"
+       },
+       {
+        "value": true
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "input": {
+    "input": {
+     "type": "text",
+     "text": "hi"
+    },
+    "questions": [
+     {
+      "type": "score",
+      "name": "s",
+      "instructions": "i",
+      "levels": [
+       {
+        "label": "low"
+       }
+      ]
+     }
+    ]
+   },
+   "ok": {
+    "input": [
+     {
+      "type": "text",
+      "text": "hi"
+     }
+    ],
+    "questions": [
+     {
+      "type": "score",
+      "name": "s",
+      "instructions": "i",
+      "levels": [
+       {
+        "label": "low"
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "input": {
+    "input": {
+     "type": "json",
+     "value": 1
+    },
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i",
+      "criteria": {
+       "true": "t"
+      }
+     }
+    ]
+   },
+   "ok": {
+    "input": [
+     {
+      "type": "json",
+      "value": 1
+     }
+    ],
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i",
+      "criteria": {
+       "true": "t"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "input": {
+    "input": [
+     {
+      "type": "text",
+      "text": "a"
+     },
+     {
+      "type": "json",
+      "value": {
+       "k": 1
+      }
+     }
+    ],
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ],
+    "model": "p/m"
+   },
+   "ok": {
+    "input": [
+     {
+      "type": "text",
+      "text": "a"
+     },
+     {
+      "type": "json",
+      "value": {
+       "k": 1
+      }
+     }
+    ],
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ],
+    "model": "p/m"
+   }
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     "Is it a bug?"
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- questions[0]: Expected a question object, e.g. { type: \"predicate\", name: \"bug\", instructions: \"The text is a bug report.\" }\n\nArguments provided:\n{\n  \"input\": \"x\",\n  \"questions\": [\n    \"Is it a bug?\"\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": []
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- questions: Expected a value with a length of at least 1\n\nArguments provided:\n{\n  \"input\": \"x\",\n  \"questions\": []\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": [],
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- input: Expected a value with a length of at least 1\n\nArguments provided:\n{\n  \"input\": [],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"a\",\n      \"instructions\": \"i\"\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": [
+     {
+      "type": "image",
+      "data": "x"
+     }
+    ],
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- input[0]: Expected { type: \"text\", text } or { type: \"json\", value }. To classify one object, pass it as input itself.\n\nArguments provided:\n{\n  \"input\": [\n    {\n      \"type\": \"image\",\n      \"data\": \"x\"\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"a\",\n      \"instructions\": \"i\"\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": [
+     "a"
+    ],
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- input[0]: Expected { type: \"text\", text } or { type: \"json\", value }. To classify one object, pass it as input itself.\n\nArguments provided:\n{\n  \"input\": [\n    \"a\"\n  ],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"a\",\n      \"instructions\": \"i\"\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": 5,
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- input: Expected string | array | object\n\nArguments provided:\n{\n  \"input\": 5,\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"a\",\n      \"instructions\": \"i\"\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": null,
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- input: Expected string | array | object\n\nArguments provided:\n{\n  \"input\": null,\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"a\",\n      \"instructions\": \"i\"\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- input: Missing key\n\nArguments provided:\n{\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"a\",\n      \"instructions\": \"i\"\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": "x"
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- questions: Missing key\n\nArguments provided:\n{\n  \"input\": \"x\"\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a"
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- questions[0].instructions: Missing key\n\nArguments provided:\n{\n  \"input\": \"x\",\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"a\"\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "type": "choice",
+      "name": "a",
+      "instructions": "i",
+      "choices": []
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- questions[0].choices: Expected a value with a length of at least 1\n\nArguments provided:\n{\n  \"input\": \"x\",\n  \"questions\": [\n    {\n      \"type\": \"choice\",\n      \"name\": \"a\",\n      \"instructions\": \"i\",\n      \"choices\": []\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "type": "choice",
+      "name": "a",
+      "instructions": "i",
+      "choices": [
+       {
+        "value": null
+       }
+      ]
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- questions[0].choices[0].value: Expected Generate.ChoiceValue | number\n\nArguments provided:\n{\n  \"input\": \"x\",\n  \"questions\": [\n    {\n      \"type\": \"choice\",\n      \"name\": \"a\",\n      \"instructions\": \"i\",\n      \"choices\": [\n        {\n          \"value\": null\n        }\n      ]\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "type": "choice",
+      "name": "a",
+      "instructions": "i",
+      "choices": [
+       {
+        "value": 1.5,
+        "description": "d"
+       }
+      ]
+     }
+    ]
+   },
+   "ok": {
+    "input": [
+     {
+      "type": "text",
+      "text": "x"
+     }
+    ],
+    "questions": [
+     {
+      "type": "choice",
+      "name": "a",
+      "instructions": "i",
+      "choices": [
+       {
+        "value": "1.5",
+        "description": "d"
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "type": "score",
+      "name": "a",
+      "instructions": "i",
+      "levels": []
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- questions[0].levels: Expected a value with a length of at least 1\n\nArguments provided:\n{\n  \"input\": \"x\",\n  \"questions\": [\n    {\n      \"type\": \"score\",\n      \"name\": \"a\",\n      \"instructions\": \"i\",\n      \"levels\": []\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i",
+      "extra": 1
+     }
+    ]
+   },
+   "ok": {
+    "input": [
+     {
+      "type": "text",
+      "text": "x"
+     }
+    ],
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   }
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ],
+    "model": 5
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- model: Expected string\n\nArguments provided:\n{\n  \"input\": \"x\",\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"a\",\n      \"instructions\": \"i\"\n    }\n  ],\n  \"model\": 5\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ],
+    "extra": 5
+   },
+   "ok": {
+    "input": [
+     {
+      "type": "text",
+      "text": "x"
+     }
+    ],
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   }
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "type": "nope",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- questions[0]: Expected a question object, e.g. { type: \"predicate\", name: \"bug\", instructions: \"The text is a bug report.\" }\n\nArguments provided:\n{\n  \"input\": \"x\",\n  \"questions\": [\n    {\n      \"type\": \"nope\",\n      \"name\": \"a\",\n      \"instructions\": \"i\"\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": "q"
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- questions: Expected array\n\nArguments provided:\n{\n  \"input\": \"x\",\n  \"questions\": \"q\"\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": {
+     "b": [
+      1,
+      {
+       "c": null
+      }
+     ]
+    },
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   },
+   "ok": {
+    "input": [
+     {
+      "type": "json",
+      "value": {
+       "b": [
+        1,
+        {
+         "c": null
+        }
+       ]
+      }
+     }
+    ],
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   }
+  },
+  {
+   "input": {
+    "input": {
+     "type": "text"
+    },
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   },
+   "ok": {
+    "input": [
+     {
+      "type": "json",
+      "value": {
+       "type": "text"
+      }
+     }
+    ],
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   }
+  },
+  {
+   "input": {
+    "input": {
+     "type": "text",
+     "text": "a",
+     "extra": 1
+    },
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   },
+   "ok": {
+    "input": [
+     {
+      "type": "text",
+      "text": "a"
+     }
+    ],
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   }
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     },
+     1,
+     2,
+     3,
+     4,
+     5,
+     6
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- questions[1]: Expected a question object, e.g. { type: \"predicate\", name: \"bug\", instructions: \"The text is a bug report.\" }\n- questions[2]: Expected a question object, e.g. { type: \"predicate\", name: \"bug\", instructions: \"The text is a bug report.\" }\n- questions[3]: Expected a question object, e.g. { type: \"predicate\", name: \"bug\", instructions: \"The text is a bug report.\" }\n- questions[4]: Expected a question object, e.g. { type: \"predicate\", name: \"bug\", instructions: \"The text is a bug report.\" }\n- questions[5]: Expected a question object, e.g. { type: \"predicate\", name: \"bug\", instructions: \"The text is a bug report.\" }\n- ...and 1 more issue\n\nArguments provided:\n{\n  \"input\": \"x\",\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"a\",\n      \"instructions\": \"i\"\n    },\n    1,\n    2,\n    3,\n    4,\n    5,\n    6\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": 5,
+    "questions": "q",
+    "model": 1
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- input: Expected string | array | object\n- questions: Expected array\n- model: Expected string\n\nArguments provided:\n{\n  \"input\": 5,\n  \"questions\": \"q\",\n  \"model\": 1\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {},
+   "error": "Invalid arguments for tool \"classify\":\n- input: Missing key\n- questions: Missing key\n\nArguments provided:\n{}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": [],
+   "error": "Invalid arguments for tool \"classify\":\n- root: Expected object\n\nArguments provided:\n[]\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": "x",
+   "error": "Invalid arguments for tool \"classify\":\n- root: Expected object\n\nArguments provided:\n\"x\"\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": null,
+   "error": "Invalid arguments for tool \"classify\":\n- root: Expected object\n\nArguments provided:\nnull\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": [
+     {
+      "type": "text"
+     }
+    ],
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- input[0].text: Missing key\n\nArguments provided:\n{\n  \"input\": [\n    {\n      \"type\": \"text\"\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"a\",\n      \"instructions\": \"i\"\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": [
+     {
+      "type": "json"
+     }
+    ],
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- input[0].value: Missing key\n\nArguments provided:\n{\n  \"input\": [\n    {\n      \"type\": \"json\"\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"a\",\n      \"instructions\": \"i\"\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": [
+     {
+      "type": "text",
+      "text": 5
+     }
+    ],
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- input[0].text: Expected string\n\nArguments provided:\n{\n  \"input\": [\n    {\n      \"type\": \"text\",\n      \"text\": 5\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"a\",\n      \"instructions\": \"i\"\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": [
+     {
+      "text": "a"
+     }
+    ],
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- input[0]: Expected { type: \"text\", text } or { type: \"json\", value }. To classify one object, pass it as input itself.\n\nArguments provided:\n{\n  \"input\": [\n    {\n      \"text\": \"a\"\n    }\n  ],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"a\",\n      \"instructions\": \"i\"\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": [
+     {
+      "type": "text",
+      "text": "a"
+     },
+     "b",
+     3
+    ],
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- input[1]: Expected { type: \"text\", text } or { type: \"json\", value }. To classify one object, pass it as input itself.\n- input[2]: Expected { type: \"text\", text } or { type: \"json\", value }. To classify one object, pass it as input itself.\n\nArguments provided:\n{\n  \"input\": [\n    {\n      \"type\": \"text\",\n      \"text\": \"a\"\n    },\n    \"b\",\n    3\n  ],\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"a\",\n      \"instructions\": \"i\"\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- questions[0]: Expected a question object, e.g. { type: \"predicate\", name: \"bug\", instructions: \"The text is a bug report.\" }\n\nArguments provided:\n{\n  \"input\": \"x\",\n  \"questions\": [\n    {\n      \"name\": \"a\",\n      \"instructions\": \"i\"\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "type": "predicate"
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- questions[0].name: Missing key\n- questions[0].instructions: Missing key\n\nArguments provided:\n{\n  \"input\": \"x\",\n  \"questions\": [\n    {\n      \"type\": \"predicate\"\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "type": "predicate",
+      "name": 1,
+      "instructions": 2,
+      "criteria": 3
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- questions[0].name: Expected string\n- questions[0].instructions: Expected string\n- questions[0].criteria: Expected object\n\nArguments provided:\n{\n  \"input\": \"x\",\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": 1,\n      \"instructions\": 2,\n      \"criteria\": 3\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i",
+      "criteria": {
+       "true": 1,
+       "false": 2
+      }
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- questions[0].criteria.true: Expected string\n- questions[0].criteria.false: Expected string\n\nArguments provided:\n{\n  \"input\": \"x\",\n  \"questions\": [\n    {\n      \"type\": \"predicate\",\n      \"name\": \"a\",\n      \"instructions\": \"i\",\n      \"criteria\": {\n        \"true\": 1,\n        \"false\": 2\n      }\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "type": "choice",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- questions[0].choices: Missing key\n\nArguments provided:\n{\n  \"input\": \"x\",\n  \"questions\": [\n    {\n      \"type\": \"choice\",\n      \"name\": \"a\",\n      \"instructions\": \"i\"\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "type": "choice",
+      "name": "a",
+      "instructions": "i",
+      "choices": "x"
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- questions[0].choices: Expected array\n\nArguments provided:\n{\n  \"input\": \"x\",\n  \"questions\": [\n    {\n      \"type\": \"choice\",\n      \"name\": \"a\",\n      \"instructions\": \"i\",\n      \"choices\": \"x\"\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "type": "choice",
+      "name": "a",
+      "instructions": "i",
+      "choices": [
+       1
+      ]
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- questions[0].choices[0]: Expected object\n\nArguments provided:\n{\n  \"input\": \"x\",\n  \"questions\": [\n    {\n      \"type\": \"choice\",\n      \"name\": \"a\",\n      \"instructions\": \"i\",\n      \"choices\": [\n        1\n      ]\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "type": "choice",
+      "name": "a",
+      "instructions": "i",
+      "choices": [
+       {}
+      ]
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- questions[0].choices[0].value: Missing key\n\nArguments provided:\n{\n  \"input\": \"x\",\n  \"questions\": [\n    {\n      \"type\": \"choice\",\n      \"name\": \"a\",\n      \"instructions\": \"i\",\n      \"choices\": [\n        {}\n      ]\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "type": "choice",
+      "name": "a",
+      "instructions": "i",
+      "choices": [
+       {
+        "value": "a",
+        "description": 1
+       }
+      ]
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- questions[0].choices[0].description: Expected string\n\nArguments provided:\n{\n  \"input\": \"x\",\n  \"questions\": [\n    {\n      \"type\": \"choice\",\n      \"name\": \"a\",\n      \"instructions\": \"i\",\n      \"choices\": [\n        {\n          \"value\": \"a\",\n          \"description\": 1\n        }\n      ]\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "type": "choice",
+      "name": "a",
+      "instructions": "i",
+      "choices": [
+       {
+        "value": [
+         1
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- questions[0].choices[0].value: Expected Generate.ChoiceValue | number\n\nArguments provided:\n{\n  \"input\": \"x\",\n  \"questions\": [\n    {\n      \"type\": \"choice\",\n      \"name\": \"a\",\n      \"instructions\": \"i\",\n      \"choices\": [\n        {\n          \"value\": [\n            1\n          ]\n        }\n      ]\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "type": "score",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- questions[0].levels: Missing key\n\nArguments provided:\n{\n  \"input\": \"x\",\n  \"questions\": [\n    {\n      \"type\": \"score\",\n      \"name\": \"a\",\n      \"instructions\": \"i\"\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "type": "score",
+      "name": "a",
+      "instructions": "i",
+      "levels": [
+       {},
+       {
+        "label": 1
+       },
+       {
+        "label": "a",
+        "description": 2
+       }
+      ]
+     }
+    ]
+   },
+   "error": "Invalid arguments for tool \"classify\":\n- questions[0].levels[0].label: Missing key\n- questions[0].levels[1].label: Expected string\n- questions[0].levels[2].description: Expected string\n\nArguments provided:\n{\n  \"input\": \"x\",\n  \"questions\": [\n    {\n      \"type\": \"score\",\n      \"name\": \"a\",\n      \"instructions\": \"i\",\n      \"levels\": [\n        {},\n        {\n          \"label\": 1\n        },\n        {\n          \"label\": \"a\",\n          \"description\": 2\n        }\n      ]\n    }\n  ]\n}\n\nUpdate the arguments and call the tool again."
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     },
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   },
+   "ok": {
+    "input": [
+     {
+      "type": "text",
+      "text": "x"
+     }
+    ],
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     },
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   }
+  },
+  {
+   "input": {
+    "input": "",
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "",
+      "instructions": ""
+     }
+    ]
+   },
+   "ok": {
+    "input": [
+     {
+      "type": "text",
+      "text": ""
+     }
+    ],
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "",
+      "instructions": ""
+     }
+    ]
+   }
+  },
+  {
+   "input": {
+    "input": {},
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   },
+   "ok": {
+    "input": [
+     {
+      "type": "json",
+      "value": {}
+     }
+    ],
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   }
+  },
+  {
+   "input": {
+    "input": {
+     "type": "json",
+     "value": 1,
+     "x": 2
+    },
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   },
+   "ok": {
+    "input": [
+     {
+      "type": "json",
+      "value": 1
+     }
+    ],
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   }
+  },
+  {
+   "input": {
+    "input": {
+     "type": "json"
+    },
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   },
+   "ok": {
+    "input": [
+     {
+      "type": "json",
+      "value": {
+       "type": "json"
+      }
+     }
+    ],
+    "questions": [
+     {
+      "type": "predicate",
+      "name": "a",
+      "instructions": "i"
+     }
+    ]
+   }
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "type": "choice",
+      "name": "a",
+      "instructions": "i",
+      "choices": [
+       {
+        "value": 0
+       },
+       {
+        "value": 1e+21
+       },
+       {
+        "value": 0.1
+       },
+       {
+        "value": 100
+       }
+      ]
+     }
+    ]
+   },
+   "ok": {
+    "input": [
+     {
+      "type": "text",
+      "text": "x"
+     }
+    ],
+    "questions": [
+     {
+      "type": "choice",
+      "name": "a",
+      "instructions": "i",
+      "choices": [
+       {
+        "value": "0"
+       },
+       {
+        "value": "1e+21"
+       },
+       {
+        "value": "0.1"
+       },
+       {
+        "value": "100"
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "input": {
+    "input": "x",
+    "questions": [
+     {
+      "type": "score",
+      "name": "a",
+      "instructions": "i",
+      "levels": [
+       {
+        "label": "a",
+        "extra": 1
+       }
+      ]
+     }
+    ],
+    "model": ""
+   },
+   "ok": {
+    "input": [
+     {
+      "type": "text",
+      "text": "x"
+     }
+    ],
+    "questions": [
+     {
+      "type": "score",
+      "name": "a",
+      "instructions": "i",
+      "levels": [
+       {
+        "label": "a"
+       }
+      ]
+     }
+    ],
+    "model": ""
+   }
+  }
+ ],
+ "lines": [
+  {
+   "answer": {
+    "type": "predicate",
+    "name": "apology",
+    "probability": 0.9
+   },
+   "line": "apology: true 0.9"
+  },
+  {
+   "answer": {
+    "type": "predicate",
+    "name": "bug",
+    "probability": 0.125
+   },
+   "line": "bug: false 0.88"
+  },
+  {
+   "answer": {
+    "type": "predicate",
+    "name": "half",
+    "probability": 0.5
+   },
+   "line": "half: true 0.5"
+  },
+  {
+   "answer": {
+    "type": "predicate",
+    "name": "low",
+    "probability": 0.004
+   },
+   "line": "low: false 1"
+  },
+  {
+   "answer": {
+    "type": "predicate",
+    "name": "tie",
+    "probability": 0.875
+   },
+   "line": "tie: true 0.88"
+  },
+  {
+   "answer": {
+    "type": "predicate",
+    "name": "tie2",
+    "probability": 0.375
+   },
+   "line": "tie2: false 0.63"
+  },
+  {
+   "answer": {
+    "type": "predicate",
+    "name": "p",
+    "probability": 0.995
+   },
+   "line": "p: true 0.99"
+  },
+  {
+   "answer": {
+    "type": "predicate",
+    "name": "q",
+    "probability": 0.335
+   },
+   "line": "q: false 0.67"
+  },
+  {
+   "answer": {
+    "type": "choice",
+    "name": "area",
+    "choice": "payments",
+    "probabilities": [
+     {
+      "value": "ui",
+      "probability": 0.31
+     },
+     {
+      "value": "payments",
+      "probability": 0.94
+     },
+     {
+      "value": "api",
+      "probability": 0.05
+     }
+    ],
+    "confidence": 0.94
+   },
+   "line": "area: payments 0.94 (ui 0.31)"
+  },
+  {
+   "answer": {
+    "type": "choice",
+    "name": "flag",
+    "choice": true,
+    "probabilities": [
+     {
+      "value": true,
+      "probability": 0.6
+     },
+     {
+      "value": false,
+      "probability": 0.4
+     }
+    ],
+    "confidence": 0.6
+   },
+   "line": "flag: true 0.6 (false 0.4)"
+  },
+  {
+   "answer": {
+    "type": "choice",
+    "name": "even",
+    "choice": "a",
+    "probabilities": [
+     {
+      "value": "a",
+      "probability": 0.5
+     },
+     {
+      "value": "b",
+      "probability": 0.5
+     },
+     {
+      "value": "c",
+      "probability": 0.1
+     },
+     {
+      "value": "d",
+      "probability": 0.0999
+     }
+    ],
+    "confidence": 0.5
+   },
+   "line": "even: a 0.5 (b 0.5, c 0.1)"
+  },
+  {
+   "answer": {
+    "type": "choice",
+    "name": "empty",
+    "choice": "x",
+    "probabilities": [],
+    "confidence": 0.7
+   },
+   "line": "empty: x 0.7"
+  },
+  {
+   "answer": {
+    "type": "choice",
+    "name": "bool",
+    "choice": false,
+    "probabilities": [],
+    "confidence": 0.333
+   },
+   "line": "bool: false 0.33"
+  },
+  {
+   "answer": {
+    "type": "score",
+    "name": "tone",
+    "score": 1.4,
+    "probabilities": [
+     {
+      "value": 0,
+      "label": "low",
+      "probability": 0.2
+     },
+     {
+      "value": 1,
+      "label": "mid",
+      "probability": 0.2
+     },
+     {
+      "value": 2,
+      "label": "high",
+      "probability": 0.6
+     }
+    ],
+    "confidence": 0.6
+   },
+   "line": "tone: high 0.6 (low 0.2, mid 0.2)"
+  },
+  {
+   "answer": {
+    "type": "score",
+    "name": "bare",
+    "score": 2.25,
+    "probabilities": [],
+    "confidence": 1
+   },
+   "line": "bare: 2.25 1"
+  },
+  {
+   "answer": {
+    "type": "score",
+    "name": "tiny",
+    "score": 1e-7,
+    "probabilities": [],
+    "confidence": 0
+   },
+   "line": "tiny: 1e-7 0"
+  },
+  {
+   "answer": {
+    "type": "error",
+    "name": "q1",
+    "reason": "refusal",
+    "message": "Not allowed"
+   },
+   "line": "q1: error refusal: Not allowed"
+  },
+  {
+   "answer": {
+    "type": "error",
+    "name": "q2",
+    "reason": "refusal"
+   },
+   "line": "q2: error refusal"
+  },
+  {
+   "answer": {
+    "type": "error",
+    "name": "q3",
+    "reason": "unknown",
+    "message": ""
+   },
+   "line": "q3: error unknown"
+  }
+ ]
+}

@@ -478,6 +478,12 @@ impl ToolHost for CoreHost {
         engine.generate_image(&key, &request).await.map_err(|e| e.to_string())
     }
 
+    async fn generate_decisions(&self, request: Value) -> Result<Value, String> {
+        let engine = self.engine.as_ref().and_then(std::sync::Weak::upgrade).ok_or("decisions are unavailable")?;
+        let key = self.location.clone().ok_or("decisions are unavailable")?;
+        engine.generate_decisions(&key, &request).await.map_err(|e| e.to_string())
+    }
+
     async fn video_start(&self, session_id: &str, request: Value, name: Option<String>) -> Result<String, String> {
         let engine = self.engine.as_ref().and_then(std::sync::Weak::upgrade).ok_or("video generation is unavailable")?;
         let location = self.app.sessions.get(session_id).map_err(|e| e.to_string())?.location;

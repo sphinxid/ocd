@@ -1,4 +1,4 @@
-// Regenerates crates/oc-codemode/tests/fixtures/catalog-golden.json from upstream core (last run: 2.4.5):
+// Regenerates crates/oc-codemode/tests/fixtures/catalog-golden.json from upstream core (last run: 2.4.6):
 //   bun gen-catalog-golden.ts <opencode checkout> <old golden> <out>
 // Inventories are taken from the old golden; summaries, renders and update texts come from
 // packages/core/src/codemode/{catalog,instructions}.ts.
