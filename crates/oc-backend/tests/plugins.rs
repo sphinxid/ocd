@@ -953,12 +953,28 @@ async fn successive_live_plugin_changes() {
     s.shutdown().await;
 }
 
-/// `ctx.experimental.artifact.transform` (`core/test/artifact.test.ts`, `server/test/artifact.test.ts`): a plugin's
-/// providers are listed, named in `artifact_create`'s description, become the default when it says so, and serve
-/// create/read/update/delete for the tools and the routes; their failures map to 503.
+/// Whether the plugin helper the tests run carries 2.4.6's Promise artifact adapter (`destination`, receipts, an
+/// optional `read`). The committed bundle is built at the pinned 2.4.5 commit, whose adapter drops a definition's
+/// destination; `OCD_PLUGIN_HOST_JS` points at one built against 2.4.6.
+fn promise_artifacts_supported() -> bool {
+    let bundle = match std::env::var_os("OCD_PLUGIN_HOST_JS").filter(|v| !v.is_empty()) {
+        Some(path) => std::fs::read_to_string(path).unwrap_or_default(),
+        None => oc_plugin::host::HOST_JS.to_string(),
+    };
+    regex::Regex::new(r"\.destination\([A-Za-z_$][\w$]*,\{signal:").unwrap().is_match(&bundle)
+}
+
+/// `ctx.experimental.artifact.transform` from a Promise plugin with 2.4.6's definition (`core/test/artifact.test.ts`,
+/// `server/test/artifact.test.ts`): a plugin's providers are listed with their audiences, named in
+/// `artifact_create`'s description, become the default when it says so, and serve create/read/update/delete for the
+/// tools and the routes with the receipt they returned; their failures map to 503.
 #[tokio::test]
 async fn plugin_artifact_providers_back_the_tools_and_routes() {
     require_bun!();
+    if !promise_artifacts_supported() {
+        eprintln!("skipping: the plugin helper's Promise adapter is 2.4.5's; set OCD_PLUGIN_HOST_JS to one built against 2.4.6");
+        return;
+    }
     let s = setup_with(
         json!([{ "package": fixture("artifact-plugin"), "options": { "default": "pages" } }]),
         vec![
@@ -966,14 +982,13 @@ async fn plugin_artifact_providers_back_the_tools_and_routes() {
             Turn::Tool("opencode_artifact_create", json!({ "title": "Broken", "files": { "a.txt": "a" }, "provider": "broken" })),
             Turn::Text("done"),
         ],
-        json!({ "experimental": { "artifacts": true }, "permission": { "execute": "deny" } }),
+        json!({ "experimental": { "artifacts": true }, "permission": { "execute": "deny", "artifact_publish": "allow" } }),
     )
     .await;
     let providers = s.h.get("/api/experimental/artifacts/providers").await.json();
     assert_eq!(
         providers["data"],
         json!([
-            // A provider that declares no audiences (the 2.4.5 plugin shape) is taken as publishing publicly.
             { "id": "pages", "name": "Pages", "capabilities": ["static", "server-code"], "audiences": ["public"], "defaultAudience": "public", "default": true },
             { "id": "broken", "name": "Broken", "capabilities": ["static"], "audiences": ["public"], "defaultAudience": "public", "default": false },
             { "id": "local", "name": "Local", "capabilities": ["static"], "audiences": ["local"], "defaultAudience": "local", "default": false },
@@ -983,9 +998,10 @@ async fn plugin_artifact_providers_back_the_tools_and_routes() {
     s.run(&session, "publish").await;
     let tools = s.tools(0);
     let create = tools.iter().find(|t| t["function"]["name"] == "opencode_artifact_create").expect("artifact_create offered");
-    assert_eq!(
-        create["function"]["description"],
-        "Publish a new artifact to the default artifact provider or a named override.\nDefault provider (pages [static, server-code]): Artifacts are published to the Pages fixture.\nOther active providers (pass provider to override): broken [static], local [static]."
+    let description = create["function"]["description"].as_str().unwrap();
+    assert!(
+        description.contains("Default provider (pages [static, server-code; public]): Artifacts are published to the Pages fixture.\nOther active providers (pass provider to override): broken [static; public], local [static; local]."),
+        "{description}"
     );
     let messages = s.messages(&session);
     let results: Vec<Value> = messages
@@ -1002,11 +1018,11 @@ async fn plugin_artifact_providers_back_the_tools_and_routes() {
 
     let list = s.h.get("/api/experimental/artifacts").await.json();
     let id = list["data"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(list["data"][0]["visibility"], "public");
+    // The live read passes back the receipt the create returned.
     let content = s.h.get(&format!("/api/experimental/artifacts/{id}")).await.json();
     assert_eq!(content["data"]["files"], json!({ "index.html": "<b>v1</b>", "assets/app.js": "1" }));
     assert_eq!((&content["data"]["omitted"], &content["data"]["source"]), (&json!({}), &json!("live")));
-    // A plugin's artifact has no audience on record.
-    assert_eq!(content["data"]["info"].get("visibility"), None);
     let r = s.h.req("PATCH", &format!("/api/experimental/artifacts/{id}"), Some(json!({ "title": "keep url", "files": { "index.html": "v2" } }))).await;
     assert_eq!(r.json()["data"]["url"], list["data"][0]["url"]);
     let r = s.h.get(&format!("/api/experimental/artifacts/{id}/view/")).await;
@@ -1027,6 +1043,107 @@ async fn plugin_artifact_providers_back_the_tools_and_routes() {
     let r = s.h.req("DELETE", &format!("/api/experimental/artifacts/{id}"), None).await;
     assert_eq!(r.status, 204);
     assert_eq!(s.h.get(&format!("/api/experimental/artifacts/{id}")).await.json()["_tag"], "ArtifactNotFoundError");
+    s.shutdown().await;
+}
+
+/// An Effect plugin's providers with 2.4.6's definition, through the routes: audiences and the default audience are
+/// listed, the destination is pinned at create and the receipt passed back on every later call, a write-only
+/// provider is read from the saved copy, a wildcard destination is refused, a plugin's `local` is ignored, and a
+/// provider the plugin no longer offers is `ProviderNotFoundError` (`server/test/artifact.test.ts`).
+#[tokio::test]
+async fn effect_plugin_artifact_providers_pin_destinations_and_pass_receipts_back() {
+    require_bun!();
+    let s = setup_with(
+        json!([{ "package": fixture("artifact-effect-plugin"), "options": { "default": "cloud" } }]),
+        vec![Turn::Text("done")],
+        json!({ "experimental": { "artifacts": true } }),
+    )
+    .await;
+    let providers = s.h.get("/api/experimental/artifacts/providers").await.json();
+    let summary: Vec<Value> = providers["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| json!([p["id"], p["name"], p["audiences"], p["defaultAudience"], p["default"]]))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            json!(["cloud", "Cloud", ["public", "private"], "public", true]),
+            json!(["bucket", "Bucket", ["private"], "private", false]),
+            json!(["lan", "Lan", ["local"], "local", false]),
+            // The plugin's own `local` is ignored.
+            json!(["local", "Local", ["local"], "local", false]),
+            json!(["wild", "Wild", ["public"], "public", false]),
+        ]
+    );
+
+    let r = s
+        .h
+        .post(
+            "/api/experimental/artifacts",
+            json!({ "title": "App", "visibility": "private", "files": {
+                "artifact.json": "{\"assets\":\"public\",\"spa\":true}",
+                "public/index.html": "<div id=app></div>",
+                "src/main.ts": "",
+            } }),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.json());
+    let info = r.json()["data"].clone();
+    let id = info["id"].as_str().unwrap().to_string();
+    assert_eq!((&info["provider"], &info["visibility"], &info["entry"]), (&json!("cloud"), &json!("private"), &json!("index.html")));
+    let url = url::Url::parse(info["url"].as_str().unwrap()).unwrap();
+    let sent: std::collections::HashMap<String, String> = url.query_pairs().into_owned().collect();
+    assert_eq!(sent["visibility"], "private");
+    assert_eq!(sent["destination"], "cloud:acct_1");
+    assert_eq!(sent["assets"], "index.html:text/html; charset=utf-8:18");
+    assert_eq!(sent["server"], "");
+    assert_eq!(sent["manifest"], r#"{"assets":"public","spa":true,"bindings":[],"crons":[]}"#);
+    assert_eq!(sent["receipt"], "none");
+
+    // The live read and the update pass back the receipt the create returned; the audience stays.
+    let content = s.h.get(&format!("/api/experimental/artifacts/{id}")).await.json();
+    assert_eq!(content["data"]["source"], "live", "{content}");
+    let mut keys: Vec<&String> = content["data"]["files"].as_object().unwrap().keys().collect();
+    keys.sort();
+    // Only what was published is saved: the source outside the assets folder isn't.
+    assert_eq!(keys, ["artifact.json", "public/index.html"]);
+    let r = s
+        .h
+        .req(
+            "PATCH",
+            &format!("/api/experimental/artifacts/{id}"),
+            Some(json!({ "files": { "artifact.json": "{\"assets\":\"public\",\"spa\":true}", "public/index.html": "v2" } })),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.json());
+    let url = url::Url::parse(r.json()["data"]["url"].as_str().unwrap()).unwrap();
+    let sent: std::collections::HashMap<String, String> = url.query_pairs().into_owned().collect();
+    assert_eq!((sent["visibility"].as_str(), sent["receipt"].as_str()), ("private", r#"{"script":"self"}"#));
+
+    // A write-only provider is read from the saved copy.
+    let r = s.h.post("/api/experimental/artifacts", json!({ "title": "Doc", "provider": "bucket", "files": { "index.html": "<h1>Doc</h1>" } })).await;
+    let doc = r.json()["data"]["id"].as_str().unwrap().to_string();
+    let content = s.h.get(&format!("/api/experimental/artifacts/{doc}")).await.json();
+    assert_eq!((&content["data"]["source"], &content["data"]["files"]), (&json!("snapshot"), &json!({ "index.html": "<h1>Doc</h1>" })));
+
+    // A destination with a wildcard is refused before anything is published.
+    let r = s.h.post("/api/experimental/artifacts", json!({ "title": "Wild", "provider": "wild", "files": { "index.html": "" } })).await;
+    assert_eq!(
+        (r.status.as_u16(), r.json()),
+        (503, json!({ "_tag": "ServiceUnavailableError", "message": "Artifact provider wild failed: Destination wild:* must not contain * or ?", "service": "wild" }))
+    );
+    // An audience the provider doesn't serve names those that do.
+    let r = s.h.post("/api/experimental/artifacts", json!({ "title": "Pub", "provider": "bucket", "visibility": "public", "files": { "index.html": "" } })).await;
+    assert_eq!(r.status, 400, "{}", r.json());
+    assert_eq!(
+        r.json()["message"],
+        "Provider bucket can't publish this artifact: it doesn't support public artifacts. Active providers that can: cloud, wild."
+    );
+
+    let r = s.h.req("DELETE", &format!("/api/experimental/artifacts/{id}"), None).await;
+    assert_eq!(r.status, 204);
     s.shutdown().await;
 }
 

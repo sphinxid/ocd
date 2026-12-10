@@ -164,9 +164,13 @@ fn lists_a_projects_artifacts_newest_first() {
     assert_eq!(db.artifact_get("art_d", "prj_1").unwrap(), None);
     assert_eq!(db.artifact_locate("art_d").unwrap().as_deref(), Some("/prj_2"));
 
-    // An update writes its title, entry, URL, session and time; it moves to the front.
+    // An update writes its title, entry, URL, session, provider columns and time; it moves to the front.
     a.title = "renamed".into();
     a.session_id = None;
+    a.visibility = Some("public".into());
+    a.destination = Some("cloud:acct_1".into());
+    a.manifest = r#"{"assets":"dist","spa":true,"bindings":[],"crons":[]}"#.into();
+    a.receipt = Some(r#"{"script":"art_a"}"#.into());
     a.time_updated = 30.0;
     db.artifact_update(&a).unwrap();
     assert_eq!(db.artifact_get("art_a", "prj_1").unwrap().unwrap(), a);

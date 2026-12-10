@@ -12,19 +12,28 @@
      "type": "object",
      "additionalProperties": {
       "type": "string"
-     },
-     "description": "UTF-8 file map keyed by relative path (for example index.html and assets/app.js)."
+     }
+    },
+    "directory": {
+     "type": "string"
     },
     "entry": {
      "type": "string"
     },
     "provider": {
      "type": "string"
+    },
+    "visibility": {
+     "type": "string",
+     "enum": [
+      "local",
+      "private",
+      "public"
+     ]
     }
    },
    "required": [
-    "title",
-    "files"
+    "title"
    ],
    "additionalProperties": false
   },
@@ -50,6 +59,14 @@
     },
     "url": {
      "type": "string"
+    },
+    "visibility": {
+     "type": "string",
+     "enum": [
+      "local",
+      "private",
+      "public"
+     ]
     },
     "time": {
      "type": "object",
@@ -121,6 +138,14 @@
       "url": {
        "type": "string"
       },
+      "visibility": {
+       "type": "string",
+       "enum": [
+        "local",
+        "private",
+        "public"
+       ]
+      },
       "time": {
        "type": "object",
        "properties": {
@@ -153,11 +178,26 @@
      "additionalProperties": {
       "type": "string"
      }
+    },
+    "omitted": {
+     "type": "object",
+     "additionalProperties": {
+      "type": "number"
+     }
+    },
+    "source": {
+     "type": "string",
+     "enum": [
+      "live",
+      "snapshot"
+     ]
     }
    },
    "required": [
     "info",
-    "files"
+    "files",
+    "omitted",
+    "source"
    ],
    "additionalProperties": false
   }
@@ -179,16 +219,17 @@
      "type": "object",
      "additionalProperties": {
       "type": "string"
-     },
-     "description": "Replacement UTF-8 file map keyed by relative path."
+     }
+    },
+    "directory": {
+     "type": "string"
     },
     "entry": {
      "type": "string"
     }
    },
    "required": [
-    "id",
-    "files"
+    "id"
    ],
    "additionalProperties": false
   },
@@ -214,6 +255,14 @@
     },
     "url": {
      "type": "string"
+    },
+    "visibility": {
+     "type": "string",
+     "enum": [
+      "local",
+      "private",
+      "public"
+     ]
     },
     "time": {
      "type": "object",

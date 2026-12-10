@@ -1,10 +1,12 @@
-// Promise-style artifact providers (`ctx.experimental.artifact.transform`): "pages" keeps files in memory and
-// reports its own URL, "broken" fails every call, and the default moves to "pages" when the plugin's
-// `default` option says so.
+// Promise-style artifact providers with 2.4.6's definition (`ctx.experimental.artifact.transform`): "pages" keeps
+// files in memory, reports its own URL and a receipt, publishes publicly to `pages:site` and reads live; "broken"
+// fails every call, and the default moves to "pages" when the plugin's `default` option says so.
 import { Plugin } from "@opencode/plugin"
 
 const store = new Map<string, Record<string, Uint8Array>>()
 const decoder = new TextDecoder()
+const assetBytes = (input: { assets: Record<string, { bytes: Uint8Array }> }) =>
+  Object.fromEntries(Object.entries(input.assets).map(([path, file]) => [path, file.bytes]))
 
 export default Plugin.define({
   id: "fixture.artifact",
@@ -14,20 +16,27 @@ export default Plugin.define({
         id: "pages",
         name: "Pages",
         capabilities: ["static", "server-code"],
+        audiences: ["public"],
+        defaultAudience: "public",
         prompt: "Artifacts are published to the Pages fixture.",
+        destination: async () => "pages:site",
         create: async (input) => {
-          store.set(input.id, { ...input.files })
-          const names = Object.keys(input.files).join(",")
-          const sizes = Object.values(input.files).map((bytes) => decoder.decode(bytes).length).join(",")
-          return { url: `https://pages.example/${input.id}/${input.entry}?files=${names}&sizes=${sizes}&session=${input.sessionID ?? "none"}` }
+          store.set(input.id, assetBytes(input))
+          const names = Object.keys(input.assets).join(",")
+          const sizes = Object.values(input.assets).map((file) => decoder.decode(file.bytes).length).join(",")
+          return {
+            url: `https://pages.example/${input.id}/${input.entry}?files=${names}&sizes=${sizes}&session=${input.sessionID ?? "none"}`,
+            receipt: { site: input.id },
+          }
         },
-        read: async (id) => {
+        read: async (id, receipt) => {
           const files = store.get(id)
           if (!files) throw new Error(`no pages artifact ${id}`)
+          if ((receipt as { site?: string } | undefined)?.site !== id) throw new Error(`wrong receipt ${JSON.stringify(receipt)}`)
           return files
         },
         update: async (id, input) => {
-          store.set(id, { ...input.files })
+          store.set(id, assetBytes(input))
           return input.title === "keep url" ? {} : { url: `https://pages.example/${id}/v2/${input.entry}` }
         },
         delete: async (id) => {
@@ -38,7 +47,10 @@ export default Plugin.define({
         id: "broken",
         name: "Broken",
         capabilities: ["static"],
+        audiences: ["public"],
+        defaultAudience: "public",
         prompt: "Always fails.",
+        destination: async () => "broken",
         create: async () => {
           throw new Error("quota exceeded")
         },

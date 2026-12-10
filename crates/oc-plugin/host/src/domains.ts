@@ -114,11 +114,14 @@ const agent: Spec<AgentState, unknown> = {
 // artifact (core/src/artifact.ts, `experimental.artifacts`)
 // ---------------------------------------------------------------------------------------------
 //
-// Providers keyed by id, starting from the native local provider Rust sends (`native: true`, no
-// functions). Plugins add (an existing id is replaced in place, `local` included), remove (never
-// `local`) and pick the default. A plugin provider crosses with wrapped functions: files travel as
-// base64 and a typed failure comes back as `{ error: message | null }` (the message only when the
-// cause is an Error with one, as `Artifact.ProviderError` reads it), a success as `{ ok: value }`.
+// Providers keyed by id, starting from this server's own providers Rust sends (`native: true`, no
+// functions). Plugins add (an existing id is replaced in place, but never `local`), remove (never
+// `local`) and pick the default. A plugin provider crosses with wrapped functions (2.4.6's
+// `ArtifactProviderDefinition`): `destination(target)`, `create(input)`, `update(id, input)`, an optional
+// `read(id, receipt)` and `delete(id, receipt)`. Bytes travel as base64: a publish input's
+// `assets[path].bytes` and `serverFiles[path]`, and the files a read returns. A typed failure comes back as
+// `{ error: message | null }` (the message only when the cause is an Error with one, as
+// `Artifact.ProviderError` reads it), a success as `{ ok: value }`.
 
 type ArtifactState = { providers: Map<string, any>; selection?: string }
 
@@ -129,13 +132,7 @@ function artifactProviderID(value: unknown): string {
   return value
 }
 
-const artifactBytes = (files: unknown) =>
-  Object.fromEntries(
-    Object.entries((files ?? {}) as Record<string, unknown>).map(([path, data]) => [
-      path,
-      new Uint8Array(Buffer.from(String(data), "base64")),
-    ]),
-  )
+const artifactBytes = (data: unknown) => new Uint8Array(Buffer.from(String(data ?? ""), "base64"))
 
 const artifactSettle = (effect: unknown) =>
   (effect as Effect.Effect<unknown, unknown>).pipe(
@@ -145,22 +142,43 @@ const artifactSettle = (effect: unknown) =>
     ),
   )
 
-const artifactInput = (input: any) => ({ ...input, files: artifactBytes(input?.files) })
+// `ArtifactPublishInput` from the wire: asset and server file bytes decoded.
+const artifactInput = (input: any) => ({
+  ...input,
+  assets: Object.fromEntries(
+    Object.entries((input?.assets ?? {}) as Record<string, any>).map(([path, file]) => [
+      path,
+      { bytes: artifactBytes(file?.bytes), contentType: file?.contentType },
+    ]),
+  ),
+  serverFiles: Object.fromEntries(
+    Object.entries((input?.serverFiles ?? {}) as Record<string, unknown>).map(([path, data]) => [path, artifactBytes(data)]),
+  ),
+})
+
+const artifactReceipt = (receipt: unknown) => (receipt === null ? undefined : receipt)
 
 const wrappedArtifactProviders = new WeakMap<object, any>()
 
 function artifactProvider(definition: any) {
   const cached = wrappedArtifactProviders.get(definition)
   if (cached) return cached
+  const read = definition.read
   const wrapped = {
     id: artifactProviderID(definition.id),
     name: definition.name,
     capabilities: [...(definition.capabilities ?? [])],
+    ...(definition.audiences === undefined ? {} : { audiences: [...definition.audiences] }),
+    ...(definition.defaultAudience === undefined ? {} : { defaultAudience: definition.defaultAudience }),
     prompt: definition.prompt,
+    destination: (target: any) =>
+      artifactSettle(definition.destination({ ...target, receipt: artifactReceipt(target?.receipt) })),
     create: (input: any) => artifactSettle(definition.create(artifactInput(input))),
-    read: (id: string) => artifactSettle(definition.read(id)),
     update: (id: string, input: any) => artifactSettle(definition.update(id, artifactInput(input))),
-    delete: (id: string) => artifactSettle(definition.delete(id)),
+    ...(typeof read === "function"
+      ? { read: (id: string, receipt: unknown) => artifactSettle(read(id, artifactReceipt(receipt))) }
+      : {}),
+    delete: (id: string, receipt: unknown) => artifactSettle(definition.delete(id, artifactReceipt(receipt))),
   }
   wrappedArtifactProviders.set(definition, wrapped)
   return wrapped
@@ -176,6 +194,8 @@ const artifact: Spec<ArtifactState, unknown> = {
   editor: (state) => ({
     add: (definition: any) => {
       const provider = artifactProvider(definition)
+      // This server's own provider is never replaced, so a plugin can't publish past it without asking.
+      if (provider.id === "local") return
       state.providers.set(provider.id, provider)
     },
     remove: (id: unknown) => {

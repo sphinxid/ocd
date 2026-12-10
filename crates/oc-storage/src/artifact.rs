@@ -120,14 +120,33 @@ impl Database {
         Ok(())
     }
 
-    /// Writes what an update changes: title, entry, URL, session and update time.
+    /// Writes what an update changes: session, title, entry, URL, visibility, destination, manifest, receipt and
+    /// update time.
     pub fn artifact_update(&self, a: &ArtifactRow) -> anyhow::Result<()> {
         self.with(|c| {
             c.execute(
-                "UPDATE artifact SET session_id = ?, title = ?, entry = ?, url = ?, time_updated = ? WHERE id = ?",
-                params![a.session_id, a.title, a.entry, a.url, time(a.time_updated), a.id],
+                "UPDATE artifact SET session_id = ?, title = ?, entry = ?, url = ?, visibility = ?, destination = ?, \
+                 manifest = ?, receipt = ?, time_updated = ? WHERE id = ?",
+                params![
+                    a.session_id,
+                    a.title,
+                    a.entry,
+                    a.url,
+                    a.visibility,
+                    a.destination,
+                    a.manifest,
+                    a.receipt,
+                    time(a.time_updated),
+                    a.id
+                ],
             )
         })?;
+        Ok(())
+    }
+
+    /// Pins an artifact to `destination` (or unpins it), as tests move a provider's destination.
+    pub fn artifact_set_destination(&self, id: &str, destination: Option<&str>) -> anyhow::Result<()> {
+        self.with(|c| c.execute("UPDATE artifact SET destination = ? WHERE id = ?", params![destination, id]))?;
         Ok(())
     }
 

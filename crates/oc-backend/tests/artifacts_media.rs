@@ -172,6 +172,20 @@ async fn manages_local_artifacts_through_the_api_when_enabled() {
         (404, json!({ "_tag": "ProviderNotFoundError", "providerID": "s3", "message": "Artifact provider not found: s3" }))
     );
 
+    // An artifact whose provider is no longer offered reads from its saved copy, but can't be changed or deleted
+    // (2.4.6 `ProviderNotFoundError` on update and delete).
+    h.app.db.with(|c| c.execute("UPDATE artifact SET provider = 's3' WHERE id = ?", [&id])).unwrap();
+    let r = h.req_in(Some(&enabled), "PATCH", &format!("/api/experimental/artifacts/{id}"), Some(json!({ "files": { "index.html": "<p>v2</p>" } }))).await;
+    assert_eq!(
+        (r.status.as_u16(), r.json()),
+        (404, json!({ "_tag": "ProviderNotFoundError", "providerID": "s3", "message": "Artifact provider not found: s3" }))
+    );
+    let r = h.req_in(Some(&enabled), "DELETE", &format!("/api/experimental/artifacts/{id}"), None).await;
+    assert_eq!((r.status.as_u16(), &r.json()["_tag"]), (404, &json!("ProviderNotFoundError")));
+    let r = h.req_in(Some(&enabled), "GET", &format!("/api/experimental/artifacts/{id}"), None).await;
+    assert_eq!((&r.json()["data"]["files"], &r.json()["data"]["source"]), (&json!({ "index.html": "<h1>v2</h1>" }), &json!("snapshot")));
+    h.app.db.with(|c| c.execute("UPDATE artifact SET provider = 'local' WHERE id = ?", [&id])).unwrap();
+
     // Delete removes the record and the files.
     let r = h.req_in(Some(&enabled), "DELETE", &format!("/api/experimental/artifacts/{id}"), None).await;
     assert_eq!(r.status, 204);

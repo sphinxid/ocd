@@ -15,6 +15,20 @@ pub fn is_universal_pattern(pattern: &str) -> bool {
     stars.len() < pattern.len() && (stars.is_empty() || stars == " *")
 }
 
+/// `explicitActions` (2.4.6, #66227): actions only an allow rule naming them grants, such as one saved by "Allow
+/// always". A blanket allow, like `"permission": "allow"`, asks for them instead; a deny or ask by any pattern still
+/// applies.
+pub const EXPLICIT_ACTIONS: [&str; 1] = ["artifact_publish"];
+
+/// `matchesAction`: whether `rule` applies to `action`. An allow whose action is a pattern other than the action itself
+/// never grants an explicit action.
+pub fn matches_action(rule: &PermissionRule, action: &str) -> bool {
+    if rule.effect == Effect::Allow && rule.action != action && EXPLICIT_ACTIONS.contains(&action) {
+        return false;
+    }
+    wildcard::matches(action, &rule.action)
+}
+
 fn rank(effect: Effect) -> u8 {
     match effect {
         Effect::Allow => 0,
@@ -27,7 +41,7 @@ fn rank(effect: Effect) -> u8 {
 /// (a sound over-approximation). A universal rule replaces what earlier rules made reachable.
 pub fn reachable_effects(rules: &[PermissionRule], action: &str) -> Vec<Effect> {
     let mut reachable = BTreeSet::from([rank(Effect::Ask)]);
-    for rule in rules.iter().filter(|rule| wildcard::matches(action, &rule.action)) {
+    for rule in rules.iter().filter(|rule| matches_action(rule, action)) {
         if is_universal_pattern(&rule.resource) {
             reachable.clear();
         }
@@ -58,7 +72,7 @@ pub fn has_deny(action: &str, rules: &[PermissionRule]) -> bool {
 /// universal rule drops those before it.
 pub fn scoped_rules(rules: &[PermissionRule], action: &str) -> Vec<PermissionRule> {
     let mut out = Vec::new();
-    for rule in rules.iter().filter(|rule| wildcard::matches(action, &rule.action)) {
+    for rule in rules.iter().filter(|rule| matches_action(rule, action)) {
         if is_universal_pattern(&rule.resource) {
             out.clear();
         } else {

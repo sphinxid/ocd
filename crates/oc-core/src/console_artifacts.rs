@@ -6,6 +6,11 @@
 //! storage). While event watches run, publishing names the session, so the artifact's comments wake it: a subagent's
 //! root session, the one a person talks to. Reading lists the published files (`/api/artifacts/<slug>/files`), with
 //! UTF-8 text inlined up to Console's limit, and downloads the rest as blobs of the listed revision.
+//!
+//! 2.4.6 (#66227): its artifacts are its members' (`private`), it publishes only an artifact's public assets and
+//! refuses an entry other than `index.html` or `index.md`, and its destination is the Console workspace the credential
+//! publishes to (`console:<orgID>`, `console:key-<sha256(key)[0..12]>` or `console:account-<accountID>`, with the host
+//! for another Console server).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -18,6 +23,8 @@ use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use sha2::Digest;
+
+use crate::artifact::{ArtifactTarget, Cx, Files, ProviderFailure, PublishInput, Published};
 
 /// The `GET /api/v2/config` response header Console sends while the caller may share artifacts.
 pub const HEADER: &str = "x-opencode-artifacts";
@@ -64,7 +71,7 @@ fn current(location: &str) -> Option<Current> {
 /// The provider's prompt.
 pub fn prompt(wakes: bool) -> String {
     format!(
-        "Artifacts are private pages the workspace's members open and comment on inside OpenCode Console. Each needs an index.html.{}",
+        "Artifacts are private pages the workspace's members open and comment on inside OpenCode Console. Each needs an index.html or index.md at its root.{}",
         if wakes { " Comments wake this session." } else { "" }
     )
 }
@@ -208,17 +215,16 @@ fn root_session(db: &oc_storage::Database, session_id: &str) -> Result<String, S
 }
 
 /// Uploads only the files Console doesn't store yet, then publishes them as the artifact `slug`; Console's URL.
-async fn publish(
-    db: &oc_storage::Database,
-    current: &Current,
-    slug: &str,
-    title: &str,
-    files: &[(String, Vec<u8>)],
-    session_id: Option<&str>,
-    replace: bool,
-) -> Result<String, String> {
+async fn publish(db: &oc_storage::Database, current: &Current, slug: &str, input: &PublishInput, replace: bool) -> Result<String, String> {
+    // Console opens an artifact at its root index.html or index.md, so refuse any other entry before uploading.
+    if input.entry != "index.html" && input.entry != "index.md" {
+        return Err(format!("OpenCode Console opens artifacts at index.html or index.md, not {}", input.entry));
+    }
+    let title = input.title.as_str();
+    let session_id = input.session_id.as_deref();
     let sender = Sender::new(current, slug).await?;
-    let files: Vec<(&str, &[u8], String)> = files.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice(), sha256(bytes))).collect();
+    let files: Vec<(&str, &[u8], String)> =
+        input.assets.iter().map(|(path, bytes, _)| (path.as_str(), bytes.as_slice(), sha256(bytes))).collect();
     let mut prepare = Map::new();
     prepare.insert("slug".into(), json!(slug));
     prepare.insert("files".into(), json!(files.iter().map(|(path, bytes, sha)| json!({"path": path, "sha256": sha, "bytes": bytes.len()})).collect::<Vec<_>>()));
@@ -281,33 +287,83 @@ fn slug_of(db: &oc_storage::Database, id: &str) -> Result<String, String> {
 }
 
 /// `create`: publishes a new artifact under a new slug; Console's URL.
-pub async fn create(
-    db: &oc_storage::Database,
-    location: &str,
-    id: &str,
-    title: &str,
-    files: &[(String, Vec<u8>)],
-    session_id: Option<&str>,
-) -> Result<String, String> {
+pub async fn create(db: &oc_storage::Database, location: &str, input: &PublishInput) -> Result<String, String> {
     let current = connected(location)?;
-    let slug = new_slug(title, id);
-    let url = publish(db, &current, &slug, title, files, session_id, false).await?;
-    db.kv_set(&storage_key(&slug_key(id)), &json!(slug)).map_err(|e| e.to_string())?;
+    let slug = new_slug(&input.title, &input.id);
+    let url = publish(db, &current, &slug, input, false).await?;
+    db.kv_set(&storage_key(&slug_key(&input.id)), &json!(slug)).map_err(|e| e.to_string())?;
     Ok(url)
 }
 
 /// `update`: it's the same artifact, so it shares over the name whoever shared it last.
-pub async fn update(
-    db: &oc_storage::Database,
-    location: &str,
-    id: &str,
-    title: &str,
-    files: &[(String, Vec<u8>)],
-    session_id: Option<&str>,
-) -> Result<String, String> {
+pub async fn update(db: &oc_storage::Database, location: &str, id: &str, input: &PublishInput) -> Result<String, String> {
     let current = connected(location)?;
     let slug = slug_of(db, id)?;
-    publish(db, &current, &slug, title, files, session_id, true).await
+    publish(db, &current, &slug, input, true).await
+}
+
+/// `destination`: the Console workspace the connection's credential publishes to.
+pub async fn destination(location: &str) -> Result<String, String> {
+    let current = connected(location)?;
+    let credential = current.integrations.resolve(&current.connection).await.map_err(|e| e.to_string())?;
+    workspace_of(credential.as_ref())
+}
+
+/// `workspaceOf`: the one the credential's sign-in chose, or for an API key, which names none, a fingerprint of the
+/// key. Another Console server is named too.
+pub fn workspace_of(credential: Option<&CredentialValue>) -> Result<String, String> {
+    let credential = match credential {
+        Some(c) if !matches!(c, CredentialValue::External { .. }) => c,
+        _ => return Err("OpenCode Console is not connected".into()),
+    };
+    let metadata = |key: &str| credential.metadata().and_then(|m| m.get(key)).and_then(Value::as_str).map(str::to_string);
+    let workspace = match (metadata("orgID"), credential) {
+        (Some(org), _) => org,
+        (None, CredentialValue::Key { key, .. }) => format!("key-{}", &sha256(key.as_bytes())[..12]),
+        (None, _) => match metadata("accountID") {
+            Some(account) => format!("account-{account}"),
+            None => return Err("OpenCode Console's sign-in names no workspace".into()),
+        },
+    };
+    let server = server_url(credential);
+    if server == oc_ai::credentials::flows::console::DEFAULT_SERVER {
+        return Ok(format!("console:{workspace}"));
+    }
+    let host = url::Url::parse(&server)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| match u.port() {
+            Some(port) => format!("{h}:{port}"),
+            None => h.to_string(),
+        }))
+        .unwrap_or_default();
+    Ok(format!("console:{host}:{workspace}"))
+}
+
+/// The provider's functions for the artifact service.
+pub struct ConsoleHost;
+
+#[async_trait::async_trait]
+impl crate::artifact::Host for ConsoleHost {
+    async fn destination(&self, cx: &Cx<'_>, _target: &ArtifactTarget) -> Result<String, ProviderFailure> {
+        destination(cx.key).await.map_err(ProviderFailure::message)
+    }
+    async fn create(&self, cx: &Cx<'_>, input: &PublishInput) -> Result<Published, ProviderFailure> {
+        let url = create(&cx.app.db, cx.key, input).await.map_err(ProviderFailure::message)?;
+        Ok(Published { url: Some(url), receipt: None })
+    }
+    async fn update(&self, cx: &Cx<'_>, id: &str, input: &PublishInput) -> Result<Published, ProviderFailure> {
+        let url = update(&cx.app.db, cx.key, id, input).await.map_err(ProviderFailure::message)?;
+        Ok(Published { url: Some(url), receipt: None })
+    }
+    fn reads(&self) -> bool {
+        true
+    }
+    async fn read(&self, cx: &Cx<'_>, id: &str, _receipt: Option<&Value>) -> Result<Files, ProviderFailure> {
+        read(&cx.app.db, cx.key, id).await.map_err(ProviderFailure::message)
+    }
+    async fn delete(&self, cx: &Cx<'_>, id: &str, _receipt: Option<&Value>) -> Result<(), ProviderFailure> {
+        delete(&cx.app.db, cx.key, id).await.map_err(ProviderFailure::message)
+    }
 }
 
 /// `read`: the published files, in Console's order. Console inlines UTF-8 text files up to a limit; the rest download

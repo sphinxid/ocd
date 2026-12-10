@@ -13,13 +13,14 @@ use oc_schema::types::{Effect, PermissionRule, Ruleset};
 use crate::wildcard;
 
 pub use oc_config::policy::{ignores_case, PATH_ACTIONS};
+pub use oc_tools::policy::{matches_action, EXPLICIT_ACTIONS};
 
 pub fn evaluate(action: &str, resource: &str, rules: &[PermissionRule]) -> PermissionRule {
     let ignore_case = ignores_case(action, resource);
     rules
         .iter()
         .rev()
-        .find(|r| wildcard::matches(action, &r.action) && wildcard::matches_case(resource, &r.resource, ignore_case))
+        .find(|r| matches_action(r, action) && wildcard::matches_case(resource, &r.resource, ignore_case))
         .cloned()
         .unwrap_or(PermissionRule { action: action.into(), resource: "*".into(), effect: Effect::Ask })
 }
@@ -31,7 +32,7 @@ fn fallback(action: &str, resource: &str, base: &[PermissionRule], saved: &[Perm
         rules
             .iter()
             .rev()
-            .find(|r| wildcard::matches(action, &r.action) && wildcard::matches_case(resource, &r.resource, ignore_case))
+            .find(|r| matches_action(r, action) && wildcard::matches_case(resource, &r.resource, ignore_case))
             .cloned()
     };
     let primary = matching(base);
@@ -317,7 +318,7 @@ impl Permissions {
             let saved = if asked && !save_denied { self.ctx.saved(&input.session_id) } else { vec![] };
             // `override(effective, unattended)`: the last matching unattended rule, else the configured and saved ones.
             let settled = |r: &str| match unattended.iter().rev().find(|u| {
-                wildcard::matches(&input.action, &u.action)
+                matches_action(u, &input.action)
                     && wildcard::matches_case(r, &u.resource, ignores_case(&input.action, r))
             }) {
                 Some(rule) => rule.effect,
@@ -394,7 +395,7 @@ impl Permissions {
         let request = Self::request_for(Self::request(&input), &hooked);
         match hooked.evaluated {
             Evaluated::Deny(rules) => Err(PermissionError::Blocked {
-                rules: rules.into_iter().filter(|r| wildcard::matches(&input.action, &r.action)).collect(),
+                rules: rules.into_iter().filter(|r| matches_action(r, &input.action)).collect(),
                 permission: input.action.clone(),
                 resources: input.resources.clone(),
                 reason: hooked.message,
@@ -431,7 +432,7 @@ impl Permissions {
         };
         match hooked.evaluated {
             Evaluated::Deny(rules) => Err(PermissionError::Blocked {
-                rules: rules.into_iter().filter(|r| wildcard::matches(&input.action, &r.action)).collect(),
+                rules: rules.into_iter().filter(|r| matches_action(r, &input.action)).collect(),
                 permission: input.action.clone(),
                 resources: input.resources.clone(),
                 reason: hooked.message,
@@ -690,6 +691,50 @@ mod tests {
         assert!(ignores_case("read", "local:C:/x"));
         assert_eq!(ignores_case("read", "mac:*"), files);
         assert_eq!(ignores_case("shell", "C:/x"), cfg!(windows));
+    }
+
+    /// permission.test.ts "grants artifact_publish only through an allow that names it" (2.4.6, #66227).
+    #[test]
+    fn grants_artifact_publish_only_through_an_allow_that_names_it() {
+        let rule = |action: &str, resource: &str, effect: Effect| PermissionRule { action: action.into(), resource: resource.into(), effect };
+        let all = rule("*", "*", Effect::Allow);
+        let named = rule("artifact_publish", "console:*", Effect::Allow);
+        let publish = |rules: Vec<PermissionRule>| evaluate("artifact_publish", "console:org_1:private", &rules).effect;
+        assert_eq!(publish(vec![all.clone()]), Effect::Ask);
+        assert_eq!(publish(vec![all.clone(), named.clone()]), Effect::Allow);
+        assert_eq!(publish(vec![named.clone(), rule("*", "*", Effect::Deny)]), Effect::Deny);
+        assert_eq!(publish(vec![named, rule("artifact_*", "*", Effect::Ask)]), Effect::Ask);
+        assert_eq!(evaluate("read", "src/index.ts", &[all]).effect, Effect::Allow);
+    }
+
+    /// permission.test.ts "leaves artifact_publish out of the rules a blanket allow scopes" (2.4.6).
+    #[test]
+    fn leaves_artifact_publish_out_of_the_rules_a_blanket_allow_scopes() {
+        let rules = vec![PermissionRule { action: "*".into(), resource: "console:*".into(), effect: Effect::Allow }];
+        assert!(oc_tools::policy::scoped_rules(&rules, "artifact_publish").is_empty());
+        assert_eq!(oc_tools::policy::reachable_effects(&rules, "artifact_publish"), [Effect::Ask]);
+        assert_eq!(oc_tools::policy::scoped_rules(&rules, "read").len(), 1);
+    }
+
+    /// permission.test.ts "lets an Allow always grant artifact_publish where a blanket allow doesn't" (2.4.6).
+    #[tokio::test]
+    async fn lets_an_allow_always_grant_artifact_publish_where_a_blanket_allow_doesnt() {
+        let ctx = Arc::new(PolicyCtx::default());
+        *ctx.rules.lock() = vec![PermissionRule { action: "*".into(), resource: "*".into(), effect: Effect::Allow }];
+        let permissions = Permissions::new(ctx.clone());
+        let publish = || AssertInput {
+            id: None,
+            session_id: "ses_any".into(),
+            action: "artifact_publish".into(),
+            resources: vec!["console:org_1:private".into()],
+            save: None,
+            metadata: None,
+            source: None,
+            agent: None,
+        };
+        assert!(!permissions.allows(publish()).await);
+        ctx.saved.lock().push(PermissionRule { action: "artifact_publish".into(), resource: "console:org_1:private".into(), effect: Effect::Allow });
+        assert!(permissions.allows(publish()).await);
     }
 
     /// An agent that allows everything, under a plugin that downgrades every request to `ask`.
