@@ -354,3 +354,35 @@ Filled in as batches land.
   docs/PARITY.md): 2 of 2 identical, two maintenance runs (state, session metadata and archiving, the cut prompt,
   answers, session lists, the first run's session left out of the second by its tag alone) and 13 queries' search
   snippets. Fenced suite: 4,346 passed, 14 ignored, none failed.
+- **S11** (done): `machines`, the HTTP/WebSocket parts (still off unless the flag is on). A served link carries the
+  worker key its handshake proved, and `Machines::connect` refuses it (`UnknownKey`) once the machine wears another
+  key, even one that got past the handshake first (#68363); the backend closes it quietly, as upstream's handler does.
+  Pairing a machine again with a new key disconnects the old worker (its processes fail as `Machine.Unknown`); the
+  same key re-pairing is left alone. `disconnect` is split from `close`, which also serves nothing after it. A
+  unique-index clash on join was already an `InvalidJoin`; now tested. File replies are checked against the call
+  (stat/list/read results, `null` for the rest): another call's result fails that call only, with "Worker answered
+  <call> with an unexpected result", and only the refusals a call allows map to `NotFound` (stat, move, list, read)
+  or `WrongKind` (list, read); the rest are `Failed` with the worker's message. The outbox has two lanes (#68625):
+  control and small messages go ahead of `fs` writes and appends over 16 KiB, each lane FIFO, pieces never
+  interleaved, both lanes dropped when the link ends. A reconnect from the same worker instance drains the old link
+  for up to 5 s (`DRAIN_GRACE`): replies land on the link they come on, and a reply on the current link also
+  settles a call owed on a draining one; the old link ends once nothing is owed, a call given up on is forgotten,
+  `busy` counts draining links, a kill is sent again on the new link at once (it waits on `detached`), and a stdin
+  write owed on a draining link blocks a new one. A restarted instance fails the old link at once. A stdin producer
+  (`Process::pipe_stdin`, upstream's `spawn` `stdin` stream; ocd has no caller yet) that fails before its end still
+  closes remote stdin unless `end_on_done` is false (#68812). A frame read failure other than a closed carrier and a
+  message that does not decode are logged as warnings, as text (#68810). Tests: the non-peer parts of 2.4.6's
+  `machine.test` (served nothing after close, unexpected results, refusal mapping, stdin EOF on producer failure,
+  the same-instance drain: new calls on the new link, replies from either link, the 5 s timeout, restarted
+  instance, a process missing while draining, the kill resent, a pending stdin write), `machines.test` (key
+  replaced: old worker disconnected, process failed, the new key served; unique-index clash) and `machine-frames`
+  (stale key refused at connect, lane order and FIFO, lanes dropped at the end, the served link's priority by
+  message, the warning logs), on the scripted worker and the stand-in worker's in-memory carrier; a mutation run
+  confirmed the drain, reply-check, key and priority tests fail without the change. Not ported: `machine-link`'s new
+  test (workerd's resumable link state, which ocd does not have), the peer-link parts (#68363's `endedLinks`,
+  `closeLinks`, grant revocation; `peer-accept` on a draining link), relay throttling and `machine_relays`. No side by
+  side: 2.4.6 can only be run with `machines` on outside tests, which the machines rule forbids, so the ported tests
+  stand in for it. Left: video-generate's chunked machine input read (#68810) stays with the existing "Left" item,
+  since ocd's video-generate reads local files only. Fenced suite (on a machine shared with other batches' builds):
+  4,357 passed, 14 ignored, 2 failed in timing-bound targets that pass when run alone (the TUI's frame-cost test,
+  `ocd` `e2e` `run_stopped_by_a_signal_cancels_and_exits_at_once`).
