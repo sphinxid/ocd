@@ -1194,7 +1194,7 @@ impl Parser {
         self.yield_pos = old_yield;
         self.await_pos = old_await;
         self.await_ident_pos = old_await_ident;
-        Ok(Rc::new(Function {
+        Ok(crate::parser::note_function(Rc::new(Function {
             kind: FunctionKind::Expression,
             id: None,
             params,
@@ -1202,7 +1202,7 @@ impl Parser {
             is_async,
             is_generator,
             loc: self.finish_loc(start, start_loc),
-        }))
+        })))
     }
 
     /// Parses a function declaration or expression (after the `function` keyword).
@@ -1248,7 +1248,7 @@ impl Parser {
         self.await_pos = old_await;
         self.await_ident_pos = old_await_ident;
         let kind = if statement & FUNC_STATEMENT != 0 { FunctionKind::Declaration } else { FunctionKind::Expression };
-        Ok(Rc::new(Function {
+        Ok(crate::parser::note_function(Rc::new(Function {
             kind,
             id,
             params,
@@ -1256,7 +1256,7 @@ impl Parser {
             is_async,
             is_generator: generator,
             loc: self.finish_loc(start, start_loc),
-        }))
+        })))
     }
 
     /// Parses an arrow function's body for the given (not yet converted) parameters.
@@ -1278,7 +1278,7 @@ impl Parser {
         self.yield_pos = old_yield;
         self.await_pos = old_await;
         self.await_ident_pos = old_await_ident;
-        Ok(Expr::Function(Rc::new(Function {
+        Ok(Expr::Function(crate::parser::note_function(Rc::new(Function {
             kind: FunctionKind::Arrow,
             id: None,
             params,
@@ -1286,7 +1286,7 @@ impl Parser {
             is_async,
             is_generator: false,
             loc: self.finish_loc(start, start_loc),
-        })))
+        }))))
     }
 
     /// Parses a function body and checks the parameters; exits the function scope.

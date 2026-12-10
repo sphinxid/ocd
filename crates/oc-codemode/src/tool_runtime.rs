@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -581,11 +582,22 @@ pub struct ToolRuntime {
     pub max_tool_calls: Option<usize>,
     pub calls: RefCell<Vec<String>>,
     next_id: Cell<u64>,
+    /// In a session, the running cell's run id and how many calls it made, for the calls' keys (`<runId>:<seq>`).
+    pub run_id: RefCell<Option<Rc<str>>>,
+    pub seq: Cell<u64>,
 }
 
 impl ToolRuntime {
     pub fn new(prepared: Arc<Prepared>, host: Arc<dyn Host>, max_tool_calls: Option<usize>) -> ToolRuntime {
-        ToolRuntime { prepared, host, max_tool_calls, calls: RefCell::new(Vec::new()), next_id: Cell::new(0) }
+        ToolRuntime {
+            prepared,
+            host,
+            max_tool_calls,
+            calls: RefCell::new(Vec::new()),
+            next_id: Cell::new(0),
+            run_id: RefCell::new(None),
+            seq: Cell::new(0),
+        }
     }
 
     pub fn keys(&self, path: &[std::rc::Rc<str>]) -> JsResult<Vec<String>> {
@@ -597,6 +609,14 @@ impl ToolRuntime {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         self.next_id.set(self.next_id.get() + 1);
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The key of the running session cell's next host call (`<runId>:<seq>`); none outside sessions.
+    pub fn next_key(&self) -> Option<String> {
+        let run = self.run_id.borrow().clone()?;
+        let seq = self.seq.get();
+        self.seq.set(seq + 1);
+        Some(format!("{run}:{seq}"))
     }
 
     fn record_call(&self, name: &str) -> JsResult<()> {
@@ -728,7 +748,8 @@ fn tool_work(rt: &Rt, target: ToolTarget, args: Vec<HostValue>) -> LocalBoxFutur
             Some(_) => (tools.host.decode_input(&name, raw_input).map_err(invalid)?, None),
         };
         tools.record_call(&name)?;
-        let invocation = ToolInvocation { id: tools.next_call_id(), name: name.clone(), input: input.clone() };
+        let invocation =
+            ToolInvocation { id: tools.next_call_id(), key: tools.next_key(), name: name.clone(), input: input.clone() };
         let host = tools.host.clone();
         host.tool_before(&invocation).await.map_err(tool_error)?;
         let mut guard = AfterGuard { host: host.clone(), call: Some(invocation.clone()) };
@@ -759,7 +780,8 @@ fn tool_work(rt: &Rt, target: ToolTarget, args: Vec<HostValue>) -> LocalBoxFutur
 /// the jobs already queued, like I/O. A defect is located at `site`, the call that started the work.
 pub fn start_tool(rt: &Rt, target: ToolTarget, args: Vec<HostValue>, made: Resolving, site: Option<Loc>) {
     let work = tool_work(rt, target, args);
-    rt.runner.host(Box::pin(async move {
+    let cancel = crate::session::cancel_call(rt, &made);
+    rt.runner.host_call(Box::pin(async move {
         let outcome = work.await;
         Box::new(move || {
             let rt = crate::interp::rt();
@@ -771,7 +793,7 @@ pub fn start_tool(rt: &Rt, target: ToolTarget, args: Vec<HostValue>, made: Resol
                 Err(error) => made.reject_delivered(&rt, locate(error, site)),
             }
         }) as Box<dyn FnOnce()>
-    }));
+    }), cancel);
 }
 
 /// The built-in `search`: arguments cross as host copies (promises in them awaited where the call is, as `await`

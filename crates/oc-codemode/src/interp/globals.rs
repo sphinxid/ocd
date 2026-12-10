@@ -1,6 +1,7 @@
 //! The global table, error constructors and normalization, and `Function`/`Symbol`. Port of
 //! `interpreter/globals.ts` and `interpreter/errors.ts`.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::coerce::{coerce_to_integer, coerce_to_string, to_primitive_string};
@@ -49,6 +50,10 @@ pub fn error_to_string(value: &Obj) -> String {
 /// `Uncaught <value>` and the stack of the throw. `location` is the stack's innermost frame.
 pub fn normalize_error(error: &Thrown) -> Diagnostic {
     match error {
+        // A session's host call cancelled when its cell ended reads as the host failure it is upstream.
+        Thrown::Pending(p) if p.unlocated && p.message == crate::session::CANCELLED_CALL => {
+            Diagnostic { kind: p.kind, message: p.message.clone(), location: None, suggestions: None }
+        }
         Thrown::Pending(p) => traced(
             p.kind,
             format!("{}: {}", p.error_type.name(), p.message),
@@ -287,10 +292,10 @@ fn list_from_array_like(value: &Value) -> JsResult<Vec<Value>> {
 /// What `Function.prototype.toString` gives for `f`: a program function's text as written (a class's whole
 /// definition, a method's from its key or `get`, `async` or `*`), and `function name() { [native code] }` for a
 /// built-in, host or bound function.
-fn function_source(rt: &Rt, f: &Obj) -> crate::value::JsStr {
+pub(crate) fn function_source(rt: &Rt, f: &Obj) -> crate::value::JsStr {
     if let Some(c) = f.closure() {
         let loc = c.text.get().or_else(|| c.class.borrow().as_ref().map(|info| info.node.loc)).unwrap_or(c.func.loc);
-        let source = &rt.source;
+        let source = super::source_text(rt, c.env.borrow().as_ref());
         let (start, end) = (loc.start as usize, (loc.end as usize).min(source.len()));
         if start <= end {
             return crate::value::JsStr::from_units(source[start..end].to_vec());
@@ -360,22 +365,11 @@ fn function_global(rt: &Rt) -> Value {
                     _ => 0.0,
                 };
                 let this_arg = arg(&args, 0);
-                let fv = Value::Object(f);
-                let bound_fn = native(
-                    &rt.builtins.function,
-                    &name,
-                    0,
-                    NativeFn {
-                        call: Rc::new(move |rt, site, _, rest| {
-                            let (rt, fv, this_arg) = (rt.clone(), fv.clone(), this_arg.clone());
-                            let mut all = bound.clone();
-                            all.extend(rest);
-                            NResult::future(async move { call_value(&rt, &fv, this_arg, all, site).await })
-                        }),
-                        construct: None,
-                        callback: true,
-                    },
-                );
+                let parts: super::BoundParts = Rc::new(RefCell::new((Value::Object(f), this_arg, bound)));
+                let bound_fn = native(&rt.builtins.function, &name, 0, super::bound_native(parts.clone()));
+                if rt.session.is_some() {
+                    rt.bound.borrow_mut().insert(bound_fn.addr(), parts);
+                }
                 define(&bound_fn, "length", Value::Number(length), crate::object::READONLY);
                 NResult::ok(Value::Object(bound_fn))
             }),

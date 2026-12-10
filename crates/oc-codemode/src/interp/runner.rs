@@ -39,7 +39,24 @@ use crate::value::{PropKey, Value};
 
 pub type Exit = Result<Value, Thrown>;
 pub type TaskId = usize;
-type Job = Box<dyn FnOnce()>;
+pub type Job = Box<dyn FnOnce()>;
+
+thread_local! {
+    /// The session cell the running job belongs to (0 outside sessions): jobs, reactions, host calls and promises
+    /// carry the tag active when they were made.
+    static TAG: Cell<u32> = const { Cell::new(0) };
+}
+
+pub fn tag() -> u32 {
+    TAG.with(|t| t.get())
+}
+
+pub fn set_tag(tag: u32) {
+    TAG.with(|t| t.set(tag))
+}
+
+/// What cancels a host call whose cell ended before it settled.
+pub type Cancel = Box<dyn FnOnce()>;
 
 /// [[PromiseState]].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -53,6 +70,8 @@ pub enum PState {
 pub struct PromiseState {
     /// Creation order, for reporting unhandled rejections in the order their promises were made.
     pub id: u64,
+    /// The session cell that made it.
+    pub tag: u32,
     state: Cell<PState>,
     result: RefCell<Option<Exit>>,
     reactions: RefCell<Vec<Rc<Reaction>>>,
@@ -72,11 +91,11 @@ impl PromiseState {
 type ReactionFn = Box<dyn FnOnce(Exit)>;
 
 /// A settled promise's reaction, run as a job.
-pub struct Reaction(RefCell<Option<ReactionFn>>);
+pub struct Reaction(RefCell<Option<ReactionFn>>, u32);
 
 impl Reaction {
     pub fn new(f: impl FnOnce(Exit) + 'static) -> Rc<Reaction> {
-        Rc::new(Reaction(RefCell::new(Some(Box::new(f)))))
+        Rc::new(Reaction(RefCell::new(Some(Box::new(f))), tag()))
     }
     fn run(&self, exit: Exit) {
         let f = self.0.borrow_mut().take();
@@ -156,6 +175,15 @@ pub struct External {
 /// The id a blocking host call's waker reports.
 const BLOCKING: usize = usize::MAX;
 
+impl External {
+    /// Wakes the interpreter thread without settling anything (a session's commands).
+    pub fn wake(&self) {
+        let mut queue = self.queue.lock().unwrap();
+        queue.push(usize::MAX - 1);
+        self.cond.notify_all();
+    }
+}
+
 struct HostWaker {
     id: usize,
     external: Arc<External>,
@@ -173,6 +201,7 @@ impl Wake for HostWaker {
 }
 
 struct Parked {
+    tag: u32,
     promise: Obj,
     node: Option<Loc>,
     /// The awaited expression, so a host failure can tell whether this `await` waits on its call directly.
@@ -192,15 +221,17 @@ pub struct Runner {
     running: RefCell<Vec<TaskId>>,
     /// The promise an async task's body settles (its AsyncBoundary result).
     task_results: RefCell<HashMap<TaskId, Obj>>,
-    queue: RefCell<VecDeque<Job>>,
-    inbox: RefCell<VecDeque<Job>>,
+    queue: RefCell<VecDeque<(u32, Job)>>,
+    inbox: RefCell<VecDeque<(u32, Job, Option<Cancel>)>>,
     hosts: RefCell<Vec<Option<LocalBoxFuture<'static, Job>>>>,
+    /// The cell and cancellation of each live host call, by host id.
+    host_cells: RefCell<HashMap<usize, (u32, Option<Cancel>)>>,
     host_live: Cell<usize>,
     pub external: Arc<External>,
     pending: Cell<usize>,
     next_id: Cell<u64>,
     /// Rejections nothing handled yet, described when they happened so reporting them at the end is cheap.
-    unhandled: RefCell<BTreeMap<u64, Diagnostic>>,
+    unhandled: RefCell<BTreeMap<u64, (u32, Diagnostic)>>,
     /// Bodies suspended at an `await` and the promise each waits on, so a stall can point at the one that is stuck.
     parked: RefCell<IndexMap<TaskId, Parked>>,
     /// The call-stack entries of suspended tasks (`interp::stack`).
@@ -219,6 +250,7 @@ impl Default for Runner {
             queue: RefCell::new(VecDeque::new()),
             inbox: RefCell::new(VecDeque::new()),
             hosts: RefCell::new(Vec::new()),
+            host_cells: RefCell::new(HashMap::new()),
             host_live: Cell::new(0),
             external: Arc::new(External::default()),
             pending: Cell::new(0),
@@ -314,7 +346,111 @@ impl Runner {
     }
 
     pub fn enqueue(&self, job: impl FnOnce() + 'static) {
-        self.queue.borrow_mut().push_back(Box::new(job));
+        self.queue.borrow_mut().push_back((tag(), Box::new(job)));
+    }
+
+    fn enqueue_reaction(&self, reaction: Rc<Reaction>, settled: Exit) {
+        let tag = reaction.1;
+        self.queue.borrow_mut().push_back((tag, Box::new(move || reaction.run(settled))));
+    }
+
+    /// The next queued job and its cell.
+    pub fn next_job(&self) -> Option<(u32, Job)> {
+        self.queue.borrow_mut().pop_front()
+    }
+
+    /// Whether a job of cell `tag` is queued.
+    pub fn has_job(&self, tag: u32) -> bool {
+        self.queue.borrow().iter().any(|(t, _)| *t == tag)
+    }
+
+    /// The next host settlement and its cell.
+    pub fn next_settlement(&self) -> Option<(u32, Job)> {
+        self.inbox.borrow_mut().pop_front().map(|(tag, job, _)| (tag, job))
+    }
+
+    /// Whether host work is still running.
+    pub fn host_busy(&self) -> bool {
+        self.host_live.get() > 0
+    }
+
+    /// Whether host work of cell `tag` is still running or waiting to settle.
+    pub fn host_busy_for(&self, tag: u32) -> bool {
+        self.host_cells.borrow().values().any(|(t, _)| *t == tag) || self.inbox.borrow().iter().any(|(t, _, _)| *t == tag)
+    }
+
+    /// Waits for host work (or a wake-up) until `limit`.
+    pub fn wait(&self, limit: Option<Instant>) {
+        self.wait_host(limit);
+    }
+
+    /// Sleeps until something wakes the thread (a session with nothing to do).
+    pub fn sleep(&self) {
+        {
+            let mut queue = self.external.queue.lock().unwrap();
+            while queue.is_empty() {
+                queue = self.external.cond.wait(queue).unwrap();
+            }
+        }
+        self.wait_host(None);
+    }
+
+    /// Drops the queued jobs of cell `tag` (it was interrupted).
+    pub fn drop_jobs(&self, tag: u32) {
+        let dropped: Vec<(u32, Job)> = {
+            let mut queue = self.queue.borrow_mut();
+            let (dropped, kept): (VecDeque<_>, VecDeque<_>) = queue.drain(..).partition(|(t, _)| *t == tag);
+            *queue = kept;
+            dropped.into_iter().collect()
+        };
+        drop(dropped);
+    }
+
+    /// A runner whose host work wakes through `external` (a session's, which its commands also wake).
+    pub fn with_external(external: Arc<External>) -> Runner {
+        Runner { external, ..Default::default() }
+    }
+
+    /// Cancels the host calls of cell `tag` (all cells when `None`) that have not settled in the program yet: each
+    /// settles with its cancellation instead.
+    pub fn cancel_hosts(&self, tag: Option<u32>) {
+        let matches = |t: u32| tag.is_none_or(|tag| tag == t);
+        let ids: Vec<usize> = self.host_cells.borrow().iter().filter(|(_, (t, _))| matches(*t)).map(|(id, _)| *id).collect();
+        let mut cancels = Vec::new();
+        for id in ids {
+            let (_, cancel) = self.host_cells.borrow_mut().remove(&id).unwrap();
+            let future = self.hosts.borrow_mut().get_mut(id).and_then(|slot| slot.take());
+            if future.is_some() {
+                self.host_live.set(self.host_live.get() - 1);
+            }
+            drop(future);
+            cancels.extend(cancel);
+        }
+        let kept: VecDeque<(u32, Job, Option<Cancel>)> = {
+            let mut inbox = self.inbox.borrow_mut();
+            let mut kept = VecDeque::new();
+            for (t, job, cancel) in inbox.drain(..) {
+                match cancel {
+                    Some(cancel) if matches(t) => {
+                        drop(job);
+                        cancels.push(cancel);
+                    }
+                    cancel => kept.push_back((t, job, cancel)),
+                }
+            }
+            kept
+        };
+        *self.inbox.borrow_mut() = kept;
+        for cancel in cancels {
+            cancel();
+        }
+    }
+
+    /// The rejections of cell `tag` no handler observed, in creation order; they are reported once.
+    pub fn take_unhandled(&self, tag: u32) -> Vec<Diagnostic> {
+        let mut unhandled = self.unhandled.borrow_mut();
+        let ids: Vec<u64> = unhandled.iter().filter(|(_, (t, _))| *t == tag).map(|(id, _)| *id).collect();
+        ids.into_iter().filter_map(|id| unhandled.remove(&id)).map(|(_, d)| d).collect()
     }
 
     // --- Host work ---
@@ -322,11 +458,17 @@ impl Runner {
     /// Starts host work now (so admission and hooks happen at the call site); its completion settles through the
     /// returned job in a later turn, in completion order.
     pub fn host(&self, work: LocalBoxFuture<'static, Job>) {
+        self.host_call(work, None)
+    }
+
+    /// `host` for a call a session cancels when its cell ends (`cancel` settles it instead).
+    pub fn host_call(&self, work: LocalBoxFuture<'static, Job>, cancel: Option<Cancel>) {
         let id = {
             let mut hosts = self.hosts.borrow_mut();
             hosts.push(Some(work));
             hosts.len() - 1
         };
+        self.host_cells.borrow_mut().insert(id, (tag(), cancel));
         self.host_live.set(self.host_live.get() + 1);
         self.poll_host(id);
     }
@@ -339,9 +481,10 @@ impl Runner {
             Poll::Ready(settle) => {
                 self.host_live.set(self.host_live.get() - 1);
                 drop(future);
+                let (tag, cancel) = self.host_cells.borrow_mut().remove(&id).unwrap_or((0, None));
                 // Interrupted by the program ending: nothing is left to settle.
                 if !self.stopping.get() {
-                    self.inbox.borrow_mut().push_back(settle);
+                    self.inbox.borrow_mut().push_back((tag, settle, cancel));
                 }
             }
             Poll::Pending => {
@@ -392,7 +535,7 @@ impl Runner {
                     rt.interrupt.fired.set(true);
                     return Err(Thrown::Interrupt);
                 }
-                if self.wait_host(rt.interrupt.deadline) {
+                if self.wait_host(rt.interrupt.deadline.get()) {
                     break;
                 }
             }
@@ -419,6 +562,7 @@ impl Runner {
         self.next_id.set(id + 1);
         let state = Rc::new(PromiseState {
             id,
+            tag: tag(),
             state: Cell::new(PState::Pending),
             result: RefCell::new(None),
             reactions: RefCell::new(Vec::new()),
@@ -441,7 +585,7 @@ impl Runner {
                 self.unhandled.borrow_mut().remove(&p.id);
             }
             let settled = p.result.borrow().clone().unwrap_or(Ok(Value::Undefined));
-            self.enqueue(move || reaction.run(settled));
+            self.enqueue_reaction(reaction, settled);
         }
         p.handled.set(true);
     }
@@ -484,13 +628,12 @@ impl Runner {
             let failure = normalize_error(error);
             self.unhandled.borrow_mut().insert(
                 p.id,
-                Diagnostic { message: format!("Unhandled rejection from an un-awaited promise: {}", failure.message), ..failure },
+                (p.tag, Diagnostic { message: format!("Unhandled rejection from an un-awaited promise: {}", failure.message), ..failure }),
             );
         }
         let _ = rt;
         for reaction in reactions {
-            let settled = completion.clone();
-            self.enqueue(move || reaction.run(settled));
+            self.enqueue_reaction(reaction, completion.clone());
         }
     }
 
@@ -535,11 +678,11 @@ impl Runner {
         loop {
             let settle = self.inbox.borrow_mut().pop_front();
             match settle {
-                Some(settle) => settle(),
+                Some((_, settle, _)) => settle(),
                 None => break,
             }
         }
-        self.unhandled.borrow().values().cloned().collect()
+        self.unhandled.borrow().values().map(|(_, d)| d.clone()).collect()
     }
 
     /// Stops host work still running: later completions settle nothing.
@@ -548,6 +691,8 @@ impl Runner {
         let hosts = std::mem::take(&mut *self.hosts.borrow_mut());
         self.host_live.set(0);
         drop(hosts);
+        let cells = std::mem::take(&mut *self.host_cells.borrow_mut());
+        drop(cells);
     }
 
     /// Drops every task and job so the run's objects can be released.
@@ -571,7 +716,7 @@ impl Runner {
     fn park(&self, task: TaskId, promise: &Obj, node: Option<Loc>, argument: Option<Loc>) {
         let mut parked = self.parked.borrow_mut();
         parked.shift_remove(&task);
-        parked.insert(task, Parked { promise: promise.clone(), node, argument });
+        parked.insert(task, Parked { tag: tag(), promise: promise.clone(), node, argument });
     }
 
     /// The task whose frames the current stack starts with (upstream's bottom frame).
@@ -631,11 +776,12 @@ impl Runner {
 
     // The innermost stuck `await`: an outer one waits on the result of a parked async body, so prefer one that does
     // not. Bodies that wait on each other in a cycle leave no such await; any located one is then as good as another.
-    fn stuck_await(&self) -> Option<Loc> {
+    fn stuck_await(&self, tag: Option<u32>) -> Option<Loc> {
         let parked = self.parked.borrow();
         let results = self.task_results.borrow();
         let waited: Vec<&Obj> = parked.keys().filter_map(|task| results.get(task)).collect();
-        let located: Vec<&Parked> = parked.values().filter(|p| p.node.is_some()).collect();
+        let located: Vec<&Parked> =
+            parked.values().filter(|p| p.node.is_some() && tag.is_none_or(|t| t == p.tag)).collect();
         located
             .iter()
             .find(|p| !waited.iter().any(|r| Obj::ptr_eq(r, &p.promise)))
@@ -667,12 +813,12 @@ impl Runner {
                 return Outcome::Stopped;
             }
             let job = self.queue.borrow_mut().pop_front();
-            if let Some(job) = job {
+            if let Some((_, job)) = job {
                 job();
                 continue;
             }
             let settle = self.inbox.borrow_mut().pop_front();
-            if let Some(settle) = settle {
+            if let Some((_, settle, _)) = settle {
                 settle();
                 continue;
             }
@@ -680,27 +826,33 @@ impl Runner {
                 if stop_requested(rt) {
                     return Outcome::Stopped;
                 }
-                self.wait_host(rt.interrupt.deadline);
+                self.wait_host(rt.interrupt.deadline.get());
                 continue;
             }
-            let node = self.stuck_await();
-            let stalled = Thrown::Pending(Rc::new(PendingThrow {
-                error_type: ErrorType::Error,
-                message: "The program is waiting on a promise that can never settle: nothing else is running, so nothing can resolve it. There are no timers or sleep, so don't wait or poll inside a program.".into(),
-                node: RefCell::new(node),
-                kind: DiagnosticKind::ExecutionFailure,
-                suggestions: None,
-                value: RefCell::new(None),
-                unlocated: false,
-                trace: RefCell::new(None),
-            }));
-            return Outcome::Done(Err(stalled));
+            return Outcome::Done(Err(self.stalled(None)));
         }
     }
 }
 
+impl Runner {
+    /// The failure of a program (of cell `tag`'s awaits, in a session) waiting on what can never settle.
+    pub fn stalled(&self, tag: Option<u32>) -> Thrown {
+        let node = self.stuck_await(tag);
+        Thrown::Pending(Rc::new(PendingThrow {
+            error_type: ErrorType::Error,
+            message: "The program is waiting on a promise that can never settle: nothing else is running, so nothing can resolve it. There are no timers or sleep, so don't wait or poll inside a program.".into(),
+            node: RefCell::new(node),
+            kind: DiagnosticKind::ExecutionFailure,
+            suggestions: None,
+            value: RefCell::new(None),
+            unlocated: false,
+            trace: RefCell::new(None),
+        }))
+    }
+}
+
 fn stop_requested(rt: &Rt) -> bool {
-    rt.interrupt.cancelled.load(Ordering::Relaxed) || rt.interrupt.deadline.is_some_and(|d| Instant::now() >= d)
+    rt.interrupt.cancelled.borrow().load(Ordering::Relaxed) || rt.interrupt.deadline.get().is_some_and(|d| Instant::now() >= d)
 }
 
 // NewPromiseResolveThenableJob. Adopting a native promise through the intrinsic `then` takes the same jobs as calling

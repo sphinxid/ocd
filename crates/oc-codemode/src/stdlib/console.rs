@@ -498,3 +498,26 @@ fn table_values(value: &Value) -> Vec<(String, Value)> {
         other => vec![("Value".into(), other.clone())],
     }
 }
+
+impl ConsoleState {
+    /// What a session snapshot keeps: the counters, the running timers and the group indent.
+    pub(crate) fn snapshot(&self) -> serde_json::Value {
+        let mut counts: Vec<_> = self.counts.iter().collect();
+        counts.sort();
+        let mut timers: Vec<_> = self.timers.iter().collect();
+        timers.sort_by(|a, b| a.0.cmp(b.0));
+        serde_json::json!({ "counts": counts, "timers": timers, "indent": self.indent })
+    }
+
+    pub(crate) fn restore(json: &serde_json::Value) -> ConsoleState {
+        let mut state = ConsoleState::default();
+        for pair in json["counts"].as_array().into_iter().flatten() {
+            state.counts.insert(pair[0].as_str().unwrap_or_default().to_string(), pair[1].as_u64().unwrap_or(0));
+        }
+        for pair in json["timers"].as_array().into_iter().flatten() {
+            state.timers.insert(pair[0].as_str().unwrap_or_default().to_string(), pair[1].as_f64().unwrap_or(0.0));
+        }
+        state.indent = json["indent"].as_str().unwrap_or_default().to_string();
+        state
+    }
+}

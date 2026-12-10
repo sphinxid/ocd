@@ -471,6 +471,7 @@ fn call_host(
 fn hooks(rt: &Rt, label: &str, extension: &Option<Rc<str>>, args: &[HostValue]) -> Hooked {
     let invocation = extension.as_ref().map(|extension| ExtensionInvocation {
         id: rt.tools.next_call_id(),
+        key: rt.tools.next_key(),
         extension: extension.to_string(),
         name: label.to_string(),
         args: args.to_vec(),
@@ -545,7 +546,8 @@ fn settle_later(
     label: String,
     resolving: super::runner::Resolving,
 ) {
-    rt.runner.host(Box::pin(async move {
+    let cancel = crate::session::cancel_call(rt, &resolving);
+    rt.runner.host_call(Box::pin(async move {
         let outcome = work.await;
         Box::new(move || {
             let rt = super::rt();
@@ -557,7 +559,7 @@ fn settle_later(
                 Err(reason) => resolving.reject_delivered(&rt, cross(&rt, &reason, &label)),
             }
         }) as Box<dyn FnOnce()>
-    }));
+    }), cancel);
 }
 
 

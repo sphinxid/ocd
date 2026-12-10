@@ -381,3 +381,14 @@ pub fn headers_global(rt: &Rt) -> Value {
     define(&proto, PropKey::Sym(Sym::Iterator), entries_fn, HIDDEN);
     Value::Object(ctor)
 }
+
+impl HeadersData {
+    /// The entries and `Set-Cookie` values (session snapshots).
+    pub(crate) fn parts(&self) -> (Vec<(String, String)>, Vec<String>) {
+        (self.map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(), self.set_cookies.clone())
+    }
+
+    pub(crate) fn from_parts(map: Vec<(String, String)>, set_cookies: Vec<String>) -> HeadersData {
+        HeadersData { map: map.into_iter().collect(), set_cookies }
+    }
+}

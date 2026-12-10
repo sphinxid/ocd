@@ -16,6 +16,8 @@ pub mod openapi;
 pub mod parser;
 pub mod path;
 pub mod scan;
+pub mod session;
+pub mod snapshot;
 pub mod stdlib;
 pub mod tool_runtime;
 pub mod tool_schema;

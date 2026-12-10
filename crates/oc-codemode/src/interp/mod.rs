@@ -201,12 +201,57 @@ pub struct Binding {
     pub mutable: bool,
     pub value: Value,
     pub initialized: bool,
+    /// A session's top-level binding (`codemode_repl`): the value lives in a cell that every cell's scope and every
+    /// closure over it share, and `value`/`initialized` are unused.
+    pub cell: Option<Rc<SessionCell>>,
+}
+
+/// What a session cell holds.
+#[derive(Clone)]
+pub enum CellValue {
+    /// Declared and not set yet (TDZ).
+    Hole,
+    Value(Value),
+    /// Written to the session's store; reading it loads its island back.
+    Unloaded(Rc<crate::session::Island>),
+}
+
+/// The storage of one top-level binding of a session.
+pub struct SessionCell {
+    pub value: RefCell<CellValue>,
+    /// The cell run that declared it and has not set it yet (0 once set).
+    pub owner: Cell<u32>,
+}
+
+impl SessionCell {
+    pub fn new(value: CellValue, owner: u32) -> Rc<SessionCell> {
+        Rc::new(SessionCell { value: RefCell::new(value), owner: Cell::new(owner) })
+    }
+    pub fn loaded(&self) -> Option<Value> {
+        match &*self.value.borrow() {
+            CellValue::Value(v) => Some(v.clone()),
+            _ => None,
+        }
+    }
+    pub fn is_hole(&self) -> bool {
+        matches!(&*self.value.borrow(), CellValue::Hole)
+    }
+}
+
+/// A session cell's source: functions defined by it cut their text from it, and snapshots name them by it.
+pub struct CellSource {
+    pub id: u32,
+    pub code: String,
+    pub text: crate::ast::Utf16,
+    pub program: Rc<crate::ast::Program>,
 }
 
 /// One lexical scope and its parent chain.
 pub struct Scope {
     pub vars: RefCell<HashMap<Rc<str>, Binding, FnvBuild>>,
     pub parent: Option<Env>,
+    /// Set on a session cell's top-level scope.
+    pub source: Option<Rc<CellSource>>,
 }
 
 pub type Env = Rc<Scope>;
@@ -217,7 +262,16 @@ thread_local! {
 }
 
 pub fn new_env(parent: Option<&Env>) -> Env {
-    let env = Rc::new(Scope { vars: RefCell::new(HashMap::default()), parent: parent.cloned() });
+    new_scope(parent, None)
+}
+
+/// A session cell's top-level scope, which knows the cell's source.
+pub fn new_cell_env(parent: Option<&Env>, source: Rc<CellSource>) -> Env {
+    new_scope(parent, Some(source))
+}
+
+fn new_scope(parent: Option<&Env>, source: Option<Rc<CellSource>>) -> Env {
+    let env = Rc::new(Scope { vars: RefCell::new(HashMap::default()), parent: parent.cloned(), source });
     ENVS.with(|e| {
         let mut e = e.borrow_mut();
         e.push(Rc::downgrade(&env));
@@ -239,7 +293,26 @@ pub fn teardown_envs() {
     }
 }
 
+/// The text functions created in `env` were cut from: their session cell's, or the program's.
+pub fn source_text(rt: &Interp, env: Option<&Env>) -> crate::ast::Utf16 {
+    match env.and_then(|e| e.cell_source()) {
+        Some(source) => source.text.clone(),
+        None => rt.source.clone(),
+    }
+}
+
 impl Scope {
+    /// The session cell whose top-level scope this is or encloses.
+    pub fn cell_source(self: &Rc<Self>) -> Option<Rc<CellSource>> {
+        let mut current = Some(self.clone());
+        while let Some(scope) = current {
+            if let Some(source) = &scope.source {
+                return Some(source.clone());
+            }
+            current = scope.parent.clone();
+        }
+        None
+    }
     pub fn lookup(self: &Rc<Self>, name: &str) -> Option<Env> {
         let mut current = Some(self.clone());
         while let Some(scope) = current {
@@ -260,8 +333,9 @@ impl Scope {
 
 /// Interrupt state shared with the host thread: a deadline and a cancellation flag.
 pub struct Interrupt {
-    pub deadline: Option<Instant>,
-    pub cancelled: Arc<AtomicBool>,
+    /// A session switches these to the running cell's.
+    pub deadline: Cell<Option<Instant>>,
+    pub cancelled: RefCell<Arc<AtomicBool>>,
     pub counter: Cell<u32>,
     pub fired: Cell<bool>,
 }
@@ -274,8 +348,8 @@ impl Interrupt {
         let n = self.counter.get().wrapping_add(1);
         self.counter.set(n);
         if n % 256 == 0 {
-            let expired = self.deadline.map(|d| Instant::now() >= d).unwrap_or(false);
-            if expired || self.cancelled.load(Ordering::Relaxed) {
+            let expired = self.deadline.get().map(|d| Instant::now() >= d).unwrap_or(false);
+            if expired || self.cancelled.borrow().load(Ordering::Relaxed) {
                 self.fired.set(true);
                 return Err(Thrown::Interrupt);
             }
@@ -316,6 +390,27 @@ pub struct Interp {
     /// The built-in `Array.prototype.toString` and `join` (2.4.5): while an array still reaches both, its text is made
     /// natively, counting toward the string limit as it goes.
     pub array_text: RefCell<Option<(Obj, Obj)>>,
+    /// The persistent session this runtime serves (`codemode_repl`), if any.
+    pub session: Option<Rc<crate::session::Shared>>,
+    /// What each bound function binds (target, `this`, arguments), by its address, so a session snapshot keeps it.
+    pub bound: RefCell<HashMap<usize, BoundParts>>,
+}
+
+/// A bound function's target, `this` and leading arguments.
+pub type BoundParts = Rc<RefCell<(Value, Value, Vec<Value>)>>;
+
+/// The callable of a bound function over `parts` (registered by `bind` and when a snapshot restores one).
+pub fn bound_native(parts: BoundParts) -> function::NativeFn {
+    function::NativeFn {
+        call: Rc::new(move |rt, site, _, rest| {
+            let (target, this_arg, mut all) = parts.borrow().clone();
+            let rt = rt.clone();
+            all.extend(rest);
+            function::NResult::future(async move { eval::call_value(&rt, &target, this_arg, all, site).await })
+        }),
+        construct: None,
+        callback: true,
+    }
 }
 
 pub type Rt = Rc<Interp>;

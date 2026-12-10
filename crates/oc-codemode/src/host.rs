@@ -38,6 +38,8 @@ impl std::error::Error for ToolCallError {}
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolInvocation {
     pub id: u64,
+    /// In a session (`codemode_repl`), `<runId>:<seq>`: the cell's run id and the call's place among its host calls.
+    pub key: Option<String>,
     pub name: String,
     /// `None` when the program passed `undefined`.
     pub input: Option<Json>,
@@ -65,6 +67,8 @@ impl CallResult {
 #[derive(Debug, Clone)]
 pub struct ExtensionInvocation {
     pub id: u64,
+    /// In a session (`codemode_repl`), `<runId>:<seq>`, as [`ToolInvocation::key`].
+    pub key: Option<String>,
     pub extension: String,
     pub name: String,
     pub args: Vec<HostValue>,

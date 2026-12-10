@@ -77,6 +77,7 @@ pub fn scan_program(code: &str, globals: &[&str], forwarding: &[&str]) -> Result
     let mut scanner = Scanner {
         globals,
         forwarding,
+        names_only: false,
         tools: Vec::new(),
         seen: HashSet::new(),
         referenced: Vec::new(),
@@ -110,8 +111,34 @@ pub fn scan_program(code: &str, globals: &[&str], forwarding: &[&str]) -> Result
     Ok(ProgramScan { tools: scanner.tools, globals, modules: scanner.modules })
 }
 
+/// The names in `names` a session cell's program refers to without declaring them itself (references inside its
+/// functions included), in first-seen order (`codemode_repl` records each binding's last cell).
+pub(crate) fn referenced_names(program: &crate::ast::Program, names: &[&str]) -> Vec<String> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let tree = crate::parser::to_estree_full(program);
+    let mut scanner = Scanner {
+        globals: names,
+        forwarding: &[],
+        names_only: true,
+        tools: Vec::new(),
+        seen: HashSet::new(),
+        referenced: Vec::new(),
+        local_uses: std::collections::HashMap::new(),
+        modules: Vec::new(),
+        scopes: vec![(0, collect_scope(&tree, true))],
+        next_scope: 1,
+        ancestors: Vec::new(),
+    };
+    let _ = scanner.visit(&tree);
+    scanner.referenced.into_iter().map(|(name, _)| name).collect()
+}
+
 struct Scanner<'a, 'g> {
     globals: &'g [&'g str],
+    /// Only the references to `globals` are wanted: tool and module checks are skipped.
+    names_only: bool,
     forwarding: &'g [&'g str],
     tools: Vec<String>,
     seen: HashSet<String>,
@@ -215,7 +242,7 @@ impl<'a> Scanner<'a, '_> {
                 let member = result_member(node, &self.ancestors, self.ancestors.len() as isize - 1, self.forwarding);
                 self.local_uses.entry((scope, name.to_string())).or_default().push(member);
             }
-            if scope.is_none() && name == "tools" {
+            if scope.is_none() && name == "tools" && !self.names_only {
                 return match read_static_tool_call(node, &self.ancestors) {
                     Err((at, reason)) => Some(fail(at, reason)),
                     Ok(path) => {
@@ -235,7 +262,9 @@ impl<'a> Scanner<'a, '_> {
             }
         }
         // `import`/`require` of "tools" would reach tools the scan never sees.
-        if let Some(loaded) = loaded_module(node) {
+        if !self.names_only
+            && let Some(loaded) = loaded_module(node)
+        {
             let name = loaded.map(crate::interp::modules::module_name);
             match name {
                 None => return Some(fail(node, LOADED)),

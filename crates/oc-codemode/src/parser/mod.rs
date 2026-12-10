@@ -80,3 +80,41 @@ pub fn compiles_as_script(source: &str) -> bool {
     parser.classic = true;
     parser.parse_program().is_ok()
 }
+
+/// A function or class node the parser made, collected while [`collect_nodes`] runs (session snapshots find a
+/// function by where it stands in its cell's source).
+#[derive(Clone)]
+pub enum Node {
+    Function(std::rc::Rc<crate::ast::Function>),
+    Class(std::rc::Rc<crate::ast::Class>),
+}
+
+thread_local! {
+    static NODES: std::cell::RefCell<Option<Vec<Node>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` (a parse) and returns what it gave with every function and class node it made.
+pub fn collect_nodes<T>(f: impl FnOnce() -> T) -> (T, Vec<Node>) {
+    let previous = NODES.with(|n| n.borrow_mut().replace(Vec::new()));
+    let out = f();
+    let nodes = NODES.with(|n| std::mem::replace(&mut *n.borrow_mut(), previous)).unwrap_or_default();
+    (out, nodes)
+}
+
+pub(crate) fn note_function(f: std::rc::Rc<crate::ast::Function>) -> std::rc::Rc<crate::ast::Function> {
+    NODES.with(|n| {
+        if let Some(nodes) = n.borrow_mut().as_mut() {
+            nodes.push(Node::Function(f.clone()));
+        }
+    });
+    f
+}
+
+pub(crate) fn note_class(c: std::rc::Rc<crate::ast::Class>) -> std::rc::Rc<crate::ast::Class> {
+    NODES.with(|n| {
+        if let Some(nodes) = n.borrow_mut().as_mut() {
+            nodes.push(Node::Class(c.clone()));
+        }
+    });
+    c
+}

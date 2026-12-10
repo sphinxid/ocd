@@ -66,6 +66,11 @@ pub fn obj_to_string(o: &Obj) -> JsStr {
             let s: Vec<String> = b.to_vec().iter().map(|x| x.to_string()).collect();
             JsStr::from(s.join(","))
         }
+        // In a session (`codemode_repl`, psychoscript 0.15.0) a function converts to its source text, as V8 does.
+        ObjKind::Function(_) if super::current_rt().is_some_and(|rt| rt.session.is_some()) => {
+            let rt = super::rt();
+            super::globals::function_source(&rt, o)
+        }
         _ => JsStr::from(format!("[object {}]", o.tag())),
     }
 }

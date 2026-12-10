@@ -922,3 +922,19 @@ pub fn uri_global(rt: &Rt, name: &str) -> Value {
         }
     }))
 }
+
+/// A URL's `href` and its `searchParams` object (session snapshots).
+pub(crate) fn url_parts(o: &Obj) -> Option<(String, Option<Obj>)> {
+    match o.kind() {
+        ObjKind::URL(u) => Some((u.href(), u.params_obj.borrow().clone())),
+        _ => None,
+    }
+}
+
+/// A URL made again from its `href` (session snapshots), with its `searchParams` object.
+pub(crate) fn restore_url(rt: &Rt, proto: Obj, href: &str) -> Option<(Obj, Option<Obj>)> {
+    let parsed = parse_url(href, None)?;
+    let url = make_url(rt, proto, parsed);
+    let params = url_parts(&url).and_then(|(_, p)| p);
+    Some((url, params))
+}

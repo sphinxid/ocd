@@ -1,0 +1,1107 @@
+//! Persistent sessions (`codemode_repl`, upstream 2.4.6 `runtime.experimental.session`, psychoscript 0.15.0's
+//! `CellSession`): programs run as cells of one session, and what a cell declares at its top level persists for the
+//! cells after it.
+//!
+//! A session owns one interpreter thread and its heap. Each top-level binding lives in a [`SessionCell`] that every
+//! cell's scope links and every closure over it shares: `let`, `const` and `class` redeclared allocate a fresh cell (so
+//! earlier closures keep theirs), `var` and `function` share the live one. Cells may run concurrently on the one
+//! session: they interleave at `await`, and the jobs, host calls, promises and logs of each are its own (a tag on each).
+//!
+//! The host calls [`CodeMode::session`] (or [`CodeMode::restore_session`]) and then [`Session::eval`] per cell,
+//! [`Session::bindings`], [`Session::save`] and [`Session::unload`].
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures::future::BoxFuture;
+use indexmap::IndexMap;
+use serde::Serialize;
+use serde_json::Value as Json;
+
+use crate::ast::{Program, Stmt, VarKind};
+use crate::codemode::{CodeMode, ExecResult, ToolCall};
+use crate::interp::errors::{reference_error_at, type_error_at, unlocated_error, Diagnostic, DiagnosticKind, ErrorType, JsResult, Thrown};
+use crate::interp::eval::Frame;
+use crate::interp::globals::normalize_error;
+use crate::interp::runner::{set_tag, tag, Cancel, External, Resolving};
+use crate::interp::{new_cell_env, Binding, CellSource, CellValue, Env, Rt, SessionCell, Site};
+use crate::object::ObjKind;
+use crate::value::Value;
+
+/// How a host call still running when its cell ended settles (upstream's text, a host failure without a location).
+pub const CANCELLED_CALL: &str = "Error: Host call was cancelled when the previous cell ended.";
+
+/// Where a session writes the bindings it unloads (upstream `SessionStore`): `put` keeps the bytes and returns a
+/// non-empty key, `get` gives them back.
+pub trait SessionStore: Send + Sync + 'static {
+    fn put(&self, bytes: Vec<u8>) -> BoxFuture<'static, Result<String, String>>;
+    fn get(&self, key: &str) -> BoxFuture<'static, Result<Vec<u8>, String>>;
+}
+
+/// Options for a new session (`runtime.experimental.session(bindings, { runId, store })`).
+#[derive(Clone, Default)]
+pub struct SessionOptions {
+    /// Read-only JSON values every cell sees as globals (shadowable by declarations).
+    pub bindings: Vec<(String, Json)>,
+    /// The run id of cells that give none (a random UUID per cell otherwise).
+    pub run_id: Option<String>,
+    /// Where `unload` writes bindings.
+    pub store: Option<Arc<dyn SessionStore>>,
+}
+
+/// Options for one cell (`session.eval(code, bindings, { runId })`).
+#[derive(Clone, Default)]
+pub struct CellOptions {
+    /// Read-only JSON values this cell (and closures it calls) sees as globals while it runs.
+    pub bindings: Vec<(String, Json)>,
+    /// Its host calls' keys are `<runId>:<seq>`.
+    pub run_id: Option<String>,
+}
+
+/// One persistent binding as `session.bindings()` describes it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BindingInfo {
+    pub name: String,
+    pub kind: String,
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub size_hint: f64,
+    pub preview: String,
+    pub cell_id: String,
+    pub last_cell: u32,
+    pub loaded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store_key: Option<String>,
+}
+
+/// What `session.unload(names?)` did.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct UnloadResult {
+    pub unloaded: Vec<String>,
+    pub skipped: Vec<String>,
+    pub keys: Vec<String>,
+}
+
+/// A failure of `save`, `unload` or `restore`, with upstream's message.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct SessionError(pub String);
+
+// ---------------------------------------------------------------------------------------------------------------
+// The handle
+
+enum Command {
+    Eval { code: String, options: CellOptions, cancelled: Arc<AtomicBool>, reply: tokio::sync::oneshot::Sender<ExecResult> },
+    Save { max_bytes: Option<usize>, reply: tokio::sync::oneshot::Sender<Result<Vec<u8>, SessionError>> },
+    Unload { names: Option<Vec<String>>, reply: tokio::sync::oneshot::Sender<Result<UnloadResult, SessionError>> },
+    Shutdown,
+}
+
+/// The commands waiting for the session thread, and how to wake it.
+pub(crate) struct Commands {
+    queue: Mutex<VecDeque<Command>>,
+    external: Arc<External>,
+}
+
+impl Commands {
+    fn send(&self, command: Command) {
+        self.queue.lock().unwrap().push_back(command);
+        self.external.wake();
+    }
+}
+
+struct Handle {
+    commands: Arc<Commands>,
+    published: Arc<Mutex<Vec<BindingInfo>>>,
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.commands.send(Command::Shutdown);
+    }
+}
+
+/// A persistent session: cells evaluated one after another (or concurrently) share their top-level bindings.
+/// Cloning shares the session; it ends when the last clone is dropped.
+#[derive(Clone)]
+pub struct Session {
+    inner: Arc<Handle>,
+}
+
+struct CancelOnDrop(Arc<AtomicBool>, Arc<Commands>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+        self.1.external.wake();
+    }
+}
+
+fn empty(code: &str) -> bool {
+    code.trim_matches(|c: char| (c as u32) < 0x10000 && crate::number::is_js_whitespace(c as u16)).is_empty()
+}
+
+fn failure(kind: DiagnosticKind, message: impl Into<String>) -> ExecResult {
+    ExecResult::Failure { error: Diagnostic::new(kind, message), logs: None, truncated: false, tool_calls: Vec::new() }
+}
+
+impl Session {
+    /// Runs one cell (`session.eval`). Dropping the future interrupts the cell.
+    pub async fn eval(&self, code: &str, options: CellOptions) -> ExecResult {
+        if empty(code) {
+            return failure(DiagnosticKind::ParseError, "Code cannot be empty.");
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let guard = CancelOnDrop(cancelled.clone(), self.inner.commands.clone());
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.inner.commands.send(Command::Eval { code: code.to_string(), options, cancelled, reply });
+        let result = rx
+            .await
+            .unwrap_or_else(|_| failure(DiagnosticKind::ExecutionFailure, "The interpreter thread stopped unexpectedly."));
+        std::mem::forget(guard);
+        result
+    }
+
+    /// The persistent bindings, in declaration order (`session.bindings()`). Never loads an unloaded binding.
+    pub fn bindings(&self) -> Vec<BindingInfo> {
+        self.inner.published.lock().unwrap().clone()
+    }
+
+    /// The session's state as bytes `CodeMode::restore_session` takes back (`session.save({ maxBytes })`); only
+    /// while no cell runs.
+    pub async fn save(&self, max_bytes: Option<usize>) -> Result<Vec<u8>, SessionError> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.inner.commands.send(Command::Save { max_bytes, reply });
+        rx.await.unwrap_or_else(|_| Err(SessionError("The interpreter thread stopped unexpectedly.".into())))
+    }
+
+    /// Writes the named bindings (all when `None`) to the session's store and frees them until a cell reads them
+    /// again (`session.unload(names?)`).
+    pub async fn unload(&self, names: Option<Vec<String>>) -> Result<UnloadResult, SessionError> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.inner.commands.send(Command::Unload { names, reply });
+        rx.await.unwrap_or_else(|_| Err(SessionError("The interpreter thread stopped unexpectedly.".into())))
+    }
+}
+
+/// Interpreter threads get a large stack: evaluation recursion is deep.
+const STACK_SIZE: usize = 1 << 30;
+
+impl CodeMode {
+    /// Starts a persistent session over this runtime (upstream `runtime.experimental.session`).
+    pub fn session(&self, options: SessionOptions) -> Session {
+        start(self.clone(), options, None).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// A session from bytes [`Session::save`] gave (upstream `runtime.experimental.restore`): its bindings, cells
+    /// and heap, re-bound to this runtime's host globals. Bytes another build of ocd saved are refused.
+    pub fn restore_session(&self, snapshot: &[u8], options: SessionOptions) -> Result<Session, SessionError> {
+        let decoded = crate::snapshot::Snapshot::decode(snapshot)?;
+        start(self.clone(), options, Some(decoded))
+    }
+}
+
+fn start(codemode: CodeMode, options: SessionOptions, snapshot: Option<crate::snapshot::Snapshot>) -> Result<Session, SessionError> {
+    let external = Arc::new(External::default());
+    let commands = Arc::new(Commands { queue: Mutex::new(VecDeque::new()), external: external.clone() });
+    let published = Arc::new(Mutex::new(Vec::new()));
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), SessionError>>();
+    let handle = tokio::runtime::Handle::try_current().ok();
+    let (thread_commands, thread_published) = (commands.clone(), published.clone());
+    std::thread::Builder::new()
+        .name("codemode-session".into())
+        .stack_size(STACK_SIZE)
+        .spawn(move || {
+            let _enter = handle.as_ref().map(|h| h.enter());
+            let driver = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Driver::new(codemode, options, external, thread_commands.clone(), thread_published, snapshot)
+            }));
+            let mut driver = match driver {
+                Ok(Ok(driver)) => {
+                    let _ = ready_tx.send(Ok(()));
+                    driver
+                }
+                Ok(Err(e)) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+                Err(_) => {
+                    let _ = ready_tx.send(Err(SessionError("The interpreter failed unexpectedly.".into())));
+                    return;
+                }
+            };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| driver.run()));
+            driver.teardown();
+        })
+        .map_err(|_| SessionError("Unable to start the interpreter thread.".into()))?;
+    ready_rx.recv().unwrap_or_else(|_| Err(SessionError("The interpreter failed unexpectedly.".into())))?;
+    Ok(Session { inner: Arc::new(Handle { commands, published }) })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Session state the interpreter sees
+
+/// How a top-level binding was declared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Let,
+    Const,
+    Var,
+    Function,
+    Class,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Let => "let",
+            Kind::Const => "const",
+            Kind::Var => "var",
+            Kind::Function => "function",
+            Kind::Class => "class",
+        }
+    }
+    pub fn from_name(name: &str) -> Option<Kind> {
+        Some(match name {
+            "let" => Kind::Let,
+            "const" => Kind::Const,
+            "var" => Kind::Var,
+            "function" => Kind::Function,
+            "class" => Kind::Class,
+            _ => return None,
+        })
+    }
+    fn lexical(self) -> bool {
+        matches!(self, Kind::Let | Kind::Const | Kind::Class)
+    }
+}
+
+/// One persistent binding.
+#[derive(Clone)]
+pub struct Entry {
+    pub kind: Kind,
+    pub cell: Rc<SessionCell>,
+    /// The number of the cell that declared it (`cell-N`).
+    pub cell_id: u32,
+    /// The last cell that referred to it.
+    pub last_cell: u32,
+}
+
+/// What `bindings()` shows of a value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Summary {
+    pub type_: String,
+    pub size_hint: f64,
+    pub preview: String,
+}
+
+/// Bindings written to the store together: they share objects.
+pub struct Island {
+    pub key: String,
+    pub names: Vec<Rc<str>>,
+    /// Each binding's summary when it was unloaded.
+    pub summaries: Vec<Summary>,
+}
+
+/// The session state the interpreter reads: the persistent bindings and which cells run.
+pub struct Shared {
+    pub bindings: RefCell<IndexMap<Rc<str>, Entry>>,
+    /// Cells of declarations rolled back, reused by the next declaration of their name (earlier closures hold them).
+    pub orphans: RefCell<Vec<(Rc<str>, Kind, Rc<SessionCell>)>>,
+    /// The cells running, by tag (their number).
+    pub live: RefCell<std::collections::BTreeSet<u32>>,
+    pub store: Option<Arc<dyn SessionStore>>,
+    /// Set when a binding was loaded back, so `bindings()` is published again.
+    pub changed: Cell<bool>,
+    /// Cell numbers given so far.
+    pub counter: Cell<u32>,
+}
+
+/// The rejection of a host call whose cell ended.
+pub fn cancel_call(rt: &Rt, resolving: &Resolving) -> Option<Cancel> {
+    rt.session.as_ref()?;
+    let resolving = resolving.clone();
+    Some(Box::new(move || {
+        let rt = crate::interp::rt();
+        resolving.reject(&rt, unlocated_error(ErrorType::Error, CANCELLED_CALL));
+    }))
+}
+
+fn tdz(rt: &Rt, name: &str, cell: &SessionCell, node: crate::ast::Loc) -> Thrown {
+    let owner = cell.owner.get();
+    let other = owner != 0
+        && owner != tag()
+        && rt.session.as_ref().is_some_and(|s| s.live.borrow().contains(&owner));
+    let message = if other {
+        format!("Cannot access '{name}' before initialization: another running cell declared it and has not set it yet.")
+    } else {
+        format!("Cannot access '{name}' before initialization.")
+    };
+    reference_error_at(message, node)
+}
+
+/// Reads a session binding: a hole is in its TDZ, an unloaded one is loaded back first.
+pub fn read(rt: &Rt, name: &str, cell: &Rc<SessionCell>, node: crate::ast::Loc) -> JsResult<Value> {
+    loop {
+        let current = cell.value.borrow().clone();
+        match current {
+            CellValue::Value(v) => return Ok(v),
+            CellValue::Hole => return Err(tdz(rt, name, cell, node)),
+            CellValue::Unloaded(island) => crate::snapshot::fault(rt, &island)?,
+        }
+    }
+}
+
+/// Assigns a session binding. A binding unloaded alone is replaced without loading it; one unloaded with others is
+/// loaded first, so they stay consistent.
+pub fn write(rt: &Rt, name: &str, cell: &Rc<SessionCell>, mutable: bool, value: Value, node: crate::ast::Loc) -> JsResult<Value> {
+    loop {
+        let current = cell.value.borrow().clone();
+        match current {
+            CellValue::Hole => return Err(tdz(rt, name, cell, node)),
+            _ if !mutable => return Err(type_error_at(format!("Cannot assign to constant '{name}'."), node)),
+            CellValue::Unloaded(island) if island.names.len() > 1 => crate::snapshot::fault(rt, &island)?,
+            _ => {
+                *cell.value.borrow_mut() = CellValue::Value(value.clone());
+                if let Some(shared) = &rt.session {
+                    shared.changed.set(true);
+                }
+                return Ok(value);
+            }
+        }
+    }
+}
+
+/// A `let`, `const` or `class` declaration setting its cell.
+pub fn initialize(rt: &Rt, name: &str, cell: &Rc<SessionCell>, value: Value, node: crate::ast::Loc) -> JsResult<()> {
+    let _ = rt;
+    if !cell.is_hole() {
+        return Err(type_error_at(format!("Identifier '{name}' has not been reserved for initialization."), node));
+    }
+    *cell.value.borrow_mut() = CellValue::Value(value);
+    cell.owner.set(0);
+    Ok(())
+}
+
+/// A hoisted function declaration setting its cell.
+pub fn set_function(cell: &Rc<SessionCell>, value: Value) {
+    *cell.value.borrow_mut() = CellValue::Value(value);
+    cell.owner.set(0);
+}
+
+/// A name a closure reads that its cell's scope did not have: one a later cell declared (reads and `typeof` only).
+pub fn late_read(rt: &Rt, name: &str, node: crate::ast::Loc) -> JsResult<Option<Value>> {
+    let Some(shared) = &rt.session else { return Ok(None) };
+    let cell = shared.bindings.borrow().get(name).map(|e| e.cell.clone());
+    match cell {
+        Some(cell) => read(rt, name, &cell, node).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Whether `name` is a persistent binding (for `typeof` of a name the scope lacks).
+pub fn late_declared(rt: &Rt, name: &str) -> bool {
+    rt.session.as_ref().is_some_and(|s| s.bindings.borrow().contains_key(name))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Summaries
+
+fn object_tag(o: &crate::object::Obj) -> &'static str {
+    match o.kind() {
+        ObjKind::Ordinary => "Object",
+        ObjKind::Array(_) => "Array",
+        ObjKind::Error(..) => "Error",
+        ObjKind::Function(_) => "Function",
+        ObjKind::Arguments => "Arguments",
+        ObjKind::Promise(_) => "Promise",
+        ObjKind::Generator(_) => "Generator",
+        ObjKind::Iterator(_) => "Iterator",
+        ObjKind::Date(_) => "Date",
+        ObjKind::RegExp(_) => "RegExp",
+        ObjKind::Map(_) => "Map",
+        ObjKind::Set(_) => "Set",
+        ObjKind::WeakMap(_) => "WeakMap",
+        ObjKind::WeakSet(_) => "WeakSet",
+        ObjKind::URLSearchParams(_) => "URLSearchParams",
+        ObjKind::Headers(_) => "Headers",
+        ObjKind::URL(_) => "URL",
+        ObjKind::Bytes(_) => "Uint8Array",
+        ObjKind::ArrayBuffer(_) => "ArrayBuffer",
+        ObjKind::DataView(_) => "DataView",
+    }
+}
+
+/// `type`, `sizeHint` and `preview` of a value (psychoscript's `summarize`).
+pub fn summarize(value: &Value) -> Summary {
+    let type_ = match value {
+        Value::Null => "null".to_string(),
+        other => other.js_typeof().to_string(),
+    };
+    let (size_hint, preview) = match value {
+        Value::String(s) => {
+            let units = s.units();
+            let shown = crate::value::JsStr::from_units(units[..units.len().min(80)].to_vec());
+            let mut preview = String::new();
+            crate::data::quote_units(shown.units(), &mut preview);
+            if units.len() > 80 {
+                preview.push('…');
+            }
+            (units.len() as f64, preview)
+        }
+        Value::BigInt(b) => {
+            let limit = num_bigint::BigInt::from(1u8) << 64;
+            let preview = if b.as_ref() < &limit && b.as_ref() > &-limit { format!("{b}n") } else { "[bigint]".into() };
+            (0.0, preview)
+        }
+        Value::Object(o) => {
+            let size = match o.kind() {
+                ObjKind::Array(a) => a.borrow().items.len() as f64,
+                ObjKind::Map(m) | ObjKind::Set(m) => m.borrow().live as f64,
+                ObjKind::Bytes(b) => b.length as f64,
+                ObjKind::ArrayBuffer(m) => m.borrow().len() as f64,
+                ObjKind::DataView(d) => d.length as f64,
+                _ => o.0.props.borrow().len() as f64,
+            };
+            (size, format!("[{}]", object_tag(o)))
+        }
+        Value::Tool(_) => (0.0, "[Function]".into()),
+        other => (0.0, crate::interp::coerce::coerce_to_string(other).to_rust()),
+    };
+    Summary { type_, size_hint, preview }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The session thread
+
+/// What a cell switches into the runtime while it runs.
+#[derive(Default)]
+struct Ctx {
+    logs: Vec<String>,
+    calls: Vec<String>,
+    seq: u64,
+    run_id: Option<Rc<str>>,
+    deadline: Option<Instant>,
+    cancelled: Arc<AtomicBool>,
+    bindings: Vec<(Rc<str>, Value)>,
+    shadowed: Vec<(Rc<str>, Option<Binding>)>,
+}
+
+/// One declaration a cell made, to roll back if the cell fails.
+struct Decl {
+    name: Rc<str>,
+    kind: Kind,
+    cell: Rc<SessionCell>,
+    /// The entry it replaced.
+    prev: Option<Entry>,
+    /// A `var` or `function` sharing the live cell: the value it had.
+    shared_value: Option<Option<Value>>,
+}
+
+type CellExit = Rc<RefCell<Option<JsResult<Json>>>>;
+
+struct Live {
+    ctx: Ctx,
+    exit: CellExit,
+    decls: Vec<Decl>,
+    reply: Option<tokio::sync::oneshot::Sender<ExecResult>>,
+    cancelled: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+}
+
+pub(crate) struct Driver {
+    pub(crate) rt: Rt,
+    pub(crate) shared: Rc<Shared>,
+    pub(crate) global: Env,
+    pub(crate) codemode: CodeMode,
+    pub(crate) options: SessionOptions,
+    /// Every cell's source, by number (functions refer to theirs).
+    pub(crate) sources: BTreeMap<u32, Rc<CellSource>>,
+    /// What snapshots compare built-ins against (see `snapshot`).
+    pub(crate) baseline: crate::snapshot::Baseline,
+    cells: BTreeMap<u32, Live>,
+    active: u32,
+    idle: Ctx,
+    commands: Arc<Commands>,
+    published: Arc<Mutex<Vec<BindingInfo>>>,
+    shutdown: bool,
+}
+
+fn uuid() -> String {
+    let n: u128 = rand::random();
+    let n = (n & !(0xf000u128 << 64) | (0x4000u128 << 64)) & !(0xc000u128 << 48) | (0x8000u128 << 48);
+    let h = format!("{n:032x}");
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+impl Driver {
+    fn new(
+        codemode: CodeMode,
+        options: SessionOptions,
+        external: Arc<External>,
+        commands: Arc<Commands>,
+        published: Arc<Mutex<Vec<BindingInfo>>>,
+        snapshot: Option<crate::snapshot::Snapshot>,
+    ) -> Result<Driver, SessionError> {
+        let shared = Rc::new(Shared {
+            bindings: RefCell::new(IndexMap::new()),
+            orphans: RefCell::new(Vec::new()),
+            live: RefCell::new(Default::default()),
+            store: options.store.clone(),
+            changed: Cell::new(false),
+            counter: Cell::new(0),
+        });
+        let rt = codemode.session_runtime(external, shared.clone());
+        crate::interp::set_rt(Some(rt.clone()));
+        let global = codemode
+            .session_global(&rt, &options.bindings)
+            .map_err(|d| SessionError(d.message))?;
+        let baseline = crate::snapshot::Baseline::take(&rt, &global);
+        let mut driver = Driver {
+            rt,
+            shared,
+            global,
+            codemode,
+            options,
+            sources: BTreeMap::new(),
+            baseline,
+            cells: BTreeMap::new(),
+            active: 0,
+            idle: Ctx::default(),
+            commands,
+            published,
+            shutdown: false,
+        };
+        if let Some(snapshot) = snapshot {
+            crate::snapshot::restore(&mut driver, snapshot)?;
+        }
+        driver.publish();
+        Ok(driver)
+    }
+
+    fn teardown(&mut self) {
+        let rt = self.rt.clone();
+        rt.runner.teardown();
+        rt.hosted.borrow_mut().clear();
+        self.cells.clear();
+        self.shared.bindings.borrow_mut().clear();
+        self.shared.orphans.borrow_mut().clear();
+        self.sources.clear();
+        crate::interp::set_rt(None);
+        crate::interp::teardown_envs();
+        crate::object::clear_companions();
+        crate::object::teardown_registry();
+    }
+
+    fn run(&mut self) {
+        loop {
+            self.take_commands();
+            if self.shutdown && self.cells.is_empty() {
+                return;
+            }
+            if let Some(t) = self.finishable() {
+                self.finish(t);
+                continue;
+            }
+            if let Some((t, job)) = self.rt.runner.next_job() {
+                self.run_job(t, job);
+                continue;
+            }
+            if let Some((t, job)) = self.rt.runner.next_settlement() {
+                self.run_job(t, job);
+                continue;
+            }
+            if self.check_deadlines() {
+                continue;
+            }
+            if self.shared.changed.replace(false) {
+                self.publish();
+            }
+            if self.cells.is_empty() {
+                if self.rt.runner.host_busy() {
+                    self.rt.runner.wait(None);
+                } else {
+                    self.rt.runner.sleep();
+                }
+                continue;
+            }
+            if self.rt.runner.host_busy() {
+                let limit = self.cells.values().filter_map(|c| c.deadline).min();
+                self.rt.runner.wait(limit);
+                continue;
+            }
+            // Every running cell waits on what nothing can settle.
+            let tags: Vec<u32> = self.cells.keys().copied().collect();
+            for t in tags {
+                let stalled = self.rt.runner.stalled(Some(t));
+                let cell = self.cells.get(&t).unwrap();
+                if cell.exit.borrow().is_none() {
+                    *cell.exit.borrow_mut() = Some(Err(stalled));
+                }
+            }
+        }
+    }
+
+    fn take_commands(&mut self) {
+        loop {
+            let command = self.commands.queue.lock().unwrap().pop_front();
+            let Some(command) = command else { return };
+            match command {
+                Command::Shutdown => self.shutdown = true,
+                Command::Eval { code, options, cancelled, reply } => self.start_cell(code, options, cancelled, reply),
+                Command::Save { max_bytes, reply } => {
+                    let result = if self.cells.is_empty() {
+                        self.deactivate();
+                        crate::snapshot::save(self, max_bytes)
+                    } else {
+                        Err(SessionError("The session can't be saved while a cell is running.".into()))
+                    };
+                    let _ = reply.send(result);
+                }
+                Command::Unload { names, reply } => {
+                    let result = if self.shared.store.is_none() {
+                        Err(SessionError("The session has no store configured for unloading bindings.".into()))
+                    } else if !self.cells.is_empty() {
+                        Err(SessionError("The session can't unload bindings while busy.".into()))
+                    } else {
+                        self.deactivate();
+                        crate::snapshot::unload(self, names)
+                    };
+                    self.publish();
+                    let _ = reply.send(result);
+                }
+            }
+        }
+    }
+
+    // --- Contexts ---
+
+    fn stash(&mut self, t: u32) {
+        let rt = self.rt.clone();
+        let ctx = match self.cells.get_mut(&t) {
+            Some(live) => &mut live.ctx,
+            None => &mut self.idle,
+        };
+        ctx.logs = std::mem::take(&mut *rt.logs.borrow_mut());
+        ctx.calls = std::mem::take(&mut *rt.tools.calls.borrow_mut());
+        ctx.seq = rt.tools.seq.get();
+        ctx.run_id = rt.tools.run_id.borrow_mut().take();
+        ctx.deadline = rt.interrupt.deadline.get();
+        ctx.cancelled = rt.interrupt.cancelled.borrow().clone();
+        for (name, previous) in ctx.shadowed.drain(..).rev() {
+            let mut vars = self.global.vars.borrow_mut();
+            match previous {
+                Some(binding) => {
+                    vars.insert(name, binding);
+                }
+                None => {
+                    vars.remove(&name);
+                }
+            }
+        }
+        if !self.cells.contains_key(&t) {
+            self.idle = Ctx::default();
+        }
+    }
+
+    fn load(&mut self, t: u32) {
+        let rt = self.rt.clone();
+        let ctx = match self.cells.get_mut(&t) {
+            Some(live) => &mut live.ctx,
+            None => &mut self.idle,
+        };
+        *rt.logs.borrow_mut() = std::mem::take(&mut ctx.logs);
+        *rt.tools.calls.borrow_mut() = std::mem::take(&mut ctx.calls);
+        rt.tools.seq.set(ctx.seq);
+        *rt.tools.run_id.borrow_mut() = ctx.run_id.clone();
+        rt.interrupt.deadline.set(ctx.deadline);
+        *rt.interrupt.cancelled.borrow_mut() = ctx.cancelled.clone();
+        rt.interrupt.fired.set(false);
+        let mut shadowed = Vec::new();
+        for (name, value) in &ctx.bindings {
+            let previous = self.global.vars.borrow_mut().insert(
+                name.clone(),
+                Binding { mutable: false, value: value.clone(), initialized: true, cell: None },
+            );
+            shadowed.push((name.clone(), previous));
+        }
+        ctx.shadowed = shadowed;
+    }
+
+    fn activate(&mut self, t: u32) {
+        if t == self.active {
+            return;
+        }
+        self.stash(self.active);
+        self.load(t);
+        self.active = t;
+    }
+
+    pub(crate) fn deactivate(&mut self) {
+        self.activate(0);
+    }
+
+    fn run_job(&mut self, t: u32, job: crate::interp::runner::Job) {
+        set_tag(t);
+        self.activate(t);
+        job();
+        if self.rt.interrupt.fired.replace(false) {
+            self.interrupted(self.active);
+        }
+        set_tag(0);
+    }
+
+    /// Cell `t` was interrupted (timeout or abort): it ends with nothing more of it run.
+    fn interrupted(&mut self, t: u32) {
+        let Some(cell) = self.cells.get(&t) else { return };
+        if cell.exit.borrow().is_none() {
+            *cell.exit.borrow_mut() = Some(Err(Thrown::Interrupt));
+        }
+        self.rt.runner.drop_jobs(t);
+    }
+
+    fn check_deadlines(&mut self) -> bool {
+        let now = Instant::now();
+        let due: Vec<u32> = self
+            .cells
+            .iter()
+            .filter(|(_, c)| c.exit.borrow().is_none())
+            .filter(|(_, c)| c.cancelled.load(Ordering::Relaxed) || c.deadline.is_some_and(|d| now >= d))
+            .map(|(t, _)| *t)
+            .collect();
+        for t in &due {
+            self.interrupted(*t);
+        }
+        !due.is_empty()
+    }
+
+    fn finishable(&self) -> Option<u32> {
+        self.cells.iter().find(|(t, c)| c.exit.borrow().is_some() && !self.rt.runner.has_job(**t)).map(|(t, _)| *t)
+    }
+
+    // --- Cells ---
+
+    fn host_names(&self) -> Vec<String> {
+        let mut names = vec!["tools".to_string(), "search".to_string()];
+        for extension in self.rt.extensions.iter() {
+            names.extend(extension.values().into_iter().map(|(name, _)| name));
+        }
+        names
+    }
+
+    fn start_cell(
+        &mut self,
+        code: String,
+        options: CellOptions,
+        cancelled: Arc<AtomicBool>,
+        reply: tokio::sync::oneshot::Sender<ExecResult>,
+    ) {
+        let program = match crate::codemode::parse_program(&code) {
+            Ok(p) => Rc::new(p),
+            Err(error) => {
+                let _ = reply.send(ExecResult::Failure { error, logs: None, truncated: false, tool_calls: Vec::new() });
+                return;
+            }
+        };
+        let declared = declarations(&program);
+        let host = self.host_names();
+        for (name, _) in &declared {
+            let reason = if host.iter().any(|h| **h == **name) {
+                "a host global"
+            } else if options.bindings.iter().any(|(b, _)| **b == **name) {
+                "a cell binding"
+            } else {
+                continue;
+            };
+            let message = format!("Cannot declare top-level '{name}' because it is {reason}.");
+            let _ = reply.send(failure(DiagnosticKind::ParseError, message));
+            return;
+        }
+        let n = self.shared.counter.get() + 1;
+        self.shared.counter.set(n);
+        let source = Rc::new(CellSource { id: n, text: code.encode_utf16().collect(), code, program: program.clone() });
+        self.sources.insert(n, source.clone());
+        let decls = self.declare(n, &source, &declared, &options);
+        let env = decls.1;
+        let decls = decls.0;
+        // The bindings it refers to were last used by it.
+        {
+            let names: Vec<Rc<str>> = self.shared.bindings.borrow().keys().cloned().collect();
+            let wanted: Vec<&str> =
+                names.iter().map(|n| &**n).filter(|n| !options.bindings.iter().any(|(b, _)| b == n)).collect();
+            let used = crate::scan::referenced_names(&program, &wanted);
+            let mut bindings = self.shared.bindings.borrow_mut();
+            for name in used {
+                if let Some(entry) = bindings.get_mut(name.as_str()) {
+                    entry.last_cell = n;
+                }
+            }
+        }
+        let run_id: Rc<str> = Rc::from(options.run_id.clone().or_else(|| self.options.run_id.clone()).unwrap_or_else(uuid));
+        let deadline = self.codemode.timeout_ms().map(|ms| Instant::now() + Duration::from_millis(ms));
+        let bindings =
+            options.bindings.iter().map(|(name, json)| (Rc::from(name.as_str()), crate::data::from_json_value(&self.rt, json))).collect();
+        let exit: CellExit = Rc::new(RefCell::new(None));
+        let ctx = Ctx {
+            run_id: Some(run_id),
+            deadline,
+            cancelled: cancelled.clone(),
+            bindings,
+            ..Default::default()
+        };
+        self.cells.insert(n, Live { ctx, exit: exit.clone(), decls, reply: Some(reply), cancelled, deadline });
+        self.shared.live.borrow_mut().insert(n);
+        set_tag(n);
+        self.activate(n);
+        let rt = self.rt.clone();
+        let main = Box::pin(async move {
+            let frame = Frame::new(rt.clone(), 0, Site::default());
+            let result = match frame.run_cell(&env, &program).await {
+                Ok(value) => crate::data::to_boundary(&rt, value, Site::default()).await.map(|j| j.unwrap_or(Json::Null)),
+                Err(e) => Err(e),
+            };
+            *exit.borrow_mut() = Some(result);
+        });
+        self.rt.runner.spawn(main);
+        if self.rt.interrupt.fired.replace(false) {
+            self.interrupted(n);
+        }
+        set_tag(0);
+    }
+
+    /// Links cell `n`'s scope to the persistent bindings and adds its declarations to them.
+    fn declare(&mut self, n: u32, source: &Rc<CellSource>, declared: &[(Rc<str>, Kind)], options: &CellOptions) -> (Vec<Decl>, Env) {
+        let env = new_cell_env(Some(&self.global), source.clone());
+        let skip = |name: &str| options.bindings.iter().any(|(b, _)| b == name);
+        for (name, entry) in self.shared.bindings.borrow().iter() {
+            if skip(name) {
+                continue;
+            }
+            env.set_binding(
+                name.clone(),
+                Binding { mutable: entry.kind != Kind::Const, value: Value::Undefined, initialized: true, cell: Some(entry.cell.clone()) },
+            );
+        }
+        let mut decls = Vec::new();
+        for (name, kind) in declared {
+            let prev = self.shared.bindings.borrow().get(name).cloned();
+            if let Some(prev) = &prev
+                && kind.lexical()
+                && let CellValue::Unloaded(island) = prev.cell.value.borrow().clone()
+            {
+                let _ = crate::snapshot::fault(&self.rt, &island);
+            }
+            let shares = !kind.lexical() && prev.as_ref().is_some_and(|p| matches!(p.kind, Kind::Var | Kind::Function));
+            let (cell, shared_value) = if shares {
+                let prev = prev.as_ref().unwrap();
+                (prev.cell.clone(), Some(prev.cell.loaded()))
+            } else {
+                let initial = if kind.lexical() { CellValue::Hole } else { CellValue::Value(Value::Undefined) };
+                let cell = match self.take_orphan(name, *kind) {
+                    Some(cell) => {
+                        *cell.value.borrow_mut() = initial;
+                        cell.owner.set(n);
+                        cell
+                    }
+                    None => SessionCell::new(initial, n),
+                };
+                if !kind.lexical() {
+                    cell.owner.set(0);
+                }
+                (cell, None)
+            };
+            let entry = Entry {
+                kind: *kind,
+                cell: cell.clone(),
+                cell_id: if shares { prev.as_ref().unwrap().cell_id } else { n },
+                last_cell: n,
+            };
+            self.shared.bindings.borrow_mut().insert(name.clone(), entry);
+            env.set_binding(
+                name.clone(),
+                Binding { mutable: *kind != Kind::Const, value: Value::Undefined, initialized: true, cell: Some(cell.clone()) },
+            );
+            decls.push(Decl { name: name.clone(), kind: *kind, cell, prev, shared_value });
+        }
+        (decls, env)
+    }
+
+    fn take_orphan(&mut self, name: &str, kind: Kind) -> Option<Rc<SessionCell>> {
+        let mut orphans = self.shared.orphans.borrow_mut();
+        let index = orphans
+            .iter()
+            .position(|(n, k, _)| &**n == name && *k == kind)
+            .or_else(|| orphans.iter().position(|(n, _, _)| &**n == name))?;
+        Some(orphans.remove(index).2)
+    }
+
+    /// A failed cell's declarations: what it set stays, a declaration it never reached is undone.
+    fn rollback(&mut self, decls: Vec<Decl>) {
+        for decl in decls.into_iter().rev() {
+            let mut bindings = self.shared.bindings.borrow_mut();
+            let Some(current) = bindings.get(&decl.name) else { continue };
+            if !Rc::ptr_eq(&current.cell, &decl.cell) {
+                continue;
+            }
+            if let Some(before) = decl.shared_value {
+                // A `var` or `function` sharing the live cell: its kind reverts if its value did not change.
+                let unchanged = match (&before, decl.cell.loaded()) {
+                    (Some(a), Some(b)) => a.same_value(&b),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if unchanged && let Some(prev) = decl.prev {
+                    bindings.insert(decl.name.clone(), prev);
+                }
+                continue;
+            }
+            let undone = if decl.kind.lexical() {
+                decl.cell.is_hole()
+            } else {
+                decl.prev.is_some() && matches!(decl.cell.loaded(), Some(Value::Undefined))
+            };
+            if !undone {
+                continue;
+            }
+            match decl.prev {
+                Some(prev) => {
+                    bindings.insert(decl.name.clone(), prev);
+                }
+                None => {
+                    bindings.shift_remove(&decl.name);
+                }
+            }
+            drop(bindings);
+            decl.cell.owner.set(0);
+            self.shared.orphans.borrow_mut().push((decl.name, decl.kind, decl.cell));
+        }
+    }
+
+    fn finish(&mut self, t: u32) {
+        set_tag(t);
+        self.activate(t);
+        let rt = self.rt.clone();
+        let logs = std::mem::take(&mut *rt.logs.borrow_mut());
+        let calls: Vec<ToolCall> = rt.tools.calls.borrow().iter().map(|n| ToolCall { name: n.clone() }).collect();
+        let warnings = rt.runner.take_unhandled(t);
+        self.deactivate();
+        set_tag(0);
+        let mut live = self.cells.remove(&t).unwrap();
+        self.shared.live.borrow_mut().remove(&t);
+        rt.runner.cancel_hosts(Some(t));
+        if self.cells.is_empty() {
+            rt.runner.cancel_hosts(None);
+        }
+        let exit = live.exit.borrow_mut().take().unwrap_or(Err(Thrown::Interrupt));
+        let logs = if logs.is_empty() { None } else { Some(logs) };
+        let result = match exit {
+            Ok(value) => ExecResult::Success {
+                value: crate::codemode::normalize_numbers(value),
+                warnings: if warnings.is_empty() { None } else { Some(warnings) },
+                logs,
+                truncated: false,
+                tool_calls: calls,
+            },
+            Err(Thrown::Interrupt) => ExecResult::Failure {
+                error: Diagnostic::new(
+                    DiagnosticKind::TimeoutExceeded,
+                    format!("Execution timed out after {}ms.", self.codemode.timeout_ms().unwrap_or(0)),
+                ),
+                logs,
+                truncated: false,
+                tool_calls: calls,
+            },
+            Err(e) => ExecResult::Failure { error: normalize_error(&e), logs, truncated: false, tool_calls: calls },
+        };
+        if !result.ok() {
+            let decls = std::mem::take(&mut live.decls);
+            self.rollback(decls);
+        }
+        self.publish();
+        if let Some(reply) = live.reply.take() {
+            let _ = reply.send(self.codemode.bound(result));
+        }
+    }
+
+    /// Makes `bindings()` show the current state.
+    pub(crate) fn publish(&self) {
+        let bindings = self.shared.bindings.borrow();
+        let mut out = Vec::with_capacity(bindings.len());
+        for (name, entry) in bindings.iter() {
+            let (summary, loaded, key) = match &*entry.cell.value.borrow() {
+                CellValue::Hole => continue,
+                CellValue::Value(v) => (summarize(v), true, None),
+                CellValue::Unloaded(island) => {
+                    let index = island.names.iter().position(|n| n == name).unwrap_or(0);
+                    (island.summaries[index].clone(), false, Some(island.key.clone()))
+                }
+            };
+            out.push(BindingInfo {
+                name: name.to_string(),
+                kind: entry.kind.name().into(),
+                type_: summary.type_,
+                size_hint: summary.size_hint,
+                preview: summary.preview,
+                cell_id: format!("cell-{}", entry.cell_id),
+                last_cell: entry.last_cell,
+                loaded,
+                store_key: key,
+            });
+        }
+        *self.published.lock().unwrap() = out;
+    }
+
+    /// Runs host work to completion on the session thread (the store's `put` and `get`).
+    pub(crate) fn block_on<T>(&self, work: impl std::future::Future<Output = T>) -> Option<T> {
+        self.rt.runner.block_on(&self.rt, work).ok()
+    }
+}
+
+/// A cell's top-level declarations in the order they are added: `let`/`const`, then classes, functions, `var`s.
+fn declarations(program: &Program) -> Vec<(Rc<str>, Kind)> {
+    let mut out: Vec<(Rc<str>, Kind)> = Vec::new();
+    let mut push = |name: Rc<str>, kind: Kind, out: &mut Vec<(Rc<str>, Kind)>| {
+        if !out.iter().any(|(n, _)| *n == name) {
+            out.push((name, kind));
+        }
+    };
+    for statement in &program.body {
+        if let Stmt::VarDecl(d) = statement
+            && d.kind != VarKind::Var
+        {
+            let kind = if d.kind == VarKind::Const { Kind::Const } else { Kind::Let };
+            for decl in &d.declarations {
+                for name in crate::interp::eval::pattern_names(&decl.id) {
+                    push(name, kind, &mut out);
+                }
+            }
+        }
+    }
+    for statement in &program.body {
+        if let Stmt::Class(c) = statement
+            && let Some(id) = &c.id
+        {
+            push(id.name.clone(), Kind::Class, &mut out);
+        }
+    }
+    for statement in &program.body {
+        if let Stmt::FunctionDecl(f) = statement
+            && let Some(id) = &f.id
+        {
+            push(id.name.clone(), Kind::Function, &mut out);
+        }
+    }
+    let mut vars = Vec::new();
+    for statement in &program.body {
+        crate::interp::eval::collect_var_names(statement, &mut vars);
+    }
+    for name in vars {
+        push(name, Kind::Var, &mut out);
+    }
+    out
+}

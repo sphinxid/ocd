@@ -700,7 +700,7 @@ impl Parser {
         let default_constructor = constructor.is_none();
         // The default constructor, `constructor() {}`, located at the class.
         let constructor = constructor.unwrap_or_else(|| {
-            Rc::new(crate::ast::Function {
+            crate::parser::note_function(Rc::new(crate::ast::Function {
                 kind: crate::ast::FunctionKind::Expression,
                 id: None,
                 params: Vec::new(),
@@ -708,9 +708,9 @@ impl Parser {
                 is_async: false,
                 is_generator: false,
                 loc,
-            })
+            }))
         });
-        Ok(Rc::new(crate::ast::Class {
+        Ok(crate::parser::note_class(Rc::new(crate::ast::Class {
             id: class_id,
             super_class,
             constructor,
@@ -718,7 +718,7 @@ impl Parser {
             constructor_at,
             members,
             loc,
-        }))
+        })))
     }
 
     fn is_private_name_conflicted(&mut self, element: &ClassElement, key: &Ident) -> bool {

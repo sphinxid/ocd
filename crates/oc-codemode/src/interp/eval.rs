@@ -189,14 +189,14 @@ pub fn collect_pattern_names(pattern: &Pat, out: &mut Vec<Rc<str>>) {
     }
 }
 
-fn pattern_names(pattern: &Pat) -> Vec<Rc<str>> {
+pub(crate) fn pattern_names(pattern: &Pat) -> Vec<Rc<str>> {
     let mut out = Vec::new();
     collect_pattern_names(pattern, &mut out);
     out
 }
 
 // `var` names declared anywhere in a function body except inside nested functions.
-fn collect_var_names(node: &Stmt, out: &mut Vec<Rc<str>>) {
+pub(crate) fn collect_var_names(node: &Stmt, out: &mut Vec<Rc<str>>) {
     match node {
         Stmt::VarDecl(d) => {
             if d.kind == VarKind::Var {
@@ -470,12 +470,16 @@ impl Frame {
         if env.has_own(name) {
             return Err(type_error_at(format!("Identifier '{name}' has already been declared."), node));
         }
-        env.set_binding(name.clone(), Binding { mutable, value: Value::Undefined, initialized: false });
+        env.set_binding(name.clone(), Binding { mutable, value: Value::Undefined, initialized: false, cell: None });
         Ok(())
     }
 
     fn initialize(&self, env: &Env, name: &Rc<str>, value: Value, node: Loc) -> JsResult<()> {
         let mut vars = env.vars.borrow_mut();
+        if let Some(cell) = vars.get(name).and_then(|b| b.cell.clone()) {
+            drop(vars);
+            return crate::session::initialize(&self.rt, name, &cell, value, node);
+        }
         match vars.get_mut(name) {
             Some(b) if !b.initialized => {
                 b.value = value;
@@ -490,16 +494,25 @@ impl Frame {
         if env.has_own(name) {
             return Err(type_error_at(format!("Identifier '{name}' has already been declared."), node));
         }
-        env.set_binding(name.clone(), Binding { mutable, value, initialized: true });
+        env.set_binding(name.clone(), Binding { mutable, value, initialized: true, cell: None });
         Ok(())
     }
 
     fn lookup(&self, env: &Env, name: &str, node: Loc) -> JsResult<Value> {
         let Some(scope) = env.lookup(name) else {
+            if self.rt.session.is_some()
+                && let Some(value) = crate::session::late_read(&self.rt, name, node)?
+            {
+                return Ok(value);
+            }
             return Err(reference_error_at(format!("Unknown identifier '{name}'."), node));
         };
         let vars = scope.vars.borrow();
         let b = vars.get(name).unwrap();
+        if let Some(cell) = b.cell.clone() {
+            drop(vars);
+            return crate::session::read(&self.rt, name, &cell, node);
+        }
         if !b.initialized {
             if name == "this" {
                 return Err(reference_error_at(THIS_BEFORE_SUPER, node));
@@ -515,6 +528,11 @@ impl Frame {
         };
         let mut vars = scope.vars.borrow_mut();
         let b = vars.get_mut(name).unwrap();
+        if let Some(cell) = b.cell.clone() {
+            let mutable = b.mutable;
+            drop(vars);
+            return crate::session::write(&self.rt, name, &cell, mutable, value, node);
+        }
         if !b.initialized {
             return Err(reference_error_at(format!("Cannot access '{name}' before initialization."), node));
         }
@@ -530,7 +548,11 @@ impl Frame {
             if let Stmt::FunctionDecl(f) = s {
                 let name = f.id.as_ref().map(|i| i.name.clone()).unwrap_or_else(|| Rc::from(""));
                 let value = self.create_function(env, f, None);
-                env.set_binding(name, Binding { mutable: true, value, initialized: true });
+                let cell = env.vars.borrow().get(&name).and_then(|b| b.cell.clone());
+                match cell {
+                    Some(cell) => crate::session::set_function(&cell, value),
+                    None => env.set_binding(name, Binding { mutable: true, value, initialized: true, cell: None }),
+                }
             }
         }
     }
@@ -557,7 +579,7 @@ impl Frame {
             let value = parameters
                 .and_then(|p| p.vars.borrow().get(name).map(|b| b.value.clone()))
                 .unwrap_or(Value::Undefined);
-            env.set_binding(name.clone(), Binding { mutable: true, value, initialized: true });
+            env.set_binding(name.clone(), Binding { mutable: true, value, initialized: true, cell: None });
         }
     }
 
@@ -597,18 +619,35 @@ impl Frame {
         self.run_body(global, program).await.map_err(super::stack::seen_thrown)
     }
 
+    /// Runs a session cell in its prepared top-level scope (`codemode_repl`): its declarations are already linked to
+    /// their session cells, so only function declarations are hoisted (into theirs).
+    pub async fn run_cell(&self, env: &Env, program: &Program) -> JsResult<Value> {
+        self.program.set(true);
+        let _frame = super::stack::enter(None);
+        self.run_statements(env, program, true).await.map_err(super::stack::seen_thrown)
+    }
+
     async fn run_body(&self, global: &Env, program: &Program) -> JsResult<Value> {
         // Keep top-level declarations separate so they can shadow builtins.
         let env = new_env(Some(global));
+        self.run_statements(&env, program, false).await
+    }
+
+    async fn run_statements(&self, env: &Env, program: &Program, cell: bool) -> JsResult<Value> {
+        let env = env.clone();
         // Imports load before any code runs, as in a module.
         for statement in &program.body {
             if let Stmt::Import(node) = statement {
                 self.bind_import(&env, node)?;
             }
         }
-        self.predeclare_lexical(&env, &program.body)?;
+        if !cell {
+            self.predeclare_lexical(&env, &program.body)?;
+        }
         self.hoist_functions(&env, &program.body);
-        self.hoist_vars(&env, &program.body, None);
+        if !cell {
+            self.hoist_vars(&env, &program.body, None);
+        }
         let mut value = Value::Undefined;
         let count = program.body.len();
         for (index, statement) in program.body.iter().enumerate() {
@@ -1519,15 +1558,15 @@ impl Frame {
             && let Some(id) = &node.id
         {
             let own = new_env(Some(env));
-            own.set_binding(id.name.clone(), Binding { mutable: false, value: Value::Object(f.clone()), initialized: true });
+            own.set_binding(id.name.clone(), Binding { mutable: false, value: Value::Object(f.clone()), initialized: true, cell: None });
             *closure.env.borrow_mut() = Some(own);
         }
         Value::Object(f)
     }
 
     /// A static method's source, which starts after `static` (and the space after it).
-    fn after_static(&self, loc: Loc) -> Loc {
-        let source = &self.rt.source;
+    fn after_static(&self, env: &Env, loc: Loc) -> Loc {
+        let source = super::source_text(&self.rt, Some(env));
         let (mut start, end) = (loc.start as usize + "static".len(), (loc.end as usize).min(source.len()));
         while start < end && char::from_u32(source[start] as u32).is_some_and(|c| c.is_whitespace()) {
             start += 1;
@@ -1616,7 +1655,7 @@ impl Frame {
                         let Value::Object(f) = self.create_function(&class_env, value, Some(&shown)) else { unreachable!() };
                         if let Some(c) = f.closure() {
                             *c.home.borrow_mut() = Some(home.clone());
-                            c.text.set(Some(if *is_static { self.after_static(*loc) } else { *loc }));
+                            c.text.set(Some(if *is_static { self.after_static(env, *loc) } else { *loc }));
                         }
                         match kind {
                             MethodKind::Method => define(home, key, Value::Object(f), HIDDEN),
@@ -1723,8 +1762,8 @@ impl Frame {
             None => Value::Undefined,
             Some(expr) => {
                 let field_env = new_env(Some(class_env));
-                field_env.set_binding(Rc::from("this"), Binding { mutable: false, value: Value::Object(target.clone()), initialized: true });
-                field_env.set_binding(Rc::from("%home"), Binding { mutable: false, value: Value::Object(home.clone()), initialized: true });
+                field_env.set_binding(Rc::from("this"), Binding { mutable: false, value: Value::Object(target.clone()), initialized: true, cell: None });
+                field_env.set_binding(Rc::from("%home"), Binding { mutable: false, value: Value::Object(home.clone()), initialized: true, cell: None });
                 let frame = Frame::new(self.rt.clone(), self.depth.get().max(self.ambient.depth) + 1, self.ambient);
                 frame.eval_named(&field_env, expr, &key_label(&key)).await?
             }
@@ -1965,17 +2004,17 @@ impl Frame {
         let derived = new_target.is_some() && closure.class.borrow().as_ref().is_some_and(|c| c.derived);
         let constructed = this.clone();
         if !arrow {
-            param_env.set_binding(Rc::from("this"), Binding { mutable: false, value: this, initialized: !derived });
+            param_env.set_binding(Rc::from("this"), Binding { mutable: false, value: this, initialized: !derived, cell: None });
             // A method's home object, for `super.x` (arrows inside see it too).
             if let Some(home) = closure.home.borrow().clone() {
-                param_env.set_binding(Rc::from("%home"), Binding { mutable: false, value: Value::Object(home), initialized: true });
+                param_env.set_binding(Rc::from("%home"), Binding { mutable: false, value: Value::Object(home), initialized: true, cell: None });
             }
             if let Some(target) = &new_target
                 && derived
             {
                 invocation.derived.set(true);
                 let bind = |name: &str, value: Value| {
-                    param_env.set_binding(Rc::from(name), Binding { mutable: false, value, initialized: true })
+                    param_env.set_binding(Rc::from(name), Binding { mutable: false, value, initialized: true, cell: None })
                 };
                 bind("%fn", Value::Object(fn_obj.clone()));
                 bind("%newTarget", Value::Object(target.clone()));
@@ -1988,12 +2027,12 @@ impl Frame {
             }
             define(&arguments, "length", Value::Number(args.len() as f64), HIDDEN);
             param_env
-                .set_binding(Rc::from("arguments"), Binding { mutable: true, value: Value::Object(arguments), initialized: true });
+                .set_binding(Rc::from("arguments"), Binding { mutable: true, value: Value::Object(arguments), initialized: true, cell: None });
         }
         // Seed all parameters first so defaults cannot fall through to same-named outer bindings.
         for p in &func.params {
             for name in pattern_names(p) {
-                param_env.set_binding(name, Binding { mutable: true, value: Value::Undefined, initialized: false });
+                param_env.set_binding(name, Binding { mutable: true, value: Value::Undefined, initialized: false, cell: None });
             }
         }
         // Bind parameters (inside the promise for async functions, at the call otherwise).
@@ -2430,6 +2469,7 @@ impl Frame {
         if op == UnaryOp::Typeof
             && let Expr::Ident(i) = argument
             && env.lookup(&i.name).is_none()
+            && !crate::session::late_declared(&self.rt, &i.name)
         {
             return Ok(Value::str("undefined"));
         }
