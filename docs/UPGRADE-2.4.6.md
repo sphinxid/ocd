@@ -386,3 +386,45 @@ Filled in as batches land.
   since ocd's video-generate reads local files only. Fenced suite (on a machine shared with other batches' builds):
   4,357 passed, 14 ignored, 2 failed in timing-bound targets that pass when run alone (the TUI's frame-cost test,
   `ocd` `e2e` `run_stopped_by_a_signal_cancels_and_exits_at_once`).
+- **S9** (done): artifacts as 2.4.6 has them (#66227, all behind `artifacts`). Providers declare `audiences` and a
+  `defaultAudience` (`local`/`private`/`public`; a plugin provider that declares none is public), an artifact
+  records its `visibility`, and a provider names its `destination(target)`, pinned at create: one with `*` or `?`
+  is refused, an update or delete refuses while the provider publishes elsewhere, and an artifact published before
+  pinning takes the destination only once the provider reads it there (a write-only provider never confirms).
+  What a provider returns as a receipt is stored and passed back to `update`, `read` and `delete`. Reads are live
+  where the provider reads (the saved copy follows them; with an `artifact.json` only the assets are replaced),
+  otherwise from the saved copy, with text past 64 KiB a file or 256 KiB in all and binary files listed in
+  `omitted` by size, entry first; an update keeps the omitted files of the same layout. `artifact.json` bundles:
+  an assets folder (the only public files), `spa`, a server bundle, `sqlite`/`kv`/`blob` bindings with migration
+  folders, crons; its errors are upstream's Effect Schema texts (probed through the 2.4.6 checkout) and its path,
+  overlap, missing-folder and capability checks upstream's, and a provider gets the assets with their content types,
+  the server files and the manifest. The artifact tools take `visibility`, and `files` or a `directory` read
+  through file access (every file's own read rule asked once with the folder saved, a folder whose real path is
+  elsewhere approved there, symlinks and special files refused, dotfiles and `node_modules` skipped, 25 MiB a file
+  and 100 MiB in all, only what an `artifact.json` declares; a machine's folder through its driver); a directory is
+  the whole artifact. Publishing past this server asks the new `artifact_publish` permission on
+  `<destination>:<visibility>`, which a blanket allow doesn't grant (`policy::EXPLICIT_ACTIONS`, in `matchLast`,
+  the reachable effects and the scoped rules); the HTTP routes never ask. The read tool's text names the omitted
+  files, and the read and update descriptions are 2.4.6's; `assets/artifact/tools.json` is regenerated from 2.4.6.
+  Console: `audiences: ["private"]`, only `index.html`/`index.md` entries, destination `console:<orgID>`, else
+  `console:key-<sha256[0..12]>`, else `console:account-<id>`, with the host first for another Console server.
+  get/update/delete of an artifact whose provider is gone answer `ProviderNotFoundError` (a get still reads the
+  saved copy). Storage writes visibility, destination, manifest and receipt on update. The plugin helper's artifact
+  domain speaks the new definition (`destination`, an optional `read(id, receipt)`, `delete(id, receipt)`,
+  `ArtifactPublishInput` with base64 asset and server bytes; a plugin's `local` is ignored), and `host.js` is
+  rebuilt from it at the pinned 2.4.5 commit, whose Promise adapter still drops a definition's destination: Effect
+  plugins work now, Promise plugins once S17 rebuilds the helper at 2.4.6 (their test skips until the bundle
+  carries that adapter). Tests: upstream's artifact.test.ts additions (`oc-core/tests/artifacts.rs`, with native
+  providers registered by `artifact::transform`), the conformance suite as `tests/common/artifact_conformance.rs`
+  run over the local and Console providers with their pinned matrices, provider-opencode-artifacts' new cases, the
+  server's `ProviderNotFoundError`, the explicit-action permission cases, and the Effect and Promise plugin
+  fixtures through the routes. Side by side with the 2.4.6 binary (`artifact246`, 5 scenarios, a local mock
+  Console, the Effect and Promise fixtures with a scratch helper built at 2.4.6): all identical (bundles and every
+  manifest error, audiences, wildcard and moved destinations, receipts, live and saved reads, folders with their
+  edge cases and read prompts, `artifact_publish` asked, saved, allowed and denied, Console's destinations and
+  live reads). The comparison found that the tool's own refusals must reach the session as the cause of the
+  failure that wraps them (`tool.execution`, no repair note), as upstream's `mapError(failure)` has it. `artifact`
+  and `console231` against 2.4.6: identical apart from S7's automation `model` field in the tool schemas.
+  Not ported (excluded): the S3, Cloudflare and Vercel publishers. Fenced suite: 4,363 passed, 14 ignored, none
+  failed. Left for S17: rebuild the helper at 2.4.6 (2.4.6's Promise adapter: `...definition` spread with
+  `destination(target)`, an optional `read(id, receipt)`, `delete(id, receipt)`), after which the Promise test runs.
