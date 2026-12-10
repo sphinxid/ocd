@@ -27,8 +27,18 @@ use crate::retry::{self, Repeat};
 /// The public OpenTunnel service.
 pub const DEFAULT_API: &str = "https://opentunnel.xyz";
 
+/// The environment variable that picks another OpenTunnel service, such as a self-hosted one (0.6.2).
+pub const API_ENV: &str = "OPENTUNNEL_API";
+
 /// How the SDK identifies itself to the server, on API calls and the bridge.
-pub const USER_AGENT: &str = "opentunnel-sdk/0.6.1";
+pub const USER_AGENT: &str = "opentunnel-sdk/0.6.2";
+
+/// The API a client uses when none is given (0.6.2): `OPENTUNNEL_API` when set and not empty, then
+/// [`DEFAULT_API`]. A value that doesn't parse as a URL is an error, as `new URL` throws in the SDK.
+pub fn default_api() -> Result<Url, crate::Error> {
+    let value = std::env::var(API_ENV).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| DEFAULT_API.to_string());
+    Url::parse(&value).map_err(|_| crate::Error::Defect(format!("TypeError: \"{value}\" cannot be parsed as a URL.")))
+}
 
 /// The user agent of a plain `fetch` in upstream's runtime (Bun 1.4.4).
 pub const BUN_USER_AGENT: &str = "Bun/1.4.4";

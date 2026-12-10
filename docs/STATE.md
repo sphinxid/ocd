@@ -326,7 +326,7 @@ and `docs/PORTING.md`; tell it to continue from the existing code in its crate.
   `oc_tunnel::fake` for tests); `ocd/src/remote_tunnel.rs` (service route, retries, fatal errors, logs);
   `pair --remote` consent, `service set remote true`, the tunnel URL in server info; clack-style `confirm`; QR codes
   rendered like uqr (`oc_util::qr`). Compared with the real SDK and upstream from source against a local fake relay
-  (`OCD_TEST_OPENTUNNEL_API` is test only); never run against opentunnel.xyz. Details: `docs/UPGRADE-2.1.4.md` row 8c.
+  (tests point `OPENTUNNEL_API` at a local fake); never run against opentunnel.xyz. Details: `docs/UPGRADE-2.1.4.md` row 8c.
 - 2026-10-27: 2.1.4 CATCH-UP BATCH 8b (`/connect`): the TUI's integration dialog is ported (`oc-tui/src/app/integration.rs`,
   `ui/choice.rs`): list, accounts (switch, rename, delete), sign-in forms, API keys, browser/device OAuth, pasted codes,
   external sources and login commands, with every entry point (palette, model list, prompt without a model, MCP

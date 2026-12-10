@@ -1,8 +1,9 @@
 # oc-tunnel
 
-A Rust OpenTunnel client, wire-compatible with `@opentunnel/client` 0.6.1 and `@opentunnel/protocol` 0.6.1 (MIT,
-anomalyco/opentunnel), which upstream opencode 2.2.2 uses for `pair --remote` and `service set remote true`. ocd's
-side of that feature is in `crates/ocd/src/remote_tunnel.rs`.
+A Rust OpenTunnel client, wire-compatible with `@opentunnel/client` 0.6.2 and `@opentunnel/protocol` 0.6.2 (MIT,
+anomalyco/opentunnel), which upstream opencode 2.4.6 uses for `pair --remote` and `service set remote true`. ocd's
+side of that feature is in `crates/ocd/src/remote_tunnel.rs`. The service is `OPENTUNNEL_API` when it is set and not
+empty, else `https://opentunnel.xyz` (0.6.2); a value that is not a URL is an error rather than a fallback.
 
 OpenTunnel is a "blind TLS" tunnel: the device holds the private key and certificate for its tunnel hostname, the
 relay routes public TLS connections by SNI and forwards the encrypted bytes over one WebSocket, and TLS terminates on
@@ -24,7 +25,7 @@ hostname is assigned by the service. `POST /api/tunnel/:id/certificate` `{csr}` 
 `ready {certificate, chain, expiry}` or `failed {reason}`; `DELETE /api/tunnel/:id` removes it. Errors are
 `{"_tag", "message"}` bodies; only the errors an endpoint declares for that status decode (with their required
 fields), anything else is an HTTP client error described by its status. API calls carry
-`user-agent: opentunnel-sdk/0.6.1` and, as calls through Effect's HTTP client, the `b3`/`traceparent` headers; the
+`user-agent: opentunnel-sdk/0.6.2` and, as calls through Effect's HTTP client, the `b3`/`traceparent` headers; the
 running tunnel's certificate check is a plain `fetch` (Bun's user agent, no trace headers, no retries).
 
 **Retries** (`retry.rs`, `@opentunnel/protocol/api-retry`). A failed API call is sent again up to 6 times after
@@ -117,7 +118,7 @@ sidecar.
 for the service: the HTTP API, a CA that checks and signs the request, the bridge, and a public TLS listener on
 127.0.0.1 that routes by SNI; proxy tests add a recording HTTP proxy on 127.0.0.1 and pass the proxy variables to the
 client explicitly (never through the process environment). `proxy/tests.rs` holds 106 vectors of `bypassesProxy`,
-`parseProxy` and `proxyFromEnv` as the 0.6.1 SDK's `proxy.js` returned them under Bun 1.4.4. The `fake_relay` and
+`parseProxy` and `proxyFromEnv` as the 0.6.1 SDK's `proxy.js` (unchanged in 0.6.2) returned them under Bun 1.4.4. The `fake_relay` and
 `tunnel_probe` examples run the same fake and client from the command line, which is how the client was compared with
 the real 0.6.1 SDK under Bun 1.4.4 through a local proxy: the same events, messages, progress, request counts
 (retries) and proxy requests, and identities usable by either side.

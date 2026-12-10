@@ -1,4 +1,4 @@
-//! OpenTunnel client, wire-compatible with `@opentunnel/client` 0.6.1 and `@opentunnel/protocol` 0.6.1 (MIT,
+//! OpenTunnel client, wire-compatible with `@opentunnel/client` 0.6.2 and `@opentunnel/protocol` 0.6.2 (MIT,
 //! anomalyco/opentunnel), which upstream opencode 2.2.2 uses for `pair --remote`. See README.md for the protocol.
 //!
 //! The device holds the tunnel's private key and certificate; the relay only forwards encrypted bytes. Identities
@@ -19,7 +19,7 @@ pub mod storage;
 pub mod tunnel;
 pub mod ws;
 
-pub use api::{ApiError, DEFAULT_API, USER_AGENT};
+pub use api::{API_ENV, ApiError, DEFAULT_API, USER_AGENT, default_api};
 pub use client::{Client, ClientOptions, ConnectOptions, Connection, Progress};
 pub use storage::{Identity, Pending, Storage};
 pub use tunnel::{AttachError, Event, Fatal, OnRouteConflict, Route, Routes};

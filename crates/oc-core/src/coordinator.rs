@@ -218,9 +218,15 @@ impl Coordinator {
             let existing = self.inner.executions.lock().get(key).cloned();
             match existing {
                 Some(exec) => {
-                    let stopping = exec.lock().stopping;
+                    // A stopping execution refuses joiners, and so does one whose drains already ended (2.4.6,
+                    // #68568): its settled hook has decided and reported its outcome without this caller's work.
+                    // Wait it out, then run fresh, joining the successor a late doorbell starts.
+                    let refuses = {
+                        let g = exec.lock();
+                        g.stopping || !g.owner_alive
+                    };
                     let exit = Self::wait(&exec).await;
-                    if !stopping {
+                    if !refuses {
                         return exit;
                     }
                 }

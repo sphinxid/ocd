@@ -31,10 +31,14 @@ pub(crate) async fn special(
 ) -> Result<Response, ApiError> {
     match meta.op {
         Op::ServerPair => {
+            remote_access_allowed(app).await?;
             let code = app.pairing.issue();
             Ok(respond::bare(&PairingCode { code, expires_in: PAIRING_TTL_SECONDS }))
         }
-        Op::ServerConnect => server_connect(app, &call),
+        Op::ServerConnect => {
+            remote_access_allowed(app).await?;
+            server_connect(app, &call)
+        }
         Op::SessionList => session_list(app, &call).await,
         Op::SessionMessageList => session_message_list(app, &call).await,
         Op::ExperimentalSessionLog => {
@@ -275,6 +279,14 @@ pub(crate) fn check_ticket_request(app: &App, call: &Call, message: &str) -> Res
         return Err(ApiError::forbidden(message));
     }
     Ok(())
+}
+
+/// `server.pair` and `server.connect` refuse while managed policy turns off remote access (2.4.6, #68919).
+async fn remote_access_allowed(app: &App) -> Result<(), ApiError> {
+    match app.backend.remote_access_denied().await {
+        Some(message) => Err(ApiError::forbidden(message)),
+        None => Ok(()),
+    }
 }
 
 fn server_connect(app: &App, call: &Call) -> Result<Response, ApiError> {

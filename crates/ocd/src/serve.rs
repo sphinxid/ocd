@@ -200,13 +200,13 @@ async fn run_service(
     }
     let _ = contended;
     let rt = crate::runtime::build(global)?;
-    let server = loop {
+    let (server, engine) = loop {
         match crate::runtime::serve(&rt, server_options(&hostname, Some(port), cors.clone(), &password, global, &web_ui)).await {
             Ok((s, engine)) => {
                 // The managed service owns restart continuity.
                 oc_backend::resume_suspended(&engine);
                 oc_backend::prefetch_pty(&engine).await;
-                break s;
+                break (s, engine);
             }
             Err(e) if addr_in_use(&e) => {
                 if Instant::now() >= deadline {
@@ -235,8 +235,16 @@ async fn run_service(
         attempt += 1;
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    // Remote access: the tunnel holds the service's route and its URL joins the server's URLs while attached.
-    let tunnel = info.remote.clone().map(|remote| {
+    // Remote access: the tunnel holds the service's route and its URL joins the server's URLs while attached. A
+    // managed policy that turns remote access off keeps it from starting (2.4.6, #68919).
+    let denied = match &info.remote {
+        Some(_) => engine.remote_access_denied_message().await,
+        None => None,
+    };
+    if let Some(denied) = &denied {
+        tracing::error!("{denied}; not starting the remote access tunnel");
+    }
+    let tunnel = info.remote.clone().filter(|_| denied.is_none()).map(|remote| {
         let addr = server.local_addr();
         // A wildcard bind also listens on loopback, which is all the tunnel needs to reach.
         let target = if addr.ip().is_unspecified() { format!("127.0.0.1:{}", addr.port()) } else { addr.to_string() };

@@ -38,6 +38,10 @@ fn main() {
     // child process inherits.
     // SAFETY: nothing else runs yet; this is the first thing the process does.
     unsafe { oc_util::proxy::merge_process_no_proxy() };
+    // The pane's OSC 7577 program resume token must not reach any child: the service, shells or session environments
+    // (2.4.6, #68676).
+    // SAFETY: as above, still single-threaded.
+    unsafe { std::env::remove_var("OSC7577_TOKEN") };
     // SSH askpass helper mode never parses CLI args (`index.ts:23-26`).
     if std::env::var_os("OPENCODE_SSH_ASKPASS_PORT").is_some_and(|v| !v.is_empty()) {
         std::process::exit(askpass::run());

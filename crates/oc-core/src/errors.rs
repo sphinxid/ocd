@@ -57,6 +57,16 @@ pub fn from_ai(e: &AIError) -> SessionError {
         retry_after_ms,
     };
     let body = e.body.as_deref().unwrap_or_default();
+    // OpenCode Console refuses a lapsed, paused or ended Go subscription with 403 and says why in its metadata, so it
+    // reads as Go's standing, not as a credential to replace (2.4.6, #68522).
+    if matches!(e.kind, ErrorKind::Authentication)
+        && !body.contains("subscription_sharing_usage_limit_exceeded")
+        && !body.contains("subscription_sharing_workplace_individual_usage_limit_exceeded")
+        && e.http.as_ref().is_some_and(|h| h.status == 403)
+        && GoRefusal::decode(e.body.as_deref()).is_some_and(|r| r.reason.is_some() && r.workspace.is_some())
+    {
+        return SessionError { kind: "provider.go-access".into(), ..error };
+    }
     // ChatGPT's usage limit arrives in HTTP and stream errors alike, whatever their reason, so its code decides the type.
     if body.contains("subscription_sharing_usage_limit_exceeded") {
         return SessionError { kind: "provider.chatgpt-limit".into(), ..error };
@@ -109,6 +119,35 @@ const FREE_USAGE_LIMIT_MESSAGE: &str =
     "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.";
 const BUDGET_LIMIT_MESSAGE: &str = "Workspace usage limit reached. Model use is paused until the limit resets.";
 const MODEL_BUDGET_LIMIT_MESSAGE: &str = "You've reached the spend limit for this model. Switch models to keep going.";
+
+/// `GoRefusal.decode` (2.4.6): what OpenCode Console's Go refusal says in its envelope's top-level `metadata`, from a
+/// provider error body. A field of the wrong shape decodes as absent instead of discarding the rest; only a Console
+/// workspace ID counts as a workspace.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GoRefusal {
+    pub workspace: Option<String>,
+    /// `none`, `upcoming`, `lapsed`, `paused` or `ended`.
+    pub reason: Option<String>,
+}
+
+impl GoRefusal {
+    pub fn decode(body: Option<&str>) -> Option<Self> {
+        static WORKSPACE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(?:org|wrk)_[A-Za-z0-9_-]+$").unwrap());
+        let value: serde_json::Value = serde_json::from_str(body?).ok()?;
+        let metadata = value.as_object()?.get("metadata")?.as_object()?;
+        let reason = metadata
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .filter(|r| ["none", "upcoming", "lapsed", "paused", "ended"].contains(r))
+            .map(String::from);
+        let workspace = metadata
+            .get("workspace")
+            .and_then(serde_json::Value::as_str)
+            .filter(|w| WORKSPACE.is_match(w))
+            .map(String::from);
+        Some(Self { workspace, reason })
+    }
+}
 
 /// Generic fallback (`{type:"unknown", message}`).
 pub fn unknown(e: &anyhow::Error) -> SessionError {
@@ -310,5 +349,48 @@ mod tests {
         assert!(e.message.contains("workspace admin"));
         assert_eq!(e.message, "You've reached the usage limit your ChatGPT workspace admin set for you. Ask them to raise it in the OpenAI Admin Console.");
         assert!(oc_ai::catalog::openai::token_sharing_forbids_retry(error.body.as_deref()));
+    }
+
+    // 2.4.6 (#68522): "types OpenCode Go's refusals for its subscription's standing apart from bad credentials"
+    #[test]
+    fn go_access_refusals() {
+        let message = "An active OpenCode Go subscription is required to use OpenCode Go models.";
+        let refuse = |body: &serde_json::Value| {
+            from_ai(&oc_ai::error::http_failure(
+                message.into(),
+                Some("https://opencode.ai/zen/go/v1/chat/completions"),
+                Some(403),
+                &IndexMap::new(),
+                Some(body.to_string()),
+            ))
+        };
+        let metadata = json!({
+            "workspace": "wrk_go",
+            "reason": "ended",
+            "action": {"kind": "renew", "url": "https://opencode.ai/console/wrk_go/go?comeback=1"},
+        });
+        let openai = json!({"error": {"type": "permission_error", "message": message}, "metadata": metadata});
+        assert_eq!(
+            serde_json::to_value(refuse(&openai)).unwrap(),
+            json!({"type": "provider.go-access", "message": message, "status": 403, "response": {"body": openai.to_string()}})
+        );
+        let anthropic = json!({"type": "error", "error": {"type": "permission_error", "message": message}, "metadata": metadata});
+        assert_eq!(refuse(&anthropic).kind, "provider.go-access");
+        let google = json!({"error": {"code": 403, "status": "UNKNOWN", "message": message}, "metadata": metadata});
+        assert_eq!(refuse(&google).kind, "provider.go-access");
+        // A Go Teams caller mismatch carries no standing, and any other 403 stays a credential problem.
+        assert_eq!(refuse(&json!({"error": {"type": "permission_error", "message": message}})).kind, "provider.auth");
+        let no_reason = json!({"error": {"type": "permission_error", "message": message}, "metadata": {"workspace": "wrk_go"}});
+        assert_eq!(refuse(&no_reason).kind, "provider.auth");
+        // A generic third-party 403 with metadata.reason but no Console workspace ID stays an auth error.
+        let no_workspace = json!({"error": {"type": "permission_error", "message": message}, "metadata": {"reason": "ended"}});
+        assert_eq!(refuse(&no_workspace).kind, "provider.auth");
+        // A field of the wrong shape is absent; the others still count.
+        assert_eq!(
+            GoRefusal::decode(Some(&json!({"metadata": {"workspace": "org_1", "reason": 3}}).to_string())),
+            Some(GoRefusal { workspace: Some("org_1".into()), reason: None })
+        );
+        assert_eq!(GoRefusal::decode(Some(&json!({"metadata": {"workspace": "acct 1", "reason": "paused"}}).to_string())).unwrap().workspace, None);
+        assert_eq!(GoRefusal::decode(Some("[]")), None);
     }
 }

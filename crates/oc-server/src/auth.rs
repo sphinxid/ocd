@@ -178,6 +178,17 @@ impl Auth {
         self.authorized(&credential_from_request(query, headers)) || self.authorized_cookie(headers)
     }
 
+    /// `pairedRequest` (2.4.6): whether the request signs in with a session a pairing link issued rather than the
+    /// server password, which wins.
+    pub(crate) fn paired_request(&self, query: &[(String, String)], headers: &HeaderMap) -> bool {
+        let credential = credential_from_request(query, headers);
+        let session = self.verify_session(&credential.password);
+        if !session && self.authorized(&credential) {
+            return false;
+        }
+        session || self.authorized_cookie(headers)
+    }
+
     fn authorized_cookie(&self, headers: &HeaderMap) -> bool {
         let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
         let name = session_cookie_name(host);

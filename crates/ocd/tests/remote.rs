@@ -1,5 +1,5 @@
 //! Remote access (`pair --remote`, `service set remote`) of the built binary, against the fake OpenTunnel service
-//! from `oc-tunnel` (127.0.0.1 only, through `OCD_TEST_OPENTUNNEL_API`).
+//! from `oc-tunnel` (127.0.0.1 only, through `OPENTUNNEL_API`).
 
 mod common;
 
@@ -42,7 +42,7 @@ struct Service<'a> {
 impl Service<'_> {
     fn run(&self, args: &[&str]) -> std::process::Output {
         let mut command = self.env.command(args);
-        command.env("OCD_TEST_OPENTUNNEL_API", &self.api);
+        command.env("OPENTUNNEL_API", &self.api);
         tokio::task::block_in_place(|| command.output().unwrap())
     }
 }
@@ -218,5 +218,35 @@ async fn service_set_remote_true_fails_when_the_tunnel_cannot_be_created() {
     );
     // Remote access stays off.
     assert!(!env.path("config/opencode/service.json").exists());
+    assert!(!env.path("data/opentunnel/default/tunnel.json").exists());
+}
+
+/// 2.4.6 (#68919): with a running service whose global config turns remote access off, `pair --remote` and
+/// `service set remote true` refuse before the consent, the tunnel or saving anything (service.test.ts).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_policy_that_turns_off_remote_access_refuses_it_before_the_cli_changes_anything() {
+    let relay = FakeRelay::start(Options::default()).await;
+    let env = common::Env::new();
+    let service = Service { env: &env, api: relay.api.to_string() };
+    std::fs::create_dir_all(env.path("config/opencode")).unwrap();
+    std::fs::write(
+        env.path("config/opencode/opencode.json"),
+        json!({ "policies": [{ "action": "experimental.server.pair", "resource": "*", "effect": "deny" }] }).to_string(),
+    )
+    .unwrap();
+    let port = free_port();
+    assert_eq!(service.run(&["service", "set", "port", &port.to_string()]).status.code(), Some(0));
+    let started = service.run(&["service", "start"]);
+    assert_eq!(started.status.code(), Some(0), "{}", common::text(&started.stderr));
+    let before = without_password(read_json(&env.path("config/opencode/service.json")));
+    for args in [&["pair", "--remote", "--yes"][..], &["service", "set", "remote", "true"][..]] {
+        let out = service.run(args);
+        assert_ne!(out.status.code(), Some(0), "{args:?}");
+        let text = format!("{}{}", common::text(&out.stdout), common::text(&out.stderr));
+        assert!(text.contains("Blocked by configuration policy: remote access is turned off"), "{args:?}: {text}");
+    }
+    let after = without_password(read_json(&env.path("config/opencode/service.json")));
+    assert_eq!(after, before);
+    assert!(after.get("remote").is_none() && after.get("remoteAccepted").is_none(), "{after}");
     assert!(!env.path("data/opentunnel/default/tunnel.json").exists());
 }

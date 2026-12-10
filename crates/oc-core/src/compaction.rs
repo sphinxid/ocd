@@ -912,7 +912,7 @@ struct Prepared {
     /// The `session.http.*` middleware.
     http: Option<Arc<dyn HttpHook>>,
     /// A compaction hook supplied the summary itself, so no model call happens.
-    result: Option<String>,
+    result: Option<crate::plugin_request::CompactionResult>,
 }
 
 struct Run<'a> {
@@ -1006,7 +1006,7 @@ impl Run<'_> {
         )
         .await
         .map_err(|e| Fail::Failure(SessionError::new("unknown", e.to_string())))?;
-        Ok(Prepared { request: req, http: shaped.http, result: shaped.result })
+        Ok(Prepared { request: req, http: shaped.http, result: shaped.compaction })
     }
 
     fn fit_output(&self, request: LLMRequest, size: Option<(u64, u64)>) -> LLMRequest {
@@ -1125,6 +1125,16 @@ impl Run<'_> {
         }
     }
 
+    /// `fromHook`: a request hook supplied the summary itself, so no model call happens. Its tokens are billed at
+    /// this model's prices, and its native window and metadata are kept (2.4.6).
+    fn supplied_result(&self, supplied: &crate::plugin_request::CompactionResult) -> Result<Res, Fail> {
+        if let Some(tokens) = supplied.tokens {
+            let cost = crate::usage::calculate_cost(&costs(self.model), &tokens, None);
+            self.spend(cost, tokens)?;
+        }
+        Ok(Res { text: supplied.summary.clone(), native: supplied.native.clone(), metadata: supplied.metadata.clone() })
+    }
+
     /// Sends the request as-is if it is estimated to fit `fit`, else `history` as-is if it fits `target`, and
     /// otherwise `history` as text aimed at `target` (see [`flatten_and_drop_oldest`]). Until the provider
     /// rejects something as too long, a request that cannot be made to fit is sent whole. A "too long" rejection
@@ -1146,8 +1156,8 @@ impl Run<'_> {
         history_is_prepared: bool,
         text: bool,
     ) -> Result<Res, Fail> {
-        if let Some(text) = &prepared.result {
-            return Ok(Res { text: text.clone(), native: None, metadata: None });
+        if let Some(supplied) = &prepared.result {
+            return self.supplied_result(supplied);
         }
         let messages = &self.loaded.messages;
         let model_ref = self.model.model_ref();
@@ -1306,7 +1316,10 @@ impl Run<'_> {
                     event: SessionEvent::CompactionEnded {
                         session_id: self.session_id.clone(),
                         reason: self.trigger.reason(),
-                        model: Some(self.model.model_ref()),
+                        // A window replays only on the model it is stamped with. One a hook supplied for a summary
+                        // was not written by the compaction agent's model, so it belongs to the session's model
+                        // (2.4.6, #68836).
+                        model: Some(if res.native.is_some() { self.loaded.resolved.model_ref() } else { self.model.model_ref() }),
                         native: res.native,
                         text: res.text,
                         cost,

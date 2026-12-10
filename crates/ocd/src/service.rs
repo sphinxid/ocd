@@ -21,6 +21,9 @@ use crate::client::{Client, Endpoint, Req};
 
 pub const POLL: Duration = Duration::from_millis(25);
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(2_000);
+/// The handoff saves running Code Mode scripts before it answers, so it gets a little longer than a regular request
+/// (2.4.6 `HANDOFF_TIMEOUT`, at least this).
+pub const HANDOFF_TIMEOUT: Duration = Duration::from_millis(3_000);
 pub const SPAWN_DELAY: Duration = Duration::from_millis(5_000);
 pub const MAX_SPAWN_DELAY: Duration = Duration::from_millis(30_000);
 pub const ENSURE_LIMIT: Duration = Duration::from_millis(120_000);
@@ -949,7 +952,7 @@ async fn pty_prepare(file: &Path, info: &Registration) {
         return;
     }
     let client = Client::new(&Endpoint { url: info.url.clone(), password: info.password.clone() });
-    let handoff = match client.call("experimental.persistentPty.handoff", Req::new().timeout(PROBE_TIMEOUT)).await {
+    let handoff = match client.call("experimental.persistentPty.handoff", Req::new().timeout(PROBE_TIMEOUT.max(HANDOFF_TIMEOUT))).await {
         Ok(body) => match body.get("handoff") {
             Some(Value::Null) => Some(Value::Null),
             Some(h) if is_handoff(h) && h.get("expiresAt").and_then(Value::as_f64).unwrap_or(0.0) > now_ms() => Some(h.clone()),

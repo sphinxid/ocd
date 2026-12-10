@@ -50,9 +50,30 @@ fn mkdir700(p: &Path) -> std::io::Result<()> {
     b.create(p)
 }
 
+/// Windows answers EPERM for a path whose deletion hasn't finished, where other systems say it exists or is gone
+/// (2.4.6, #68770).
+fn deleting(e: &std::io::Error) -> bool {
+    cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied
+}
+
+/// `makeLockDir`: waits out the previous owner's deletion, up to 2.5 seconds. A lock root that can't be written also
+/// answers EPERM on Windows, so this can't wait for as long as a held lock does.
+fn make_lock_dir(dir: &Path) -> std::io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        match mkdir700(dir) {
+            Err(e) if deleting(&e) && attempt < 8 => {
+                std::thread::sleep(Duration::from_millis(10 << attempt));
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
 fn try_acquire(dir: &Path, opts: &Options) -> anyhow::Result<Option<String>> {
     use std::io::ErrorKind;
-    match mkdir700(dir) {
+    match make_lock_dir(dir) {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
             if !stale(dir, opts.stale) {
@@ -67,7 +88,7 @@ fn try_acquire(dir: &Path, opts: &Options) -> anyhow::Result<Option<String>> {
                     }
                     return Ok(None);
                 }
-                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(e) if e.kind() == ErrorKind::NotFound || deleting(&e) => return Ok(None),
                 Err(e) => return Err(e.into()),
             }
             let result = (|| -> anyhow::Result<bool> {
@@ -75,7 +96,7 @@ fn try_acquire(dir: &Path, opts: &Options) -> anyhow::Result<Option<String>> {
                     return Ok(false);
                 }
                 let _ = std::fs::remove_dir_all(dir);
-                match mkdir700(dir) {
+                match make_lock_dir(dir) {
                     Ok(()) => Ok(true),
                     Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
                     Err(e) => Err(e.into()),
@@ -183,5 +204,28 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         let _ = self.release_inner();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 2.4.6 (#68770): only Windows answers EPERM for a lock directory it is still deleting.
+    #[test]
+    fn only_windows_takes_eperm_for_a_directory_being_deleted() {
+        assert_eq!(deleting(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)), cfg!(windows));
+        assert!(!deleting(&std::io::Error::from(std::io::ErrorKind::NotFound)));
+        assert!(!deleting(&std::io::Error::from(std::io::ErrorKind::AlreadyExists)));
+    }
+
+    /// A directory that can be made is made at once, and an existing one is reported as such.
+    #[test]
+    fn makes_the_lock_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("lock");
+        make_lock_dir(&dir).unwrap();
+        assert!(dir.is_dir());
+        assert_eq!(make_lock_dir(&dir).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
     }
 }

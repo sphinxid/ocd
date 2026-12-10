@@ -97,8 +97,8 @@ literal_enum!(
     /// `ConfigPolicy.Action`: `provider.use` (a provider ID), `tool.use` (`<tool>:<input>`), `experimental.tool.auto`
     /// (as `tool.use`; `deny` asks every time: no Allow always, never approved unattended) and
     /// `experimental.permission.save` (as `tool.use`; `deny` turns off Allow always and ignores saved approvals, 2.4.5
-    /// #67687), `experimental.server.pair` (resource `*`; `deny` turns remote access off, 2.4.6 #68919; accepted
-    /// here, the policy itself comes later), `integration.connect`
+    /// #67687), `experimental.server.pair` (resource `*`; `deny` turns remote access off: pairing, paired devices,
+    /// connections from other machines and the remote access tunnel, 2.4.6 #68919), `integration.connect`
     /// (an integration ID: which integrations are listed and connectable), `integration.use`
     /// (`<integration>#<account>`, or the bare integration ID for connectionless use), and `mcp.use`, `skill.use`,
     /// `plugin.use` (an MCP server name, skill ID or plugin target), and `websearch.use` (a web search provider ID,

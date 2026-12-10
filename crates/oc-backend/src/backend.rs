@@ -864,6 +864,10 @@ impl Backend for Engine {
         self.machines_on().await
     }
 
+    async fn remote_access_denied(&self) -> Option<String> {
+        self.remote_access_denied_message().await
+    }
+
     async fn experimental_machine_list(&self, _ctx: &RequestContext, _req: ExperimentalMachineListRequest) -> Result<Vec<MachineInfo>, ApiError> {
         from_json(Value::Array(self.machine_list().await?))
     }
@@ -2469,6 +2473,15 @@ impl Engine {
     async fn statements(&self, directory: &str) -> Result<Vec<oc_config::policy::Statement>, ApiError> {
         let loc = self.locations.get(directory).await?;
         Ok(oc_config::policy::statements(&loc.location.entries))
+    }
+
+    /// `RemoteAccess.make` (2.4.6, #68919): the `experimental.server.pair` statement denying remote access, if any.
+    /// Managed policy is server-wide, so it is read from the server's base config Location as loaded now.
+    pub async fn remote_access_denied_message(&self) -> Option<String> {
+        let directory = self.app.global.config.display().to_string();
+        let statements = self.statements(&directory).await.ok()?;
+        let policy = oc_config::policy::find(&statements, oc_config::schema::PolicyAction::ExperimentalServerPair, "*")?;
+        (policy.effect == oc_config::schema::PolicyEffect::Deny).then(|| format!("{}: remote access is turned off", policy.message))
     }
 
     /// `requireConnectable`: `integration.connect` decides which integrations can be connected (MCP logins skip it).

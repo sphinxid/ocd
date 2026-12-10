@@ -2921,6 +2921,15 @@ async fn watch_events(agent: Arc<Agent>) {
                     agent.conn.update(sid, json!({"sessionUpdate": "session_info_update", "title": data.get("title")}));
                 }
             }
+            // ACP has no goal update, so each change to a session's goal is sent as `session_info_update` metadata,
+            // `null` once the goal is cleared (2.4.6, #68394).
+            "rpc.opencode.goal.changed" => {
+                let sid = s(&data, "sessionID");
+                if agent.sessions.lock().contains_key(sid) {
+                    let goal = data.get("goal").cloned().unwrap_or(Value::Null);
+                    agent.conn.update(sid, json!({"sessionUpdate": "session_info_update", "_meta": {"opencode/goal": goal}}));
+                }
+            }
             "location.shutdown" => agent.location_shutdown(event.pointer("/location/directory").and_then(Value::as_str)),
             "model.updated" | "agent.updated" | "command.updated" | "skill.updated" | "provider.updated" => {
                 let dir = event.pointer("/location/directory").and_then(Value::as_str).map(fs_resolve);

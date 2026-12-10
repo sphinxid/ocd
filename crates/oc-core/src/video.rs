@@ -194,11 +194,20 @@ pub struct VideoGeneration {
     /// The check running for each job (`FiberMap`).
     checks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     started: std::sync::atomic::AtomicBool,
+    /// Rung by a new submission, so its first status read follows at once instead of at the next tick (2.4.6, a
+    /// dropping queue of one).
+    wake: Arc<tokio::sync::Notify>,
 }
 
 impl VideoGeneration {
     pub fn new(engine: Weak<Engine>) -> Self {
-        Self { engine, owner: uuid_like(), checks: Mutex::new(HashMap::new()), started: std::sync::atomic::AtomicBool::new(false) }
+        Self {
+            engine,
+            owner: uuid_like(),
+            checks: Mutex::new(HashMap::new()),
+            started: std::sync::atomic::AtomicBool::new(false),
+            wake: Arc::new(tokio::sync::Notify::new()),
+        }
     }
 
     fn engine(&self) -> Option<Arc<Engine>> {
@@ -328,7 +337,11 @@ impl VideoGeneration {
     }
 
     /// A status read that fails is tried again at the next check: the provider may be briefly unavailable.
-    async fn check(&self, id: &str, job: &Record, now: i64) {
+    async fn check(&self, id: &str, now: i64) {
+        // Read again rather than trust the tick's scan, which can predate a check of this job that finished since
+        // (2.4.6, #68762).
+        let Some(job) = self.load(id).filter(|job| job.status == "running") else { return };
+        let job = &job;
         if now >= job.created + DEADLINE_MS {
             let error = "The provider had no result 2h after submission".to_string();
             return self.finish(id, job, Outcome::Error { reason: "unknown".into(), error }).await;
@@ -396,6 +409,7 @@ impl VideoGeneration {
                 .db
                 .kv_set(&format!("{PREFIX}{id}"), &record.encode())
                 .map_err(|e| GenerateError::Unavailable { message: e.to_string(), service: None })?;
+            this.wake.notify_one();
             Ok(id)
         });
         submit.await.map_err(|e| GenerateError::Unavailable { message: e.to_string(), service: None })?
@@ -436,10 +450,11 @@ impl VideoGeneration {
         if job.status != "running" {
             return Ok(());
         }
+        // Recorded before the running check stops, so a tick can't start another check in between.
+        self.finish(id, &job, Outcome::Error { reason: "cancelled".into(), error: "The video generation was cancelled".into() }).await;
         if let Some(check) = self.checks.lock().remove(id) {
             check.abort();
         }
-        self.finish(id, &job, Outcome::Error { reason: "cancelled".into(), error: "The video generation was cancelled".into() }).await;
         // Best effort: some providers can't cancel, and the paid job then runs to completion on their side.
         if let Some(engine) = self.engine() {
             let _ = engine.generate_video_cancel(&job.location.directory, &job.model, job.remote.as_deref().unwrap_or_default()).await;
@@ -475,7 +490,7 @@ impl VideoGeneration {
                         let _ = db.kv_remove(&key);
                     }
                 }
-                Some(job) if job.status == "running" && valid_id(&id) => running.push((id, job)),
+                Some(job) if job.status == "running" && valid_id(&id) => running.push(id),
                 Some(_) => {}
             }
         }
@@ -495,18 +510,23 @@ impl VideoGeneration {
             }
             return;
         }
-        for (id, job) in running {
+        for id in running {
             if checks.contains_key(&id) {
                 continue;
             }
             let this = self.clone();
             let key = id.clone();
-            checks.insert(key, tokio::spawn(async move { this.check(&id, &job, now).await }));
+            checks.insert(key, tokio::spawn(async move { this.check(&id, now).await }));
         }
     }
 
     /// Starts the check loop once (the layer's forked repeat).
     pub fn run(self: &Arc<Self>) {
+        self.run_every(INTERVAL);
+    }
+
+    /// [`VideoGeneration::run`] with another poll interval (`PollInterval`, for tests).
+    pub fn run_every(self: &Arc<Self>, interval: Duration) {
         if self.started.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
@@ -515,8 +535,13 @@ impl VideoGeneration {
             loop {
                 let Some(service) = this.upgrade() else { return };
                 service.tick().await;
+                let woken = service.wake.clone();
                 drop(service);
-                tokio::time::sleep(INTERVAL).await;
+                // The next tick follows the interval, or a new submission at once.
+                tokio::select! {
+                    _ = tokio::time::sleep(interval) => {}
+                    _ = woken.notified() => {}
+                }
             }
         });
     }

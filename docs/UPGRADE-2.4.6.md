@@ -196,3 +196,39 @@ Filled in as batches land.
   a media-count 400 then success (3 images, retry trimmed to 1 with the removal notice), and a 413 that compacts and
   continues. They are identical apart from the Code Mode instruction and system prompt texts (other batches) and the
   completion order of parallel tool results.
+- **S4** (done): the remote access policy (#68919). While `experimental.server.pair` is denied for `*` in the
+  server's base config, `server.pair` and `server.connect` answer `403 ForbiddenError` "Blocked by configuration
+  policy: remote access is turned off", and a layer inside the gate refuses the same way requests from another
+  machine (the server now tracks the peer address; loopback, mapped or not, and requests without a socket are local)
+  and requests signed in with a paired session (token or cookie; the password wins over a cookie). The service logs
+  `<message>; not starting the remote access tunnel` and starts no tunnel. `pair --remote` (before the consent and
+  again once the service is up) and `service set remote true` first ask a running service for its global-config
+  policies (`config.get` at the config directory; the last matching all-star statement over the documents in
+  reverse) and refuse with "Blocked by configuration policy: remote access is turned off"; they never start a service
+  to ask. The system prompts' parallel tool-call line (#68947) and the `opencode` skill's API link (#68488) follow
+  2.4.6. A resume that arrives while an execution's drains settle waits for it and runs fresh (#68568). A window a
+  compaction hook supplies is stamped with the session's model (#68836); the hook result is decoded as upstream's
+  `{summary, native?, metadata?, tokens?}` (it was taken as a string), its tokens are billed, and hook messages and
+  stored windows given under `native` read the same as `providerMetadata` (#68531; hooks still see
+  `providerMetadata`). A 403 authentication error with an OpenCode Go refusal (reason and `org_`/`wrk_` workspace in
+  `metadata`) becomes `provider.go-access` (#68522). A video check re-reads its job and does nothing unless it is still
+  running, and a submission wakes the poller at once (#68762, #68428). ACP forwards a session's goal changes as
+  `session_info_update` with `_meta["opencode/goal"]` (`null` once cleared, #68394). `OSC7577_TOKEN` is removed from
+  the process environment at startup (#68676). On Windows the lock directory's mkdir waits out a directory still being
+  deleted (EPERM, 8 tries over about 2.5 s) and a breaker that loses that race is not acquired (#68770). The edit
+  tool's CRLF cases were checked against #68633's fast paths (same bytes; a test for the uniform cases added).
+  OpenTunnel follows 0.6.2: `OPENTUNNEL_API` (when set and not empty) picks the service, replacing the test-only
+  `OCD_TEST_OPENTUNNEL_API`, and the user agent is `opentunnel-sdk/0.6.2`; tests use only the loopback fake. The
+  persistent-PTY handoff call on service replacement waits at least 3 s (client side of #68168). Tests ported or
+  added: upstream's remote-access cases (deny, no policy, the engine reporting the denial) with injected peers, the
+  CLI refusal leaving `service.json` unchanged, the peer and policy-lookup rules, the session coordinator's resume
+  during settlement, a compaction hook window replaying on the session's model with no model call, the go-access
+  cases, the `native` key, the video wake-up, ACP goal updates, the token kept from a shell tool child, the lock
+  helpers and `OPENTUNNEL_API`. Side by side with the 2.4.6 binary (through the guard): `serve` with and without the
+  deny policy, 13 identical answers (pair, connect as JSON and HTML, info with the password, with nothing and with a
+  paired session); a service with a remote route under the deny policy, the same log line and no tunnel URL; `pair
+  --remote --yes` and `service set remote true` against a running service, both refused with the same message and
+  `service.json` unchanged (upstream also prints its stack trace); the parity scenarios `acp_246_goal_updates` (new,
+  identical) and `loop_llm_request`, whose system prompt carries the new line in both (left: the Code Mode catalog
+  lines, S6). A non-loopback peer was only checked with injected peer addresses, as upstream's own test does. Left:
+  the plugin host's between-plugin `native` → `providerMetadata` conversion comes with S17's helper rebuild.

@@ -192,7 +192,7 @@ async fn creates_a_tunnel_and_forwards_tls_connections() {
     assert_eq!(csr["dns"], json!([hostname, format!("*.{hostname}")]));
     assert_eq!(csr["signature_valid"], json!(true));
     let create = log.iter().find(|e| e["http"] == "POST /api/tunnel").unwrap();
-    assert_eq!(create["headers"]["user-agent"], "opentunnel-sdk/0.6.1");
+    assert_eq!(create["headers"]["user-agent"], "opentunnel-sdk/0.6.2");
     assert_eq!(create["body"], "{}");
     let upgrade = log.iter().find(|e| e["http"] == "GET /api/tunnel/:id/connect").unwrap();
     assert_eq!(upgrade["headers"]["sec-websocket-protocol"], "opentunnel");
@@ -476,7 +476,7 @@ async fn api_calls_the_certificate_check_and_the_bridge_go_through_the_proxy() {
         .filter_map(|h| h.iter().find(|l| l.to_ascii_lowercase().starts_with("user-agent:")).cloned())
         .map(|l| l.split_once(':').unwrap().1.trim().to_string())
         .collect();
-    assert!(agents.contains(&"opentunnel-sdk/0.6.1".to_string()), "{agents:?}");
+    assert!(agents.contains(&"opentunnel-sdk/0.6.2".to_string()), "{agents:?}");
     assert!(agents.contains(&"Bun/1.4.4".to_string()), "{agents:?}");
     assert!(gets.iter().all(|h| h.iter().any(|l| l.eq_ignore_ascii_case("proxy-connection: Keep-Alive"))));
     // The bridge's CONNECT is exactly Bun's.
@@ -687,4 +687,27 @@ async fn route_conflicts_and_proxy_protocol_routes() {
     wait_for(&events, |e| e == &Event::Disconnected { reason: "attach failed: route_conflict".into() }).await;
     wait_for(&events, |e| matches!(e, Event::Reconnecting { .. })).await;
     pending.abort();
+}
+
+/// 0.6.2: `OPENTUNNEL_API` picks the service when no API is given; an empty one is unset, and one that is not a URL
+/// fails instead of falling back to the public service.
+#[test]
+fn the_default_api_comes_from_the_environment() {
+    // SAFETY: no other test in this crate reads the variable; it is restored before returning.
+    let saved = std::env::var_os(crate::API_ENV);
+    let at = |value: Option<&str>| {
+        match value {
+            Some(v) => unsafe { std::env::set_var(crate::API_ENV, v) },
+            None => unsafe { std::env::remove_var(crate::API_ENV) },
+        }
+        crate::default_api().map(|u| u.to_string()).map_err(|e| e.to_string())
+    };
+    assert_eq!(at(None), Ok("https://opentunnel.xyz/".to_string()));
+    assert_eq!(at(Some("")), Ok("https://opentunnel.xyz/".to_string()));
+    assert_eq!(at(Some("http://127.0.0.1:8787")), Ok("http://127.0.0.1:8787/".to_string()));
+    assert!(at(Some("not a url")).is_err());
+    match saved {
+        Some(v) => unsafe { std::env::set_var(crate::API_ENV, v) },
+        None => unsafe { std::env::remove_var(crate::API_ENV) },
+    }
 }

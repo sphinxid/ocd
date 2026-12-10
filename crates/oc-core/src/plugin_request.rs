@@ -53,10 +53,34 @@ pub struct Shaped {
     /// Advertised tool name → registered tool name, after hooks renamed or removed tools; `None`
     /// when no hook ran (every advertised name is its own).
     pub tools: Option<HashMap<String, String>>,
-    /// `result` set by a compaction/title hook: the model call is skipped.
+    /// `result` set by a title hook: the model call is skipped.
     pub result: Option<String>,
+    /// `result` set by a compaction hook (`SessionCompactionResult`): the model call is skipped.
+    pub compaction: Option<CompactionResult>,
     /// The `session.http.*` middleware (`StreamOptions.http`), when a plugin registered either hook.
     pub http: Option<Arc<dyn HttpHook>>,
+}
+
+/// `SessionCompactionResult`: a summary a compaction hook supplied instead of the model. `native.messages`, when set,
+/// is a provider replacement window that replays instead of `summary`; `tokens` is billed as the compaction's.
+#[derive(Debug, Clone, Default)]
+pub struct CompactionResult {
+    pub summary: String,
+    pub native: Option<Map<String, Value>>,
+    pub metadata: Option<Map<String, Value>>,
+    pub tokens: Option<oc_schema::TokenUsage>,
+}
+
+impl CompactionResult {
+    fn decode(value: &Value) -> Option<Self> {
+        let object = value.as_object()?;
+        Some(Self {
+            summary: object.get("summary")?.as_str()?.to_string(),
+            native: object.get("native").and_then(Value::as_object).cloned(),
+            metadata: object.get("metadata").and_then(Value::as_object).cloned(),
+            tokens: object.get("tokens").cloned().and_then(|t| serde_json::from_value(t).ok()),
+        })
+    }
 }
 
 impl std::fmt::Debug for Shaped {
@@ -146,7 +170,9 @@ pub async fn shape(
         if let Some(system) = out.get("system").cloned().and_then(|v| serde_json::from_value::<Vec<SystemPart>>(v).ok()) {
             req.system = system;
         }
-        if let Some(messages) = out.get("messages").cloned().and_then(|v| serde_json::from_value(v).ok()) {
+        // Hooks see provider metadata as `providerMetadata` (`SessionHookMessage.toHook`, 2.4.6); a hook that set
+        // `native` replaces it (`fromHook`).
+        if let Some(messages) = out.get("messages").cloned().map(crate::hook_message::from_hook).and_then(|v| serde_json::from_value(v).ok()) {
             req.messages = messages;
         }
         let options = out.get("options").and_then(Value::as_object).cloned().unwrap_or_default();
@@ -178,10 +204,12 @@ pub async fn shape(
             req.tools = tools;
             shaped.tools = Some(renames);
         }
-        if matches!(kind, Kind::Compaction | Kind::Title) {
-            shaped.result = out.get("result").and_then(Value::as_str).map(String::from);
+        match kind {
+            Kind::Title => shaped.result = out.get("result").and_then(Value::as_str).map(String::from),
+            Kind::Compaction => shaped.compaction = out.get("result").and_then(CompactionResult::decode),
+            _ => {}
         }
-    } else if matches!(kind, Kind::Compaction | Kind::Title) {
+    } else if kind == Kind::Title {
         shaped.result = preset;
     }
     // Strip the stored metadata hooks could read, so it never reaches the provider (#63590).

@@ -65,6 +65,12 @@ fn start_mock() -> (u16, Arc<Mutex<Vec<&'static str>>>) {
                     json!({"id":"c","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
                 ]);
             }
+            if text.contains("ENV_TOKEN") && !has_tool_result {
+                return sse(&[
+                    json!({"id":"c","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"shell","arguments":"{\"command\":\"echo token=${OSC7577_TOKEN-unset}\"}"}}]}}]}),
+                    json!({"id":"c","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+                ]);
+            }
             if text.contains("USE_TOOL") && !has_tool_result {
                 return sse(&[
                     json!({"id":"c","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"hello.txt\"}"}}]}}]}),
@@ -385,6 +391,23 @@ fn run_streams_text_and_tools_from_a_mock_provider() {
     let out = env.run(&["run", "--standalone", "--server", "http://127.0.0.1:1", "x"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(common::text(&out.stderr).contains("--server and --standalone cannot be combined"));
+}
+
+/// 2.4.6 (#68676): the pane's OSC 7577 resume token is removed from the CLI's environment at startup, so no child sees
+/// it: here a shell the standalone server runs for the model.
+#[cfg(unix)]
+#[test]
+fn osc7577_token_reaches_no_child() {
+    let env = common::Env::new();
+    let (provider, _) = start_mock();
+    write_config(&env, provider);
+    let out = env.command(&["run", "--standalone", "--format", "json", "ENV_TOKEN", "now"]).env("OSC7577_TOKEN", "pane-secret").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", common::text(&out.stderr));
+    let stdout = common::text(&out.stdout);
+    let tool = stdout.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).find(|l| l["type"] == "tool_use").expect("tool_use");
+    let output = tool["part"]["state"]["output"].as_str().unwrap();
+    assert!(output.contains("token=unset"), "{output}");
+    assert!(!stdout.contains("pane-secret"), "{stdout}");
 }
 
 /// 2.4.3 (#67047): `run` works in the process's directory, not `$PWD`, and resolves a relative `--file` there too: a

@@ -653,6 +653,7 @@ async fn pair(global: &Global, input: &Input) -> anyhow::Result<i32> {
         anyhow::bail!("--remote cannot be combined with --url");
     }
     if remote && info.remote.is_none() {
+        assert_remote_allowed(&config, None).await?;
         if let Consent::Refused(code) = remote_consent(&config, &info, input.flag("yes"), &TerminalPrompt)? {
             return Ok(code);
         }
@@ -661,6 +662,10 @@ async fn pair(global: &Global, input: &Input) -> anyhow::Result<i32> {
     }
     let endpoint = service::ensure(&config.options(false)?, None).await?;
     let client = Client::new(&endpoint);
+    // Before waiting for the tunnel URL, so a deny policy fails at once instead of timing out.
+    if remote {
+        assert_remote_allowed(&config, Some(&client)).await?;
+    }
     let urls: Vec<String> = if remote {
         vec![remote_url(&client, &config).await?]
     } else {
@@ -794,6 +799,49 @@ pub fn remote_consent(
     next.remote_accepted = Some(true);
     config.write(&next)?;
     Ok(Consent::Accepted)
+}
+
+/// `assertRemoteAllowed` (2.4.6, #68919): a read-only policy check against a service that is already running (it
+/// never starts one or issues a pairing code), so a deny policy fails before the consent prompt, the tunnel, the
+/// restart or saving `remote`. With no running service there is nothing to ask, and the service refuses later.
+async fn assert_remote_allowed(config: &ServiceConfig, client: Option<&Client>) -> anyhow::Result<()> {
+    let discovered;
+    let client = match client {
+        Some(client) => client,
+        None => match service::discover(&config.registration_file_migrated(), None).await {
+            Some(endpoint) => {
+                discovered = Client::new(&endpoint);
+                &discovered
+            }
+            None => return Ok(()),
+        },
+    };
+    let directory = config.global.config.display().to_string();
+    let entries = client.call("config.get", Req::new().location(&directory)).await?;
+    if remote_policy_denies(&entries) {
+        anyhow::bail!("Blocked by configuration policy: remote access is turned off");
+    }
+    Ok(())
+}
+
+/// The policy `assertRemoteAllowed` goes by: over the document entries in reverse, the last
+/// `experimental.server.pair` statement whose resource is all stars (with at most one `?`).
+fn remote_policy_denies(entries: &Value) -> bool {
+    static STAR: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^\**[*?]\**$").expect("regex"));
+    // `toReversed().flatMap(...).findLast(...)`: the documents in their own order, each one's statements from last
+    // to first.
+    entries
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e.get("type").and_then(Value::as_str) == Some("document"))
+        .flat_map(|e| e.pointer("/info/policies").and_then(Value::as_array).into_iter().flatten().rev())
+        .find(|p| {
+            p.get("action").and_then(Value::as_str) == Some("experimental.server.pair")
+                && p.get("resource").and_then(Value::as_str).is_some_and(|r| STAR.is_match(r))
+        })
+        .is_some_and(|p| p.get("effect").and_then(Value::as_str) == Some("deny"))
 }
 
 /// The remote URL among the server's URLs: the one on `<route>.<tunnel hostname>`.
@@ -956,6 +1004,10 @@ async fn service_set(global: &Global, input: &Input) -> anyhow::Result<i32> {
     let key = input.str("key").unwrap_or_default();
     let value = input.str("value").unwrap_or_default();
     let nested = input.str("nestedValue");
+    // Ask the running service first, if one is up, so a deny policy refuses before the tunnel is set up.
+    if key == "remote" && value == "true" {
+        assert_remote_allowed(&config, None).await?;
+    }
     let selected = config_key(&key)?;
     if selected != "env" && nested.is_some() {
         anyhow::bail!("Usage: ocd service set {selected} <value>");
@@ -1073,6 +1125,25 @@ async fn service_unset(global: &Global, input: &Input) -> anyhow::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `assertRemoteAllowed`'s lookup (2.4.6): only document entries, only all-star resources (one `?` allowed), and
+    /// over the documents in reverse the last statement that matches.
+    #[test]
+    fn remote_policy_lookup() {
+        let pair = |resource: &str, effect: &str| serde_json::json!({"action": "experimental.server.pair", "resource": resource, "effect": effect});
+        let doc = |policies: Vec<Value>| serde_json::json!({"type": "document", "info": {"policies": policies}});
+        let entries = |list: Vec<Value>| Value::Array(list);
+        assert!(!remote_policy_denies(&entries(vec![])));
+        assert!(remote_policy_denies(&entries(vec![doc(vec![pair("*", "deny")])])));
+        assert!(remote_policy_denies(&entries(vec![doc(vec![pair("**?*", "deny")])])));
+        assert!(!remote_policy_denies(&entries(vec![doc(vec![pair("a*", "deny")])])));
+        assert!(!remote_policy_denies(&entries(vec![doc(vec![pair("??", "deny")])])));
+        assert!(!remote_policy_denies(&entries(vec![serde_json::json!({"type": "plugin", "info": {"policies": [pair("*", "deny")]}})])));
+        // Within a document the later statement wins; across documents the first document's.
+        assert!(!remote_policy_denies(&entries(vec![doc(vec![pair("*", "deny"), pair("*", "allow")])])));
+        assert!(remote_policy_denies(&entries(vec![doc(vec![pair("*", "deny")]), doc(vec![pair("*", "allow")])])));
+        assert!(!remote_policy_denies(&entries(vec![doc(vec![]), doc(vec![pair("*", "allow")]), doc(vec![pair("*", "deny")])])));
+    }
 
     /// An output that records what was written and can be closed after a number of writes.
     struct Out {

@@ -18966,6 +18966,12 @@ pub trait Backend: Send + Sync + 'static {
     async fn machines_enabled(&self) -> bool {
         false
     }
+    /// Why managed policy turns off remote access, if it does (2.4.6 `RemoteAccess.make`): the denial message of the
+    /// last `experimental.server.pair` statement matching `*` in the server's base configuration, with
+    /// `: remote access is turned off`. Not an operation.
+    async fn remote_access_denied(&self) -> Option<String> {
+        None
+    }
     /// `experimental.browser.tunnel`: consumes a single-use ticket bound to the request's location, session,
     /// connection and protocol; `None` refuses the upgrade (403).
     async fn browser_tunnel_consume(&self, ctx: &RequestContext, req: crate::backend::BrowserTunnelRequest) -> Option<crate::backend::BrowserTunnelUpgrade> {

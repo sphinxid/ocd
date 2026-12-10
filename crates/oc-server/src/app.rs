@@ -216,6 +216,28 @@ pub(crate) async fn gate(State(app): State<Arc<App>>, req: Request, next: Next) 
     unavailable(status).into_response()
 }
 
+/// `remotePeer` (2.4.6): a request from another machine. Requests without a socket (embedded routes) have no peer
+/// address and never count; an IPv4-mapped loopback address is loopback.
+pub(crate) fn remote_peer(address: Option<std::net::IpAddr>) -> bool {
+    static LOOPBACK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(127\.|::1$|::ffff:127\.)").expect("regex"));
+    address.is_some_and(|ip| !LOOPBACK.is_match(&ip.to_string()))
+}
+
+/// `RemoteAccess.layer` (2.4.6, #68919): while managed policy denies `experimental.server.pair`, requests from other
+/// machines and from paired devices are refused. Tunnel traffic arrives over loopback, so a device on the tunnel is
+/// stopped by its paired session, and the tunnel itself does not start. Runs after the process-level gate, around
+/// every route.
+pub(crate) async fn remote_access(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
+    let peer = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
+    if !remote_peer(peer) && !app.auth.paired_request(&parse_query(req.uri().query()), req.headers()) {
+        return next.run(req).await;
+    }
+    match app.backend.remote_access_denied().await {
+        None => next.run(req).await,
+        Some(message) => json_response(StatusCode::FORBIDDEN, &json!({ "_tag": "ForbiddenError", "message": message })),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,5 +278,20 @@ mod tests {
         assert!(!has_pty_ticket(&Method::GET, path, &q(&[("ticket", "t"), ("ticket", "u")])));
         assert!(!has_pty_ticket(&Method::GET, path, &q(&[("ticket", "")])));
         assert!(!has_pty_ticket(&Method::GET, "/api/pty/pty_1", &q(&[("ticket", "t")])));
+    }
+
+    /// `remotePeer`: loopback peers, mapped or not, are local; a missing peer (no socket) is never remote.
+    #[test]
+    fn remote_peers() {
+        let ip = |s: &str| Some(s.parse::<std::net::IpAddr>().unwrap());
+        assert!(!remote_peer(None));
+        assert!(!remote_peer(ip("127.0.0.1")));
+        assert!(!remote_peer(ip("127.8.9.10")));
+        assert!(!remote_peer(ip("::1")));
+        assert!(!remote_peer(ip("::ffff:127.0.0.1")));
+        assert!(remote_peer(ip("192.168.1.20")));
+        assert!(remote_peer(ip("::ffff:192.168.1.20")));
+        assert!(remote_peer(ip("fe80::1")));
+        assert!(remote_peer(ip("10.0.0.1")));
     }
 }

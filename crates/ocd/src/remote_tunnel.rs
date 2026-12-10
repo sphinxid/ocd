@@ -11,18 +11,14 @@ use tokio::sync::watch;
 
 use crate::term::{EOL, write_stderr};
 
-/// Test-only: the OpenTunnel API to use instead of `https://opentunnel.xyz` (a local fake service). Upstream has no
-/// such setting.
-pub const API_OVERRIDE: &str = "OCD_TEST_OPENTUNNEL_API";
-
 const PROFILE: &str = "default";
 
-fn client() -> oc_tunnel::Client {
-    let api = std::env::var(API_OVERRIDE)
-        .ok()
-        .and_then(|v| url::Url::parse(&v).ok())
-        .unwrap_or_else(|| url::Url::parse(oc_tunnel::DEFAULT_API).expect("api url"));
-    oc_tunnel::Client::new(api, oc_tunnel::Storage::xdg())
+/// The OpenTunnel API: `OPENTUNNEL_API` when set and not empty, else `https://opentunnel.xyz` (`@opentunnel/client`
+/// 0.6.2). A value that is not a URL fails the tunnel, as `new URL` does in the SDK, rather than falling back to the
+/// public service.
+fn client() -> Result<oc_tunnel::Client, oc_tunnel::Error> {
+    let api = oc_tunnel::default_api()?;
+    Ok(oc_tunnel::Client::new(api, oc_tunnel::Storage::xdg()))
 }
 
 /// An error's cause as `<name>: <message>`: the API error's `_tag`, or `Error` for the attach error (a plain `Error`
@@ -96,7 +92,16 @@ pub async fn run(
     on_url: impl Fn(Option<String>) + Send,
     mut stop: watch::Receiver<bool>,
 ) {
-    let client = client();
+    let client = match client() {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::error!(
+                cause = %format!("Cause([Die({})])", describe(&error)),
+                "remote access tunnel stopped; run `ocd service set remote true` to retry"
+            );
+            return;
+        }
+    };
     let mut attempt = 0u32;
     loop {
         let routes = oc_tunnel::routes::routes([(route.clone(), target.clone())]);
@@ -149,7 +154,7 @@ pub async fn run(
 /// A device without a tunnel creates its shared one here, in the foreground, because issuing the certificate takes a
 /// while; the service then only attaches its route on start. An interrupted issuance resumes next time.
 pub async fn ensure() -> anyhow::Result<String> {
-    let client = client();
+    let client = client().map_err(inspected)?;
     let work = async {
         if client.get(PROFILE)?.is_none() {
             write_stderr(&format!("Setting up remote access; this can take a minute...{EOL}"));

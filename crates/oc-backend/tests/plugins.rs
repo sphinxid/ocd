@@ -214,6 +214,13 @@ async fn setup_global(plugins: Value, turns: Vec<Turn>, extra: Value, global_con
         }}
     });
     for (key, value) in extra.as_object().cloned().unwrap_or_default() {
+        // Providers join the mock one.
+        if key == "providers" {
+            for (id, provider) in value.as_object().cloned().unwrap_or_default() {
+                config["providers"][id] = provider;
+            }
+            continue;
+        }
         config[key] = value;
     }
     std::fs::write(cwd.join("opencode.json"), config.to_string()).unwrap();
@@ -548,6 +555,46 @@ async fn request_metadata_and_fork_hook() {
     assert_eq!(inbox[0]["id"], json!(format!("msg_fork_notice_{fork}")), "{inbox}");
     let got = s.h.get(&format!("/api/session/{fork}")).await.json()["data"].clone();
     assert_eq!(got["fork"]["sessionID"], json!(session));
+    s.shutdown().await;
+}
+
+/// 2.4.6 (#68836, #68531): a window a `session.compaction` hook supplies replays on the session's model even when the
+/// compaction agent runs on another one, the hook's tokens are billed, and no model call is made for it.
+#[tokio::test]
+async fn a_compaction_hook_window_replays_on_the_session_model() {
+    require_bun!();
+    // The compaction agent runs on another provider's model, which is never called.
+    let s = setup_with(
+        json!([fixture("compaction-window-plugin")]),
+        vec![Turn::Text("first answer"), Turn::Text("second answer")],
+        json!({
+            "agents": {"compaction": {"model": "other/m2"}},
+            "providers": {"other": {
+                "name": "Other",
+                "package": "@opencode/ai/providers/openai-compatible",
+                "settings": {"baseURL": "http://127.0.0.1:9/v1", "apiKey": "test"},
+                "models": {"m2": {"name": "Other Two", "limit": {"context": 100000, "output": 4096}}}
+            }}
+        }),
+    )
+    .await;
+    let session = s.h.session().await;
+    s.run(&session, "old conversation").await;
+    assert_eq!(s.mock.bodies.lock().len(), 1);
+    let r = s.h.post(&format!("/api/session/{session}/compact"), json!({})).await;
+    assert_eq!(r.status, 200, "{:?}", String::from_utf8_lossy(&r.body));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_secs(60), s.h.app.coordinator().await_idle(&session)).await.unwrap();
+    // The hook answered: the model was not asked to summarize.
+    assert_eq!(s.mock.bodies.lock().len(), 1);
+    s.run(&session, "next question").await;
+    let bodies = s.mock.bodies.lock().clone();
+    assert_eq!(bodies.len(), 2);
+    let sent = bodies[1]["messages"].to_string();
+    assert_eq!(bodies[1]["model"], "m1");
+    assert!(sent.contains("hooked window"), "{sent}");
+    assert!(!sent.contains("old conversation"), "{sent}");
+    assert!(!sent.contains("hooked summary"), "{sent}");
     s.shutdown().await;
 }
 

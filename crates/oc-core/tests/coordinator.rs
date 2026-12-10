@@ -83,3 +83,47 @@ async fn panicking_drain_settles_as_failure() {
     assert!(!c.is_active("s"));
     assert_eq!(d.0.lock().clone(), vec!["settled s failed: index out of bounds"]);
 }
+
+/// 2.4.6 (#68568): a resume during terminal settlement runs fresh instead of joining the settled execution.
+#[tokio::test]
+async fn resume_during_settlement_runs_fresh() {
+    struct Settling {
+        forces: Mutex<Vec<bool>>,
+        settled: AtomicUsize,
+        settling: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+    #[async_trait]
+    impl Driver for Settling {
+        async fn started(&self, _key: &str) {}
+        async fn drain(&self, _key: &str, force: bool, _scope: Scope, _continued: bool, _cancel: CancellationToken) -> Result<(), DrainError> {
+            self.forces.lock().push(force);
+            Ok(())
+        }
+        async fn settled(&self, _key: &str, _exit: &Exit, _reason: Option<Reason>) {
+            if self.settled.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.settling.notify_one();
+                self.release.notified().await;
+            }
+        }
+    }
+    let d = Arc::new(Settling {
+        forces: Mutex::new(vec![]),
+        settled: AtomicUsize::new(0),
+        settling: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let c = Coordinator::new(d.clone());
+    c.wake("session", Scope::Input);
+    d.settling.notified().await;
+    let resumed = tokio::spawn({
+        let c = c.clone();
+        async move { c.run("session").await }
+    });
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    d.release.notify_one();
+    assert!(matches!(resumed.await.unwrap(), Exit::Success));
+    assert_eq!(d.forces.lock().clone(), vec![false, true]);
+    assert_eq!(d.settled.load(Ordering::SeqCst), 2);
+}

@@ -342,3 +342,17 @@ async fn waits_again_for_a_running_video_after_a_restart() {
     }
     assert_eq!(h.app.jobs.pending_background(), Vec::<Value>::new());
 }
+
+// 2.4.6 (#68428): a submission wakes the poll loop, so the first status read follows it at once rather than at the next
+// tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_job_is_checked_at_once() {
+    let h = harness().await;
+    let videos = h.engine.videos.clone();
+    // Far longer than the test runs: only the submission's wake can start a check.
+    videos.run_every(Duration::from_secs(3600));
+    h.provider.lock().status.insert("remote_1".into(), "done");
+    let id = videos.start(input("a cat"), None, Label::default()).await.unwrap();
+    let job = tokio::time::timeout(Duration::from_secs(60), videos.wait(&id)).await.unwrap().unwrap();
+    assert!(matches!(job, VideoJob::Completed { .. }), "{job:?}");
+}

@@ -1108,6 +1108,12 @@ w("    /// lets a machine link upgrade past the password only then. Not an opera
 w("    async fn machines_enabled(&self) -> bool {")
 w("        false")
 w("    }")
+w("    /// Why managed policy turns off remote access, if it does (2.4.6 `RemoteAccess.make`): the denial message of the")
+w("    /// last `experimental.server.pair` statement matching `*` in the server's base configuration, with")
+w("    /// `: remote access is turned off`. Not an operation.")
+w("    async fn remote_access_denied(&self) -> Option<String> {")
+w("        None")
+w("    }")
 # `experimental.browser.tunnel` is server-owned (origin, upgrade and header checks), but its tickets come from the
 # engine's browser plugin, which only issues them with `browser_stream_tunnel` on (never in a release build).
 w("    /// `experimental.browser.tunnel`: consumes a single-use ticket bound to the request's location, session,")

@@ -288,6 +288,27 @@ async fn edit_endings_only_applies_exact_bytes() {
     assert_eq!(std::fs::read_to_string(dir.path().join("add.bat")).unwrap(), "p\r\nq\n");
 }
 
+// 2.4.6 (#68633) fast paths for uniform line endings, which write the same bytes as the general path: an LF file takes
+// the replacement in LF whatever endings it was given in; a CRLF file's region with no bare LF, or one on a single
+// line, takes the file's CRLF.
+#[tokio::test]
+async fn edit_uniform_line_endings() {
+    let (dir, _host, ctx, tool) = edit_ctx();
+    std::fs::write(dir.path().join("lf.txt"), "a\nb\n").unwrap();
+    std::fs::write(dir.path().join("crlf.txt"), "a\r\nb\r\nc\r\n").unwrap();
+    std::fs::write(dir.path().join("line.txt"), "a\r\nb\r\n").unwrap();
+    for input in [
+        json!({"path": "lf.txt", "oldString": "a", "newString": "x\r\ny"}),
+        json!({"path": "crlf.txt", "oldString": "a\nb", "newString": "1\n2\n3"}),
+        json!({"path": "line.txt", "oldString": "a", "newString": "x\ny"}),
+    ] {
+        run(&tool, input, ctx.clone()).await.unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(dir.path().join("lf.txt")).unwrap(), "x\ny\nb\n");
+    assert_eq!(std::fs::read_to_string(dir.path().join("crlf.txt")).unwrap(), "1\r\n2\r\n3\r\nc\r\n");
+    assert_eq!(std::fs::read_to_string(dir.path().join("line.txt")).unwrap(), "x\r\ny\r\nb\r\n");
+}
+
 // "fails instead of reporting success when the edit leaves the file unchanged"
 #[tokio::test]
 async fn edit_unchanged_result_fails() {

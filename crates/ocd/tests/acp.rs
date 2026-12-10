@@ -590,3 +590,30 @@ fn acp_streams_turns_woken_by_background_shells() {
     assert!(acp.after(next).iter().all(|v| !v.to_string().contains("(script exhausted)")));
     acp.close();
 }
+
+// 2.4.6 (#68394): ACP has no goal update, so every change to an attached session's goal goes to the client as
+// `session_info_update` with `_meta["opencode/goal"]`, `null` once the goal is cleared (session.test.ts "pushes a
+// session's goal changes to the client").
+#[test]
+fn acp_pushes_goal_changes() {
+    let env = common::Env::new();
+    let (port, _script) = scripted_provider(vec![text_turn("Stop acting as the assistant", r#"{"verdict": "done", "reason": "the pool is healthy"}"#)]);
+    let mut client = Client::start(&env, port, json!({}));
+    let sid = client.open_session(&env);
+    let goal = |v: &Value| v.pointer("/params/update/sessionUpdate") == Some(&json!("session_info_update")) && v.pointer("/params/update/_meta/opencode~1goal").is_some();
+    let r = client.request("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "/goal keep the pool healthy"}]}));
+    assert!(r.get("result").is_some(), "{r}");
+    let set = client.wait(60, |v| goal(v) && v.pointer("/params/update/_meta/opencode~1goal/status") == Some(&json!("active"))).expect("goal set");
+    assert_eq!(set["params"]["sessionId"], json!(sid));
+    let update = &set["params"]["update"];
+    assert_eq!(update.as_object().unwrap().keys().collect::<Vec<_>>(), ["sessionUpdate", "_meta"], "{update}");
+    assert_eq!(update["_meta"]["opencode/goal"]["objective"], "keep the pool healthy");
+    assert_eq!(update["_meta"]["opencode/goal"]["maxRounds"], 50);
+    // The reviewer's verdict settles it.
+    client.wait(60, |v| goal(v) && v.pointer("/params/update/_meta/opencode~1goal/status") == Some(&json!("complete"))).expect("goal settled");
+    let r = client.request("session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": "/goal clear"}]}));
+    assert!(r.get("result").is_some(), "{r}");
+    let cleared = client.wait(60, |v| goal(v) && v.pointer("/params/update/_meta/opencode~1goal") == Some(&Value::Null)).expect("goal cleared");
+    assert_eq!(cleared["params"]["update"], json!({"sessionUpdate": "session_info_update", "_meta": {"opencode/goal": null}}));
+    client.close();
+}

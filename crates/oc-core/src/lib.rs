@@ -39,6 +39,7 @@ pub mod goal;
 pub mod handoff;
 pub mod history;
 pub mod home_memory;
+pub mod hook_message;
 pub mod host;
 pub mod inbox;
 pub mod local_providers;

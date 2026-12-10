@@ -38,9 +38,11 @@ pub fn native_window(message: &Message) -> Option<&Value> {
     }
 }
 
-/// `NativeWindow`: a native compaction's window, canonical AI messages stored as JSON.
+/// `NativeWindow`: a native compaction's window, canonical AI messages stored as JSON. Windows stored before
+/// `@opencode/ai` named provider metadata `native` keep it as `providerMetadata`; both decode (2.4.6, #68531), and
+/// stored rows stay as written.
 pub fn decode_window(messages: &Value) -> Option<Vec<oc_ai::types::Message>> {
-    serde_json::from_value(messages.clone()).ok()
+    serde_json::from_value(crate::hook_message::upgrade(messages.clone())).ok()
 }
 
 /// Like other native data, a window only replays on the model that made it. One that no longer decodes, for
