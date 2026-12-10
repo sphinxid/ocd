@@ -1,8 +1,8 @@
-// Re-runs the programs of tests/fixtures/language-2.4.5/vm-2.3.0.json through an upstream Code Mode package, in a
+// Re-runs the programs of tests/fixtures/language-2.4.6/vm-2.3.0.json through an upstream Code Mode package, in a
 // runtime without tools or extensions, and rewrites their results (each `gap` note is kept). Run from anywhere with
 // the package's dependencies installed:
 //
-//   TZ=UTC bun run vm-cases.ts <opencode>/packages/codemode crates/oc-codemode/tests/fixtures/language-2.4.5/vm-2.3.0.json
+//   TZ=UTC bun run vm-cases.ts <opencode>/packages/codemode crates/oc-codemode/tests/fixtures/language-2.4.6/vm-2.3.0.json
 const [pkg, file] = process.argv.slice(2)
 const { CodeMode } = await import(`${pkg}/src/index.ts`)
 const { Effect } = await import(Bun.resolveSync("effect", `${pkg}/src`))

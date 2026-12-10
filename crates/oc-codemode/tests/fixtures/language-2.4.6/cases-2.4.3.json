@@ -2145,7 +2145,7 @@
   "result": {
    "ok": true,
    "value": [
-    "[obje",
+    "class",
     "function"
    ],
    "logs": [

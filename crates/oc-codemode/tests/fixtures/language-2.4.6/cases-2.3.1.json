@@ -12143,7 +12143,7 @@
     "searchCall",
     2,
     "function",
-    "[object Function]"
+    "function searchCall() { [native code] }"
    ],
    "toolCalls": []
   }

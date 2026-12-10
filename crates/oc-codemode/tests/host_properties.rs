@@ -171,7 +171,8 @@ async fn host_functions_carry_their_own_properties() {
         ),
         (
             "return [tag instanceof Function, Object.getPrototypeOf(tag) === Function.prototype, String(tag).slice(0, 40)]",
-            json!([true, true, "[object Function]"]),
+            // 2.4.6 (psychoscript 0.15.0): a host function converts to `function name() { [native code] }`.
+            json!([true, true, "function tag() { [native code] }"]),
             vec![],
         ),
     ];

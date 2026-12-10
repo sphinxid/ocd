@@ -1,11 +1,11 @@
 // Collects the programs one of upstream's language tests runs (a template literal or string passed as the first
-// argument of its helpers: value, error, runProgram, execute, ...), for tests/fixtures/language-2.4.5. The language
+// argument of its helpers: value, error, runProgram, execute, ...), for tests/fixtures/language-2.4.6. The language
 // tests left upstream's repository with the move to the psychoscript package (#65011); read them at its parent:
 //
 //   git -C <opencode> show eb2dfb2638^:packages/codemode/test/accessors.test.ts > accessors.test.ts
-//   bun run extract-programs.ts <opencode>/packages/codemode accessors.test.ts tests/fixtures/language-2.4.5/accessors.json
+//   bun run extract-programs.ts <opencode>/packages/codemode accessors.test.ts tests/fixtures/language-2.4.6/accessors.json
 //
-// then record the results with cases-2.4.5.ts. Programs built with `${...}` interpolation are left out.
+// then record the results with cases-2.4.6.ts. Programs built with `${...}` interpolation are left out.
 const [pkg, file, out] = process.argv.slice(2)
 const acorn = await import(Bun.resolveSync("acorn", `${pkg}/src`))
 const js = new Bun.Transpiler({ loader: "ts" }).transformSync(await Bun.file(file).text())

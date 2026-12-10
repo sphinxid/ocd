@@ -2761,7 +2761,7 @@
    "value": [
     "1,2",
     null,
-    "[object Function]",
+    "() => 1",
     true,
     true,
     "function",
@@ -3388,10 +3388,10 @@
   "result": {
    "ok": true,
    "value": [
-    "[object Function]",
-    "[object Function]",
-    "[object Function]",
-    "[object Function]",
+    "() => 1",
+    "() => 1",
+    "() => 1",
+    "() => 1",
     true,
     true
    ],
@@ -3870,7 +3870,7 @@
   "result": {
    "ok": true,
    "value": [
-    1,
+    null,
     2
    ],
    "toolCalls": []

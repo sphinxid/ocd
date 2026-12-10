@@ -92,7 +92,7 @@ const NUMBER_CASES: &[(&str, &str)] = &[
         let x = [fn]
         x++
         return [[1, [2]] + "", ({ a: 1 }) * 2, [fn] + "", Number.isNaN(-[fn]), Number.isNaN(x), typeof fn, !fn]
-      "#, r#"{"ok":true,"value":["1,2",null,"[object Function]",true,true,"function",false],"toolCalls":[]}"#),
+      "#, r#"{"ok":true,"value":["1,2",null,"() => 1",true,true,"function",false],"toolCalls":[]}"#),
     (r#"(1).toFixed({ toString() { return {} }, valueOf() { return {} } })"#, r#"{"ok":false,"error":{"kind":"ExecutionFailure","message":"TypeError: Cannot convert object to primitive value. (line 1, col 1)","location":{"line":1,"column":1}},"toolCalls":[]}"#),
     (r#"return [Number.isNaN(Number.NaN), Number.POSITIVE_INFINITY === Infinity, Number.NEGATIVE_INFINITY === -Infinity]"#, r#"{"ok":true,"value":[true,true,true],"toolCalls":[]}"#),
     (r#"return new Number(42)"#, r#"{"ok":false,"error":{"kind":"ExecutionFailure","message":"TypeError: new Number(...) is not supported; call Number(...) without new instead. (line 1, col 8)","location":{"line":1,"column":8}},"toolCalls":[]}"#),

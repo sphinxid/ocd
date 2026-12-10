@@ -1603,7 +1603,7 @@
   "result": {
    "ok": true,
    "value": [
-    "[object Function]",
+    "function BigInt() { [native code] }",
     "[object Function]",
     "[object Object]",
     true,

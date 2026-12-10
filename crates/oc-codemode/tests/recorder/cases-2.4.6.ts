@@ -1,9 +1,9 @@
-// Re-runs the programs of a recording through an upstream 2.4.5 Code Mode package and rewrites their results (each
+// Re-runs the programs of a recording through an upstream 2.4.6 Code Mode package and rewrites their results (each
 // `gap` note is kept). Run from anywhere with the package's dependencies installed:
 //
-//   TZ=UTC bun run cases-2.4.5.ts <opencode>/packages/codemode crates/oc-codemode/tests/fixtures/psychoscript-0.11.0.json
+//   TZ=UTC bun run cases-2.4.6.ts <opencode>/packages/codemode crates/oc-codemode/tests/fixtures/psychoscript-0.15.0.json
 //
-// psychoscript-0.11.0-binary.json, psychoscript-0.11.0-limits.json and every file of language-2.4.5/ but
+// psychoscript-0.15.0-binary.json, psychoscript-0.15.0-limits.json and every file of language-2.4.6/ but
 // vm-2.3.0.json (vm-cases.ts) and modules-2.2.7.json (modules-cases.ts) are recorded the same way.
 //
 // Every program runs in one runtime, which tests/common/language.rs rebuilds (`runtime`): the tools `echo`

@@ -3505,7 +3505,7 @@
    "warnings": [
     {
      "kind": "ExecutionFailure",
-     "message": "Unhandled rejection from an un-awaited promise: SyntaxError: JSON.parse received invalid JSON: JSON Parse error: Unexpected identifier \"object\"\n    at <program>:1:7",
+     "message": "Unhandled rejection from an un-awaited promise: SyntaxError: JSON.parse received invalid JSON: JSON Parse error: Unexpected identifier \"function\"\n    at <program>:1:7",
      "location": {
       "line": 1,
       "column": 7

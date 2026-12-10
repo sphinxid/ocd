@@ -1,4 +1,4 @@
-//! The runtime the language recordings run in (`tests/recorder/cases-2.4.5.ts`), and the check that replays a file of
+//! The runtime the language recordings run in (`tests/recorder/cases-2.4.6.ts`), and the check that replays a file of
 //! them: the tools `echo` (returns its input), `shop.show` (returns nothing) and `fail` (refuses with a `ToolError`),
 //! and the extension `host` with `echo` (returns its arguments), `echoAsync` (the same, asynchronously), `reject`
 //! (rejects with a host TypeError), `bytes` (a host Buffer of "host") and `open` (throws a host Error with a cause).

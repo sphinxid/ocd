@@ -1,43 +1,59 @@
-//! What opencode 2.4.5 changed in the Code Mode language by moving to the `psychoscript` 0.11.0 package:
-//! failures read like a JavaScript stack (`Type: message` and `    at name (<program>:L:C)` lines, with `at async`
-//! frames for the awaiting callers), tool and host failures as `Error: message` at the call that made them, thrown
-//! non-Errors as `Uncaught <value>`, and parse and scan errors located the same way; the value depth of 256; the
-//! default `sort()` ordering numbers by value and refusing plain objects; `copyWithin` by the specification;
-//! `JSON.parse` of a parsed value; the BigInt size limit of 2^20 - 64 bits; the iterator tags; `Set.prototype.keys`
-//! as `values`; and `Function.prototype.toString` giving a function's source text.
+//! What the Code Mode language changed with the `psychoscript` package since 0.3.0, in programs written for it (the
+//! package ships no tests), with the results upstream 2.4.6's Code Mode (`psychoscript` 0.15.0) gives.
 //!
-//! psychoscript 0.11.0 ships no tests, so `tests/fixtures/psychoscript-0.11.0.json` (and `-binary.json` and
-//! `-limits.json` for the second half: ArrayBuffer and DataView, and the string limit) holds programs written for it,
-//! with the results 2.4.5's Code Mode gives (`tests/recorder/cases-2.4.5.ts` regenerates them, run against 2.4.5's
-//! `packages/codemode`), in the runtime of `language::runtime`. Every result must be identical, except the
-//! cases with a `gap` note, which must still differ.
+//! opencode 2.4.5's move to 0.11.0: failures read like a JavaScript stack (`Type: message` and
+//! `    at name (<program>:L:C)` lines, with `at async` frames for the awaiting callers), tool and host failures as
+//! `Error: message` at the call that made them, thrown non-Errors as `Uncaught <value>`, and parse and scan errors
+//! located the same way; the value depth of 256; the default `sort()` ordering numbers by value and refusing plain
+//! objects; `copyWithin` by the specification; `JSON.parse` of a parsed value; the BigInt size limit of 2^20 - 64
+//! bits; the iterator tags; `Set.prototype.keys` as `values`; and `Function.prototype.toString` giving a function's
+//! source text (`tests/fixtures/psychoscript-0.15.0.json`, and `-binary.json` and `-limits.json` for ArrayBuffer and
+//! DataView, and the string limit).
+//!
+//! opencode 2.4.6's move to 0.15.0: a function converts to a string as its source text wherever a string is made
+//! from it (`String(fn)`, a template, `join`, an Error's message, a computed key), a built-in, host or bound function
+//! as `function name() { [native code] }`, and a program's own `toString` on a function is still ignored
+//! (`psychoscript-0.15.0-function-source.json`). The rest of 0.15.0 is the persistent session (`tests/repl_*.rs`).
+//!
+//! `tests/recorder/cases-2.4.6.ts` regenerates the recordings, run against 2.4.6's `packages/codemode`, in the
+//! runtime of `language::runtime`. Every result must be identical, except the cases with a `gap` note, which must
+//! still differ.
 
 mod common;
 #[path = "common/language.rs"]
 mod language;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn results_match_psychoscript_0_11_0() {
-    language::check("psychoscript-0.11.0.json").await;
+async fn results_match_psychoscript_0_15_0() {
+    language::check("psychoscript-0.15.0.json").await;
+}
+
+/// A function made into a string: arrows, async and generator functions, classes, methods, accessors and computed
+/// methods give their source; built-ins, extension globals and bound functions `function name() { [native code] }`;
+/// tool references stay `[object Object]`; an own `toString`, `valueOf` or `Symbol.toPrimitive` is ignored; and the
+/// binary operators still refuse a function.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn functions_convert_to_their_source() {
+    language::check("psychoscript-0.15.0-function-source.json").await;
 }
 
 /// `ArrayBuffer` and `DataView`, Uint8Array and Buffer views over an ArrayBuffer, a view's `buffer`, and how they
-/// decode, clone, cross to the host and show in the console (psychoscript 0.11.0's `stdlib/typed-array.js`).
+/// decode, clone, cross to the host and show in the console (psychoscript's `stdlib/typed-array.js`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn binary_data_matches_psychoscript_0_11_0() {
-    language::check("psychoscript-0.11.0-binary.json").await;
+async fn binary_data_matches_psychoscript_0_15_0() {
+    language::check("psychoscript-0.15.0-binary.json").await;
 }
 
 /// The string limit (`Invalid string length`) checked as text is built: an array's `join` and `toString` over shared
 /// sub-arrays (a nested array counting as one character), each `console` argument and the parts of a shown object, and
 /// `console.table`'s cells.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn string_limits_match_psychoscript_0_11_0() {
-    language::check("psychoscript-0.11.0-limits.json").await;
+async fn string_limits_match_psychoscript_0_15_0() {
+    language::check("psychoscript-0.15.0-limits.json").await;
 }
 
 /// Console output just under the string limit is still shown, whole. The logs are too long to keep in the recording,
-/// so they are built here; the results are 2.4.5's.
+/// so they are built here; the results are 2.4.5's, and 2.4.6 gives the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn console_output_under_the_string_limit_is_shown() {
     let runtime = language::runtime();
@@ -68,8 +84,8 @@ async fn console_output_under_the_string_limit_is_shown() {
 }
 
 /// A BigInt literal past 2^20 - 64 bits fails the program before it runs, as a `ParseError` located at the literal
-/// (even one in a function never called), as 2.4.5 gives it. The programs are too long to keep in the recording, so
-/// they are built here; the results are 2.4.5's.
+/// (even one in a function never called), as 2.4.5 and 2.4.6 give it. The programs are too long to keep in the recording, so
+/// they are built here; the results are 2.4.5's, and 2.4.6 gives the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bigint_literals_past_the_size_limit_fail_the_program() {
     let runtime = language::runtime();

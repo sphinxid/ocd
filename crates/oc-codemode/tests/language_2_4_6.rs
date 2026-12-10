@@ -1,5 +1,5 @@
-//! The Code Mode language as upstream 2.4.5 runs it (the `psychoscript` 0.11.0 package), over every program recorded
-//! for earlier versions. Each file of `tests/fixtures/language-2.4.5/` holds programs with the results 2.4.5's Code Mode
+//! The Code Mode language as upstream 2.4.6 runs it (the `psychoscript` 0.15.0 package), over every program recorded
+//! for earlier versions. Each file of `tests/fixtures/language-2.4.6/` holds programs with the results 2.4.6's Code Mode
 //! gives; its name says where the programs come from:
 //!
 //! - `cases-2.3.1.json`: what 2.3.1 changed beyond its own test suite: Node's `Buffer` global (#64365), tool and
@@ -16,7 +16,7 @@
 //! - the others: psychoscript's own language tests (upstream `packages/codemode/test/*.test.ts` before the move, #65011),
 //!   collected by `tests/recorder/extract-programs.ts`, and `intl.json` (400 random date formatting calls).
 //!
-//! `tests/recorder/cases-2.4.5.ts` regenerates them (`vm-cases.ts` the VM programs), run against 2.4.5's
+//! `tests/recorder/cases-2.4.6.ts` regenerates them (`vm-cases.ts` the VM programs), run against 2.4.6's
 //! `packages/codemode` with `TZ=UTC`, in the runtime of `language::runtime`. Every result must be identical, except
 //! the cases with a `gap` note, which must still differ: when one starts to match, delete its note.
 //! Programs from psychoscript's tests are MIT-licensed, Copyright (c) 2026 Anomaly.
@@ -33,24 +33,24 @@ use oc_codemode::host::NoTools;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cases_2_3_1() {
-    check("language-2.4.5/cases-2.3.1.json").await;
+    check("language-2.4.6/cases-2.3.1.json").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cases_2_4_3() {
-    check("language-2.4.5/cases-2.4.3.json").await;
+    check("language-2.4.6/cases-2.4.3.json").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn psychoscript_0_3_0() {
-    check("language-2.4.5/psychoscript-0.3.0.json").await;
+    check("language-2.4.6/psychoscript-0.3.0.json").await;
 }
 
 /// BigInt: literals, the operators and their refusals, the size limit, `BigInt()` and its methods, the conversions,
 /// JSON, the console, `Buffer`'s 64-bit methods and the refusal to cross to the host.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn psychoscript_0_3_0_bigint() {
-    check("language-2.4.5/psychoscript-0.3.0-bigint.json").await;
+    check("language-2.4.6/psychoscript-0.3.0-bigint.json").await;
 }
 
 /// Locale-aware number formatting: `Number`, `BigInt` and `Array` `toLocaleString` with locales and options as Bun's
@@ -59,7 +59,7 @@ async fn psychoscript_0_3_0_bigint() {
 /// (seeded). The cases with a `gap` note format a locale ocd has no data for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn psychoscript_0_3_0_number_format() {
-    check("language-2.4.5/psychoscript-0.3.0-number-format.json").await;
+    check("language-2.4.6/psychoscript-0.3.0-number-format.json").await;
 }
 
 /// The VM programs run without tools or extensions (`tests/recorder/vm-cases.ts`).
@@ -72,7 +72,7 @@ async fn vm_2_3_0() {
         ExecutionLimits { timeout_ms: Some(5000.0), ..Default::default() },
     )
     .unwrap();
-    language::check_in("language-2.4.5/vm-2.3.0.json", runtime).await;
+    language::check_in("language-2.4.6/vm-2.3.0.json", runtime).await;
 }
 
 /// `console.time` and `timeEnd`/`timeLog` give the wall-clock time between them as Node shows it (`label: 1.234ms`),
@@ -105,7 +105,7 @@ macro_rules! language_tests {
         $(
             #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
             async fn $name() {
-                check(concat!("language-2.4.5/", $file, ".json")).await;
+                check(concat!("language-2.4.6/", $file, ".json")).await;
             }
         )*
     };
@@ -144,12 +144,12 @@ language_tests! {
     web_wpt => "web-wpt",
 }
 
-/// Every file of `language-2.4.5/` is replayed by one of the tests above (`modules-2.2.7.json` by
+/// Every file of `language-2.4.6/` is replayed by one of the tests above (`modules-2.2.7.json` by
 /// `upstream_2_2_7.rs`, whose runtime depends on the case).
 #[test]
 fn every_recording_is_replayed() {
-    let source = include_str!("language_2_4_5.rs");
-    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/language-2.4.5");
+    let source = include_str!("language_2_4_6.rs");
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/language-2.4.6");
     for entry in std::fs::read_dir(dir).unwrap() {
         let name = entry.unwrap().file_name().into_string().unwrap();
         let stem = name.strip_suffix(".json").unwrap();

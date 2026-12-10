@@ -1,8 +1,8 @@
 //! The Code Mode cases upstream added in 2.2.6–2.2.7 (`packages/codemode/test`, v2.2.7): programs `import` and
 //! `require` built-in globals by Node module name (#61151), and a top-level export is a parse error.
 //!
-//! `tests/fixtures/language-2.4.5/modules-2.2.7.json` holds the programs written for 2.2.7 with the results upstream
-//! 2.4.5's Code Mode gives (`tests/recorder/modules-cases.ts` regenerates them): plain runtimes, or one with a `files`
+//! `tests/fixtures/language-2.4.6/modules-2.2.7.json` holds the programs written for 2.2.7 with the results upstream
+//! 2.4.6's Code Mode gives (`tests/recorder/modules-cases.ts` regenerates them): plain runtimes, or one with a `files`
 //! extension whose globals are `readFile(path)` (returns `text of <path>`) and async `stat(path)` (returns
 //! `{path, size: 3}`). Every recorded result must be identical.
 
@@ -53,7 +53,7 @@ fn with_files() -> CodeMode {
 
 #[test]
 fn imports_and_require_match_upstream() {
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/language-2.4.5/modules-2.2.7.json");
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/language-2.4.6/modules-2.2.7.json");
     let cases: Vec<Json> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let (plain, files) = (plain(), with_files());
     let mut failures = Vec::new();
