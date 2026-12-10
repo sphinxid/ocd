@@ -187,7 +187,6 @@ fn styles() -> String {
   .footnote {{ margin: 1.5rem 0 0; font-size: 0.8125rem; color: var(--oc-text-weak); }}
   .spinner {{ animation: oc-spin 0.8s linear infinite; transform-origin: center; }}
   @keyframes oc-spin {{ to {{ transform: rotate(360deg); }} }}
-  @media (prefers-reduced-motion: reduce) {{ .spinner {{ animation: none; }} }}
 "#
     )
 }
