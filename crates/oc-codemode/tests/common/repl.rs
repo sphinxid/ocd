@@ -371,9 +371,6 @@ fn normalize(value: &Json) -> Json {
     }
 }
 
-/// Whether sessions save, restore and unload yet.
-const SNAPSHOTS: bool = true;
-
 /// Replays every script of `file` (under `tests/fixtures`); `skips` names the scripts ocd differs on, with why.
 pub async fn check(file: &str, skips: &[(&str, &str)]) {
     unsafe { std::env::set_var("TZ", "UTC") };
@@ -395,13 +392,10 @@ pub async fn check(file: &str, skips: &[(&str, &str)]) {
                 differ.push(format!("  {} {}\n    expected {expected}\n    got      {got}", step["op"], step["code"]));
             }
         }
-        let pending = script["steps"].as_array().unwrap().iter().any(|s| {
-            matches!(s["op"].as_str(), Some("save" | "restore" | "unload")) && !SNAPSHOTS
-        });
-        let skipped = pending || skips.iter().any(|(s, _)| *s == name);
+        let skipped = skips.iter().any(|(s, _)| *s == name);
         match (differ.is_empty(), skipped) {
             (false, false) => failures.push(format!("{name}\n{}", differ.join("\n"))),
-            (true, true) if !pending => stale.push(name.to_string()),
+            (true, true) => stale.push(name.to_string()),
             _ => {}
         }
     }

@@ -131,3 +131,13 @@ Filled in as batches land.
   scenarios); S3 the context routes; S4 the `experimental.server.pair` policy and the 403s; S9 artifacts as 2.4.6
   has them (destinations, receipts, manifests, snapshots, `omitted` sizes, plugin audiences); S17 the
   compatibility page.
+- **S14** (done): the Code Mode REPL engine in `oc-codemode`, for S15 to host. `CodeMode::session` and
+  `CodeMode::restore_session` start a session; `Session::eval` runs a cell (cells may overlap);
+  `Session::bindings`, `Session::save` and `Session::unload` work on the session, and `SessionStore` is the
+  store unload writes to. `session::build_id` names the snapshot format. Nothing changes unless a session is
+  used. The REPL corpus (`tests/fixtures/repl-0.15.0.json`: 155 multi-cell scripts recorded from psychoscript
+  0.15.0 through upstream's checkout with `tests/recorder/repl-cases.ts`) matches in full, with no skips.
+  Snapshots are ocd's own JSON, so a few things don't survive a restore (`tests/repl_snapshot.rs`): a suspended
+  generator or iterator helper stops working, a pending promise never settles, and a function the host made
+  (a held fetch response's methods, for one) throws upstream's "was lost when the run was suspended" error when
+  called.
