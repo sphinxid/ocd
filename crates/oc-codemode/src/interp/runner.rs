@@ -117,6 +117,23 @@ pub fn fulfilled_value(promise: &Obj) -> Option<Value> {
     }
 }
 
+/// How a settled promise settled (session snapshots).
+pub fn settled_result(p: &PromiseState) -> Option<Exit> {
+    p.result.borrow().clone()
+}
+
+/// Whether a handler was ever attached (session snapshots).
+pub fn promise_handled(p: &PromiseState) -> bool {
+    p.handled.get()
+}
+
+/// Marks a promise handled, so its rejection is not reported (a restored session's).
+pub fn mark_handled(promise: &Obj) {
+    if let Some(p) = promise_state(promise) {
+        p.handled.set(true);
+    }
+}
+
 pub fn promise_state(promise: &Obj) -> Option<&Rc<PromiseState>> {
     match promise.kind() {
         ObjKind::Promise(p) => Some(p),

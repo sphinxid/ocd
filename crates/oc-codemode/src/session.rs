@@ -304,8 +304,12 @@ pub struct Summary {
 pub struct Island {
     pub key: String,
     pub names: Vec<Rc<str>>,
+    /// The cells of `names`, which loading the island fills.
+    pub cells: Vec<Rc<SessionCell>>,
     /// Each binding's summary when it was unloaded.
     pub summaries: Vec<Summary>,
+    /// What the stored bytes refer to outside the island (session cells, cell scopes, built-ins), by index.
+    pub externs: Vec<crate::snapshot::Extern>,
 }
 
 /// The session state the interpreter reads: the persistent bindings and which cells run.
@@ -320,6 +324,10 @@ pub struct Shared {
     pub changed: Cell<bool>,
     /// Cell numbers given so far.
     pub counter: Cell<u32>,
+    /// Every cell's source, by number (functions refer to theirs).
+    pub sources: RefCell<BTreeMap<u32, Rc<CellSource>>>,
+    /// The function and class nodes of each source, parsed again when a snapshot or an island refers to them.
+    pub nodes: RefCell<std::collections::HashMap<u32, Rc<crate::snapshot::Nodes>>>,
 }
 
 /// The rejection of a host call whose cell ended.
@@ -520,8 +528,6 @@ pub(crate) struct Driver {
     pub(crate) global: Env,
     pub(crate) codemode: CodeMode,
     pub(crate) options: SessionOptions,
-    /// Every cell's source, by number (functions refer to theirs).
-    pub(crate) sources: BTreeMap<u32, Rc<CellSource>>,
     /// What snapshots compare built-ins against (see `snapshot`).
     pub(crate) baseline: crate::snapshot::Baseline,
     cells: BTreeMap<u32, Live>,
@@ -555,6 +561,8 @@ impl Driver {
             store: options.store.clone(),
             changed: Cell::new(false),
             counter: Cell::new(0),
+            sources: RefCell::new(BTreeMap::new()),
+            nodes: RefCell::new(Default::default()),
         });
         let rt = codemode.session_runtime(external, shared.clone());
         crate::interp::set_rt(Some(rt.clone()));
@@ -568,7 +576,6 @@ impl Driver {
             global,
             codemode,
             options,
-            sources: BTreeMap::new(),
             baseline,
             cells: BTreeMap::new(),
             active: 0,
@@ -588,10 +595,12 @@ impl Driver {
         let rt = self.rt.clone();
         rt.runner.teardown();
         rt.hosted.borrow_mut().clear();
+        rt.bound.borrow_mut().clear();
         self.cells.clear();
         self.shared.bindings.borrow_mut().clear();
         self.shared.orphans.borrow_mut().clear();
-        self.sources.clear();
+        self.shared.sources.borrow_mut().clear();
+        self.shared.nodes.borrow_mut().clear();
         crate::interp::set_rt(None);
         crate::interp::teardown_envs();
         crate::object::clear_companions();
@@ -825,7 +834,7 @@ impl Driver {
         let n = self.shared.counter.get() + 1;
         self.shared.counter.set(n);
         let source = Rc::new(CellSource { id: n, text: code.encode_utf16().collect(), code, program: program.clone() });
-        self.sources.insert(n, source.clone());
+        self.shared.sources.borrow_mut().insert(n, source.clone());
         let decls = self.declare(n, &source, &declared, &options);
         let env = decls.1;
         let decls = decls.0;
@@ -890,10 +899,11 @@ impl Driver {
         let mut decls = Vec::new();
         for (name, kind) in declared {
             let prev = self.shared.bindings.borrow().get(name).cloned();
-            if let Some(prev) = &prev
-                && kind.lexical()
-                && let CellValue::Unloaded(island) = prev.cell.value.borrow().clone()
-            {
+            let unloaded = match prev.as_ref().map(|p| p.cell.value.borrow().clone()) {
+                Some(CellValue::Unloaded(island)) if kind.lexical() => Some(island),
+                _ => None,
+            };
+            if let Some(island) = unloaded {
                 let _ = crate::snapshot::fault(&self.rt, &island);
             }
             let shares = !kind.lexical() && prev.as_ref().is_some_and(|p| matches!(p.kind, Kind::Var | Kind::Function));
@@ -1065,7 +1075,7 @@ impl Driver {
 /// A cell's top-level declarations in the order they are added: `let`/`const`, then classes, functions, `var`s.
 fn declarations(program: &Program) -> Vec<(Rc<str>, Kind)> {
     let mut out: Vec<(Rc<str>, Kind)> = Vec::new();
-    let mut push = |name: Rc<str>, kind: Kind, out: &mut Vec<(Rc<str>, Kind)>| {
+    let push = |name: Rc<str>, kind: Kind, out: &mut Vec<(Rc<str>, Kind)>| {
         if !out.iter().any(|(n, _)| *n == name) {
             out.push((name, kind));
         }
@@ -1105,3 +1115,5 @@ fn declarations(program: &Program) -> Vec<(Rc<str>, Kind)> {
     }
     out
 }
+
+pub use crate::snapshot::build_id;

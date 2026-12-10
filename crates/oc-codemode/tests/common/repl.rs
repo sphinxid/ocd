@@ -372,7 +372,7 @@ fn normalize(value: &Json) -> Json {
 }
 
 /// Whether sessions save, restore and unload yet.
-const SNAPSHOTS: bool = false;
+const SNAPSHOTS: bool = true;
 
 /// Replays every script of `file` (under `tests/fixtures`); `skips` names the scripts ocd differs on, with why.
 pub async fn check(file: &str, skips: &[(&str, &str)]) {
