@@ -101,3 +101,33 @@ Left out:
 ## Checks
 
 Filled in as batches land.
+
+- **S0** (done): the flag registry follows 2.4.6 (`model_speeds` gone from the registry and the config, so service
+  tiers are never listed as speeds; `codemode_repl` added with upstream's text and opt-in only like `todo`, so `all`
+  and `all_flags` skip it; `rich_media` added, which nothing reads). The config accepts `experimental.machine_relays`
+  (`false` or a list checked as `Machine.RelayUrl`, kept and ignored) and the policy action
+  `experimental.server.pair` (accepted, not yet acted on). The 4 migrations apply in upstream's order (74): the KV
+  `artifact:item:*` records move to the new `artifact` table and leave KV (only those keys: the key range, not
+  `LIKE`), Console's get `private` and local ones `local` at `local`, and the Code Mode REPL's 3 tables come with
+  their metadata change; `schema.sql` matches 2.4.6's, and the schema matches a database the 2.4.6 binary made, one
+  it migrated from 2.1.4 and one it migrated from 2.4.5. The artifact store reads and writes the table (lookups by ID
+  within the project, `locate` across projects, lists `time_updated DESC, id DESC`); otherwise artifacts behave as in
+  2.4.5, apart from what the regenerated types require: `visibility` on an artifact that has one (a local create
+  records `local` at `local`, a Console one `private`, as the migration would), `audiences`/`defaultAudience` on
+  providers (a plugin provider that declares none is taken as public), and `omitted: {}` and `source` on a read. The
+  OpenAPI document is 2.4.6's (207 operations, 598 schemas) and `generated.rs` is regenerated from it (`gen.py`
+  learnt `Record<string, number>` for `Artifact.Content.omitted`); `experimental.session.contextUsage` and
+  `contextRaw` answer as any operation not yet ported does (500), and the 403s of `server.pair`/`server.connect` are
+  only in the schema. Upstream's migration test and the flag and config cases are ported, with the relay URL rule
+  checked case by case against upstream's schema. Side by side with the 2.4.6 binary (38 comparisons): identical
+  flag listings (default, `all`, `codemode_repl`, `all,-artifacts`, `model_speeds,rich_media`), config documents
+  (the new keys, `model_speeds` dropped, valid and invalid relay lists), schemas (fresh, migrated from a 2.4.5
+  database holding KV artifacts, migrated equal to fresh), and artifact list, get, view, update, delete and create
+  over artifacts 2.4.5 had written and over fresh ones, with the table rows they leave. Expected differences: the
+  served `/openapi.json` (2.4.6 serves the document with 16 duplicated schemas named `_1`/`_39`/`_49` where the
+  protocol package's has 2 hashed names, as 2.4.5 did; ocd serves the package's) and the two context routes (500
+  until S3). Left: S1 removes the speeds code (`oc-ai` catalog `speeds` switch, `ModelExperimental`/`ModelSpeed`,
+  the per-speed catalog cache, the TUI's `/speed`, `/fast` and speed selector, `scripts/parity/optmcp245.py`'s speed
+  scenarios); S3 the context routes; S4 the `experimental.server.pair` policy and the 403s; S9 artifacts as 2.4.6
+  has them (destinations, receipts, manifests, snapshots, `omitted` sizes, plugin audiences); S17 the
+  compatibility page.

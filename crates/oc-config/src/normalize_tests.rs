@@ -1272,10 +1272,92 @@ fn v2_4_5_experimental_flag_keys() {
     assert_eq!(["google_ai_plan", "recommended_api"].map(|k| experimental.flag(k)), [Some(true), None]);
 }
 
+/// 2.4.6 `experimental` keys: the `codemode_repl` and `rich_media` flags, and `machine_relays` (`false` or a list of
+/// `Machine.RelayUrl`s, kept and ignored) before `policies`; an invalid relay list is dropped with a diagnostic.
+#[test]
+fn v2_4_6_experimental_keys() {
+    let (encoded, d) = normalized(json!({ "experimental": {
+        "machine_relays": ["https://relay.example.com", "http://127.0.0.1:3340", "https://[::1]:8443/path"],
+        "rich_media": true, "codemode_repl": true, "model_speeds": true, "location_idle_timeout": false,
+    } }));
+    assert!(d.is_empty(), "{d:?}");
+    let expected = r#"{"codemode_repl":true,"rich_media":true,"location_idle_timeout":false,"machine_relays":["https://relay.example.com","http://127.0.0.1:3340","https://[::1]:8443/path"]}"#;
+    assert_eq!(serde_json::to_string(&encoded["experimental"]).unwrap(), expected);
+    let info = Info::decode(&encoded).unwrap();
+    assert_eq!(serde_json::to_string(&info.experimental).unwrap(), expected);
+    let experimental = info.experimental.unwrap();
+    assert_eq!(["codemode_repl", "rich_media", "model_speeds"].map(|k| experimental.flag(k)), [Some(true), Some(true), None]);
+
+    let (encoded, d) = normalized(json!({ "experimental": { "machine_relays": false } }));
+    assert!(d.is_empty(), "{d:?}");
+    assert_eq!(encoded["experimental"], json!({ "machine_relays": false }));
+    let (encoded, d) = normalized(json!({ "experimental": { "machine_relays": [] } }));
+    assert!(d.is_empty(), "{d:?}");
+    assert_eq!(encoded["experimental"], json!({ "machine_relays": [] }));
+    for bad in [
+        json!(true),
+        json!("https://relay.example.com"),
+        json!(["ftp://relay.example.com"]),
+        json!(["https://user@relay.example.com"]),
+        json!(["https://relay.example.com:0"]),
+        json!(["https://relay.example.com:65536"]),
+        json!(["https://relay.123"]),
+        json!(["https://relay .example.com"]),
+        json!(["https://-relay.example.com"]),
+        json!(["https://relay.example.com", 1]),
+        json!([""]),
+    ] {
+        let (encoded, d) = normalized(json!({ "experimental": { "machine_relays": bad } }));
+        assert!(encoded.get("experimental").is_none(), "{bad}");
+        assert_eq!(
+            d.iter().map(|x| (x.kind.as_str(), x.log_path())).collect::<Vec<_>>(),
+            [("invalid", "$.experimental.machine_relays".to_string())],
+            "{bad}"
+        );
+    }
+}
+
+/// `Machine.RelayUrl`'s check, case by case.
+#[test]
+fn relay_urls() {
+    use crate::schema::is_relay_url;
+    for ok in [
+        "https://relay.example.com",
+        "http://relay.example.com.",
+        "https://relay.example.com:443/x?y#z",
+        "http://127.0.0.1:3340",
+        "https://[::1]",
+        "https://[fe80::1]:1",
+        "https://localhost",
+        "https://a-b.c0",
+    ] {
+        assert!(is_relay_url(ok), "{ok}");
+    }
+    for bad in [
+        "",
+        "relay.example.com",
+        "https://",
+        "https://relay\\.example.com",
+        "https://relay.example.com/a b",
+        "https://u:p@relay.example.com",
+        "https://relay.example.com:",
+        "https://relay.example.com:99999",
+        "https://relay.0x1f",
+        "https://1.2.3.256",
+        "https://[::1",
+        "https://[::1]x",
+        "https://[zz]",
+        "https://relay..example.com",
+    ] {
+        assert!(!is_relay_url(bad), "{bad}");
+    }
+}
+
 /// 2.4.1 `experimental` keys (`normalization.test.ts`): every registered flag as a boolean, `all_flags`,
 /// `video_generate` (a boolean or `{model}` like `image_generate`), `part_rows` and the deprecated `codemode_vm`
 /// (the retired `codemodeVm` alias is ignored), in the schema's key order. The retired `background_compaction` and
-/// `shell_timeout_background` are dropped without a diagnostic, like any unknown key, and so is `mcp_events`.
+/// `shell_timeout_background` are dropped without a diagnostic, like any unknown key, and so are `mcp_events` and
+/// 2.4.6's retired `model_speeds`.
 #[test]
 fn v2_4_1_experimental_keys() {
     let (encoded, d) = normalized(json!({ "experimental": {
@@ -1287,7 +1369,7 @@ fn v2_4_1_experimental_keys() {
         "portable_shell_scanner": true,
     } }));
     assert!(d.is_empty(), "{d:?}");
-    let expected = r#"{"portable_shell_scanner":true,"codemode_vm":false,"all_flags":true,"todo":true,"media_blob":true,"artifacts":true,"console_watches":false,"model_speeds":false,"full_codemode":true,"machines":true,"home_memory":false,"project_overlay":true,"opencode_api":false,"sqlite_fts":true,"video_generate":{"model":{"providerID":"xai","model":"grok-imagine-video"}},"part_rows":true,"image_generate":{"model":{"providerID":"openai","model":"gpt-image-2"}},"subagent_depth":0}"#;
+    let expected = r#"{"portable_shell_scanner":true,"codemode_vm":false,"all_flags":true,"todo":true,"media_blob":true,"artifacts":true,"console_watches":false,"full_codemode":true,"machines":true,"home_memory":false,"project_overlay":true,"opencode_api":false,"sqlite_fts":true,"video_generate":{"model":{"providerID":"xai","model":"grok-imagine-video"}},"part_rows":true,"image_generate":{"model":{"providerID":"openai","model":"gpt-image-2"}},"subagent_depth":0}"#;
     assert_eq!(serde_json::to_string(&encoded["experimental"]).unwrap(), expected);
     let info = Info::decode(&encoded).unwrap();
     assert_eq!(serde_json::to_string(&info.experimental).unwrap(), expected);

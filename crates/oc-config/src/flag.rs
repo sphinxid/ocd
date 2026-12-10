@@ -30,11 +30,11 @@ pub const REGISTRY: &[(&str, &str)] = &[
         "console_watches",
         "Watch Slack threads, GitHub pull requests, issues, commits and Actions runs, and the workspace's MCP servers' events through OpenCode Console, and wake sessions when they change.",
     ),
-    (
-        "model_speeds",
-        "Offer a model's faster and slower service tiers (fast, flex…) as speeds of that model: one entry in the model picker with a speed selector, instead of a separate entry per tier such as gpt-5.5-fast.",
-    ),
     ("full_codemode", "Enable the full Code Mode work in progress."),
+    (
+        "codemode_repl",
+        "Keep Code Mode top-level declarations alive across execute calls within a session, persisted to SQLite with lazy unloading of cold bindings. Requires full_codemode; opt in explicitly.",
+    ),
     (
         "codemode_agents",
         "Let Code Mode scripts start subagents with agent() and make single model calls with llm(), each optionally returning a value checked against a schema, so one script can fan work out, verify it and combine the results.",
@@ -75,13 +75,17 @@ pub const REGISTRY: &[(&str, &str)] = &[
         "browser_stream_tunnel",
         "Stream remote desktop browser TCP traffic over one prewarmed, ticket-authenticated binary WebSocket per live browser attachment instead of per-chunk RPC.",
     ),
+    (
+        "rich_media",
+        "In the TUI, show videos inline, in a fullscreen viewer and in picture-in-picture, and attach videos to prompts.",
+    ),
 ];
 
 /// `ConfigFlag.ui`: flags the server reports to clients at `GET /api/experimental/flag`, so they can adapt their UI.
 pub const UI: &[&str] = &["full_codemode"];
 
 /// `ConfigFlag.optInOnly`: flags that `all` and `all_flags` skip, off by default on every channel.
-pub const OPT_IN_ONLY: &[&str] = &["todo"];
+pub const OPT_IN_ONLY: &[&str] = &["todo", "codemode_repl"];
 
 /// `ConfigFlag.localOnly`: flags that stay off outside local and dev builds, whatever `OPENCODE_FLAGS` or config say.
 pub const LOCAL_ONLY: &[&str] = &["opencode_api", "google_ai_plan"];
@@ -198,8 +202,8 @@ mod tests {
         (s.enabled, s.source.as_str())
     }
 
-    /// `every(state, local)`: every flag in `state`, except `todo`, which is opt-in only, so the build defaults and
-    /// both wildcards leave it off, and the local-only `opencode_api` and `google_ai_plan`, given separately (off by
+    /// `every(state, local)`: every flag in `state`, except `todo` and `codemode_repl`, which are opt-in only, so the
+    /// build defaults and both wildcards leave them off, and the local-only `opencode_api` and `google_ai_plan`, given separately (off by
     /// default).
     fn every_with(enabled: bool, source: Source, api: State) -> IndexMap<&'static str, State> {
         REGISTRY
@@ -235,8 +239,8 @@ mod tests {
                 "media_blob",
                 "artifacts",
                 "console_watches",
-                "model_speeds",
                 "full_codemode",
+                "codemode_repl",
                 "codemode_agents",
                 "machines",
                 "home_memory",
@@ -246,16 +250,17 @@ mod tests {
                 "compaction_jobs",
                 "sqlite_fts",
                 "google_ai_plan",
-                "browser_stream_tunnel"
+                "browser_stream_tunnel",
+                "rich_media"
             ]
         );
         assert_eq!(resolve(&[], "latest", None).keys().copied().collect::<Vec<_>>(), REGISTRY.iter().map(|(k, _)| *k).collect::<Vec<_>>());
-        // 2.4.5 retires `recommended_api` (its behaviour is the default); 2.4.1 retires `automations`, `video_generate`, `mcp_events` and the `schedules` alias; 2.3.1 retired
+        // 2.4.6 retires `model_speeds`; 2.4.5 retires `recommended_api` (its behaviour is the default); 2.4.1 retires `automations`, `video_generate`, `mcp_events` and the `schedules` alias; 2.3.1 retired
         // `background_compaction` and `shell_timeout_background`, 2.3.0 `codemode_vm`.
-        for gone in ["recommended_api", "automations", "video_generate", "mcp_events", "schedules", "background_compaction", "shell_timeout_background", "codemode_vm"] {
+        for gone in ["model_speeds", "recommended_api", "automations", "video_generate", "mcp_events", "schedules", "background_compaction", "shell_timeout_background", "codemode_vm"] {
             assert!(!resolve(&[], "dev", Some(gone)).contains_key(gone), "{gone}");
         }
-        for gone in ["recommended_api", "automations", "video_generate", "mcp_events", "schedules", "nope"] {
+        for gone in ["model_speeds", "recommended_api", "automations", "video_generate", "mcp_events", "schedules", "nope"] {
             assert_eq!(resolve_key(&[], "dev", Some(gone), gone), None, "{gone}");
         }
     }
@@ -272,6 +277,16 @@ mod tests {
             "Enable the full Code Mode work in progress. Defaults to on in local and dev builds and off in releases."
         );
         assert_eq!(schema_description("todo").unwrap(), REGISTRY[0].1);
+        // 2.4.6: `codemode_repl` is opt-in only, so it keeps the registry's text; `rich_media` gets the note.
+        assert_eq!(
+            schema_description("codemode_repl").unwrap(),
+            "Keep Code Mode top-level declarations alive across execute calls within a session, persisted to SQLite with lazy unloading of cold bindings. Requires full_codemode; opt in explicitly."
+        );
+        assert_eq!(
+            schema_description("rich_media").unwrap(),
+            "In the TUI, show videos inline, in a fullscreen viewer and in picture-in-picture, and attach videos to prompts. Defaults to on in local and dev builds and off in releases."
+        );
+        assert_eq!(schema_description("model_speeds"), None);
         assert!(schema_description("opencode_api").unwrap().ends_with("unavailable in releases."));
         assert!(!schema_description("opencode_api").unwrap().contains("Defaults to"));
         assert_eq!(
@@ -300,11 +315,17 @@ mod tests {
         }
     }
 
+    /// `flag.test.ts` "%s is opt-in only: on only when named in OPENCODE_FLAGS or experimental.%s" (2.4.6: `todo`
+    /// and `codemode_repl`).
     #[test]
-    fn todo_is_opt_in_only_on_only_when_named() {
-        assert_eq!(get(&[], "dev", Some("all"), "todo"), (false, "default"));
-        assert_eq!(get(&[], "latest", Some("todo"), "todo"), (true, "env"));
-        assert_eq!(get(&[doc(json!({"todo": true}))], "latest", None, "todo"), (true, "config"));
+    fn opt_in_only_flags_are_on_only_when_named() {
+        assert_eq!(OPT_IN_ONLY, ["todo", "codemode_repl"]);
+        for key in ["todo", "codemode_repl"] {
+            assert_eq!(get(&[], "dev", Some("all"), key), (false, "default"), "{key}");
+            assert_eq!(get(&[doc(json!({"all_flags": true}))], "dev", None, key), (false, "default"), "{key}");
+            assert_eq!(get(&[], "latest", Some(key), key), (true, "env"), "{key}");
+            assert_eq!(get(&[doc(json!({key: true}))], "latest", None, key), (true, "config"), "{key}");
+        }
     }
 
     #[test]

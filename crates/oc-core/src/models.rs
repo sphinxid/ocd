@@ -659,8 +659,9 @@ impl Models {
     }
 
     async fn build_catalog_at(&self, entries: &[Entry], key: Option<&str>) -> anyhow::Result<Catalog> {
-        // `model_speeds` lists each service tier as a speed of its model; the catalog is cached for each.
-        let speeds = oc_config::flag::enabled(entries, "model_speeds");
+        // 2.4.6 removed the `model_speeds` flag, so service tiers are never listed as speeds; the catalog code that
+        // still takes the switch goes with the rest of the removal.
+        let speeds = false;
         let snapshots = self.models_dev.get_with(speeds).await.map_err(|e| anyhow::anyhow!("{e}"))?;
         // Integration documents are left out: their providers authenticate with the integration's connection, so they
         // add no integration or method, and the integration's own plugin applies them earlier in the provider chain.

@@ -25,6 +25,22 @@ CREATE TABLE `control_account` (
           `time_updated` integer NOT NULL,
           CONSTRAINT `control_account_pk` PRIMARY KEY(`email`, `url`)
         );
+CREATE TABLE `artifact` (
+          `id` text PRIMARY KEY,
+          `project_id` text NOT NULL,
+          `session_id` text,
+          `directory` text NOT NULL,
+          `provider` text NOT NULL,
+          `title` text NOT NULL,
+          `entry` text NOT NULL,
+          `url` text NOT NULL,
+          `visibility` text,
+          `destination` text,
+          `manifest` text DEFAULT '{"spa":false,"bindings":[],"crons":[]}' NOT NULL,
+          `receipt` text,
+          `time_created` integer NOT NULL,
+          `time_updated` integer NOT NULL
+        );
 CREATE TABLE `automation` (
           `id` text PRIMARY KEY,
           `project_id` text NOT NULL,
@@ -62,6 +78,26 @@ CREATE TABLE `blob_v2` (
           `metadata` text,
           `time_created` integer NOT NULL,
           `time_updated` integer NOT NULL
+        );
+CREATE TABLE `codemode_repl_blob_ref` (
+          `session_id` text NOT NULL,
+          `hash` text NOT NULL,
+          CONSTRAINT `codemode_repl_blob_ref_pk` PRIMARY KEY(`session_id`, `hash`),
+          CONSTRAINT `fk_codemode_repl_blob_ref_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE
+        );
+CREATE TABLE `codemode_repl_blob` (
+          `hash` text PRIMARY KEY,
+          `bytes` integer NOT NULL,
+          `data` blob NOT NULL
+        );
+CREATE TABLE `codemode_repl_session` (
+          `session_id` text PRIMARY KEY,
+          `visible_seq` integer NOT NULL,
+          `root_blob` blob NOT NULL,
+          `bytes` integer NOT NULL,
+          `metadata` text,
+          `time_updated` integer NOT NULL,
+          CONSTRAINT `fk_codemode_repl_session_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE
         );
 CREATE TABLE `credential` (
           `id` text PRIMARY KEY,
@@ -283,11 +319,14 @@ CREATE TABLE `worktree` (
           CONSTRAINT `worktree_pk` PRIMARY KEY(`project_id`, `directory`),
           CONSTRAINT `fk_worktree_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE
         );
+CREATE INDEX `artifact_project_idx` ON `artifact` (`project_id`,`time_updated`);
+CREATE INDEX `artifact_session_idx` ON `artifact` (`session_id`);
 CREATE INDEX `automation_project_idx` ON `automation` (`project_id`);
 CREATE INDEX `automation_session_idx` ON `automation` (`session_id`);
 CREATE INDEX `automation_active_idx` ON `automation` (`next_due_at`) WHERE "automation"."status" = 'active';
 CREATE INDEX `blob_v2_hash_idx` ON `blob_v2` (`hash`);
 CREATE INDEX `blob_v2_session_idx` ON `blob_v2` (`session_id`,`time_created`) WHERE "blob_v2"."session_id" is not null;
+CREATE INDEX `codemode_repl_blob_ref_hash_idx` ON `codemode_repl_blob_ref` (`hash`);
 CREATE UNIQUE INDEX `event_aggregate_seq_idx` ON `event` (`aggregate_id`,`seq`);
 CREATE INDEX `event_aggregate_type_seq_idx` ON `event` (`aggregate_id`,`type`,`seq`);
 CREATE INDEX `job_session_idx` ON `job` (`session_id`);

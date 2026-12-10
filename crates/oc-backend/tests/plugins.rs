@@ -926,9 +926,10 @@ async fn plugin_artifact_providers_back_the_tools_and_routes() {
     assert_eq!(
         providers["data"],
         json!([
-            { "id": "pages", "name": "Pages", "capabilities": ["static", "server-code"], "default": true },
-            { "id": "broken", "name": "Broken", "capabilities": ["static"], "default": false },
-            { "id": "local", "name": "Local", "capabilities": ["static"], "default": false },
+            // A provider that declares no audiences (the 2.4.5 plugin shape) is taken as publishing publicly.
+            { "id": "pages", "name": "Pages", "capabilities": ["static", "server-code"], "audiences": ["public"], "defaultAudience": "public", "default": true },
+            { "id": "broken", "name": "Broken", "capabilities": ["static"], "audiences": ["public"], "defaultAudience": "public", "default": false },
+            { "id": "local", "name": "Local", "capabilities": ["static"], "audiences": ["local"], "defaultAudience": "local", "default": false },
         ])
     );
     let session = s.h.session().await;
@@ -956,6 +957,9 @@ async fn plugin_artifact_providers_back_the_tools_and_routes() {
     let id = list["data"][0]["id"].as_str().unwrap().to_string();
     let content = s.h.get(&format!("/api/experimental/artifacts/{id}")).await.json();
     assert_eq!(content["data"]["files"], json!({ "index.html": "<b>v1</b>", "assets/app.js": "1" }));
+    assert_eq!((&content["data"]["omitted"], &content["data"]["source"]), (&json!({}), &json!("live")));
+    // A plugin's artifact has no audience on record.
+    assert_eq!(content["data"]["info"].get("visibility"), None);
     let r = s.h.req("PATCH", &format!("/api/experimental/artifacts/{id}"), Some(json!({ "title": "keep url", "files": { "index.html": "v2" } }))).await;
     assert_eq!(r.json()["data"]["url"], list["data"][0]["url"]);
     let r = s.h.get(&format!("/api/experimental/artifacts/{id}/view/")).await;

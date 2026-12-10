@@ -781,6 +781,16 @@ fn normalize_experimental(input: &Obj, encoded: &mut Obj, d: &mut Diags) {
                 {
                     result.insert("location_idle_timeout".into(), value);
                 }
+                // 2.4.6: iroh relays for machines, accepted and ignored (ocd has no iroh transport).
+                if let Some(v) = e.get("machine_relays")
+                    && let Some(value) = decode_encoded::<crate::schema::MachineRelays>(
+                        v,
+                        p(&["experimental", "machine_relays"]),
+                        d,
+                    )
+                {
+                    result.insert("machine_relays".into(), value);
+                }
             }
         }
     }

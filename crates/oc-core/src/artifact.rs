@@ -1,8 +1,8 @@
 //! Opt-in artifacts (`core/src/artifact.ts`, `experimental.artifacts`, #60351).
 //!
-//! An artifact is a set of files published through a provider. Records live in the KV store under
-//! `artifact:item:<id>` (`{info, directory, projectID}`), scoped to the project of the location that
-//! created them. The built-in `local` provider keeps the files under `<data>/artifacts/<id>/` and
+//! An artifact is a set of files published through a provider. Records live in the `artifact` table (2.4.6,
+//! `oc_storage::artifact`; 2.4.6's migration moved the old KV `artifact:item:<id>` records there), scoped to the
+//! project of the location that created them. The built-in `local` provider keeps the files under `<data>/artifacts/<id>/` and
 //! serves them from `/api/experimental/artifacts/<id>/view/`; plugins add providers through
 //! `ctx.experimental.artifact.transform` (the sidecar's `artifact` transform domain), which may also
 //! replace `local` or pick another default.
@@ -25,7 +25,6 @@ pub const LOCAL: &str = "local";
 const LOCAL_NAME: &str = "Local";
 const LOCAL_PROMPT: &str =
     "Artifacts are served as HTML by this OpenCode server. Only people who can reach this server can open them.";
-const ITEM_PREFIX: &str = "artifact:item:";
 
 /// The transform domain plugin providers register in.
 pub const DOMAIN: &str = "artifact";
@@ -115,23 +114,47 @@ pub struct Info {
     pub title: String,
     pub entry: String,
     pub url: String,
+    /// `Artifact.Visibility` (2.4.6): unknown for an artifact published before providers declared their audiences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<String>,
     pub time: Time,
 }
 
-/// The KV record (`StoredRecord`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A row of the `artifact` table as the service uses it.
+#[derive(Debug, Clone)]
 struct Stored {
     info: Info,
     directory: String,
-    #[serde(rename = "projectID")]
     project_id: String,
 }
 
-fn decode_stored(value: Value) -> Option<Stored> {
-    let stored: Stored = serde_json::from_value(value).ok()?;
-    // `Artifact.ID` / `ProviderID` checks of the decode.
-    (stored.info.id.starts_with("art_") && !stored.info.provider.is_empty() && stored.info.provider.trim() == stored.info.provider)
-        .then_some(stored)
+/// `toInfo(row)`.
+fn stored_of(row: oc_storage::artifact::ArtifactRow) -> Stored {
+    Stored {
+        info: Info {
+            id: row.id,
+            provider: row.provider,
+            session_id: row.session_id,
+            title: row.title,
+            entry: row.entry,
+            url: row.url,
+            visibility: row.visibility,
+            time: Time { created: row.time_created, updated: row.time_updated },
+        },
+        directory: row.directory,
+        project_id: row.project_id,
+    }
+}
+
+/// The audience and destination a create records, the ones 2.4.6's `artifact-provider` migration gives an artifact
+/// published before providers declared them: Console's are its members' (`private`), local ones this server's
+/// (`local` at `local`), and another plugin's stay unknown.
+fn audience_of(provider: &str) -> (Option<&'static str>, Option<&'static str>) {
+    match provider {
+        LOCAL => (Some("local"), Some("local")),
+        crate::console_artifacts::PROVIDER_ID => (Some("private"), None),
+        _ => (None, None),
+    }
 }
 
 /// `Artifact.CreateInput`.
@@ -197,6 +220,10 @@ pub struct Provider {
     pub id: String,
     pub name: String,
     pub capabilities: Vec<String>,
+    /// `Artifact.Provider.audiences` and `defaultAudience` (2.4.6): who can open what it publishes. A plugin provider
+    /// that declares none is taken as publishing publicly.
+    pub audiences: Vec<String>,
+    pub default_audience: String,
     pub prompt: String,
     handles: Option<Handles>,
 }
@@ -215,6 +242,8 @@ impl Provider {
             id: LOCAL.into(),
             name: LOCAL_NAME.into(),
             capabilities: vec!["static".into()],
+            audiences: vec!["local".into()],
+            default_audience: "local".into(),
             prompt: LOCAL_PROMPT.into(),
             handles: None,
         }
@@ -226,6 +255,8 @@ impl Provider {
             id: crate::console_artifacts::PROVIDER_ID.into(),
             name: crate::console_artifacts::NAME.into(),
             capabilities: vec!["static".into()],
+            audiences: vec!["private".into()],
+            default_audience: "private".into(),
             prompt,
             handles: None,
         }
@@ -237,7 +268,15 @@ impl Provider {
     }
 
     fn native_json(&self) -> Value {
-        json!({ "id": self.id, "name": self.name, "capabilities": self.capabilities, "prompt": self.prompt, "native": true })
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "capabilities": self.capabilities,
+            "audiences": self.audiences,
+            "defaultAudience": self.default_audience,
+            "prompt": self.prompt,
+            "native": true,
+        })
     }
 
     fn from_json(value: &Value) -> Option<Self> {
@@ -248,6 +287,13 @@ impl Provider {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|c| c.as_str().map(String::from)).collect())
             .unwrap_or_default();
+        let visibility = |v: &Value| v.as_str().filter(|s| matches!(*s, "local" | "private" | "public")).map(String::from);
+        let audiences: Vec<String> =
+            value.get("audiences").and_then(Value::as_array).map(|a| a.iter().filter_map(visibility).collect()).unwrap_or_default();
+        let (audiences, default_audience) = match value.get("defaultAudience").and_then(visibility) {
+            Some(d) if !audiences.is_empty() => (audiences, d),
+            _ => (vec!["public".to_string()], "public".to_string()),
+        };
         let prompt = value.get("prompt").and_then(Value::as_str).unwrap_or_default().to_string();
         let handles = if value.get("native").and_then(Value::as_bool) == Some(true) {
             None
@@ -255,7 +301,7 @@ impl Provider {
             let handle = |k: &str| value.get(k).and_then(oc_plugin::protocol::function_handle).map(str::to_string);
             Some(Handles { create: handle("create")?, read: handle("read")?, update: handle("update")?, delete: handle("delete")? })
         };
-        Some(Provider { id, name, capabilities, prompt, handles })
+        Some(Provider { id, name, capabilities, audiences, default_audience, prompt, handles })
     }
 }
 
@@ -386,8 +432,7 @@ pub fn enabled(location: &Location) -> bool {
 
 /// `Artifact.locate`: the directory an artifact was created in, for routes without an explicit location.
 pub fn locate(db: &oc_storage::Database, id: &str) -> Option<String> {
-    let stored = db.kv_get(&format!("{ITEM_PREFIX}{id}")).ok().flatten()?;
-    decode_stored(stored).map(|s| s.directory)
+    db.artifact_locate(id).ok().flatten()
 }
 
 impl<'a> Service<'a> {
@@ -436,7 +481,16 @@ impl<'a> Service<'a> {
         list.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| locale_compare(&a.1.name, &b.1.name)));
         Ok(list
             .into_iter()
-            .map(|(d, p)| json!({ "id": p.id, "name": p.name, "capabilities": p.capabilities, "default": d }))
+            .map(|(d, p)| {
+                json!({
+                    "id": p.id,
+                    "name": p.name,
+                    "capabilities": p.capabilities,
+                    "audiences": p.audiences,
+                    "defaultAudience": p.default_audience,
+                    "default": d,
+                })
+            })
             .collect())
     }
 
@@ -444,44 +498,35 @@ impl<'a> Service<'a> {
     pub fn list(&self, session_id: Option<&str>, provider: Option<&str>) -> Result<Vec<Info>, Error> {
         self.require_enabled()?;
         self.check_session(session_id)?;
-        let mut items = self.scan()?;
-        items.retain(|i| {
-            session_id.is_none_or(|s| i.session_id.as_deref() == Some(s)) && provider.is_none_or(|p| i.provider == p)
-        });
-        items.sort_by(|a, b| {
-            b.time.updated.partial_cmp(&a.time.updated).unwrap_or(Ordering::Equal).then_with(|| locale_compare(&b.id, &a.id))
-        });
-        Ok(items)
-    }
-
-    fn scan(&self) -> Result<Vec<Info>, Error> {
-        let mut out = Vec::new();
-        let mut after: Option<String> = None;
-        loop {
-            let (entries, next) = self.app.db.kv_scan(ITEM_PREFIX, after.as_deref(), Some(500))?;
-            for (_, value) in entries {
-                if let Some(stored) = decode_stored(value)
-                    && stored.project_id == self.project_id()
-                {
-                    out.push(stored.info);
-                }
-            }
-            match next {
-                Some(n) => after = Some(n),
-                None => return Ok(out),
-            }
-        }
+        let rows = self.app.db.artifact_list(self.project_id(), session_id, provider)?;
+        Ok(rows.into_iter().map(|r| stored_of(r).info).collect())
     }
 
     fn load(&self, id: &str) -> Result<Option<Stored>, Error> {
-        let Some(value) = self.app.db.kv_get(&format!("{ITEM_PREFIX}{id}"))? else { return Ok(None) };
-        Ok(decode_stored(value).filter(|s| s.project_id == self.project_id()))
+        Ok(self.app.db.artifact_get(id, self.project_id())?.map(stored_of))
     }
 
-    fn store(&self, stored: &Stored) -> Result<(), Error> {
-        let value = serde_json::to_value(stored).map_err(|e| Error::Defect(e.to_string()))?;
-        self.app.db.kv_set(&format!("{ITEM_PREFIX}{}", stored.info.id), &value)?;
-        Ok(())
+    fn row(stored: &Stored) -> oc_storage::artifact::ArtifactRow {
+        let (visibility, destination) = match &stored.info.visibility {
+            Some(v) => (Some(v.clone()), audience_of(&stored.info.provider).1.map(str::to_string)),
+            None => (None, None),
+        };
+        oc_storage::artifact::ArtifactRow {
+            id: stored.info.id.clone(),
+            project_id: stored.project_id.clone(),
+            session_id: stored.info.session_id.clone(),
+            directory: stored.directory.clone(),
+            provider: stored.info.provider.clone(),
+            title: stored.info.title.clone(),
+            entry: stored.info.entry.clone(),
+            url: stored.info.url.clone(),
+            visibility,
+            destination,
+            manifest: oc_storage::artifact::DEFAULT_MANIFEST.to_string(),
+            receipt: None,
+            time_created: stored.info.time.created,
+            time_updated: stored.info.time.updated,
+        }
     }
 
     fn resolve_provider(&self, registry: &Providers, requested: Option<&str>) -> Result<Provider, Error> {
@@ -512,9 +557,11 @@ impl<'a> Service<'a> {
             title,
             entry,
             url: url.unwrap_or_else(|| view_url(&id)),
+            visibility: audience_of(&provider.id).0.map(str::to_string),
             time: Time { created: now, updated: now },
         };
-        self.store(&Stored { info: info.clone(), directory: self.key().to_string(), project_id: self.project_id().to_string() })?;
+        let stored = Stored { info: info.clone(), directory: self.key().to_string(), project_id: self.project_id().to_string() };
+        self.app.db.artifact_insert(&Self::row(&stored))?;
         Ok(info)
     }
 
@@ -548,7 +595,10 @@ impl<'a> Service<'a> {
         };
         let files: Map<String, Value> =
             js_entries(files.into_iter().map(|(k, bytes)| (k, decode_text(&bytes)))).into_iter().map(|(k, v)| (k, Value::String(v))).collect();
-        Ok(json!({ "info": existing.info, "files": files }))
+        // 2.4.6's `Artifact.Content` also says what it left out and where the files came from: nothing is left out
+        // here, and only the local provider's files are the saved copy rather than a live read.
+        let source = if provider.handles.is_none() && !provider.is_console() { "snapshot" } else { "live" };
+        Ok(json!({ "info": existing.info, "files": files, "omitted": {}, "source": source }))
     }
 
     pub async fn update(&self, id: &str, input: UpdateInput) -> Result<Info, Error> {
@@ -577,9 +627,11 @@ impl<'a> Service<'a> {
             title,
             entry,
             url: url.unwrap_or(existing.info.url.clone()),
+            visibility: existing.info.visibility.clone(),
             time: Time { created: existing.info.time.created, updated: now },
         };
-        self.store(&Stored { info: info.clone(), directory: existing.directory, project_id: existing.project_id })?;
+        let stored = Stored { info: info.clone(), directory: existing.directory, project_id: existing.project_id };
+        self.app.db.artifact_update(&Self::row(&stored))?;
         Ok(info)
     }
 
@@ -602,7 +654,7 @@ impl<'a> Service<'a> {
                 }
             }
         }
-        self.app.db.kv_remove(&format!("{ITEM_PREFIX}{id}"))?;
+        self.app.db.artifact_delete(id)?;
         Ok(())
     }
 
@@ -905,6 +957,8 @@ mod tests {
             id: "pages".into(),
             name: "Pages".into(),
             capabilities: vec!["static".into(), "server-code".into()],
+            audiences: vec!["public".into()],
+            default_audience: "public".into(),
             prompt: "Pages prompt.".into(),
             handles: None,
         });

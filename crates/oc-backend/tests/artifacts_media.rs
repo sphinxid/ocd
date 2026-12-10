@@ -57,7 +57,10 @@ async fn manages_local_artifacts_through_the_api_when_enabled() {
     assert_eq!(r.json()["_tag"], "ForbiddenError");
 
     let r = h.req_in(Some(&enabled), "GET", "/api/experimental/artifacts/providers", None).await;
-    assert_eq!(r.json()["data"], json!([{ "id": "local", "name": "Local", "capabilities": ["static"], "default": true }]));
+    assert_eq!(
+        r.json()["data"],
+        json!([{ "id": "local", "name": "Local", "capabilities": ["static"], "audiences": ["local"], "defaultAudience": "local", "default": true }])
+    );
 
     let r = h.req_in(None, "POST", "/api/session", Some(json!({ "location": { "directory": enabled } }))).await;
     let session = r.json()["data"]["id"].as_str().unwrap().to_string();
@@ -86,12 +89,25 @@ async fn manages_local_artifacts_through_the_api_when_enabled() {
     assert_eq!(created["title"], "Wait stats");
     assert_eq!(created["entry"], "index.html");
     assert_eq!(created["url"], json!(format!("/api/experimental/artifacts/{id}/view/")));
-    // The files and the KV record.
+    // A local artifact is this server's (2.4.6 `Artifact.Visibility`).
+    assert_eq!(created["visibility"], "local");
+    assert_eq!(
+        created.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["id", "provider", "sessionID", "title", "entry", "url", "visibility", "time"]
+    );
+    // The files and the `artifact` row (2.4.6 moved the record out of KV).
     let dir = h.app.global.data.join("artifacts").join(&id);
     assert_eq!(std::fs::read_to_string(dir.join("assets/app.js")).unwrap(), "window.VERSION = 1");
-    let record = h.app.db.kv_get(&format!("artifact:item:{id}")).unwrap().unwrap();
-    assert_eq!(record["directory"], json!(enabled));
-    assert_eq!(serde_json::to_string(&record["info"]).unwrap().find("\"id\""), Some(1));
+    assert!(h.app.db.kv_get(&format!("artifact:item:{id}")).unwrap().is_none());
+    assert_eq!(h.app.db.artifact_locate(&id).unwrap().as_deref(), Some(enabled.as_str()));
+    let project: String = h.app.db.with(|c| c.query_row("SELECT project_id FROM artifact WHERE id = ?", [&id], |r| r.get(0))).unwrap();
+    let row = h.app.db.artifact_get(&id, &project).unwrap().unwrap();
+    assert_eq!(h.app.db.artifact_list(&project, None, None).unwrap(), [row.clone()]);
+    assert_eq!(
+        (row.directory.as_str(), row.visibility.as_deref(), row.destination.as_deref(), row.manifest.as_str(), row.receipt),
+        (enabled.as_str(), Some("local"), Some("local"), r#"{"spa":false,"bindings":[],"crons":[]}"#, None)
+    );
+    assert_eq!((row.time_created, row.time_updated), (created["time"]["created"].as_f64().unwrap(), created["time"]["updated"].as_f64().unwrap()));
 
     // `/view` redirects to `/view/` (relative assets resolve); the view needs no location.
     let r = send(&h, "GET", &format!("/api/experimental/artifacts/{id}/view?x=1"), &[], None).await;
@@ -131,6 +147,7 @@ async fn manages_local_artifacts_through_the_api_when_enabled() {
     assert!(!dir.join("assets").exists());
     let r = send(&h, "GET", &format!("/api/experimental/artifacts/{id}"), &[], None).await;
     assert_eq!(r.json()["data"]["files"], json!({ "index.html": "<h1>v2</h1>" }));
+    assert_eq!((&r.json()["data"]["omitted"], &r.json()["data"]["source"]), (&json!({}), &json!("snapshot")));
 
     // Validation.
     for (body, field, message) in [
@@ -159,7 +176,7 @@ async fn manages_local_artifacts_through_the_api_when_enabled() {
     let r = h.req_in(Some(&enabled), "DELETE", &format!("/api/experimental/artifacts/{id}"), None).await;
     assert_eq!(r.status, 204);
     assert!(!dir.exists());
-    assert!(h.app.db.kv_get(&format!("artifact:item:{id}")).unwrap().is_none());
+    assert_eq!(h.app.db.artifact_locate(&id).unwrap(), None);
     let r = h.req_in(Some(&enabled), "GET", &format!("/api/experimental/artifacts/{id}"), None).await;
     assert_eq!(r.json()["_tag"], "ArtifactNotFoundError");
 }

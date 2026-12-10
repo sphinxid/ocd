@@ -387,7 +387,9 @@ class Gen:
                 return self.struct(ctx, schema), set()
             if isinstance(ap, dict):
                 inner, fl = self.rtype(ap, ctx + "Value")
-                assert "f64" not in fl
+                if "f64" in fl:
+                    # 2.4.6 `Artifact.Content.omitted`: `Record<string, number>`.
+                    return "indexmap::IndexMap<String, f64>", {"mapf64"}
                 return f"indexmap::IndexMap<String, {inner}>", set()
             return "JsonObject", set()
         if t is None and "properties" in schema:
@@ -584,6 +586,13 @@ class Gen:
                     attrs.append('serialize_with = "crate::support::ser_vec_f64"')
                 elif ty == "Option<Vec<f64>>":
                     attrs.append('serialize_with = "crate::support::ser_opt_vec_f64"')
+            if "mapf64" in fl:
+                if ty == "indexmap::IndexMap<String, f64>":
+                    attrs.append('serialize_with = "crate::support::ser_map_f64"')
+                elif ty == "Option<indexmap::IndexMap<String, f64>>":
+                    attrs.append('serialize_with = "crate::support::ser_opt_map_f64"')
+                else:
+                    raise Exception(f"map f64 shape {ty} at {name}.{pname}")
             doc = pschema.get("description") if isinstance(pschema, dict) else None
             fields.append((fid, ty, attrs, doc))
         if flatten_extra:

@@ -198,7 +198,7 @@ fn files() -> Vec<(String, String)> {
 async fn adds_no_console_provider_while_the_console_config_doesnt_advertise_artifacts() {
     let h = start().await;
     let providers = h.service().providers().await.unwrap();
-    assert_eq!(providers, [json!({"id": "local", "name": "Local", "capabilities": ["static"], "default": true})]);
+    assert_eq!(providers, [json!({"id": "local", "name": "Local", "capabilities": ["static"], "audiences": ["local"], "defaultAudience": "local", "default": true})]);
 }
 
 #[tokio::test]
@@ -210,8 +210,8 @@ async fn makes_console_the_default_provider_while_advertised_and_removes_it_when
     assert_eq!(
         providers,
         [
-            json!({"id": "console", "name": "OpenCode Console", "capabilities": ["static"], "default": true}),
-            json!({"id": "local", "name": "Local", "capabilities": ["static"], "default": false}),
+            json!({"id": "console", "name": "OpenCode Console", "capabilities": ["static"], "audiences": ["private"], "defaultAudience": "private", "default": true}),
+            json!({"id": "local", "name": "Local", "capabilities": ["static"], "audiences": ["local"], "defaultAudience": "local", "default": false}),
         ]
     );
     let registry = h.service().registry().await;

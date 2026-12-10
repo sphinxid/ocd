@@ -133,6 +133,27 @@ pub fn ser_opt_vec_f64<S: Serializer>(value: &Option<Vec<f64>>, serializer: S) -
     }
 }
 
+/// `IndexMap<String, f64>` (a `Record<string, number>`) variant of [`ser_f64`].
+pub fn ser_map_f64<S: Serializer>(value: &indexmap::IndexMap<String, f64>, serializer: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap;
+    let mut map = serializer.serialize_map(Some(value.len()))?;
+    for (k, v) in value {
+        map.serialize_entry(k, &JsNumber(*v))?;
+    }
+    map.end()
+}
+
+/// `Option<IndexMap<String, f64>>` variant of [`ser_f64`].
+pub fn ser_opt_map_f64<S: Serializer>(
+    value: &Option<indexmap::IndexMap<String, f64>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(v) => ser_map_f64(v, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
 fn write_number<S: Serializer>(v: f64, serializer: S) -> Result<S::Ok, S::Error> {
     if v.is_finite() && v.fract() == 0.0 && v.abs() < 9_007_199_254_740_992.0 {
         serializer.serialize_i64(v as i64)

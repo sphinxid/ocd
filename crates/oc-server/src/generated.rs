@@ -350,10 +350,18 @@ pub struct AgentNotFoundErrorEncoded {
 pub enum ArtifactCapability {
     #[serde(rename = "static")]
     Static,
+    #[serde(rename = "spa")]
+    Spa,
     #[serde(rename = "server-code")]
     ServerCode,
     #[serde(rename = "sqlite")]
     Sqlite,
+    #[serde(rename = "kv")]
+    Kv,
+    #[serde(rename = "blob")]
+    Blob,
+    #[serde(rename = "cron")]
+    Cron,
     #[serde(rename = "durable-objects")]
     DurableObjects,
 }
@@ -363,18 +371,43 @@ impl ArtifactCapability {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Static => "static",
+            Self::Spa => "spa",
             Self::ServerCode => "server-code",
             Self::Sqlite => "sqlite",
+            Self::Kv => "kv",
+            Self::Blob => "blob",
+            Self::Cron => "cron",
             Self::DurableObjects => "durable-objects",
         }
     }
 }
 
 /// Component schema `Artifact.Content`.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArtifactContent {
     pub info: ArtifactInfo,
     pub files: indexmap::IndexMap<String, String>,
+    #[serde(serialize_with = "crate::support::ser_map_f64")]
+    pub omitted: indexmap::IndexMap<String, f64>,
+    pub source: ArtifactContentSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ArtifactContentSource {
+    #[serde(rename = "live")]
+    Live,
+    #[serde(rename = "snapshot")]
+    Snapshot,
+}
+
+impl ArtifactContentSource {
+    /// Wire value of this variant.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Snapshot => "snapshot",
+        }
+    }
 }
 
 /// Component schema `Artifact.CreateInput`.
@@ -386,6 +419,8 @@ pub struct ArtifactCreateInput {
     pub entry: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<ArtifactVisibility>,
     #[serde(rename = "sessionID", default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionID>,
 }
@@ -403,15 +438,20 @@ pub struct ArtifactInfo {
     pub title: String,
     pub entry: String,
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<ArtifactVisibility>,
     pub time: ArtifactTime,
 }
 
 /// Component schema `Artifact.Provider`.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArtifactProvider {
     pub id: ArtifactProviderIDEncoded,
     pub name: String,
     pub capabilities: Vec<ArtifactCapability>,
+    pub audiences: Vec<ArtifactVisibility>,
+    #[serde(rename = "defaultAudience")]
+    pub default_audience: ArtifactVisibility,
     pub default: bool,
 }
 
@@ -437,6 +477,28 @@ pub struct ArtifactUpdateInput {
     pub entry: Option<String>,
     #[serde(rename = "sessionID", default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionID>,
+}
+
+/// Component schema `Artifact.Visibility`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ArtifactVisibility {
+    #[serde(rename = "local")]
+    Local,
+    #[serde(rename = "private")]
+    Private,
+    #[serde(rename = "public")]
+    Public,
+}
+
+impl ArtifactVisibility {
+    /// Wire value of this variant.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Private => "private",
+            Self::Public => "public",
+        }
+    }
 }
 
 /// Component schema `ArtifactNotFoundErrorEncoded`.
@@ -531,7 +593,7 @@ impl From<AutomationShellActionInput> for AutomationActionInput {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct AutomationCodeActionInput {
     pub r#type: LitCode,
-    /// Code Mode JavaScript run on each trigger with no model (32 KB output cap). Call tools statically as tools.<ns>.<tool>(...) or tools["ns-name"].tool(...); each is authorized once at creation to run unattended. A shell command still running at its timeout is stopped and the call throws; it never moves to the background. Receives input = { state, now, runs, args } (also globals): state starts null, now is epoch ms, runs counts earlier runs. Event triggers also receive input.event = { id, timestamp, data }; data follows the event type's payloadSchema. Return nothing, or { state?, done?, send? }. JSON state is kept for the next run; done: true stops. lastOutput shows the delivery target and any logs. Return at most one send per run. { send: { prompt } } steers the creating session; { send: { prompt, to: { subagent } } } starts a permitted child that does not report back. No session IDs. Omit send to stay quiet. A rejected send commits neither state nor done. Example code string: if (runs < 2) return; return { done: true, send: { prompt: "Three checks elapsed. Review the build." } }
+    /// Code Mode JavaScript run on each trigger with no model (32 KB output cap). Call tools statically as tools.<ns>.<tool>(...) or tools["ns-name"].tool(...); each is authorized once at creation to run unattended. A shell command still running at its timeout is stopped and the call throws; it never moves to the background. Receives input = { state, now, runs, args } (also globals): state starts null, now is epoch ms, runs counts earlier runs. Event triggers also receive input.event = { id, timestamp, data }; data follows the event type's payloadSchema. Return nothing, or { state?, done?, send? }. JSON state is kept for the next run; done: true stops. lastOutput shows the delivery target and any logs. Return at most one send per run. { send: { prompt } } steers the creating session; { send: { prompt, to: { subagent, model? } } } starts a permitted child that does not report back, where model "providerID/modelID" (or "providerID/modelID#variant") picks the child's model. No session IDs. Omit send to stay quiet. A rejected send commits neither state nor done. Example code string: if (runs < 2) return; return { done: true, send: { prompt: "Three checks elapsed. Review the build." } }
     pub code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<serde_json::Value>,
@@ -587,6 +649,8 @@ pub struct AutomationInfo {
     pub last_outcome: Option<AutomationOutcome>,
     #[serde(rename = "lastOutput", default, skip_serializing_if = "Option::is_none")]
     pub last_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<serde_json::Value>,
     pub time: AutomationInfoTime,
@@ -696,6 +760,8 @@ pub struct AutomationTargetObject {
     pub session: SessionID,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -703,6 +769,9 @@ pub struct AutomationTargetObject2 {
     pub subagent: AgentID,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<serde_json::Value>,
+    /// A model written "providerID/modelID", or "providerID/modelID#variant" to include a variant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// Component schema `Automation.Trigger`.
@@ -1394,6 +1463,8 @@ pub enum ConfigInfoEncodedPoliciesItemAction {
     ExperimentalToolAuto,
     #[serde(rename = "experimental.permission.save")]
     ExperimentalPermissionSave,
+    #[serde(rename = "experimental.server.pair")]
+    ExperimentalServerPair,
     #[serde(rename = "integration.connect")]
     IntegrationConnect,
     #[serde(rename = "integration.use")]
@@ -1416,6 +1487,7 @@ impl ConfigInfoEncodedPoliciesItemAction {
             Self::ToolUse => "tool.use",
             Self::ExperimentalToolAuto => "experimental.tool.auto",
             Self::ExperimentalPermissionSave => "experimental.permission.save",
+            Self::ExperimentalServerPair => "experimental.server.pair",
             Self::IntegrationConnect => "integration.connect",
             Self::IntegrationUse => "integration.use",
             Self::McpUse => "mcp.use",
@@ -1664,9 +1736,9 @@ pub struct ConfigInfoEncodedExperimental {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub console_watches: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_speeds: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_codemode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codemode_repl: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codemode_agents: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1688,6 +1760,8 @@ pub struct ConfigInfoEncodedExperimental {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_stream_tunnel: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rich_media: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_generate: Option<ConfigInfoEncodedExperimentalVideoGenerate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part_rows: Option<bool>,
@@ -1697,6 +1771,8 @@ pub struct ConfigInfoEncodedExperimental {
     pub subagent_depth: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location_idle_timeout: Option<ConfigInfoEncodedExperimentalLocationIdleTimeout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_relays: Option<ConfigInfoEncodedExperimentalMachineRelays>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policies: Option<Vec<ConfigInfoEncodedExperimentalPoliciesItem>>,
 }
@@ -1809,6 +1885,19 @@ impl From<LitFalse> for ConfigInfoEncodedExperimentalLocationIdleTimeout {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ConfigInfoEncodedExperimentalMachineRelays {
+    Array(Vec<String>),
+    Literal(LitFalse),
+}
+
+impl From<LitFalse> for ConfigInfoEncodedExperimentalMachineRelays {
+    fn from(value: LitFalse) -> Self {
+        Self::Literal(value)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConfigInfoEncodedExperimentalPoliciesItem {
     pub action: ConfigInfoEncodedExperimentalPoliciesItemAction,
     pub resource: String,
@@ -1825,6 +1914,8 @@ pub enum ConfigInfoEncodedExperimentalPoliciesItemAction {
     ExperimentalToolAuto,
     #[serde(rename = "experimental.permission.save")]
     ExperimentalPermissionSave,
+    #[serde(rename = "experimental.server.pair")]
+    ExperimentalServerPair,
     #[serde(rename = "integration.connect")]
     IntegrationConnect,
     #[serde(rename = "integration.use")]
@@ -1847,6 +1938,7 @@ impl ConfigInfoEncodedExperimentalPoliciesItemAction {
             Self::ToolUse => "tool.use",
             Self::ExperimentalToolAuto => "experimental.tool.auto",
             Self::ExperimentalPermissionSave => "experimental.permission.save",
+            Self::ExperimentalServerPair => "experimental.server.pair",
             Self::IntegrationConnect => "integration.connect",
             Self::IntegrationUse => "integration.use",
             Self::McpUse => "mcp.use",
@@ -4736,6 +4828,8 @@ impl From<MachineInviteReachItemIroh> for MachineInviteReachItem {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct MachineInviteReachItemIroh {
     pub r#type: LitIroh,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relays: Option<Vec<String>>,
 }
 
 /// Component schema `Machine.Reach`.
@@ -5345,19 +5439,11 @@ pub struct ModelInfo {
     pub body: Option<JsonObject>,
     pub capabilities: ModelCapabilities,
     pub variants: Vec<ModelVariant>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub experimental: Option<ModelInfoExperimental>,
     pub time: ModelInfoTime,
     pub cost: Vec<ModelCost>,
     pub status: ModelInfoStatus,
     pub enabled: bool,
     pub limit: ModelInfoLimit,
-}
-
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct ModelInfoExperimental {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub speed: Option<ModelSpeed>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -5496,14 +5582,6 @@ pub struct ModelSettings {
     /// Additional properties.
     #[serde(flatten)]
     pub extra: indexmap::IndexMap<String, serde_json::Value>,
-}
-
-/// Component schema `Model.Speed`.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct ModelSpeed {
-    pub base: String,
-    pub id: String,
-    pub faster: bool,
 }
 
 /// Component schema `Model.Type`.
@@ -8346,6 +8424,357 @@ pub struct SessionBusyErrorEncoded {
     #[serde(rename = "sessionID")]
     pub session_id: String,
     pub message: String,
+}
+
+/// Component schema `SessionContextUsage.Bucket`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionContextUsageBucket {
+    pub id: SessionContextUsageBucketID,
+    pub tokens: i64,
+    pub count: i64,
+    pub items: Vec<SessionContextUsageBucketItem>,
+    #[serde(rename = "inTok", default, skip_serializing_if = "Option::is_none")]
+    pub in_tok: Option<i64>,
+    #[serde(rename = "outTok", default, skip_serializing_if = "Option::is_none")]
+    pub out_tok: Option<i64>,
+}
+
+/// Component schema `SessionContextUsage.BucketID`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SessionContextUsageBucketID {
+    #[serde(rename = "codemode")]
+    Codemode,
+    #[serde(rename = "files")]
+    Files,
+    #[serde(rename = "shell")]
+    Shell,
+    #[serde(rename = "agents")]
+    Agents,
+    #[serde(rename = "media")]
+    Media,
+    #[serde(rename = "compaction")]
+    Compaction,
+    #[serde(rename = "notices")]
+    Notices,
+    #[serde(rename = "skills")]
+    Skills,
+    #[serde(rename = "agents_global")]
+    AgentsGlobal,
+    #[serde(rename = "agents_local")]
+    AgentsLocal,
+    #[serde(rename = "mcp")]
+    Mcp,
+    #[serde(rename = "cm_catalog")]
+    CmCatalog,
+    #[serde(rename = "baseline")]
+    Baseline,
+    #[serde(rename = "reasoning")]
+    Reasoning,
+    #[serde(rename = "chat")]
+    Chat,
+}
+
+impl SessionContextUsageBucketID {
+    /// Wire value of this variant.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Codemode => "codemode",
+            Self::Files => "files",
+            Self::Shell => "shell",
+            Self::Agents => "agents",
+            Self::Media => "media",
+            Self::Compaction => "compaction",
+            Self::Notices => "notices",
+            Self::Skills => "skills",
+            Self::AgentsGlobal => "agents_global",
+            Self::AgentsLocal => "agents_local",
+            Self::Mcp => "mcp",
+            Self::CmCatalog => "cm_catalog",
+            Self::Baseline => "baseline",
+            Self::Reasoning => "reasoning",
+            Self::Chat => "chat",
+        }
+    }
+}
+
+/// Component schema `SessionContextUsage.BucketItem`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SessionContextUsageBucketItem {
+    pub id: String,
+    pub label: String,
+    pub tokens: i64,
+    pub chars: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#ref: Option<SessionContextUsageItemRef>,
+    #[serde(rename = "inTok", default, skip_serializing_if = "Option::is_none")]
+    pub in_tok: Option<i64>,
+    #[serde(rename = "outTok", default, skip_serializing_if = "Option::is_none")]
+    pub out_tok: Option<i64>,
+}
+
+/// Component schema `SessionContextUsage.Cache`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SessionContextUsageCache {
+    pub last: SessionContextUsageCacheTokens,
+    pub session: SessionContextUsageCacheTokens,
+    pub misses: i64,
+}
+
+/// Component schema `SessionContextUsage.CacheTokens`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SessionContextUsageCacheTokens {
+    pub input: i64,
+    #[serde(rename = "cacheRead")]
+    pub cache_read: i64,
+    #[serde(rename = "cacheWrite")]
+    pub cache_write: i64,
+}
+
+/// Component schema `SessionContextUsage.Info`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionContextUsageInfo {
+    #[serde(rename = "sessionID")]
+    pub session_id: SessionID,
+    #[serde(rename = "throughSeq")]
+    pub through_seq: i64,
+    pub compacted: bool,
+    #[serde(rename = "compactionCount")]
+    pub compaction_count: i64,
+    #[serde(rename = "estimatedTotal")]
+    pub estimated_total: i64,
+    pub window: SessionContextUsageWindow,
+    pub cache: SessionContextUsageCache,
+    pub media: SessionContextUsageMedia,
+    pub prompt: SessionContextUsagePrompt,
+    pub buckets: Vec<SessionContextUsageBucket>,
+    pub steps: Vec<SessionContextUsageStep>,
+}
+
+/// Component schema `SessionContextUsage.ItemRef`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionContextUsageItemRef {
+    pub kind: SessionContextUsageItemRefKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(rename = "messageID", default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<SessionMessageID>,
+    #[serde(rename = "partID", default, skip_serializing_if = "Option::is_none")]
+    pub part_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(rename = "toolName", default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+}
+
+/// Component schema `SessionContextUsage.ItemRefKind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SessionContextUsageItemRefKind {
+    #[serde(rename = "system")]
+    System,
+    #[serde(rename = "tools")]
+    Tools,
+    #[serde(rename = "instruction")]
+    Instruction,
+    #[serde(rename = "message")]
+    Message,
+    #[serde(rename = "part")]
+    Part,
+    #[serde(rename = "compaction")]
+    Compaction,
+}
+
+impl SessionContextUsageItemRefKind {
+    /// Wire value of this variant.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Tools => "tools",
+            Self::Instruction => "instruction",
+            Self::Message => "message",
+            Self::Part => "part",
+            Self::Compaction => "compaction",
+        }
+    }
+}
+
+/// Component schema `SessionContextUsage.Media`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SessionContextUsageMedia {
+    pub count: i64,
+    pub bytes: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dims: Option<Vec<SessionContextUsageMediaDim>>,
+}
+
+/// Component schema `SessionContextUsage.MediaDim`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SessionContextUsageMediaDim {
+    pub width: i64,
+    pub height: i64,
+    pub mime: String,
+}
+
+/// Component schema `SessionContextUsage.Prompt`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionContextUsagePrompt {
+    pub source: SessionContextUsagePromptSource,
+    pub system: Vec<SessionContextUsagePromptPart>,
+    pub tools: Vec<SessionContextUsagePromptPart>,
+}
+
+/// Component schema `SessionContextUsage.PromptPart`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SessionContextUsagePromptPart {
+    pub label: String,
+    pub source: String,
+    pub chars: i64,
+    pub tokens: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// Component schema `SessionContextUsage.PromptSource`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SessionContextUsagePromptSource {
+    #[serde(rename = "live")]
+    Live,
+    #[serde(rename = "estimated")]
+    Estimated,
+}
+
+impl SessionContextUsagePromptSource {
+    /// Wire value of this variant.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Estimated => "estimated",
+        }
+    }
+}
+
+/// Component schema `SessionContextUsage.RawInfo`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionContextUsageRawInfo {
+    #[serde(rename = "sessionID")]
+    pub session_id: SessionID,
+    #[serde(rename = "throughSeq")]
+    pub through_seq: i64,
+    pub source: SessionContextUsagePromptSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelRef>,
+    #[serde(rename = "measuredPrompt")]
+    pub measured_prompt: i64,
+    pub parts: Vec<SessionContextUsageRawPart>,
+}
+
+/// Component schema `SessionContextUsage.RawPart`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionContextUsageRawPart {
+    pub index: i64,
+    pub slot: SessionContextUsageRawSlot,
+    pub wire: String,
+    pub role: SessionContextUsageRawRole,
+    pub category: SessionContextUsageBucketID,
+    pub title: String,
+    pub chars: i64,
+    pub tokens: i64,
+    #[serde(rename = "offsetTokens")]
+    pub offset_tokens: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#ref: Option<SessionContextUsageItemRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// Component schema `SessionContextUsage.RawRole`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SessionContextUsageRawRole {
+    #[serde(rename = "system")]
+    System,
+    #[serde(rename = "tools")]
+    Tools,
+    #[serde(rename = "user")]
+    User,
+    #[serde(rename = "assistant")]
+    Assistant,
+    #[serde(rename = "tool")]
+    Tool,
+}
+
+impl SessionContextUsageRawRole {
+    /// Wire value of this variant.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Tools => "tools",
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Tool => "tool",
+        }
+    }
+}
+
+/// Component schema `SessionContextUsage.RawSlot`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SessionContextUsageRawSlot {
+    #[serde(rename = "system")]
+    System,
+    #[serde(rename = "tools")]
+    Tools,
+    #[serde(rename = "messages")]
+    Messages,
+}
+
+impl SessionContextUsageRawSlot {
+    /// Wire value of this variant.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Tools => "tools",
+            Self::Messages => "messages",
+        }
+    }
+}
+
+/// Component schema `SessionContextUsage.Step`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SessionContextUsageStep {
+    pub seq: i64,
+    #[serde(rename = "messageID")]
+    pub message_id: SessionMessageID,
+    pub prompt: i64,
+    pub input: i64,
+    pub output: i64,
+    pub reasoning: i64,
+    #[serde(rename = "cacheRead")]
+    pub cache_read: i64,
+    #[serde(rename = "cacheWrite")]
+    pub cache_write: i64,
+    pub delta: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<SessionContextUsageBucketID>,
+    pub label: String,
+}
+
+/// Component schema `SessionContextUsage.Window`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SessionContextUsageWindow {
+    pub measured: i64,
+    pub limit: i64,
+    #[serde(rename = "compactionTrigger", default, skip_serializing_if = "Option::is_none")]
+    pub compaction_trigger: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve: Option<i64>,
+    #[serde(rename = "lastOutput")]
+    pub last_output: i64,
+    #[serde(rename = "lastReasoning")]
+    pub last_reasoning: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelRef>,
 }
 
 /// Component schema `SessionGenerateResponse`.
@@ -14800,6 +15229,26 @@ pub struct SessionRevertCommitRequest {
     pub session_id: SessionID,
 }
 
+/// Request for `experimental.session.contextUsage` (`GET /api/experimental/session/{sessionID}/context/usage`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalSessionContextUsageRequest {
+    /// path parameter `sessionID`.
+    pub session_id: SessionID,
+    /// query parameter `topItems`. Maximum number of top items returned per bucket (1-50). Defaults to 12.
+    pub top_items: Option<String>,
+    /// query parameter `includeText`. When true, include verbatim text/JSON bodies on prompt.system[] and prompt.tools[] entries. Defaults to false.
+    pub include_text: Option<bool>,
+}
+
+/// Request for `experimental.session.contextRaw` (`GET /api/experimental/session/{sessionID}/context/raw`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalSessionContextRawRequest {
+    /// path parameter `sessionID`.
+    pub session_id: SessionID,
+    /// query parameter `includePrompt`. When true, embed verbatim text on system and tools parts only (message bodies stay lazy). Defaults to false.
+    pub include_prompt: Option<bool>,
+}
+
 /// Request for `session.context` (`GET /api/session/{sessionID}/context`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SessionContextRequest {
@@ -16116,6 +16565,10 @@ pub enum Op {
     SessionRevertClear,
     /// `session.revert.commit`
     SessionRevertCommit,
+    /// `experimental.session.contextUsage`
+    ExperimentalSessionContextUsage,
+    /// `experimental.session.contextRaw`
+    ExperimentalSessionContextRaw,
     /// `session.context`
     SessionContext,
     /// `session.diff`
@@ -16514,6 +16967,8 @@ pub const OPS: &[OpMeta] = &[
     OpMeta { op: Op::SessionRevertStage, id: "session.revert.stage", method: "POST", path: "/api/session/{sessionID}/revert/stage", route: "/api/session/{sessionID}/revert/stage", scope: Scope::S, envelope: Envelope::Data, special: false },
     OpMeta { op: Op::SessionRevertClear, id: "session.revert.clear", method: "DELETE", path: "/api/session/{sessionID}/revert", route: "/api/session/{sessionID}/revert", scope: Scope::S, envelope: Envelope::NoContent, special: false },
     OpMeta { op: Op::SessionRevertCommit, id: "session.revert.commit", method: "POST", path: "/api/session/{sessionID}/revert/commit", route: "/api/session/{sessionID}/revert/commit", scope: Scope::S, envelope: Envelope::NoContent, special: false },
+    OpMeta { op: Op::ExperimentalSessionContextUsage, id: "experimental.session.contextUsage", method: "GET", path: "/api/experimental/session/{sessionID}/context/usage", route: "/api/experimental/session/{sessionID}/context/usage", scope: Scope::G, envelope: Envelope::Data, special: false },
+    OpMeta { op: Op::ExperimentalSessionContextRaw, id: "experimental.session.contextRaw", method: "GET", path: "/api/experimental/session/{sessionID}/context/raw", route: "/api/experimental/session/{sessionID}/context/raw", scope: Scope::G, envelope: Envelope::Data, special: false },
     OpMeta { op: Op::SessionContext, id: "session.context", method: "GET", path: "/api/session/{sessionID}/context", route: "/api/session/{sessionID}/context", scope: Scope::G, envelope: Envelope::Data, special: false },
     OpMeta { op: Op::SessionDiff, id: "session.diff", method: "GET", path: "/api/session/{sessionID}/diff", route: "/api/session/{sessionID}/diff", scope: Scope::G, envelope: Envelope::Data, special: false },
     OpMeta { op: Op::SessionInboxList, id: "session.inbox.list", method: "GET", path: "/api/session/{sessionID}/inbox", route: "/api/session/{sessionID}/inbox", scope: Scope::G, envelope: Envelope::Data, special: false },
@@ -16983,6 +17438,24 @@ pub trait Backend: Send + Sync + 'static {
     async fn session_revert_commit(&self, ctx: &RequestContext, req: SessionRevertCommitRequest) -> Result<(), ApiError> {
         let _ = (ctx, req);
         Err(ApiError::not_implemented("session.revert.commit"))
+    }
+    /// `GET /api/experimental/session/{sessionID}/context/usage` — `experimental.session.contextUsage`: Get session context usage.
+    ///
+    /// Experimental: may change without compatibility guarantees. Compute per-step provider-delta context occupancy and bucket breakdown for a session's active epoch.
+    ///
+    /// Scope `G`, envelope `Data`.
+    async fn experimental_session_context_usage(&self, ctx: &RequestContext, req: ExperimentalSessionContextUsageRequest) -> Result<SessionContextUsageInfo, ApiError> {
+        let _ = (ctx, req);
+        Err(ApiError::not_implemented("experimental.session.contextUsage"))
+    }
+    /// `GET /api/experimental/session/{sessionID}/context/raw` — `experimental.session.contextRaw`: Get ordered raw session context index.
+    ///
+    /// Experimental: may change without compatibility guarantees. Return a lightweight wire-ordered index of system prompt slices, tool definitions, and active epoch messages.
+    ///
+    /// Scope `G`, envelope `Data`.
+    async fn experimental_session_context_raw(&self, ctx: &RequestContext, req: ExperimentalSessionContextRawRequest) -> Result<SessionContextUsageRawInfo, ApiError> {
+        let _ = (ctx, req);
+        Err(ApiError::not_implemented("experimental.session.contextRaw"))
     }
     /// `GET /api/session/{sessionID}/context` — `session.context`: Get session context.
     ///
@@ -18749,6 +19222,23 @@ pub(crate) async fn dispatch(
             let out = backend.session_revert_commit(&call.ctx, req).await?;
             let () = out;
             Ok(respond::no_content())
+        }
+        Op::ExperimentalSessionContextUsage => {
+            let req = ExperimentalSessionContextUsageRequest {
+                session_id: call.path_str("sessionID", Some("^ses"))?,
+                top_items: call.query_str("topItems", None)?,
+                include_text: call.query_bool("includeText")?,
+            };
+            let out = backend.experimental_session_context_usage(&call.ctx, req).await?;
+            Ok(respond::data(&out))
+        }
+        Op::ExperimentalSessionContextRaw => {
+            let req = ExperimentalSessionContextRawRequest {
+                session_id: call.path_str("sessionID", Some("^ses"))?,
+                include_prompt: call.query_bool("includePrompt")?,
+            };
+            let out = backend.experimental_session_context_raw(&call.ctx, req).await?;
+            Ok(respond::data(&out))
         }
         Op::SessionContext => {
             let req = SessionContextRequest {

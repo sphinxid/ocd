@@ -1,4 +1,4 @@
-migrations 70: last=20261203211648_session_parent_time_updated
+migrations 74: last=20261206082423_codemode_repl_metadata
   mig 20260127222353_familiar_lady_ursula
   mig 20260211171708_add_project_commands
   mig 20260213144116_wakeful_the_professor
@@ -64,11 +64,15 @@ migrations 70: last=20261203211648_session_parent_time_updated
   mig 20261119211416_machine
   mig 20261120004954_machine-key
   mig 20261123115523_space
+  mig 20261125001949_artifact
+  mig 20261125002931_artifact-provider
   mig 20261130201611_blob_catalog
   mig 20261201211559_inbox_wake_on_restart
   mig 20261202041631_blob_hash
   mig 20261202051500_blob_hash_cleanup
   mig 20261203211648_session_parent_time_updated
+  mig 20261206024613_codemode_repl
+  mig 20261206082423_codemode_repl_metadata
 table account
   col ('access_token', 'TEXT', 1, None, 0)
   col ('email', 'TEXT', 1, None, 0)
@@ -83,6 +87,21 @@ table account_state
   col ('active_org_id', 'TEXT', 0, None, 0)
   col ('id', 'INTEGER', 0, None, 1)
   fk ('account', 'active_account_id', 'id', 'NO ACTION', 'SET NULL', 'NONE')
+table artifact
+  col ('destination', 'TEXT', 0, None, 0)
+  col ('directory', 'TEXT', 1, None, 0)
+  col ('entry', 'TEXT', 1, None, 0)
+  col ('id', 'TEXT', 0, None, 1)
+  col ('manifest', 'TEXT', 1, '\'{"spa":false,"bindings":[],"crons":[]}\'', 0)
+  col ('project_id', 'TEXT', 1, None, 0)
+  col ('provider', 'TEXT', 1, None, 0)
+  col ('receipt', 'TEXT', 0, None, 0)
+  col ('session_id', 'TEXT', 0, None, 0)
+  col ('time_created', 'INTEGER', 1, None, 0)
+  col ('time_updated', 'INTEGER', 1, None, 0)
+  col ('title', 'TEXT', 1, None, 0)
+  col ('url', 'TEXT', 1, None, 0)
+  col ('visibility', 'TEXT', 0, None, 0)
 table automation
   col ('action', 'TEXT', 1, None, 0)
   col ('directory', 'TEXT', 1, None, 0)
@@ -134,6 +153,22 @@ table blob_v2
   col ('time_created', 'INTEGER', 1, None, 0)
   col ('time_updated', 'INTEGER', 1, None, 0)
   col ('width', 'INTEGER', 0, None, 0)
+table codemode_repl_blob
+  col ('bytes', 'INTEGER', 1, None, 0)
+  col ('data', 'BLOB', 1, None, 0)
+  col ('hash', 'TEXT', 0, None, 1)
+table codemode_repl_blob_ref
+  col ('hash', 'TEXT', 1, None, 2)
+  col ('session_id', 'TEXT', 1, None, 1)
+  fk ('session_v2', 'session_id', 'id', 'NO ACTION', 'CASCADE', 'NONE')
+table codemode_repl_session
+  col ('bytes', 'INTEGER', 1, None, 0)
+  col ('metadata', 'TEXT', 0, None, 0)
+  col ('root_blob', 'BLOB', 1, None, 0)
+  col ('session_id', 'TEXT', 0, None, 1)
+  col ('time_updated', 'INTEGER', 1, None, 0)
+  col ('visible_seq', 'INTEGER', 1, None, 0)
+  fk ('session_v2', 'session_id', 'id', 'NO ACTION', 'CASCADE', 'NONE')
 table control_account
   col ('access_token', 'TEXT', 1, None, 0)
   col ('active', 'INTEGER', 1, None, 0)
@@ -324,6 +359,8 @@ table worktree
   col ('strategy', 'TEXT', 0, None, 0)
   col ('time_created', 'INTEGER', 1, None, 0)
   fk ('project', 'project_id', 'id', 'NO ACTION', 'CASCADE', 'NONE')
+index artifact_project_idx: CREATE INDEX `artifact_project_idx` ON `artifact` (`project_id`,`time_updated`)
+index artifact_session_idx: CREATE INDEX `artifact_session_idx` ON `artifact` (`session_id`)
 index automation_active_idx: CREATE INDEX `automation_active_idx` ON `automation` (`next_due_at`) WHERE "automation"."status" = 'active'
 index automation_project_idx: CREATE INDEX `automation_project_idx` ON `automation` (`project_id`)
 index automation_session_idx: CREATE INDEX `automation_session_idx` ON `automation` (`session_id`)
@@ -331,6 +368,7 @@ index blob_ref_hash_idx: CREATE INDEX `blob_ref_hash_idx` ON `blob_ref` (`hash`)
 index blob_ref_session_seq_idx: CREATE INDEX `blob_ref_session_seq_idx` ON `blob_ref` (`session_id`,`seq`)
 index blob_v2_hash_idx: CREATE INDEX `blob_v2_hash_idx` ON `blob_v2` (`hash`)
 index blob_v2_session_idx: CREATE INDEX `blob_v2_session_idx` ON `blob_v2` (`session_id`,`time_created`) WHERE "blob_v2"."session_id" is not null
+index codemode_repl_blob_ref_hash_idx: CREATE INDEX `codemode_repl_blob_ref_hash_idx` ON `codemode_repl_blob_ref` (`hash`)
 index event_aggregate_seq_idx: CREATE UNIQUE INDEX `event_aggregate_seq_idx` ON `event` (`aggregate_id`,`seq`)
 index event_aggregate_type_seq_idx: CREATE INDEX `event_aggregate_type_seq_idx` ON `event` (`aggregate_id`,`type`,`seq`)
 index job_child_session_idx: CREATE INDEX `job_child_session_idx` ON `job` (`child_session_id`)
