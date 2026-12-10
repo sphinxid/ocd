@@ -280,3 +280,32 @@ Filled in as batches land.
   batches' builds): 4,273 passed, 13 ignored, 6 failed in 5 timing-bound targets that pass when run alone
   (`oc-backend` `local_providers`, `oc-codemode` `psychoscript_0_11_0` and `upstream_replay`, the TUI's frame-cost
   test, `ocd` `acp`).
+- **S7** (done): automations. A subagent target may name the child's `model` (#68503): `"providerID/modelID"` or
+  `"providerID/modelID#variant"`, checked against upstream's pattern by the HTTP schema and the regenerated
+  automation tool schemas (`assets/automation/tools.json`, which also carry the new `CodeActionInput` text), never on
+  a `session` target, and in a code result's `send.to.model` (a malformed one fails to decode, a failed run, with
+  Effect's wording). It is resolved as `Model.resolveRef` does, in the agent's location, when the automation is
+  created and on every run (an `InvalidError` with the resolver's reason; a run whose model went away pauses without
+  starting a child). The child starts on the target's model, else the agent's, else the creating session's; an
+  adopted run child on another model is refused ("…has a different parent, agent, model or project", an absent
+  variant read as `default`). The tool text reads `prompt subagent X on p/m: …`. The resolver's messages moved into
+  shared helpers the subagent tool uses too, which now also names a video model as upstream's always did.
+  `Automation.Info.running: true` while a shell command (from launch until its result is recorded) or a code run of
+  that automation is in flight in this process, counted per automation; prompt runs never set it (#68521). A code
+  result Code Mode replaced with its output-limit notice fails with "The automation's return value exceeded the
+  32768-byte output limit; return a smaller value", keeping the logs (#68973). The served schemas
+  (`Automation.Info.running`, `Automation.Target.model`) were already S0's and serialise as upstream's; ocd ships no
+  `api/*.md` skill files (they come with the local-only `opencode_api`), so the skill line changes have nowhere to
+  go. Tests: upstream's automation.test additions (target model wins over agent and session, a model gone before
+  the next run, a code handoff's model, inheriting the session's model, an unavailable model at creation with the
+  resolver's other reasons, adopting a child on the same model, refusing one on another, the malformed and missing
+  send models, the oversized return), tool-automation's summary, the schema pattern cases, automation-shell's
+  `running`, a code run's `running`, and the decode cases captured from 2.4.6's `decodeCodeResult`. Side by side
+  with the 2.4.6 binary, the new `automation246` group is 3 of 3 identical (create/list/get with a target model:
+  valid, three bad patterns, a number, a session target with a model, missing, an unknown variant, an image model,
+  a code action; Run now starting the child on its model; `running` in run, get and list during a slow shell
+  command and gone after; an oversized code return and one under the limit). As regressions, the `automation` group's
+  `automation_api`, `_api_unattended`, `_config_off`, `_folder_gone` and `_shell` are identical; the other six differ
+  only by the Code Mode prompt, catalog and new tools of S6 (`automation_command` differs the same way with a
+  binary without S7). Full fenced suite: 4272 passed, 1 failed, 14 ignored; the failure,
+  `oc-tui` `perf_frame_cost_independent_of_transcript_length`, is a timing test under load and passes alone.

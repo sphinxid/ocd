@@ -64,50 +64,67 @@ struct Input {
 
 pub struct SubagentTool;
 
+/// The model types `Model.resolveRef` names when a reference is not a chat model, in the order it lists them
+/// (`models.available(["image", "video", "decision"])`).
+pub const OTHER_MODEL_TYPES: [&str; 3] = ["image", "video", "decision"];
+
+/// `Model.resolveRef`'s parse step: a "providerID/modelID" or "providerID/modelID#variant" reference.
+pub fn parse_model_ref(input: &str) -> Result<ModelRef, String> {
+    parse_model(input).ok_or_else(|| format!("Invalid model \"{input}\". Use \"providerID/modelID\" or \"providerID/modelID#variant\"."))
+}
+
+/// `Model.resolveRef`'s reason for a reference that is not an available chat model; `other` is the type of the
+/// first other-typed model (see [`OTHER_MODEL_TYPES`]) with that id, if any.
+pub fn unavailable_model(reference: &ModelRef, other: Option<&str>) -> String {
+    let (provider, id) = (&reference.provider_id, &reference.id);
+    match other {
+        Some(kind) => {
+            let article = match kind {
+                "image" => "an image",
+                "video" => "a video",
+                _ => "a decision",
+            };
+            format!("Model \"{provider}/{id}\" is {article} model; subagents need a chat model. Use the models tool to find one.")
+        }
+        None => format!("Model \"{provider}/{id}\" is not available. Use the models tool to see what is available."),
+    }
+}
+
+/// `Model.resolveRef`'s reason for a variant the model does not offer, if the reference names one.
+pub fn variant_issue(reference: &ModelRef, variants: &[String]) -> Option<String> {
+    let variant = reference.variant.as_ref()?;
+    if variants.iter().any(|v| v == variant) {
+        return None;
+    }
+    Some(if variants.is_empty() {
+        format!("Model \"{}/{}\" has no variants. Omit the variant.", reference.provider_id, reference.id)
+    } else {
+        format!("Variant \"{variant}\" is not available for \"{}/{}\". Available: {}.", reference.provider_id, reference.id, variants.join(", "))
+    })
+}
+
 impl SubagentTool {
+    /// `resolveModelRef` (`Model.resolveRef` since 2.4.6, #68503, which automations share).
     #[allow(clippy::result_large_err)]
     pub async fn resolve_model(&self, ctx: &ToolContext, input: &str) -> Result<ModelRef, ToolError> {
-        let reference = parse_model(input).ok_or_else(|| {
-            ToolError::new(format!("Invalid model \"{input}\". Use \"providerID/modelID\" or \"providerID/modelID#variant\"."))
-        })?;
+        let reference = parse_model_ref(input).map_err(ToolError::new)?;
         let unable = |m: String| ToolError::with_cause("Unable to list models", ErrorCause::Error(m));
         let matches = |m: &crate::host::ModelSummary| m.provider_id == reference.provider_id && m.id == reference.id;
         let models = ctx.host.models_available().await.map_err(unable)?;
         let Some(model) = models.iter().find(|m| matches(m)) else {
-            // `models.available(["image", "decision"])`: image models are listed first.
             let mut other = None;
-            for (kind, article) in [("image", "an image"), ("decision", "a decision")] {
+            for kind in OTHER_MODEL_TYPES {
                 if ctx.host.models_list(&[kind.to_string()]).await.map_err(unable)?.iter().any(matches) {
-                    other = Some(article);
+                    other = Some(kind);
                     break;
                 }
             }
-            return Err(ToolError::new(match other {
-                Some(article) => format!(
-                    "Model \"{}/{}\" is {article} model; subagents need a chat model. Use the models tool to find one.",
-                    reference.provider_id, reference.id
-                ),
-                None => format!(
-                    "Model \"{}/{}\" is not available. Use the models tool to see what is available.",
-                    reference.provider_id, reference.id
-                ),
-            }));
+            return Err(ToolError::new(unavailable_model(&reference, other)));
         };
-        if let Some(variant) = &reference.variant {
-            if !model.variants.iter().any(|v| v == variant) {
-                return Err(ToolError::new(if model.variants.is_empty() {
-                    format!("Model \"{}/{}\" has no variants. Omit the variant.", reference.provider_id, reference.id)
-                } else {
-                    format!(
-                        "Variant \"{variant}\" is not available for \"{}/{}\". Available: {}.",
-                        reference.provider_id,
-                        reference.id,
-                        model.variants.join(", ")
-                    )
-                }));
-            }
+        match variant_issue(&reference, &model.variants) {
+            Some(issue) => Err(ToolError::new(issue)),
+            None => Ok(reference),
         }
-        Ok(reference)
     }
 }
 

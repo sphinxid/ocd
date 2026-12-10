@@ -193,7 +193,10 @@ pub fn summary(view: &Value) -> String {
         let to = &action["to"];
         let target = match to.get("session").and_then(Value::as_str) {
             Some(session) => session.to_string(),
-            None => format!("subagent {}", s(to, "subagent")),
+            None => match to.get("model").and_then(Value::as_str) {
+                Some(model) => format!("subagent {} on {model}", s(to, "subagent")),
+                None => format!("subagent {}", s(to, "subagent")),
+            },
         };
         format!("prompt {target}: {}", Value::from(clip(&s(action, "prompt"))))
     } else if action["type"] == "shell" {

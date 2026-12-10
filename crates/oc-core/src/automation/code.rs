@@ -52,6 +52,11 @@ pub fn handoff_output(delivery: &str, logs: Option<&str>) -> String {
 /// #65217): an approval for a code action covers its own program only.
 pub const FORBIDDEN_TOOLS: [&str; 5] = ["automation.create", "automation.pause", "automation.resume", "automation.delete", "opencode.session.move"];
 
+/// `VALUE_TRUNCATED`: how Code Mode's notice ends when it replaces a value over the output limit.
+fn value_truncated() -> String {
+    format!("exceeds the {MAX_OUTPUT_BYTES}-byte output limit; return a smaller value]")
+}
+
 /// What one run receives.
 #[derive(Debug, Clone)]
 pub struct RunInput {
@@ -64,11 +69,13 @@ pub struct RunInput {
     pub event: Option<Value>,
 }
 
-/// `{ send: { prompt, to?: { subagent } } }`
+/// `{ send: { prompt, to?: { subagent, model? } } }`
 #[derive(Debug, Clone, PartialEq)]
 pub struct Send {
     pub prompt: String,
     pub subagent: Option<String>,
+    /// The child's model, "providerID/modelID" or "providerID/modelID#variant" (2.4.6, #68503).
+    pub model: Option<String>,
 }
 
 /// The result of one run.
@@ -308,6 +315,14 @@ fn non_blank(map: &Map<String, Value>, key: &str, path: &[&str]) -> Result<Strin
     }
 }
 
+/// The `model` pattern of `Automation.Target` and a send's `to`, as Effect prints its RegExp source.
+const MODEL_PATTERN: &str = r"^[^/#]+\/[^#]+(?:#[^#]+)?$";
+
+/// `/^[^/#]+\/[^#]+(?:#[^#]+)?$/u`: "providerID/modelID" or "providerID/modelID#variant".
+fn model_pattern(model: &str) -> bool {
+    oc_tools::tools::subagent::parse_model(model).is_some()
+}
+
 /// `Automation.decodeCodeResult`: the state (if returned), `done` and the send.
 pub fn decode_result(value: &Value) -> Result<(Option<Value>, bool, Option<Send>), String> {
     let map = match value {
@@ -330,17 +345,25 @@ pub fn decode_result(value: &Value) -> Result<(Option<Value>, bool, Option<Send>
                 return Err(issue("Expected no excess property", &["send", key]));
             }
             let prompt = non_blank(send, "prompt", &["send"])?;
-            let subagent = match send.get("to") {
-                None => None,
+            let (subagent, model) = match send.get("to") {
+                None => (None, None),
                 Some(Value::Object(to)) => {
-                    if let Some(key) = excess(to, &["subagent"]) {
+                    if let Some(key) = excess(to, &["subagent", "model"]) {
                         return Err(issue("Expected no excess property", &["send", "to", key]));
                     }
-                    Some(non_blank(to, "subagent", &["send", "to"])?)
+                    let subagent = non_blank(to, "subagent", &["send", "to"])?;
+                    let at = ["send", "to", "model"];
+                    let model = match to.get("model") {
+                        None => None,
+                        Some(Value::String(model)) if model_pattern(model) => Some(model.clone()),
+                        Some(Value::String(_)) => return Err(issue(&format!("Expected a string matching the RegExp {MODEL_PATTERN}"), &at)),
+                        Some(_) => return Err(issue("Expected string", &at)),
+                    };
+                    (Some(subagent), model)
                 }
                 Some(_) => return Err(issue("Expected object", &["send", "to"])),
             };
-            Some(Send { prompt, subagent })
+            Some(Send { prompt, subagent, model })
         }
         Some(_) => return Err(issue("Expected object", &["send"])),
     };
@@ -413,8 +436,17 @@ async fn run_once(automations: &Automations, session: &SessionInfo, action: &Val
         ExecResult::Failure { error, logs, .. } => {
             Ok(Outcome::Failed { error: error.message, output: output(logs.as_ref()), unavailable: false })
         }
-        ExecResult::Success { value, logs, .. } => {
+        ExecResult::Success { value, logs, truncated, .. } => {
             let output = output(logs.as_ref());
+            // Logs can be cut too, so only a value replaced by Code Mode's truncation notice means the result was
+            // lost (2.4.6, #68973).
+            if truncated && value.as_str().is_some_and(|v| v.ends_with(&value_truncated())) {
+                return Ok(Outcome::Failed {
+                    error: format!("The automation's return value exceeded the {MAX_OUTPUT_BYTES}-byte output limit; return a smaller value"),
+                    output,
+                    unavailable: false,
+                });
+            }
             match decode_result(&value) {
                 Err(failure) => Ok(Outcome::Failed {
                     error: format!("An automation must return nothing or {{ state?, done?, send? }}: SchemaError({failure})"),
@@ -459,8 +491,34 @@ mod tests {
         assert_eq!(decode_result(&json!({"state": null})), Ok((Some(Value::Null), false, None)));
         assert_eq!(
             decode_result(&json!({"state": 1, "done": true, "send": {"prompt": "\n x", "to": {"subagent": "general"}}})),
-            Ok((Some(json!(1)), true, Some(Send { prompt: "\n x".into(), subagent: Some("general".into()) })))
+            Ok((Some(json!(1)), true, Some(Send { prompt: "\n x".into(), subagent: Some("general".into()), model: None })))
         );
+    }
+
+    /// 2.4.6 (#68503): a send's `to.model`, cases captured from 2.4.6's `Automation.decodeCodeResult` on Bun.
+    #[test]
+    fn decodes_a_sends_model() {
+        let pattern = "Expected a string matching the RegExp ^[^/#]+\\/[^#]+(?:#[^#]+)?$\n  at [\"send\"][\"to\"][\"model\"]";
+        for model in ["", "model", "provider/", "/model", "provider/model#", "provider/model#x#y", "pro#vider/model", "a/b#c#d"] {
+            assert_eq!(failure(json!({"send": {"prompt": "x", "to": {"subagent": "helper", "model": model}}})), pattern, "{model}");
+        }
+        assert_eq!(failure(json!({"send": {"prompt": "x", "to": {"subagent": "helper", "model": 5}}})), "Expected string\n  at [\"send\"][\"to\"][\"model\"]");
+        assert_eq!(failure(json!({"send": {"prompt": "x", "to": {"subagent": "helper", "model": null}}})), "Expected string\n  at [\"send\"][\"to\"][\"model\"]");
+        assert_eq!(
+            failure(json!({"send": {"prompt": "x", "to": {"subagent": " ", "model": "bad"}}})),
+            "Expected a string matching the RegExp \\S\n  at [\"send\"][\"to\"][\"subagent\"]"
+        );
+        assert_eq!(failure(json!({"send": {"prompt": "x", "to": {"model": "a/b"}}})), "Missing key\n  at [\"send\"][\"to\"][\"subagent\"]");
+        assert_eq!(
+            failure(json!({"send": {"prompt": "x", "to": {"subagent": "helper", "model": "a/b", "extra": 1}}})),
+            "Expected no excess property\n  at [\"send\"][\"to\"][\"extra\"]"
+        );
+        for model in ["provider/model#low", "openrouter/openai/gpt-5#high", "a/b"] {
+            assert_eq!(
+                decode_result(&json!({"send": {"prompt": "triage", "to": {"subagent": "reviewer", "model": model}}})),
+                Ok((None, false, Some(Send { prompt: "triage".into(), subagent: Some("reviewer".into()), model: Some(model.into()) })))
+            );
+        }
     }
 
     /// `extensionActions` (2.4.1, #65236): `fetch` needs `webfetch`; Bun's file APIs need `read`, `edit` (a write, or a
