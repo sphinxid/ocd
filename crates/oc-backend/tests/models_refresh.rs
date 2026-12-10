@@ -98,11 +98,11 @@ async fn refresh_publishes_globally_and_rebuilds_catalogs() {
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     let catalog = engine.models().catalog(&[]).await.unwrap();
     assert_eq!(catalog.provider("acme").map(|p| p.name.as_str()), Some("Acme"));
-    // The refreshed body is cached, so the next process starts from it.
-    let cached = app.db.kv_get(&format!("models-dev:v4:catalog:{}", oc_util::hash::fast(&url))).unwrap().unwrap();
-    assert_eq!(serde_json::from_str::<Value>(cached["body"].as_str().unwrap()).unwrap(), catalog_json());
-}
-
-fn catalog_json() -> Value {
-    catalog()
+    // The refreshed catalog is cached normalized and gzipped, marked with ocd's version, so the next process
+    // starts from it.
+    let cached = app.db.kv_get(&format!("models-dev:v5:catalog:{}", oc_util::hash::fast(&url))).unwrap().unwrap();
+    assert_eq!(cached["version"], "ocd-1.2.3");
+    let snapshots = oc_ai::catalog::models_dev::gunzip_snapshots(cached["base"].as_str().unwrap()).unwrap();
+    assert_eq!(snapshots.iter().map(|s| s.info.id.as_str()).collect::<Vec<_>>(), ["acme"]);
+    assert_eq!(snapshots[0].models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["acme-1"]);
 }

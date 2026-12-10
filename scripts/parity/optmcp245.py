@@ -1,12 +1,10 @@
-"""2.4.5's opt-in `mcp_skills` and `model_speeds` (`experimental` flags, off by default as in a release build).
+"""2.4.5's opt-in `mcp_skills` (an `experimental` flag, off by default as in a release build). 2.4.6 removed
+`model_speeds` (#68766), and with it this group's speed scenarios.
 
 MCP Skills: a server offering the io.modelcontextprotocol/skills extension lists its skills as `<server>:<skill>`;
 the skill tool, `read` on `skill://`, the skill file route and skill activation load them from the server, checking
 each file against the digest it listed; `<server>:<SKILL.md uri>` names a skill the server confirms without listing
-it. The server is `fake_mcp_modern.py --skills`.
-
-Model speeds: with the flag on, a models.dev model's service tiers are listed as models of their own (`gpt-5.5-fast`,
-`gpt-5.5-flex`) marked as speeds of the standard model, each sending its tier with the request."""
+it. The server is `fake_mcp_modern.py --skills`."""
 import os
 import sys
 import time
@@ -157,54 +155,3 @@ def optmcp245_skills_tampered(ctx):
     _files(ctx, "file", "team:deploy", ["SKILL.md", "scripts/run.sh"])
     ctx.prompt(sid, "read it", timeout=90)
     ctx.rec("tools", _tool_outputs(ctx, sid))
-
-
-def _openai(ctx, speeds):
-    extra = {"model": "openai/gpt-5.5", "providers": {"openai": {
-        "settings": {"baseURL": f"http://127.0.0.1:{ctx.mock.port}/v1", "apiKey": "test", "transport": "http"}}}}
-    if speeds:
-        extra["experimental"] = {"model_speeds": True}
-    return extra
-
-
-def _models(ctx, ids):
-    deadline = time.time() + 20
-    while True:
-        _, models = ctx.call("models", "GET", f"/api/model?directory={urllib.parse.quote(ctx.project)}", record=False)
-        items = models.get("data", models) if isinstance(models, dict) else models
-        items = [m for m in items or [] if isinstance(m, dict) and m.get("providerID") == "openai"]
-        if items or time.time() > deadline:
-            break
-        time.sleep(0.25)
-    return {m["id"]: {k: m.get(k) for k in ("name", "cost", "experimental", "enabled", "variants")}
-            for m in items if any(m["id"] == i or m["id"].startswith(i + "-") for i in ids)}
-
-
-@scenario("optmcp245", hold_for_title=0)
-def optmcp245_speeds(ctx):
-    """`model_speeds` on: GPT-5.5's and GPT-5.5 Pro's service tiers are listed as models marked as their speeds
-    (`priority` named `fast` when there is no `fast` tier, priced per tier), and a prompt to each speed sends its
-    service tier to the mock."""
-    ctx.set_script([{"text": "Fast."}, {"text": "Flex."}, {"text": "Standard."}])
-    ctx.make_project(config_extra=_openai(ctx, True))
-    ctx.start()
-    ctx.rec("models", _models(ctx, ["gpt-5.5"]))
-    for model in ("gpt-5.5-fast", "gpt-5.5-flex", "gpt-5.5"):
-        sid = ctx.create_session(title=model, model={"providerID": "openai", "id": model})
-        ctx.prompt(sid, "hello")
-    ctx.stop()
-    out = []
-    for r in ctx.mock.main_requests():
-        body = r["body"] if isinstance(r["body"], dict) else {}
-        out.append({"path": r.get("path"), "model": body.get("model"), "service_tier": body.get("service_tier")})
-    ctx.rec("llm.tiers", out)
-
-
-@scenario("optmcp245", hold_for_title=0)
-def optmcp245_speeds_off(ctx):
-    """`model_speeds` off (the default): only the catalog's modes are models (`gpt-5.5-fast`, `gpt-5.5-flex`, as
-    before), none marked as a speed and none for GPT-5.5 Pro's tiers."""
-    ctx.set_script([])
-    ctx.make_project(config_extra=_openai(ctx, False))
-    ctx.start()
-    ctx.rec("models", {k: v["experimental"] for k, v in sorted(_models(ctx, ["gpt-5.5"]).items())})

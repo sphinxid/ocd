@@ -1276,16 +1276,7 @@ pub fn switch_label(model: &ModelRef, models: &[ModelInfo], previous: Option<&Mo
     {
         return format!("Switched variant to {}", model.variant.as_deref().unwrap_or("default"));
     }
-    let find = |provider: &str, id: &str| models.iter().find(|m| m.provider_id == provider && m.id == id);
-    // A model's faster and slower speeds are models of their own ("gpt-5.5-fast"), so moving between them is a change
-    // of speed.
-    if let Some(info) = find(&model.provider_id, &model.id)
-        && let Some(before) = previous.filter(|p| p.provider_id == model.provider_id).and_then(|p| find(&p.provider_id, &p.id))
-        && before.speed().map_or(before.id.as_str(), |s| s.base.as_str()) == info.speed().map_or(info.id.as_str(), |s| s.base.as_str())
-    {
-        return format!("Switched speed to {}", info.speed().map_or("standard", |s| s.id.as_str()));
-    }
-    let display = find(&model.provider_id, &model.id).map(|m| m.name.clone());
+    let display = models.iter().find(|m| m.provider_id == model.provider_id && m.id == model.id).map(|m| m.name.clone());
     match display {
         None => {
             let parts: Vec<&str> = [Some(model.provider_id.as_str()), Some(model.id.as_str()), model.variant.as_deref()].into_iter().flatten().collect();
@@ -2464,29 +2455,5 @@ mod tests {
         assert_eq!(switch_label(&m, &[], Some(&ModelRef { id: "x".into(), provider_id: "p".into(), variant: None })), "Switched variant to high");
         assert_eq!(subagent_model_label("anthropic/claude#high", &[]), "anthropic/claude (high)");
         assert_eq!(reasoning_title("**Inspecting PR**\n\nbody"), Some("Inspecting PR".into()));
-    }
-
-    /// util/model.test.ts "reads a switch between a model's speeds as a change of speed".
-    #[test]
-    fn reads_a_switch_between_speeds_as_a_change_of_speed() {
-        use crate::api::types::{ModelExperimental, ModelSpeed};
-        let model = |id: &str, name: &str, speed: Option<&str>| ModelInfo {
-            id: id.into(),
-            provider_id: "openai".into(),
-            name: name.into(),
-            experimental: speed.map(|s| ModelExperimental { speed: Some(ModelSpeed { base: "gpt-5.5".into(), id: s.into(), faster: s != "flex" }) }),
-            ..Default::default()
-        };
-        let models = vec![
-            model("gpt-5.5", "GPT-5.5", None),
-            model("gpt-5.5-fast", "GPT-5.5 Fast", Some("fast")),
-            model("gpt-5.5-flex", "GPT-5.5 Flex", Some("flex")),
-            model("gpt-6", "GPT-6", None),
-        ];
-        let r = |id: &str| ModelRef { provider_id: "openai".into(), id: id.into(), variant: None };
-        assert_eq!(switch_label(&r("gpt-5.5-fast"), &models, Some(&r("gpt-5.5"))), "Switched speed to fast");
-        assert_eq!(switch_label(&r("gpt-5.5-flex"), &models, Some(&r("gpt-5.5-fast"))), "Switched speed to flex");
-        assert_eq!(switch_label(&r("gpt-5.5"), &models, Some(&r("gpt-5.5-fast"))), "Switched speed to standard");
-        assert_eq!(switch_label(&r("gpt-5.5-fast"), &models, Some(&r("gpt-6"))), "Switched model to GPT-5.5 Fast");
     }
 }

@@ -395,7 +395,7 @@ impl App {
         let model = self.model_list().into_iter().find(|m| m.provider_id == "opencode-go" && m.status != "deprecated");
         match model {
             Some(m) => {
-                self.choose_model(ModelRef { provider_id: m.provider_id.clone(), id: m.id.clone(), variant: None }, true);
+                self.set_model(ModelRef { provider_id: m.provider_id.clone(), id: m.id.clone(), variant: None }, true);
                 self.dialogs.clear();
                 self.submit("steer");
             }

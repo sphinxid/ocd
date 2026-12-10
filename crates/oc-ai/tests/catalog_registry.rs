@@ -700,27 +700,3 @@ fn responses_websocket_transport_defaults() {
     p.package = "@opencode/ai/providers/azure/chat".into();
     assert!(!azure_websocket_capable(&p));
 }
-
-/// model.ts (2.4.3): a model's speeds ("gpt-5.5-fast") are offered only while the model is; whatever disabled or
-/// removed the model, such as a workspace's settings, did not name its speeds.
-#[test]
-fn a_speed_is_offered_only_while_its_model_is() {
-    use oc_ai::catalog::types::{ModelExperimental, ModelSpeed};
-    let speed = |base: &str, id: &str| Some(ModelExperimental { speed: Some(ModelSpeed { base: base.into(), id: id.into(), faster: true }) });
-    let catalog = build(vec![providers(|e| {
-        e.update("openai", |_| {});
-        e.update_model("openai", "gpt-5.5", |m| m.enabled = false);
-        e.update_model("openai", "gpt-5.5-fast", |m| m.experimental = speed("gpt-5.5", "fast"));
-        e.update_model("openai", "gpt-6", |_| {});
-        e.update_model("openai", "gpt-6-fast", |m| m.experimental = speed("gpt-6", "fast"));
-        // The base model isn't listed at all.
-        e.update_model("openai", "gone-fast", |m| m.experimental = speed("gone", "fast"));
-    })]);
-    let enabled = |id: &str| catalog.model("openai", id).map(|m| m.enabled);
-    assert_eq!(enabled("gpt-5.5"), Some(false));
-    assert_eq!(enabled("gpt-5.5-fast"), Some(false));
-    assert_eq!(enabled("gpt-6-fast"), Some(true));
-    assert_eq!(enabled("gone-fast"), Some(false));
-    let available: Vec<&str> = catalog.available_models().iter().map(|m| m.id.as_str()).collect();
-    assert!(available.contains(&"gpt-6-fast") && !available.contains(&"gpt-5.5-fast"), "{available:?}");
-}

@@ -342,9 +342,7 @@ impl App {
         let Some(agent) = self.current_agent() else { return vec![] };
         let agent_label = if term_w < 44 { None } else { Some(locale::titlecase(&agent.id)) };
         let model = self.current_model();
-        // The speed shows beside the name, so the name is the model's own.
-        let standard = model.as_ref().map(|m| self.standard_model(m));
-        let info = standard.as_ref().and_then(|m| self.models_ref().iter().find(|x| x.provider_id == m.provider_id && x.id == m.id).cloned());
+        let info = self.current_model_info();
         let (model_name, provider) = match &model {
             None => ("No provider selected".to_string(), "Connect a provider".to_string()),
             Some(m) => {
@@ -355,8 +353,6 @@ impl App {
         };
         let provider = if term_w < 44 { String::new() } else { provider };
         let variant = self.current_variant();
-        // The model's selected speed; unset at its standard speed.
-        let speed = self.current_speed();
         // What the workspace's limits leave for the model, once it is running low.
         let limit = self.prompt_limit();
         let limit_text = limit.as_ref().map(|(t, _)| t.clone());
@@ -381,10 +377,6 @@ impl App {
                 parts.push("·".into());
                 parts.push(v.clone());
             }
-            if let Some(speed) = &speed {
-                parts.push("·".into());
-                parts.push(speed.clone());
-            }
             if let Some(l) = &limit_text {
                 parts.push(format!(" {l}"));
             }
@@ -399,9 +391,7 @@ impl App {
         let fit = candidates.iter().find(|(au, m, p)| sw(&text(&agent_label, *au, m, p, &variant)) <= width).cloned();
         let (au, m, p) = fit.unwrap_or_else(|| {
             let prefix = agent_label.as_ref().map(|a| sw(&format!("{a} · "))).unwrap_or(0);
-            let suffix = variant.as_ref().map(|v| sw(&format!(" · {v}"))).unwrap_or(0)
-                + speed.as_ref().map(|v| sw(&format!(" · {v}"))).unwrap_or(0)
-                + limit_text.as_ref().map(|l| sw(&format!("  {l}"))).unwrap_or(0);
+            let suffix = variant.as_ref().map(|v| sw(&format!(" · {v}"))).unwrap_or(0) + limit_text.as_ref().map(|l| sw(&format!("  {l}"))).unwrap_or(0);
             let m = locale::truncate_width(&model_name, 9.max(width.saturating_sub(prefix + suffix))).replace(" …", "…");
             (false, m, String::new())
         });
@@ -428,12 +418,6 @@ impl App {
             segs.push(s("·", t.text.muted));
             segs.push(pad(1));
             segs.push(Seg::new(v, bold(fg(t.text.feedback.warning.base))));
-        }
-        if let Some(speed) = speed {
-            segs.push(pad(1));
-            segs.push(s("·", t.text.muted));
-            segs.push(pad(1));
-            segs.push(s(speed, if muted { t.text.muted } else { t.text.base }));
         }
         if let Some((l, danger)) = limit {
             segs.push(pad(2));

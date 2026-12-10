@@ -302,23 +302,6 @@ fn materialize(
             }
         }
     }
-    // A model's speeds ("gpt-5.5-fast") are offered only while the model is: whatever disabled or removed the model,
-    // such as a workspace's settings, did not name its speeds.
-    for models in by_provider.values_mut() {
-        let disabled: Vec<String> = models
-            .iter()
-            .filter(|(_, model)| {
-                let base = model.experimental.as_ref().and_then(|e| e.speed.as_ref()).map(|s| s.base.as_str());
-                base.is_some_and(|base| model.enabled && !models.get(base).is_some_and(|b| b.enabled))
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in disabled {
-            if let Some(model) = models.get_mut(&id) {
-                model.enabled = false;
-            }
-        }
-    }
     let mut other: IndexMap<String, Vec<ModelInfo>> = IndexMap::new();
     for models in by_provider.values_mut() {
         models.retain(|_, model| {

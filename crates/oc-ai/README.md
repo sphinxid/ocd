@@ -132,10 +132,13 @@ Endpoints)` lets tests point the fixed Google URLs at local servers.
 
 ## Traits that core implements
 
-- `catalog::CatalogCache`: `get`/`set`/`remove` of the models.dev KV values: the body row `{updatedAt, digest, body}`
-  under `models-dev:v2:catalog` (or `models-dev:v2:catalog:<hash>` for a non-default source) and the check row
-  `{updatedAt, digest?, etag?}` under `<key>:meta`. The unversioned v1 rows (`models-dev:catalog[:<hash>][:meta]`)
-  are removed before the service is first used, as 2.2 does at startup. `MemoryCache` is provided.
+- `catalog::CatalogCache`: `get`/`set`/`remove` of the models.dev KV values (2.4.6, #68631): the catalog row
+  `{updatedAt, digest, version, base, dateCosts}` under `models-dev:v5:catalog` (or `models-dev:v5:catalog:<hash>` for
+  a non-default source), `base` the base64 of the gzipped normalized snapshots, and the check row
+  `{updatedAt, version, digest?, etag?}` under `<key>:meta`. A row or check row written by another version
+  (`ModelsDevOptions::version`) is evicted or ignored, as is a row that doesn't decode, gunzip or hold snapshots. The
+  rows of earlier formats (the unversioned v1 key, v2, v3 and v4) are removed before the service is first used, as
+  upstream does at startup. `MemoryCache` is provided.
 - `credentials::CredentialStore`: rows of `Credential { id, integration_id, label, value: CredentialValue, active }`
   in the `credential` table. The ordering and selection rules are exported as pure functions (`store::selected`,
   `store::list_order`, `store::plan_create`, `store::unique_label`).
@@ -249,12 +252,13 @@ the image and decision entrypoints, for catalog listings only), priced from per-
 overrides as tiers and service-tier multipliers for modes. The provider package and base URL are the most common ones
 of its models. v1 catalogs (`OPENCODE_MODELS_PATH`, or a custom `OPENCODE_MODELS_URL` mirror that answers 404 for the
 v2 path) are converted first (`models_dev_v1`). Refreshes revalidate with the stored `ETag` and treat a 304 or an
-identical digest as unchanged. The catalog a fresh install boots from is `assets/models-dev/compiled.json`, the
-compiled snapshot the 2.4.5 release binary embeds (#67369: the catalog its build fetched, normalized with and without
-speeds and gzipped, with the dated prices applied for the current UTC day); `assets/models-dev/snapshot.txt`, a raw
-catalog, stays as the normalization tests' input. `tests/catalog_models_dev_upstream.rs` compares the normalization
-of that snapshot, the v1 fixture and edge cases with upstream's own `decodeSnapshot`, and the decoding of the compiled
-catalog with its `decodeCompiledSnapshot` (run with Bun on the 2.4.5 checkout).
+identical digest as unchanged; a refreshed catalog is normalized once, cached gzipped and handed to the next read.
+The catalog a fresh install boots from is `assets/models-dev/compiled.json`, the compiled snapshot the 2.4.6 release
+binary embeds (#67369: the catalog its build fetched, normalized and gzipped, with the dated prices applied for the
+current UTC day); `assets/models-dev/snapshot.txt`, 2.4.6's raw catalog (#68583), stays as the normalization tests'
+input. `tests/catalog_models_dev_upstream.rs` compares the normalization of that snapshot, the v1 fixture and edge
+cases with upstream's own `decodeSnapshot` and `decodeSnapshotForCompile`, and the decoding of the compiled catalog
+with its `decodeCompiledSnapshot` (run with Bun on the 2.4.6 checkout).
 
 `catalog::transforms::ProviderTransforms` holds the provider transforms of the Amazon Bedrock (ambient AWS
 configuration enables the provider; `region` and `endpoint`), Google Vertex (project, location, `${GOOGLE_VERTEX_*}`

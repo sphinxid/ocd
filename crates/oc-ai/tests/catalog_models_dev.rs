@@ -1,11 +1,11 @@
 //! Port of `packages/core/test/models.test.ts` and `packages/core/test/plugin/models-dev.test.ts` (2.2.2:
-//! models.dev v2 catalog).
+//! models.dev v2 catalog; 2.4.6: the gzipped, version-fenced `models-dev:v5` cache).
 
 use async_trait::async_trait;
 use oc_ai::catalog::models_dev::{
-    body_digest, bundled, cache_key, decode_catalog, decode_snapshot, decode_snapshot_with, filter_snapshots, integrations, normalize,
-    released, CatalogCache, HttpGet, HttpResponse, IntegrationMethod, MemoryCache, ModelsDev, ModelsDevOptions, Snapshot,
-    CATALOG_PATH, DEFAULT_CACHE_KEY,
+    body_digest, bundled, cache_key, decode_catalog, decode_snapshot, decode_snapshot_for_compile, filter_snapshots, gunzip_snapshots,
+    gzip_snapshots, integrations, normalize, released, CatalogCache, HttpGet, HttpResponse, IntegrationMethod, MemoryCache, ModelsDev,
+    ModelsDevOptions, Snapshot, CATALOG_PATH, DEFAULT_CACHE_KEY,
 };
 use oc_ai::catalog::plugins::ModelsDevPlugin;
 use oc_ai::catalog::registry::{Access, Catalog, CatalogPlugin, ProviderEditor};
@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-const META_KEY: &str = "models-dev:v4:catalog:meta";
+const META_KEY: &str = "models-dev:v5:catalog:meta";
 
 /// A chat model in the models.dev v2 shape, served over one OpenAI-compatible API.
 fn source_model(id: &str, extra: Value) -> Value {
@@ -176,12 +176,61 @@ fn now() -> f64 {
     chrono::Utc::now().timestamp_millis() as f64
 }
 
-async fn write_cache_text(cache: &MemoryCache, text: &str, updated_at: f64) {
-    cache.set(DEFAULT_CACHE_KEY, json!({"updatedAt": updated_at, "digest": body_digest(text), "body": text})).await.unwrap();
+/// A v5 row as this version writes it: the normalized snapshots gzipped, and their dated prices.
+fn cache_row(data: &Value, updated_at: f64) -> Value {
+    let text = data.to_string();
+    let (snapshots, date_costs) = decode_snapshot_for_compile(&text).unwrap();
+    json!({
+        "updatedAt": updated_at,
+        "digest": body_digest(&text),
+        "version": "unknown",
+        "base": gzip_snapshots(&snapshots).unwrap(),
+        "dateCosts": date_costs,
+    })
 }
 
 async fn write_cache(cache: &MemoryCache, data: &Value, updated_at: f64) {
-    write_cache_text(cache, &data.to_string(), updated_at).await
+    cache.set(DEFAULT_CACHE_KEY, cache_row(data, updated_at)).await.unwrap();
+}
+
+/// The base64 of gzipped JSON (`gzipBase64`).
+fn gzip_base64(value: &Value) -> String {
+    use base64::Engine;
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(value.to_string().as_bytes()).unwrap();
+    base64::engine::general_purpose::STANDARD.encode(encoder.finish().unwrap())
+}
+
+/// A [`MemoryCache`] that records the keys read (`MockCache.reads`).
+#[derive(Default)]
+struct Tracking {
+    inner: MemoryCache,
+    reads: Mutex<Vec<String>>,
+    fail_writes: bool,
+}
+
+impl Tracking {
+    fn reads_of(&self, key: &str) -> usize {
+        self.reads.lock().iter().filter(|k| *k == key).count()
+    }
+}
+
+#[async_trait]
+impl CatalogCache for Tracking {
+    async fn get(&self, key: &str) -> Option<Value> {
+        self.reads.lock().push(key.to_string());
+        self.inner.get(key).await
+    }
+    async fn set(&self, key: &str, value: Value) -> Result<(), String> {
+        if self.fail_writes {
+            return Err("Failed query: insert into \"kv\"".into());
+        }
+        self.inner.set(key, value).await
+    }
+    async fn remove(&self, key: &str) {
+        self.inner.remove(key).await
+    }
 }
 
 async fn cached(data: &Value) -> Vec<Snapshot> {
@@ -193,8 +242,8 @@ async fn cached(data: &Value) -> Vec<Snapshot> {
 
 #[test]
 fn cache_keys_and_dates() {
-    assert_eq!(cache_key("https://models.opencode.ai"), "models-dev:v4:catalog");
-    assert_eq!(cache_key("https://example.com"), format!("models-dev:v4:catalog:{}", oc_util::hash::fast("https://example.com")));
+    assert_eq!(cache_key("https://models.opencode.ai"), "models-dev:v5:catalog");
+    assert_eq!(cache_key("https://example.com"), format!("models-dev:v5:catalog:{}", oc_util::hash::fast("https://example.com")));
     assert_eq!(CATALOG_PATH, "/experimental/v2.0/api.json?type=chat,decision,image,video,realtime,embedding,transcription&include=openai-codex,openai-chatgpt");
     assert_eq!(released("2026-01-01"), 1767225600000.0);
     assert_eq!(released("2025-02"), 1738368000000.0);
@@ -212,13 +261,14 @@ async fn get_returns_normalized_snapshots_from_cache() {
 }
 
 #[tokio::test]
-async fn removes_the_unversioned_v1_and_the_v2_and_v3_cache_rows_at_startup() {
+/// "frees and ignores catalogs cached under earlier keys" (2.4.6 adds v4, which stored raw JSON bodies).
+async fn removes_the_unversioned_v1_and_the_v2_v3_and_v4_cache_rows_at_startup() {
     let cache = Arc::new(MemoryCache::default());
-    for old in ["models-dev:catalog", "models-dev:v2:catalog", "models-dev:v3:catalog"] {
+    for old in ["models-dev:catalog", "models-dev:v2:catalog", "models-dev:v3:catalog", "models-dev:v4:catalog"] {
         cache.set(old, json!({"updatedAt": 1, "body": "{}"})).await.unwrap();
         cache.set(&format!("{old}:meta"), json!({"updatedAt": 1})).await.unwrap();
     }
-    let mirror = format!("models-dev:catalog:{}", oc_util::hash::fast("https://mirror.example"));
+    let mirror = format!("models-dev:v4:catalog:{}", oc_util::hash::fast("https://mirror.example"));
     cache.set(&mirror, json!({"updatedAt": 1, "body": "{}"})).await.unwrap();
     write_cache(&cache, &fixture(), now()).await;
     let service = ModelsDev::new(options(false, true), cache.clone(), MockHttp::new(&fixture(), 200));
@@ -229,6 +279,8 @@ async fn removes_the_unversioned_v1_and_the_v2_and_v3_cache_rows_at_startup() {
     assert!(cache.get("models-dev:v2:catalog:meta").await.is_none());
     assert!(cache.get("models-dev:v3:catalog").await.is_none());
     assert!(cache.get("models-dev:v3:catalog:meta").await.is_none());
+    assert!(cache.get("models-dev:v4:catalog").await.is_none());
+    assert!(cache.get("models-dev:v4:catalog:meta").await.is_none());
     // Only the rows of this service's source go.
     assert!(cache.get(&mirror).await.is_some());
     assert!(cache.get(DEFAULT_CACHE_KEY).await.is_some());
@@ -521,17 +573,22 @@ async fn get_falls_back_to_bundled_snapshot() {
 #[tokio::test]
 async fn get_recovers_from_corrupted_cache_by_fetching() {
     let cache = Arc::new(MemoryCache::default());
-    write_cache_text(&cache, "{", now()).await;
+    cache
+        .set(DEFAULT_CACHE_KEY, json!({"updatedAt": now(), "digest": "bad", "version": "unknown", "base": "not-valid-gzip!!!", "dateCosts": []}))
+        .await
+        .unwrap();
     let http = MockHttp::new(&fixture2(), 200);
     let service = ModelsDev::new(options(true, false), cache.clone(), http.clone());
     assert_eq!(to_json(&service.get().await.unwrap()), fixture2_snapshot());
     let stored = cache.get(DEFAULT_CACHE_KEY).await.unwrap();
-    assert_eq!(stored["body"], json!(fixture2().to_string()));
     assert_eq!(stored["digest"], json!(body_digest(&fixture2().to_string())));
+    assert_eq!(stored["version"], "unknown");
+    assert!(stored["base"].is_string());
     let keys: Vec<&String> = stored.as_object().unwrap().keys().collect();
-    assert_eq!(keys, ["updatedAt", "digest", "body"]);
+    assert_eq!(keys, ["updatedAt", "digest", "version", "base", "dateCosts"]);
+    assert_eq!(to_json(&gunzip_snapshots(stored["base"].as_str().unwrap()).unwrap()), fixture2_snapshot());
     let meta = cache.get(META_KEY).await.unwrap();
-    assert_eq!(meta.as_object().unwrap().keys().collect::<Vec<_>>(), ["updatedAt", "digest"]);
+    assert_eq!(meta.as_object().unwrap().keys().collect::<Vec<_>>(), ["updatedAt", "version", "digest"]);
     assert_eq!(http.calls().len(), 1);
 }
 
@@ -623,7 +680,10 @@ async fn refresh_fetches_stale_cache_and_publishes() {
     assert!(events.try_recv().is_ok());
     assert_eq!(http.calls().len(), 1);
     assert_eq!(to_json(&service.get().await.unwrap()), fixture2_snapshot());
-    assert_eq!(cache.get(DEFAULT_CACHE_KEY).await.unwrap()["body"], json!(fixture2().to_string()));
+    let stored = cache.get(DEFAULT_CACHE_KEY).await.unwrap();
+    assert_eq!(stored["digest"], json!(body_digest(&fixture2().to_string())));
+    assert_eq!(stored["version"], "unknown");
+    assert!(stored.get("body").is_none());
 }
 
 #[tokio::test]
@@ -651,7 +711,7 @@ async fn refresh_revalidates_with_the_stored_etag_and_treats_304_as_unchanged() 
     let service = ModelsDev::new(options(false, true), cache.clone(), http.clone());
     assert!(service.refresh(true).await);
     let mut meta = cache.get(META_KEY).await.unwrap();
-    assert_eq!(meta.as_object().unwrap().keys().collect::<Vec<_>>(), ["updatedAt", "digest", "etag"]);
+    assert_eq!(meta.as_object().unwrap().keys().collect::<Vec<_>>(), ["updatedAt", "version", "digest", "etag"]);
     meta["updatedAt"] = json!(now() - 10.0 * 60.0 * 1000.0);
     cache.set(META_KEY, meta).await.unwrap();
     let body = cache.get(DEFAULT_CACHE_KEY).await.unwrap();
@@ -682,7 +742,7 @@ async fn refresh_ignores_an_empty_catalog_and_skips_if_none_match_without_a_dige
     assert_eq!(http.calls().len(), 1);
     assert_eq!(to_json(&service.get().await.unwrap()), fixture_snapshot());
 
-    cache.set(META_KEY, json!({"updatedAt": 0, "etag": "W/\"orphan\""})).await.unwrap();
+    cache.set(META_KEY, json!({"updatedAt": 0, "version": "unknown", "etag": "W/\"orphan\""})).await.unwrap();
     http.calls.lock().clear();
     *http.body.lock() = fixture2().to_string();
     assert!(service.refresh(false).await);
@@ -693,10 +753,9 @@ async fn refresh_ignores_an_empty_catalog_and_skips_if_none_match_without_a_dige
 #[tokio::test]
 async fn refresh_republishes_legacy_entries_without_digest() {
     let cache = Arc::new(MemoryCache::default());
-    cache
-        .set(DEFAULT_CACHE_KEY, json!({"updatedAt": now() - 10.0 * 60.0 * 1000.0, "body": fixture().to_string()}))
-        .await
-        .unwrap();
+    let mut row = cache_row(&fixture(), now() - 10.0 * 60.0 * 1000.0);
+    row.as_object_mut().unwrap().shift_remove("digest");
+    cache.set(DEFAULT_CACHE_KEY, row).await.unwrap();
     let service = ModelsDev::new(options(false, true), cache.clone(), MockHttp::new(&fixture(), 200));
     let mut events = service.subscribe();
     assert!(service.refresh(false).await);
@@ -993,15 +1052,15 @@ fn bundled_snapshot_normalizes() {
     let anthropic = data.iter().find(|s| s.info.id == "anthropic").unwrap();
     assert_eq!(anthropic.info.package, "@opencode/ai/providers/anthropic");
     assert_eq!(anthropic.info.base_url(), Some("https://api.anthropic.com/v1"));
-    // The compiled catalog the 2.4.5 release binary embeds (a release build fetches models.dev when it is built and
-    // normalizes it then); `bundled_compiled_snapshot_decodes_like_upstream` checks the decoding against the 2.4.5
+    // The compiled catalog the 2.4.6 release binary embeds (a release build fetches models.dev when it is built and
+    // normalizes it then); `bundled_compiled_snapshot_decodes_like_upstream` checks the decoding against the 2.4.6
     // source.
-    assert_eq!(data.len(), 330);
-    assert_eq!(data.iter().map(|s| s.models.len()).sum::<usize>(), 10307);
+    assert_eq!(data.len(), 332);
+    assert_eq!(data.iter().map(|s| s.models.len()).sum::<usize>(), 10438);
     assert!(data.iter().all(|s| s.info.id != "openai-codex" && s.info.id != "openai-chatgpt"));
     let codex = Snapshot::subscription(&data, "openai-codex").unwrap();
     assert_eq!(codex.len(), 21);
-    assert_eq!(codex[0], "gpt-6.2-astra");
+    assert_eq!(codex[0], "gpt-6.1-terra");
     assert!(codex.contains(&"gpt-image-2".to_string()));
     assert_eq!(Snapshot::subscription(&data, "openai-chatgpt").unwrap().len(), 16);
     let deepseek = data.iter().find(|s| s.info.id == "deepseek").unwrap();
@@ -1163,11 +1222,11 @@ fn attaches_the_openai_subscription_lists_to_openai_instead_of_adding_them_as_pr
     assert_eq!(without[0].subscriptions, None);
 }
 
-/// The always-on part of "lists each service tier as a model of its own" (2.4.1): without speeds only the modes are
-/// models, nothing is marked, a malformed `service_tier` capability fails its model, and a mode's multiplier may hold
-/// only for some dates.
+/// What "lists each service tier as a model of its own" (2.4.1, removed with `model_speeds` in 2.4.6) checked without
+/// speeds: only the modes are models, and a mode's multiplier may hold only for some dates. 2.4.6 no longer reads the
+/// `service_tier` capability, so a malformed one no longer fails its model.
 #[test]
-fn modes_stay_models_without_speeds_and_take_the_multiplier_for_today() {
+fn modes_are_models_and_take_the_multiplier_for_today() {
     let tiers = |input: Value| {
         let mut capabilities = json!({"tools": {"supported": true}, "reasoning": {"supported": false}});
         for (k, v) in input.as_object().unwrap() {
@@ -1205,10 +1264,9 @@ fn modes_stay_models_without_speeds_and_take_the_multiplier_for_today() {
     let models = &plain[0].models;
     assert_eq!(
         models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-        ["acme-1", "acme-1-fast", "acme-1-pro", "acme-1-ultrafast", "acme-1-flex", "acme-2", "acme-2-flex", "kimi", "kimi-priority"]
+        ["acme-1", "acme-1-fast", "acme-1-pro", "acme-1-ultrafast", "acme-1-flex", "acme-2", "acme-2-flex", "broken", "kimi", "kimi-priority"]
     );
     let model = |id: &str| models.iter().find(|m| m.id == id).unwrap();
-    assert!(models.iter().all(|m| m.experimental.is_none()));
     let json = serde_json::to_value(model("acme-1-fast")).unwrap();
     assert_eq!(json["body"], json!({"service_tier": "priority"}));
     assert_eq!(json["headers"], json!({"x-old": "1"}));
@@ -1281,113 +1339,189 @@ fn uses_the_recommended_api_and_its_variants() {
     assert_ne!(model.package.clone().unwrap_or_else(|| vertex.info.package.clone()), "@opencode/ai/providers/google/interactions");
 }
 
-/// models.test.ts (2.4.3) "lists each service tier as a model of its own, marked as a speed of the model".
-#[test]
-fn lists_each_service_tier_as_a_model_of_its_own_marked_as_a_speed_of_the_model() {
-    let api = |protocol: &str, package: &str| json!({protocol: {"base_url": "https://api.acme.test/v1", "sdk": {"opencodeai": package}}});
-    let tiers = |list: Value| json!({"tools": {"supported": true}, "reasoning": {"supported": false}, "service_tier": list});
-    let opencode = api("chat-completions", "@opencode/ai/providers/openai-compatible");
-    let catalog = json!({"acme": {"id": "acme", "name": "Acme", "env": ["ACME_API_KEY"], "models": {
-        "acme-1": source_model("acme-1", json!({
-            "name": "Acme One", "api": opencode,
-            "capabilities": tiers(json!(["ultrafast", "priority", "flex"])),
-            "cost": {"text": {"input": {"price": 2}, "output": {"price": 10}}, "multipliers": [
-                {"when": {"service_tier": {"equals": "priority"}}, "factor": 2},
-                // Only the multiplier whose dates hold today applies.
-                {"when": {"service_tier": {"equals": "ultrafast"}, "date": {"lt": "2020-01-01"}}, "factor": 3},
-                {"when": {"service_tier": {"equals": "ultrafast"}, "date": {"gte": "2020-01-01"}}, "factor": 6}
-            ]},
-            "experimental": {"modes": {
-                // Kept in the catalog for versions that don't read the tiers; the tier takes its place.
-                "fast": {"service_tier": "priority", "body": {"service_tier": "priority"}, "headers": {"x-old": "1"}},
-                "pro": {"body": {"reasoning": {"mode": "pro"}}}
-            }}
-        })),
-        // A real model already has the ID the tier would take.
-        "acme-2": source_model("acme-2", json!({"api": opencode, "capabilities": tiers(json!(["flex"]))})),
-        "acme-2-flex": source_model("acme-2-flex", json!({"api": opencode})),
-        "claude": source_model("claude", json!({"capabilities": tiers(json!(["fast"])), "api": api("messages", "@opencode/ai/providers/anthropic")})),
-        "nova": source_model("nova", json!({"capabilities": tiers(json!(["priority", "ultrafast"])), "api": api("converse", "@opencode/ai/providers/amazon-bedrock")})),
-        // No tier list: its mode still says how to ask for the speed.
-        "kimi": source_model("kimi", json!({"api": opencode, "experimental": {"modes": {"priority": {"body": {"service_tier": "priority"}}}}})),
-        // An AI SDK package without a native counterpart doesn't know where a tier goes in the request.
-        "sdk": source_model("sdk", json!({"capabilities": tiers(json!(["priority"])),
-            "api": {"chat-completions": {"base_url": "https://api.acme.test/v1", "sdk": {"aisdk": "@acme/ai-sdk-provider"}}}}))
-    }}})
-    .to_string();
-    let data = decode_snapshot_with(&catalog, true).unwrap();
-    let acme = &data[0];
-    let model = |id: &str| acme.models.iter().find(|m| m.id == id).cloned().unwrap();
-    let speed = |m: &oc_ai::catalog::types::ModelInfo| m.experimental.as_ref().and_then(|e| e.speed.clone()).map(|s| (s.base, s.id, s.faster));
-    // Slowest first, whatever order the catalog lists them in. "priority" is the tier known as fast.
-    let listed: Vec<(String, String, Option<String>)> =
-        acme.models.iter().map(|m| (m.id.clone(), m.name.clone(), speed(m).map(|s| s.1))).collect();
-    let expected: Vec<(&str, &str, Option<&str>)> = vec![
-        ("acme-1", "Acme One", None),
-        ("acme-1-flex", "Acme One Flex", Some("flex")),
-        ("acme-1-fast", "Acme One Fast", Some("fast")),
-        ("acme-1-ultrafast", "Acme One Ultrafast", Some("ultrafast")),
-        ("acme-1-pro", "Acme One Pro", None),
-        ("acme-2", "acme-2", None),
-        ("acme-2-flex", "acme-2-flex", None),
-        ("claude", "claude", None),
-        ("claude-fast", "claude Fast", Some("fast")),
-        ("nova", "nova", None),
-        ("nova-fast", "nova Fast", Some("fast")),
-        ("nova-ultrafast", "nova Ultrafast", Some("ultrafast")),
-        ("kimi", "kimi", None),
-        ("kimi-priority", "kimi Priority", Some("priority")),
-        ("sdk", "sdk", None),
-    ];
-    assert_eq!(listed, expected.into_iter().map(|(a, b, c)| (a.to_string(), b.to_string(), c.map(String::from))).collect::<Vec<_>>());
-    let flex = model("acme-1-flex");
-    assert_eq!(flex.model_id, "acme-1");
-    assert_eq!(speed(&flex), Some(("acme-1".into(), "flex".into(), false)));
-    assert_eq!(serde_json::to_value(&flex.settings).unwrap()["serviceTier"], "flex");
-    // A tier without a multiplier keeps the base prices.
-    assert_eq!((flex.cost[0].input, flex.cost[0].output), (2.0, 10.0));
-    let fast = model("acme-1-fast");
-    assert_eq!(speed(&fast), Some(("acme-1".into(), "fast".into(), true)));
-    assert_eq!(serde_json::to_value(&fast.settings).unwrap()["serviceTier"], "priority");
-    assert_eq!((fast.cost[0].input, fast.cost[0].output), (4.0, 20.0));
-    assert!(fast.body.is_none() && fast.headers.is_none());
-    assert_eq!(model("acme-1-ultrafast").cost[0].input, 12.0);
-    assert_eq!(serde_json::to_value(&model("acme-1-pro").body).unwrap(), json!({"reasoning": {"mode": "pro"}}));
-    // The Messages API calls its fast tier a speed, and Converse only names Bedrock's own tiers.
-    assert_eq!(serde_json::to_value(&model("claude-fast").settings).unwrap()["speed"], "fast");
-    assert_eq!(serde_json::to_value(&model("nova-fast").settings).unwrap()["serviceTier"], "priority");
-    assert_eq!(serde_json::to_value(&model("nova-ultrafast").body).unwrap(), json!({"additionalModelRequestFields": {"service_tier": "ultrafast"}}));
-    let kimi = model("kimi-priority");
-    assert_eq!(speed(&kimi), Some(("kimi".into(), "priority".into(), true)));
-    assert_eq!(serde_json::to_value(&kimi.body).unwrap(), json!({"service_tier": "priority"}));
+/// "caches gzipped compiled snapshot under v5 without writing v4 keys and is smaller than raw JSON" (2.4.6, #68631)
+#[tokio::test]
+async fn caches_the_gzipped_compiled_snapshot_under_v5() {
+    let models: serde_json::Map<String, Value> =
+        (0..40).map(|i| (format!("acme-{i}"), source_model(&format!("acme-{i}"), json!({"name": format!("Acme Model {i}")})))).collect();
+    let mut repeated = fixture();
+    repeated["acme"]["models"] = Value::Object(models);
+    let raw = repeated.to_string();
+    let cache = Arc::new(MemoryCache::default());
+    let service = ModelsDev::new(options(false, true), cache.clone(), MockHttp::new(&repeated, 200));
+    assert!(service.refresh(true).await);
 
-    // Without speeds only the modes are models, as before, and nothing is marked.
-    let plain = &decode_snapshot(&catalog).unwrap()[0];
-    let ids: Vec<&str> = plain.models.iter().map(|m| m.id.as_str()).collect();
-    assert_eq!(ids, ["acme-1", "acme-1-fast", "acme-1-pro", "acme-2", "acme-2-flex", "claude", "nova", "kimi", "kimi-priority", "sdk"]);
-    assert!(plain.models.iter().all(|m| m.experimental.is_none()));
-    let old = plain.models.iter().find(|m| m.id == "acme-1-fast").unwrap();
-    assert_eq!(serde_json::to_value(&old.body).unwrap(), json!({"service_tier": "priority"}));
-    assert_eq!(serde_json::to_value(&old.headers).unwrap(), json!({"x-old": "1"}));
+    let entry = cache.get(DEFAULT_CACHE_KEY).await.unwrap();
+    assert!(entry.get("body").is_none());
+    assert_eq!(entry["version"], "unknown");
+    assert_eq!(entry["digest"], json!(body_digest(&raw)));
+    assert!(entry.to_string().len() < raw.len() / 2, "{} >= {}", entry.to_string().len(), raw.len() / 2);
+    assert!(cache.get("models-dev:v4:catalog").await.is_none());
+    assert!(cache.get("models-dev:v4:catalog:meta").await.is_none());
+
+    let cold_http = MockHttp::new(&json!({}), 200);
+    let cold = ModelsDev::new(options(false, true), cache.clone(), cold_http.clone());
+    let data = cold.get().await.unwrap();
+    assert!(cold_http.calls().is_empty());
+    assert_eq!(data[0].models.len(), 40);
 }
 
-/// models-dev.ts `get(speeds)`: the catalog is normalized and cached for each view.
+/// "evicts v5 entries with a mismatched app version and refetches without ETag" (2.4.6, #68631)
 #[tokio::test]
-async fn caches_the_catalog_for_each_speeds_view() {
+async fn evicts_v5_entries_with_a_mismatched_app_version_and_refetches_without_etag() {
+    let digest = body_digest(&fixture().to_string());
+    let old = || {
+        let mut row = cache_row(&fixture(), now());
+        row["version"] = json!("0.0.1-old");
+        row
+    };
+    let old_meta = || json!({"updatedAt": now(), "digest": digest, "etag": "W/\"old\"", "version": "0.0.1-old"});
     let cache = Arc::new(MemoryCache::default());
-    let catalog = json!({"acme": {"id": "acme", "name": "Acme", "env": ["ACME_API_KEY"], "models": {
-        "acme-1": source_model("acme-1", json!({
-            "api": {"chat-completions": {"base_url": "https://api.acme.test/v1", "sdk": {"opencodeai": "@opencode/ai/providers/openai-compatible"}}},
-            "capabilities": {"tools": {"supported": true}, "reasoning": {"supported": false}, "service_tier": ["priority"]}
-        }))
-    }}});
-    write_cache(&cache, &catalog, now()).await;
-    let service = ModelsDev::new(options(false, true), cache, MockHttp::new(&catalog, 200));
-    let ids = |data: &[Snapshot]| data[0].models.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
-    let plain = service.get_with(false).await.unwrap();
-    let speeds = service.get_with(true).await.unwrap();
-    assert_eq!(ids(&plain), ["acme-1"]);
-    assert_eq!(ids(&speeds), ["acme-1", "acme-1-fast"]);
-    assert!(Arc::ptr_eq(&plain, &service.get().await.unwrap()));
-    assert!(Arc::ptr_eq(&speeds, &service.get_with(true).await.unwrap()));
+    cache.set(DEFAULT_CACHE_KEY, old()).await.unwrap();
+    cache.set(META_KEY, old_meta()).await.unwrap();
+    let http = MockHttp::new(&fixture2(), 200);
+    *http.etag.lock() = Some("W/\"new\"".into());
+    let service = ModelsDev::new(options(false, true), cache.clone(), http.clone());
+    let boot = service.get().await.unwrap();
+    assert!(boot.len() > 1);
+    assert!(cache.get(DEFAULT_CACHE_KEY).await.is_none());
+    assert!(cache.get(META_KEY).await.is_none());
+    cache.set(META_KEY, old_meta()).await.unwrap();
+    service.refresh(false).await;
+    assert_eq!(to_json(&service.get().await.unwrap()), fixture2_snapshot());
+    assert_eq!(http.calls().iter().map(|c| c.if_none_match.clone()).collect::<Vec<_>>(), [None]);
+    assert_eq!(cache.get(DEFAULT_CACHE_KEY).await.unwrap()["version"], "unknown");
+}
+
+/// "evicts valid gzipped JSON with an invalid snapshot shape" (2.4.6, #68631)
+#[tokio::test]
+async fn evicts_valid_gzipped_json_with_an_invalid_snapshot_shape() {
+    let cache = Arc::new(MemoryCache::default());
+    cache
+        .set(DEFAULT_CACHE_KEY, json!({"updatedAt": now(), "digest": "bad", "version": "unknown", "base": gzip_base64(&json!([{}])), "dateCosts": []}))
+        .await
+        .unwrap();
+    cache.set(META_KEY, json!({"updatedAt": now(), "digest": "bad", "version": "unknown"})).await.unwrap();
+    let http = MockHttp::new(&fixture2(), 200);
+    let service = ModelsDev::new(options(true, false), cache.clone(), http.clone());
+    assert_eq!(to_json(&service.get().await.unwrap()), fixture2_snapshot());
+    assert_eq!(http.calls().len(), 1);
+}
+
+/// A row this version can't read whatever its version: one without `version` (as 2.4.5 never wrote under v5), one
+/// whose `dateCosts` isn't a list, and one whose `base` isn't base64.
+#[tokio::test]
+async fn evicts_misshapen_v5_rows() {
+    let good = cache_row(&fixture(), now());
+    let mut rows = vec![];
+    let mut row = good.clone();
+    row.as_object_mut().unwrap().shift_remove("version");
+    rows.push(row);
+    let mut row = good.clone();
+    row["dateCosts"] = json!({});
+    rows.push(row);
+    let mut row = good.clone();
+    row["base"] = json!("%%%");
+    rows.push(row);
+    for row in rows {
+        let cache = Arc::new(MemoryCache::default());
+        cache.set(DEFAULT_CACHE_KEY, row.clone()).await.unwrap();
+        cache.set(META_KEY, json!({"updatedAt": now(), "version": "unknown"})).await.unwrap();
+        let http = MockHttp::new(&fixture2(), 200);
+        let service = ModelsDev::new(options(true, false), cache.clone(), http.clone());
+        assert_eq!(to_json(&service.get().await.unwrap()), fixture2_snapshot(), "{row}");
+        assert_eq!(http.calls().len(), 1);
+        assert_eq!(cache.get(DEFAULT_CACHE_KEY).await.unwrap()["version"], "unknown");
+    }
+}
+
+/// "re-applies dateCosts on UTC day rollover for both pending handoff and cold KV reads" (2.4.6, #68631), without a
+/// test clock: the row keeps the fallback price and the dated prices, and each read applies the one for its day.
+#[tokio::test]
+async fn applies_date_costs_when_read_for_both_pending_handoff_and_cold_kv_reads() {
+    let day = |offset: i64| (chrono::Utc::now() + chrono::Duration::days(offset)).format("%Y-%m-%d").to_string();
+    let mut catalog = fixture();
+    catalog["acme"]["models"] = json!({"acme-1": source_model("acme-1", json!({
+        "cost": {
+            "text": {"input": {"price": 2}, "output": {"price": 10}},
+            "multipliers": [{"when": {"service_tier": {"equals": "ultrafast"}, "date": {"lt": day(1)}}, "factor": {"text": 3}}]
+        },
+        "experimental": {"modes": {"ultrafast": {"body": {"service_tier": "ultrafast"}}}}
+    }))});
+    let price = |data: &[Snapshot]| data[0].models.iter().find(|m| m.id == "acme-1-ultrafast").unwrap().cost[0].input;
+
+    let cache = Arc::new(Tracking::default());
+    let service = ModelsDev::new(options(false, true), cache.clone(), MockHttp::new(&catalog, 200));
+    assert!(service.refresh(true).await);
+    cache.reads.lock().clear();
+    assert_eq!(price(&service.get().await.unwrap()), 6.0);
+    assert_eq!(cache.reads_of(DEFAULT_CACHE_KEY), 0);
+
+    // The row keeps the price after the promotion, with the dated cases beside it.
+    let row = cache.inner.get(DEFAULT_CACHE_KEY).await.unwrap();
+    assert_eq!(price(&gunzip_snapshots(row["base"].as_str().unwrap()).unwrap()), 2.0);
+    assert_eq!(row["dateCosts"][0]["modelID"], "acme-1-ultrafast");
+
+    let cold = ModelsDev::new(options(false, true), cache.clone(), MockHttp::new(&json!({}), 200));
+    assert_eq!(price(&cold.get().await.unwrap()), 6.0);
+
+    // The next day the promotion is over.
+    let mut row = row;
+    row["dateCosts"][0]["cases"][0]["date"] = json!({"lt": day(0)});
+    cache.inner.set(DEFAULT_CACHE_KEY, row).await.unwrap();
+    let cold = ModelsDev::new(options(false, true), cache.clone(), MockHttp::new(&json!({}), 200));
+    assert_eq!(price(&cold.get().await.unwrap()), 2.0);
+}
+
+/// "refresh() hands its parsed catalog to get() without rereading KV" (2.4.5; 2.4.6 hands over the normalized
+/// snapshots)
+#[tokio::test]
+async fn refresh_hands_its_parsed_catalog_to_get_without_rereading_kv() {
+    let cache = Arc::new(Tracking::default());
+    let http = MockHttp::new(&fixture(), 200);
+    *http.etag.lock() = Some("W/\"v1\"".into());
+    let service = ModelsDev::new(options(false, true), cache.clone(), http.clone());
+    service.get().await.unwrap();
+    service.refresh(true).await;
+    service.get().await.unwrap();
+
+    *http.body.lock() = fixture2().to_string();
+    *http.etag.lock() = Some("W/\"v2\"".into());
+    service.refresh(true).await;
+    cache.reads.lock().clear();
+    assert_eq!(to_json(&service.get().await.unwrap()), fixture2_snapshot());
+    assert_eq!(cache.reads_of(DEFAULT_CACHE_KEY), 0);
+
+    // An unchanged 304 poll also clears any unconsumed pending catalog.
+    *http.body.lock() = fixture().to_string();
+    *http.etag.lock() = Some("W/\"v3\"".into());
+    service.refresh(true).await;
+    service.advance_clock(std::time::Duration::from_secs(6 * 60));
+    *http.status.lock() = 304;
+    service.refresh(false).await;
+    cache.reads.lock().clear();
+    assert_eq!(to_json(&service.get().await.unwrap()), fixture_snapshot());
+    assert_eq!(cache.reads_of(DEFAULT_CACHE_KEY), 1);
+}
+
+/// "refresh() serves the new catalog and keeps TTL/ETag in memory when KV writes fail"
+#[tokio::test]
+async fn refresh_keeps_its_check_state_in_memory_when_kv_writes_fail() {
+    let cache = Arc::new(Tracking { fail_writes: true, ..Default::default() });
+    let http = MockHttp::new(&fixture2(), 200);
+    *http.etag.lock() = Some("W/\"v2\"".into());
+    let service = ModelsDev::new(options(false, true), cache.clone(), http.clone());
+    service.get().await.unwrap();
+    service.refresh(true).await;
+    assert_eq!(to_json(&service.get().await.unwrap()), fixture2_snapshot());
+    assert!(cache.inner.values.lock().is_empty());
+
+    service.refresh(false).await;
+    assert_eq!(http.calls().len(), 1);
+
+    service.advance_clock(std::time::Duration::from_secs(6 * 60));
+    *http.status.lock() = 304;
+    service.refresh(false).await;
+    assert_eq!(to_json(&service.get().await.unwrap()), fixture2_snapshot());
+    assert_eq!(http.calls().iter().map(|c| c.if_none_match.clone()).collect::<Vec<_>>(), [None, Some("W/\"v2\"".into())]);
 }

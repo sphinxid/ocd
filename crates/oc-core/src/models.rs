@@ -385,6 +385,13 @@ fn method(m: &IntegrationMethod) -> Method {
     }
 }
 
+/// The version ocd writes with its models.dev cache (upstream writes `App.version`, which fences the `models-dev:v5`
+/// rows since 2.4.6): `ocd-<version>`. The rows hold ocd's own normalization, so they are marked as another version's:
+/// opencode and ocd sharing a database each evict the other's row and refetch, as two versions of opencode do.
+pub fn cache_version(version: &str) -> String {
+    format!("ocd-{version}")
+}
+
 impl Models {
     pub fn new(db: Database, bus: Bus, channel: &str, version: &str) -> Models {
         let credentials = DbCredentials::new(db.clone(), bus);
@@ -397,7 +404,10 @@ impl Models {
             by_location: parking_lot::Mutex::new(HashMap::new()),
             store,
             credentials,
-            models_dev: Arc::new(ModelsDev::with_reqwest(ModelsDevOptions::from_env(ua.clone()), Arc::new(KvCatalogCache(db.clone())))),
+            models_dev: Arc::new(ModelsDev::with_reqwest(
+                ModelsDevOptions::from_env(ua.clone()).with_version(cache_version(version)),
+                Arc::new(KvCatalogCache(db.clone())),
+            )),
             db,
             user_agent: ua,
             plugins: parking_lot::RwLock::new(None),
@@ -659,10 +669,7 @@ impl Models {
     }
 
     async fn build_catalog_at(&self, entries: &[Entry], key: Option<&str>) -> anyhow::Result<Catalog> {
-        // 2.4.6 removed the `model_speeds` flag, so service tiers are never listed as speeds; the catalog code that
-        // still takes the switch goes with the rest of the removal.
-        let speeds = false;
-        let snapshots = self.models_dev.get_with(speeds).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        let snapshots = self.models_dev.get().await.map_err(|e| anyhow::anyhow!("{e}"))?;
         // Integration documents are left out: their providers authenticate with the integration's connection, so they
         // add no integration or method, and the integration's own plugin applies them earlier in the provider chain.
         let sections: Vec<Value> = entries

@@ -778,7 +778,7 @@ impl App {
     }
 
     /// Current model: selection → CLI → session → agent → recent → server default.
-    fn resolved_model(&self) -> Option<ModelRef> {
+    pub fn current_model(&self) -> Option<ModelRef> {
         if let Some(m) = self.model_selection.get(&self.selection_key()) {
             return Some(m.clone());
         }
@@ -802,169 +802,12 @@ impl App {
         self.default_model.clone()
     }
 
-    /// [`App::current_model`], at the speed last used with it while no session is open (a new session starts on
-    /// the model, which runs at the speed saved for it).
-    pub fn current_model(&self) -> Option<ModelRef> {
-        let m = self.resolved_model()?;
-        if self.session_id().is_some() {
-            return Some(m);
-        }
-        Some(self.preferred_model(m))
-    }
-
-    fn model_info_of(&self, m: &ModelRef) -> Option<&ModelInfo> {
-        self.models_ref().iter().find(|x| x.provider_id == m.provider_id && x.id == m.id)
-    }
-
-    /// `standardModel`: a model that is another model served faster or slower ("gpt-5.5-fast") is offered as a speed
-    /// of that model instead of as an entry of its own. This is the model whose entry stands for it.
-    pub fn standard_model(&self, m: &ModelRef) -> ModelRef {
-        let base = self.model_info_of(m).and_then(|info| info.speed()).map(|speed| speed.base.clone());
-        match base {
-            Some(base) if self.models_ref().iter().any(|x| x.provider_id == m.provider_id && x.id == base) => {
-                ModelRef { provider_id: m.provider_id.clone(), id: base, variant: m.variant.clone() }
-            }
-            _ => m.clone(),
-        }
-    }
-
-    /// `isSpeed`: whether the model is offered as a speed of another model instead of as an entry of its own.
-    pub fn is_speed(&self, m: &ModelRef) -> bool {
-        self.standard_model(m).id != m.id
-    }
-
-    /// The speeds of the model `standard` ("gpt-5.5-fast", "gpt-5.5-flex" of "gpt-5.5").
-    pub fn model_speeds(&self, standard: &ModelRef) -> Vec<ModelInfo> {
-        self.models_ref()
-            .iter()
-            .filter(|x| x.provider_id == standard.provider_id && x.speed().is_some_and(|speed| speed.base == standard.id))
-            .cloned()
-            .collect()
-    }
-
-    /// `preferredSelection`: a model runs at the speed last used with it.
-    pub fn preferred_model(&self, m: ModelRef) -> ModelRef {
-        let Some(speed) = self.models.speed(&format!("{}/{}", m.provider_id, m.id)) else { return m };
-        match self.model_speeds(&m).into_iter().find(|x| x.speed().is_some_and(|s| s.id == speed)) {
-            Some(target) => ModelRef { id: target.id, ..m },
-            None => m,
-        }
-    }
-
-    /// Saved entries may name a model at any of its speeds; the lists show each model once.
-    pub fn unique_models(&self, list: &[crate::state::ModelKey]) -> Vec<crate::state::ModelKey> {
-        let mut out: Vec<crate::state::ModelKey> = Vec::new();
-        for item in list {
-            let m = ModelRef { provider_id: item.provider_id.clone(), id: item.model_id.clone(), variant: None };
-            let standard = self.standard_model(&m);
-            let key = crate::state::ModelKey { provider_id: standard.provider_id, model_id: standard.id };
-            if !out.contains(&key) {
-                out.push(key);
-            }
-        }
-        out
-    }
-
-    /// Whether the model is a favorite: an entry saved for it at another speed is the same favorite.
-    pub fn is_favorite_model(&self, provider: &str, model: &str) -> bool {
-        self.unique_models(&self.models.favorite).iter().any(|k| k.provider_id == provider && k.model_id == model)
-    }
-
-    /// `toggleFavorite`.
-    pub fn toggle_favorite_model(&mut self, provider: &str, model: &str) {
-        let m = ModelRef { provider_id: provider.into(), id: model.into(), variant: None };
-        let standard = self.standard_model(&m);
-        let same: Vec<bool> = self
-            .models
-            .favorite
-            .iter()
-            .map(|k| self.standard_model(&ModelRef { provider_id: k.provider_id.clone(), id: k.model_id.clone(), variant: None }).id == standard.id && k.provider_id == provider)
-            .collect();
-        let exists = same.iter().any(|s| *s);
-        let mut index = 0;
-        self.models.favorite.retain(|_| {
-            index += 1;
-            !same[index - 1]
-        });
-        self.models.set_favorite(provider, model, !exists);
-    }
-
-    /// `selectModel`: a session keeps its selection when the same model is chosen again; otherwise the model runs at
-    /// the speed last used with it. `recent` records the model chosen.
-    pub fn choose_model(&mut self, m: ModelRef, recent: bool) {
-        if recent {
-            self.models.add_recent(&m.provider_id, &m.id);
-        }
-        if self.session_id().is_some() {
-            let current = self.current_model();
-            if current.as_ref().is_some_and(|c| c.provider_id == m.provider_id && c.id == m.id) {
-                return self.set_model(current.unwrap_or(m), false);
-            }
-            let preferred = self.preferred_model(m);
-            return self.set_model(preferred, false);
-        }
-        self.set_model(m, false);
-    }
-
-    /// The current model's speed: `None` at its standard speed.
-    pub fn current_speed(&self) -> Option<String> {
-        let m = self.current_model()?;
-        if !self.is_speed(&m) {
-            return None;
-        }
-        self.model_info_of(&m).and_then(|info| info.speed()).map(|speed| speed.id.clone())
-    }
-
-    /// The current model's other speeds, slowest first: `(id, faster, input price against the standard speed's)`.
-    pub fn speed_list(&self) -> Vec<(String, bool, Option<f64>)> {
-        let Some(m) = self.current_model() else { return vec![] };
-        let standard = self.standard_model(&m);
-        // Catalogs from older servers may list a model without prices.
-        let price = self.model_info_of(&standard).and_then(|info| info.cost.first()).map(|c| c.input).filter(|p| *p != 0.0);
-        self.model_speeds(&standard)
-            .into_iter()
-            .filter_map(|item| {
-                let speed = item.speed()?.clone();
-                let ratio = price.and_then(|p| item.cost.first().map(|c| c.input / p));
-                Some((speed.id, speed.faster, ratio))
-            })
-            .collect()
-    }
-
-    /// `speed.set`: runs the current model at `speed` (`None`: its standard speed) and saves it for the model.
-    pub fn set_speed(&mut self, speed: Option<&str>) {
-        let Some(m) = self.current_model() else { return };
-        let standard = self.standard_model(&m);
-        let target = match speed {
-            Some(value) => self.model_speeds(&standard).into_iter().find(|x| x.speed().is_some_and(|s| s.id == value)).map(|x| x.id),
-            None => Some(standard.id.clone()),
-        };
-        let Some(target) = target else { return };
-        self.models.set_speed(&format!("{}/{}", standard.provider_id, standard.id), speed);
-        if self.session_id().is_some() {
-            return self.set_model(ModelRef { id: target, ..m }, false);
-        }
-        // A new session starts on the model, which runs at the speed just saved for it.
-        self.set_model(ModelRef { variant: m.variant.clone(), ..standard }, false);
-    }
-
-    /// The current variant. A model's speeds share its variant; preferences saved before then may name one of its
-    /// speeds instead.
     pub fn current_variant(&self) -> Option<String> {
         let m = self.current_model()?;
         if let Some(v) = m.variant.clone().filter(|v| v != "default") {
             return Some(v);
         }
-        let standard = self.standard_model(&m);
-        let mut keys = vec![standard.clone(), m.clone()];
-        keys.extend(self.model_speeds(&standard).into_iter().map(|x| ModelRef { provider_id: x.provider_id, id: x.id, variant: None }));
-        keys.iter().find_map(|k| self.models.variant(&format!("{}/{}", k.provider_id, k.id))).filter(|v| v != "default")
-    }
-
-    /// The key a variant is saved under: a model's speeds share its variant.
-    pub fn variant_key(&self, m: &ModelRef) -> String {
-        let standard = self.standard_model(m);
-        format!("{}/{}", standard.provider_id, standard.id)
+        self.models.variant(&format!("{}/{}", m.provider_id, m.id)).filter(|v| v != "default")
     }
 
     pub fn set_model(&mut self, m: ModelRef, recent: bool) {
@@ -1955,8 +1798,6 @@ mod catchup241_tests;
 mod catchup243_tests;
 #[cfg(test)]
 mod catchup245_tests;
-#[cfg(test)]
-mod speed_tests;
 #[cfg(test)]
 mod opentui094_tests;
 #[cfg(test)]

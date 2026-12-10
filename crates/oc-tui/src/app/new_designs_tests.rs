@@ -195,7 +195,7 @@ fn settings_theme_opens_the_list_and_returns() {
     assert_eq!(a.dialogs.last().map(|d| d.purpose.as_str()), Some("settings"));
 }
 
-/// The E.16 catalog: the routes upstream's component fixtures serve (without the opt-in speeds).
+/// The E.16 catalog: the routes upstream's component fixtures serve.
 fn models_app(connected: bool) -> App {
     let mut a = app_new_designs();
     let model = |p: &str, id: &str, name: &str, cost: f64, variants: &[&str], context: f64, status: &str| -> ModelInfo {

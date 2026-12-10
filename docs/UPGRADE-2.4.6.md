@@ -131,6 +131,34 @@ Filled in as batches land.
   scenarios); S3 the context routes; S4 the `experimental.server.pair` policy and the 403s; S9 artifacts as 2.4.6
   has them (destinations, receipts, manifests, snapshots, `omitted` sizes, plugin audiences); S17 the
   compatibility page.
+- **S1** (done): `model_speeds` is gone everywhere 2.4.5 put it (#68766). The catalog no longer lists service tiers
+  as models (no tier ranking or tier request settings, and the `service_tier` capability isn't read, so a malformed
+  one no longer drops its model), `Model.Info.experimental` and `Model.Speed` go, a "speed" is no longer disabled
+  with its model, and the catalog and the bundled snapshot are cached once rather than per speeds view. The TUI loses
+  `/speed` and `/fast`, the speed dialog, `speed.cycle`/`speed.list`, the footer speed and `model.json`'s `speed`
+  (kept on write like any unknown key, as upstream does), and a switch between what were a model's speeds reads
+  "Switched model to …" again; `optmcp245`'s two speed scenarios go. With the flag off nothing changes, as in 2.4.6.
+  The models.dev cache moves to `models-dev:v5:catalog[:<hash>]` as upstream has it (#68631, #68761): the row is
+  `{updatedAt, digest, version, base, dateCosts}`, `base` the base64 of the gzipped normalized snapshots, the check
+  row gains `version`; a row or check row of another version, or a row that doesn't decode, gunzip or hold snapshots,
+  is evicted or ignored, the `v4` rows are freed at startup, and a refresh normalizes once, caches that and hands it
+  to the next read without reading the cache again (with the check state kept in memory when the cache rejects the
+  row). ocd writes its version as `ocd-<version>` (`ocd-2.4.5` until S17 moves to 2.4.6): its rows hold ocd's own
+  normalization, so ocd and opencode sharing a database treat each other's rows as another version's, each evicting
+  the other's and refetching without an `ETag`, as two opencode versions do. The bundled catalog is the compiled
+  snapshot the 2.4.6 release binary embeds (332 providers, 10,438 models, 5 dated prices; extracted as S17 of 2.4.5
+  did: the object literal in the binary turned into JSON, a method that reproduces 2.4.5's file byte for byte), and
+  `snapshot.txt` is 2.4.6's (#68583). Tests: upstream's models.dev cache tests of #68631 (v5 caching smaller than the
+  raw body, version eviction with a refetch without `ETag`, misshapen rows, dated prices applied when read, the
+  handoff without a cache read, the check state in memory when writes fail), the reworded mode pricing test, and the
+  Bun cross-checks now on the 2.4.6 source (`decodeSnapshot`, `decodeSnapshotForCompile` with its `dateCosts`, and
+  `decodeCompiledSnapshot` of the bundled catalog), and the background refresh test reads the v5 row; the speed
+  tests are removed with the code. Side by side with the
+  2.4.6 binary: `/api/model`, `/api/provider` and `/api/model/default` identical on the bundled catalog (with and
+  without keys for five providers, 132 models with OpenAI's dated price) and on a mock models.dev (both fetch once
+  without `ETag` and cache the same digest); one database used by each in turn (2.4.6, ocd, 2.4.6, ocd, ocd): each
+  start after the other's evicts its row and refetches, the second ocd start uses its own row without a fetch, the
+  lists are the same each time, and both free `v4` rows at startup. Left: the compatibility page (S17).
 - **S14** (done): the Code Mode REPL engine in `oc-codemode`, for S15 to host. `CodeMode::session` and
   `CodeMode::restore_session` start a session; `Session::eval` runs a cell (cells may overlap);
   `Session::bindings`, `Session::save` and `Session::unload` work on the session, and `SessionStore` is the

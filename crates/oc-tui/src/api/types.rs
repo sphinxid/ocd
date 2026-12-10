@@ -564,24 +564,6 @@ pub struct ModelInfo {
     pub limit: ModelLimit,
     #[serde(default)]
     pub capabilities: ModelCapabilities,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub experimental: Option<ModelExperimental>,
-}
-
-/// `experimental` (`model_speeds`): a model that is another model served faster or slower.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ModelExperimental {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub speed: Option<ModelSpeed>,
-}
-
-/// `Model.Speed`: the model at its standard speed (`base`), the speed's name, and whether it is faster.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ModelSpeed {
-    pub base: String,
-    pub id: String,
-    #[serde(default)]
-    pub faster: bool,
 }
 
 /// `capabilities` (the input modalities are what the model picker's detail lists).
@@ -596,11 +578,6 @@ fn yes() -> bool {
 }
 
 impl ModelInfo {
-    /// The speed this model is of another model ("gpt-5.5-fast" of "gpt-5.5").
-    pub fn speed(&self) -> Option<&ModelSpeed> {
-        self.experimental.as_ref()?.speed.as_ref()
-    }
-
     pub fn free(&self) -> bool {
         !self.cost.is_empty() && self.cost.iter().all(|c| c.input == 0.0)
     }

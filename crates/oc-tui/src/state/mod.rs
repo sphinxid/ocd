@@ -248,23 +248,13 @@ pub struct ModelKey {
     pub model_id: String,
 }
 
-/// `model.json` (`src/model-preference.ts`): recent (≤10 MRU), favorite, variant, speed; unknown keys kept.
+/// `model.json` (`src/model-preference.ts`): recent (≤10 MRU), favorite, variant; unknown keys kept.
 #[derive(Clone, Debug, Default)]
 pub struct ModelPrefs {
     pub path: Option<PathBuf>,
     pub recent: Vec<ModelKey>,
     pub favorite: Vec<ModelKey>,
     pub variant: Map<String, Value>,
-    /// The speed last chosen for each model (`model_speeds`). A model without an entry runs at its standard speed.
-    pub speed: Map<String, Value>,
-}
-
-/// `variants(value)`: the non-empty string entries of a record.
-fn named_strings(value: Option<&Value>) -> Map<String, Value> {
-    value
-        .and_then(|x| x.as_object())
-        .map(|o| o.iter().filter(|(k, v)| !k.is_empty() && v.as_str().is_some_and(|s| !s.is_empty())).map(|(k, v)| (k.clone(), v.clone())).collect())
-        .unwrap_or_default()
 }
 
 fn models_of(v: Option<&Value>) -> Vec<ModelKey> {
@@ -284,13 +274,12 @@ fn models_of(v: Option<&Value>) -> Vec<ModelKey> {
 impl ModelPrefs {
     pub fn load(path: PathBuf) -> ModelPrefs {
         let v: Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
-        ModelPrefs {
-            recent: models_of(v.get("recent")),
-            favorite: models_of(v.get("favorite")),
-            variant: named_strings(v.get("variant")),
-            speed: named_strings(v.get("speed")),
-            path: Some(path),
-        }
+        let variant = v
+            .get("variant")
+            .and_then(|x| x.as_object())
+            .map(|o| o.iter().filter(|(k, v)| !k.is_empty() && v.as_str().is_some_and(|s| !s.is_empty())).map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
+        ModelPrefs { recent: models_of(v.get("recent")), favorite: models_of(v.get("favorite")), variant, path: Some(path) }
     }
 
     fn update(&self, patch: Value) {
@@ -348,33 +337,6 @@ impl ModelPrefs {
     pub fn variant(&self, key: &str) -> Option<String> {
         self.variant.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
     }
-
-    /// `saveSpeed`: `None` is the model's standard speed, which drops its entry.
-    pub fn set_speed(&mut self, key: &str, speed: Option<&str>) {
-        match speed {
-            Some(v) => {
-                self.speed.insert(key.into(), Value::String(v.into()));
-            }
-            None => {
-                self.speed.remove(key);
-            }
-        }
-        self.update(json!({ "speed": self.speed }));
-    }
-
-    pub fn speed(&self, key: &str) -> Option<String> {
-        self.speed.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
-    }
-}
-
-/// `cycleModelSpeed`: slower speeds, then standard (`None`), then faster ones; wraps around.
-pub fn cycle_speed(current: Option<&str>, speeds: &[(String, bool)]) -> Option<String> {
-    let mut order: Vec<Option<&str>> = speeds.iter().filter(|(_, faster)| !faster).map(|(id, _)| Some(id.as_str())).collect();
-    order.push(None);
-    order.extend(speeds.iter().filter(|(_, faster)| *faster).map(|(id, _)| Some(id.as_str())));
-    // `indexOf` is -1 for a speed not in the list, so the cycle starts over at the first.
-    let next = order.iter().position(|item| *item == current).map_or(0, |i| (i + 1) % order.len());
-    order[next].map(String::from)
 }
 
 /// `cycleModelVariant`.
@@ -569,35 +531,5 @@ mod tests {
         assert_eq!(raw["recent"][0]["providerID"], "p");
         assert_eq!(cycle_variant(None, &["default".into(), "low".into(), "high".into()]), Some("low".into()));
         assert_eq!(cycle_variant(Some("high"), &["low".into(), "high".into()]), None);
-    }
-
-    /// model-preference.test.ts: speeds are kept per model, and the standard speed is the absence of an entry.
-    #[test]
-    fn keeps_model_speeds() {
-        let path = tmp("model.json");
-        std::fs::write(&path, r#"{"unrelated": "keep", "speed": {"openai/gpt-5": "fast", "invalid": 42, "": "x"}}"#).unwrap();
-        let mut m = ModelPrefs::load(path.clone());
-        assert_eq!(m.speed("openai/gpt-5").as_deref(), Some("fast"));
-        assert_eq!(m.speed.len(), 1);
-        m.set_speed("openai/org/gpt-5", Some("fast"));
-        let raw: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(raw["speed"], json!({"openai/gpt-5": "fast", "openai/org/gpt-5": "fast"}));
-        assert_eq!(raw["unrelated"], "keep");
-        m.set_speed("openai/org/gpt-5", None);
-        m.set_speed("openai/gpt-5", None);
-        let raw: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(raw["speed"], json!({}));
-    }
-
-    /// model-preference.test.ts "cycles speeds from slowest to fastest through the standard speed".
-    #[test]
-    fn cycles_speeds_from_slowest_to_fastest_through_the_standard_speed() {
-        let speeds = vec![("flex".to_string(), false), ("fast".to_string(), true), ("ultrafast".to_string(), true)];
-        assert_eq!(cycle_speed(Some("flex"), &speeds), None);
-        assert_eq!(cycle_speed(None, &speeds).as_deref(), Some("fast"));
-        assert_eq!(cycle_speed(Some("fast"), &speeds).as_deref(), Some("ultrafast"));
-        assert_eq!(cycle_speed(Some("ultrafast"), &speeds).as_deref(), Some("flex"));
-        // A speed the model no longer has restarts from the slowest.
-        assert_eq!(cycle_speed(Some("gone"), &speeds).as_deref(), Some("flex"));
     }
 }
