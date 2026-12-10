@@ -159,6 +159,21 @@ Filled in as batches land.
   without `ETag` and cache the same digest); one database used by each in turn (2.4.6, ocd, 2.4.6, ocd, ocd): each
   start after the other's evicts its row and refetches, the second ocd start uses its own row without a fetch, the
   lists are the same each time, and both free `v4` rows at startup. Left: the compatibility page (S17).
+- **S6** (done): 2.4.6's Code Mode surface and language. `classify` (`opencode.tool.classify`, after
+  `video-generate`) is a Code Mode tool, registered only while a decision model is available; its input and
+  questions decode and fail as upstream's schema does (`crates/oc-tools/tests/fixtures/classify-2.4.6.json`: 57
+  inputs and 19 answer lines recorded from upstream's checkout by `scripts/classify-cases.ts`), the model is the one
+  named, else the session's provider's, else the first, with upstream's three errors, and answers come back keyed by
+  name, one content line each, with model, cost and tokens as metadata. `opencode.models` takes `type: "decision"`.
+  `opencode.session.interrupt` no longer needs `full_codemode` (an unknown session fails with the leaf, as 2.4.6
+  shows it). The execute description has #68950's text. A catalog update also names existing tools whose listing
+  becomes shown (the golden catalog cases regenerated from 2.4.6; 23 of 306 texts changed). Functions convert to
+  their source text as psychoscript 0.15.0 does. The language corpora are re-recorded through 2.4.6
+  (`language-2.4.6/`: 7 cases changed; `psychoscript-0.15.0*.json`: 4), with 38 new function-to-source programs and
+  three of upstream's `parity.test.ts` entries skipped in the replay with the reason. Upstream's catalog,
+  internal-flag interrupt, classify and models cases are ported. Side by side with the 2.4.6 binary (`codemode246`,
+  docs/PARITY.md): classify, the decision models, the interrupt and function source identical; the catalog
+  scenarios differ only in S4's system prompt line.
 - **S14** (done): the Code Mode REPL engine in `oc-codemode`, for S15 to host. `CodeMode::session` and
   `CodeMode::restore_session` start a session; `Session::eval` runs a cell (cells may overlap);
   `Session::bindings`, `Session::save` and `Session::unload` work on the session, and `SessionStore` is the
