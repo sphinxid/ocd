@@ -232,3 +232,36 @@ Filled in as batches land.
   identical) and `loop_llm_request`, whose system prompt carries the new line in both (left: the Code Mode catalog
   lines, S6). A non-loopback peer was only checked with injected peer addresses, as upstream's own test does. Left:
   the plugin host's between-plugin `native` → `providerMetadata` conversion comes with S17's helper rebuild.
+- **S5** (done): Responses replays end every `function_call` and `custom_tool_call` input item with
+  `status: "completed"` (after `arguments`/`input`, #68992). The WebSocket continuation compares only whether
+  `max_output_tokens` is present, so a step whose budget changed still continues from the previous response
+  (#68610; upstream's two cases ported). The OpenAI decisions route sends `description: ""` for a choice without
+  one, and System One criteria send `""` instead of `null` (#68743). Google reads its key from
+  `GOOGLE_GENERATIVE_AI_API_KEY`, then `GEMINI_API_KEY`, then `GOOGLE_API_KEY` for language (both packages),
+  image, video and decisions; an explicit `apiKey` still wins (#68544, `google_env_key.rs`). Websearch reads what
+  it needs (#68638): Firecrawl without `success`, Parallel without `search_id`/`session_id`/`warnings`/`usage`,
+  Exa whatever its `_meta`; 8 lenient bodies were run through upstream's own decoders under Bun 1.4.4 in the
+  2.4.5 and 2.4.6 checkouts and `lenient_bodies_match_upstream_2_4_6` encodes 2.4.6's answers (2.4.5 rejected 4
+  of them). Dropbox's MCP server is dialed without `?codemode` (#68582). OAuth loopbacks (#68640): GitLab and
+  Poe already matched the shared `codeFlow` (404 with no body on other paths and methods, state checked before
+  the error, 409 for a second callback, the held answer); ChatGPT and OpenAI's browser login keep their own
+  handlers in 2.4.6 (`Not found`, error checked first, any method), so the only change is the shared PKCE (a
+  base64url verifier of 32 random bytes); Google AI plan is local-only and not ported. Keyless (#68585) needed no
+  change: the native packages get no key, the AI SDK packages keep their settings. Recordings: the 12 of the 15
+  re-recorded for `status` that ocd copies are replaced (the two `responses/` GPT-5.5 ones were older copies), and
+  `wire_2_4_6.rs` replays 11 of them request by request, byte for byte (MiniMax's by value: its first request was
+  recorded with an older key order); the Cloudflare AI Gateway GPT-5 nano tool loop and the PDF OpenAI/xAI tool
+  results are not in ocd. The Alibaba effort matrix recordings 2.4.6 dropped are deleted (#68553); #68554 only
+  changes a comment (ocd never had the Seedance cassette). Side by side with the 2.4.6 binary (`providers246`):
+  identical decisions (both bodies) and OAuth loopback answers (4 sign-ins, 6 probes each, the pages, 409 and the
+  outcomes); the Responses round trip and the WebSocket budget chain match in every S5 field (4 replayed calls
+  with `status`, 6 continuation frames over budgets 32000/16000/28992/32000) and differ only in the 2.4.6 system
+  prompt and Code Mode text (other batches). The comparison found that ocd's callback page had a
+  `prefers-reduced-motion` rule no upstream page has; both copies (provider and MCP sign-ins) dropped it.
+  Re-run against 2.4.6: `image_http_decisions` and the `mcp227` OAuth scenarios identical, `websocket`,
+  `freeform230` and `providers245` differing only in the prompt, Code Mode text and the new `classify` and
+  `opencode_session_interrupt` tools; `mcp227_slow_server_misses_the_first_step` also shows the slow server
+  `connected` where 2.4.6 still has it `pending`. Fenced suite (on a machine shared with three other
+  batches' builds): 4,273 passed, 13 ignored, 6 failed in 5 timing-bound targets that pass when run alone
+  (`oc-backend` `local_providers`, `oc-codemode` `psychoscript_0_11_0` and `upstream_replay`, the TUI's frame-cost
+  test, `ocd` `acp`).

@@ -99,6 +99,29 @@ async fn vercel_gateway_responses_tool_loop() {
     assert_eq!(follow(req, &rec).await, 1);
 }
 
+/// vercel-ai-gateway.recorded.test.ts "continues Responses Grok reasoning and tools".
+#[tokio::test]
+async fn vercel_gateway_responses_grok_tool_loop() {
+    let rec = load("recorded/vercel-native/continues-responses-grok-reasoning-and-tools.json");
+    let req = tool_loop_request(package("vercel-ai-gateway/responses", "spacexai/grok-4.7"), GOLDEN_SYSTEM, 2048.0, None)
+        .provider_option("reasoningEffort", json!("low"));
+    assert_eq!(follow(req, &rec).await, 1);
+}
+
+/// "continues a tool call" on the OpenAI-compatible Responses gateways (DigitalOcean, OpenRouter, Venice).
+#[tokio::test]
+async fn gateway_responses_continue_a_tool_call() {
+    for (dir, name, model) in [
+        ("digitalocean-responses", "digitalocean/responses", "openai-gpt-5.4-mini"),
+        ("openrouter-responses", "openrouter/responses", "openai/gpt-5.4-mini"),
+        ("venice-responses", "venice/responses", "openai-gpt-54-mini"),
+    ] {
+        let rec = load(&format!("recorded/{dir}/continues-a-tool-call.json"));
+        let req = tool_loop_request(package(name, model), LOOP_SYSTEM, 256.0, None);
+        assert_eq!(follow(req, &rec).await, 1, "{dir}");
+    }
+}
+
 /// meta.recorded.test.ts "replays encrypted reasoning through a tool loop".
 #[tokio::test]
 async fn meta_responses_tool_loop() {
