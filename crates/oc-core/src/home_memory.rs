@@ -1,7 +1,8 @@
-//! The `opencode.home-memory` built-in plugin (`core/src/plugin/home-memory.ts`, 2.4.5; `home_memory` flag): a
+//! The `opencode.home-memory` built-in plugin (`core/src/plugin/home-memory.ts`, 2.4.6; `home_memory` flag): a
 //! personal workspace shared by every project (`<data>/files/{memory,memory/projects,docs,scripts}` and
-//! `<config>/skills`), offered as the `files` local reference, and a daily maintenance session (archived, in the home
-//! directory) that reads the recent top-level sessions across projects and tidies the workspace.
+//! `<config>/skills`), offered as the `files` local reference, and a daily maintenance run that reads the recent
+//! top-level sessions across projects and has a fresh session (archived, in the home directory, tagged with
+//! [`MAINTENANCE_METADATA_KEY`] so later runs never read it) tidy the workspace.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,8 +26,17 @@ const STATE: &str = "state/global";
 const DAY: i64 = 24 * 60 * 60 * 1000;
 const HOUR: Duration = Duration::from_secs(60 * 60);
 const MESSAGE_LIMIT: usize = 4_000;
+const MESSAGE_HEAD_LIMIT: usize = 1_500;
+const MESSAGE_TAIL_LIMIT: usize = 2_500;
 const SESSION_LIMIT: usize = 40_000;
 const TOTAL_LIMIT: usize = 200_000;
+/// The metadata key that marks a maintenance session (`true`), so transcripts leave it out.
+pub const MAINTENANCE_METADATA_KEY: &str = "homeMemoryMaintenance";
+
+/// Whether a session's metadata marks it as a maintenance session (`isMaintenanceSession`).
+pub fn is_maintenance_session(metadata: Option<&serde_json::Map<String, Value>>) -> bool {
+    metadata.and_then(|m| m.get(MAINTENANCE_METADATA_KEY)) == Some(&Value::Bool(true))
+}
 
 /// Whether the plugin runs at `location`: `home_memory` on, the plugin not removed by config.
 pub fn active(app: &App, location: &Location) -> bool {
@@ -128,8 +138,14 @@ fn slice16(text: &str, start: usize, end: usize) -> String {
     String::from_utf16_lossy(&units[start.min(end)..end])
 }
 
-fn cut(text: &str) -> String {
-    if len16(text) > MESSAGE_LIMIT { format!("{} [cut]", slice16(text, 0, MESSAGE_LIMIT)) } else { text.to_string() }
+/// A message longer than [`MESSAGE_LIMIT`] keeps its first [`MESSAGE_HEAD_LIMIT`] and last [`MESSAGE_TAIL_LIMIT`]
+/// characters (UTF-16 units), so both the opening and the conclusion survive.
+pub fn cut(text: &str) -> String {
+    let length = len16(text);
+    if length <= MESSAGE_LIMIT {
+        return text.to_string();
+    }
+    format!("{}\n[cut]\n{}", slice16(text, 0, MESSAGE_HEAD_LIMIT), slice16(text, length - MESSAGE_TAIL_LIMIT, length))
 }
 
 /// One conversation for the maintenance prompt: user and assistant text, long messages cut, the newest
@@ -167,33 +183,61 @@ fn state_key() -> String {
     format!("{}{STATE}", oc_plugin::storage::namespace(PLUGIN_ID))
 }
 
-/// `{ session?, last }`, or `None` when it does not decode.
-fn decode_state(value: Option<Value>) -> Option<(Option<String>, i64)> {
-    let o = value?.as_object()?.clone();
-    let last = o.get("last")?.as_f64().filter(|n| n.is_finite())? as i64;
-    let session = match o.get("session") {
-        None => None,
-        Some(Value::String(s)) if s.starts_with("ses") => Some(s.clone()),
-        Some(_) => return None,
-    };
-    Some((session, last))
+/// `{ session?, pending?, last }` (`State`): `session` the last maintenance session prompted, `pending` one created
+/// whose prompt wasn't accepted yet, `last` the watermark.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct State {
+    session: Option<String>,
+    pending: Option<String>,
+    last: i64,
 }
 
-/// The recent top-level sessions' transcripts since `since`, the maintenance session excluded.
+impl State {
+    /// The stored form, keys in the schema's order; unknown keys are dropped as upstream's decode drops them.
+    fn to_value(&self) -> Value {
+        let mut state = serde_json::Map::new();
+        if let Some(session) = &self.session {
+            state.insert("session".into(), json!(session));
+        }
+        if let Some(pending) = &self.pending {
+            state.insert("pending".into(), json!(pending));
+        }
+        state.insert("last".into(), json!(self.last));
+        Value::Object(state)
+    }
+}
+
+/// The stored state, or `None` when it does not decode.
+fn decode_state(value: Option<Value>) -> Option<State> {
+    let o = value?.as_object()?.clone();
+    let last = o.get("last")?.as_f64().filter(|n| n.is_finite())? as i64;
+    let id = |key: &str| -> Result<Option<String>, ()> {
+        match o.get(key) {
+            None => Ok(None),
+            Some(Value::String(s)) if s.starts_with("ses") => Ok(Some(s.clone())),
+            Some(_) => Err(()),
+        }
+    };
+    Some(State { session: id("session").ok()?, pending: id("pending").ok()?, last })
+}
+
+/// The recent top-level sessions' transcripts since `since`, the last maintenance session and every session tagged
+/// as one excluded.
 pub fn collect(app: &App, since: i64, exclude: Option<&str>) -> String {
-    let sessions: Vec<(String, Option<String>, String, i64)> = app
+    let sessions: Vec<(String, Option<String>, String, i64, Option<String>)> = app
         .db
         .with(|c| {
             let mut s = c.prepare(
-                "SELECT id, title, directory, time_updated FROM session_v2 WHERE parent_id IS NULL ORDER BY time_updated DESC, id DESC LIMIT 100",
+                "SELECT id, title, directory, time_updated, metadata FROM session_v2 WHERE parent_id IS NULL ORDER BY time_updated DESC, id DESC LIMIT 100",
             )?;
-            s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect()
+            s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect()
         })
         .unwrap_or_default();
     let mut all = String::new();
     let mut length = 0;
-    for (id, title, directory, updated) in sessions {
-        if Some(id.as_str()) == exclude || updated <= since {
+    for (id, title, directory, updated, metadata) in sessions {
+        let metadata = metadata.and_then(|m| serde_json::from_str::<serde_json::Map<String, Value>>(&m).ok());
+        if Some(id.as_str()) == exclude || is_maintenance_session(metadata.as_ref()) || updated <= since {
             continue;
         }
         let Ok(messages) = crate::history::load(&app.db, &id, crate::history::Boundary::Latest) else { continue };
@@ -212,9 +256,10 @@ pub fn collect(app: &App, since: i64, exclude: Option<&str>) -> String {
     all.trim().to_string()
 }
 
-/// The maintenance session: the stored one (archived again if needed), or a new archived one in the home directory.
-async fn existing(app: &App, session: Option<&str>) -> anyhow::Result<String> {
-    if let Some(id) = session
+/// The session for this run (`prepareMaintenanceSession`): the pending one (archived again if needed) when it still
+/// exists, else a new archived one in the home directory tagged with [`MAINTENANCE_METADATA_KEY`].
+async fn prepare_maintenance_session(app: &App, pending: Option<&str>) -> anyhow::Result<String> {
+    if let Some(id) = pending
         && let Ok(found) = app.sessions.get(id)
     {
         if found.time.archived.is_none() {
@@ -222,11 +267,14 @@ async fn existing(app: &App, session: Option<&str>) -> anyhow::Result<String> {
         }
         return Ok(found.id);
     }
+    let mut metadata = serde_json::Map::new();
+    metadata.insert(MAINTENANCE_METADATA_KEY.into(), Value::Bool(true));
     let created = app
         .sessions
         .create(crate::session::CreateInput {
             title: Some("Memory maintenance".into()),
             location: Some(LocationRef { directory: app.global.home.display().to_string(), workspace_id: None }),
+            metadata: Some(metadata),
             ..Default::default()
         })
         .await?;
@@ -234,31 +282,31 @@ async fn existing(app: &App, session: Option<&str>) -> anyhow::Result<String> {
     Ok(created.id)
 }
 
-/// One tick: the first run only marks where to start; after a day, the conversations since the last run go to the
-/// maintenance session as a queued prompt.
+/// One tick (`runMaintenance`): the first run only marks where to start; after a day, the conversations since the last
+/// run go to a fresh maintenance session as a queued prompt. The session is remembered as `pending` before the prompt,
+/// so a failed prompt is retried with it rather than leaving it behind, and the watermark moves (and `pending` clears)
+/// only once the prompt is accepted.
 pub async fn tick(app: &App, now: i64) -> anyhow::Result<()> {
     let key = state_key();
-    let Some((session, last)) = decode_state(app.db.kv_get(&key)?) else {
+    let Some(state) = decode_state(app.db.kv_get(&key)?) else {
         return app.db.kv_set(&key, &json!({ "last": now }));
     };
-    if now - last < DAY {
+    if now - state.last < DAY {
         return Ok(());
     }
-    let transcripts = collect(app, last, session.as_deref());
+    let transcripts = collect(app, state.last, state.session.as_deref());
     if transcripts.is_empty() {
-        let mut state = serde_json::Map::new();
-        if let Some(session) = &session {
-            state.insert("session".into(), json!(session));
-        }
-        state.insert("last".into(), json!(now));
-        return app.db.kv_set(&key, &Value::Object(state));
+        return app.db.kv_set(&key, &State { last: now, ..state }.to_value());
     }
-    let session = existing(app, session.as_deref()).await?;
-    app.db.kv_set(&key, &json!({ "session": session, "last": now }))?;
+    let session = prepare_maintenance_session(app, state.pending.as_deref()).await?;
+    if state.pending.as_deref() != Some(session.as_str()) {
+        app.db.kv_set(&key, &State { pending: Some(session.clone()), ..state.clone() }.to_value())?;
+    }
     let text = maintenance(&directory(&app.global), &skills(&app.global), &transcripts);
     app.sessions
         .prompt(&session, crate::session::PromptInput { text, delivery: Some(oc_schema::event::Delivery::Queue), ..Default::default() })
         .await?;
+    app.db.kv_set(&key, &State { session: Some(session.clone()), pending: None, last: now }.to_value())?;
     if let Some(coordinator) = app.coordinator.get() {
         coordinator.wake(&session, crate::inbox::Scope::Input);
     }
@@ -269,7 +317,8 @@ pub async fn tick(app: &App, now: i64) -> anyhow::Result<()> {
 #[derive(Default)]
 pub struct HomeMemory {
     running: AtomicBool,
-    /// Serializes maintenance (`lockFor(directory)`).
+    /// Serializes maintenance (`lockFor(directory)`). Only the tick takes it, never a location's setup: a tick
+    /// holding it prompts a session in the home location, whose loading must not wait on it.
     lock: tokio::sync::Mutex<()>,
 }
 
@@ -306,19 +355,50 @@ impl HomeMemory {
 mod tests {
     use super::*;
 
-    #[test]
-    fn state_decodes_like_upstream() {
-        assert_eq!(decode_state(Some(json!({"last": 5}))), Some((None, 5)));
-        assert_eq!(decode_state(Some(json!({"session": "ses_a", "last": 5}))), Some((Some("ses_a".into()), 5)));
-        assert_eq!(decode_state(Some(json!({"session": "x", "last": 5}))), None);
-        assert_eq!(decode_state(Some(json!({}))), None);
-        assert_eq!(decode_state(None), None);
+    fn state(session: Option<&str>, pending: Option<&str>, last: i64) -> State {
+        State { session: session.map(Into::into), pending: pending.map(Into::into), last }
     }
 
     #[test]
-    fn cuts_long_messages() {
-        assert_eq!(cut("abc"), "abc");
-        let long = "x".repeat(MESSAGE_LIMIT + 1);
-        assert_eq!(cut(&long), format!("{} [cut]", "x".repeat(MESSAGE_LIMIT)));
+    fn state_decodes_like_upstream() {
+        assert_eq!(decode_state(Some(json!({"last": 5}))), Some(state(None, None, 5)));
+        assert_eq!(decode_state(Some(json!({"session": "ses_a", "last": 5}))), Some(state(Some("ses_a"), None, 5)));
+        assert_eq!(
+            decode_state(Some(json!({"session": "ses_a", "pending": "ses_b", "last": 5, "other": 1}))),
+            Some(state(Some("ses_a"), Some("ses_b"), 5))
+        );
+        assert_eq!(decode_state(Some(json!({"session": "x", "last": 5}))), None);
+        assert_eq!(decode_state(Some(json!({"pending": 3, "last": 5}))), None);
+        assert_eq!(decode_state(Some(json!({}))), None);
+        assert_eq!(decode_state(None), None);
+        assert_eq!(state(Some("ses_a"), Some("ses_b"), 5).to_value().to_string(), r#"{"session":"ses_a","pending":"ses_b","last":5}"#);
+    }
+
+    // "preserves both the opening and conclusion when cutting long messages"
+    #[test]
+    fn cuts_long_messages_keeping_the_opening_and_conclusion() {
+        assert_eq!(cut("short message"), "short message");
+        let exact = "x".repeat(MESSAGE_LIMIT);
+        assert_eq!(cut(&exact), exact);
+        let long = format!("OPENING_SENTENCE_{}_FINAL_CONCLUSION", "x".repeat(5_000));
+        let result = cut(&long);
+        assert!(result.starts_with("OPENING_SENTENCE_"));
+        assert!(result.contains("\n[cut]\n"));
+        assert!(result.ends_with("_FINAL_CONCLUSION"));
+        assert!(result.len() < long.len());
+        assert_eq!(result, format!("{}\n[cut]\n{}", &long[..1_500], &long[long.len() - 2_500..]));
+        // Counted in UTF-16 units, as upstream slices.
+        let wide = "😀".repeat(2_001);
+        assert_eq!(cut(&wide), format!("{}\n[cut]\n{}", "😀".repeat(750), "😀".repeat(1_250)));
+    }
+
+    // "identifies tagged maintenance sessions for exclusion from future transcripts"
+    #[test]
+    fn identifies_tagged_maintenance_sessions() {
+        let tagged = |v: Value| is_maintenance_session(v.as_object());
+        assert!(tagged(json!({ MAINTENANCE_METADATA_KEY: true })));
+        assert!(!tagged(json!({ MAINTENANCE_METADATA_KEY: false })));
+        assert!(!tagged(json!({ MAINTENANCE_METADATA_KEY: "true" })));
+        assert!(!is_maintenance_session(None));
     }
 }

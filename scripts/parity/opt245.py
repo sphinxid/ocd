@@ -6,8 +6,9 @@ status changes that settle before they wake, anyone's words flushing them, `gh p
 artifact share` watched from the shell tool's `exitCode`, the share watched from the root session, an unattended
 watch, a subagent's artifact published with its root session, and an artifact's files read back from Console.
 
-Not compared: the home memory maintenance run (it starts a day after the first hourly tick), and the burst's longest
-wait (30 seconds after the first change; only the 15 quiet seconds are run here)."""
+Not compared here: the home memory maintenance run (it starts a day after the first hourly tick; `opt246.py` runs it
+with the watermark moved back), and the burst's longest wait (30 seconds after the first change; only the 15 quiet
+seconds are run here)."""
 import json
 import os
 import re

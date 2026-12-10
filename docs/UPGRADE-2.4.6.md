@@ -337,3 +337,20 @@ Filled in as batches land.
   only by the Code Mode prompt, catalog and new tools of S6 (`automation_command` differs the same way with a
   binary without S7). Full fenced suite: 4272 passed, 1 failed, 14 ignored; the failure,
   `oc-tui` `perf_frame_cost_independent_of_transcript_length`, is a timing test under load and passes alone.
+- **S10** (done): `home_memory` and `sqlite_fts` as 2.4.6 has them. Home memory (#67230): a location's setup only
+  prepares the folders and never takes the maintenance lock (ocd's never did; the lock's comment now says why);
+  each run gets a fresh "Memory maintenance" session, archived in the home directory and created with
+  `metadata.homeMemoryMaintenance: true`, and a session so tagged is never read into a later run's transcripts
+  (sessions are otherwise listed as before: archived, so only `archived=true` lists it); the state gains `pending`,
+  written before the prompt so a prompt that fails is retried with the same session, and the watermark moves (and
+  `pending` clears) only once the prompt is accepted; a day with nothing new keeps `pending`; a message over 4,000
+  characters keeps its first 1,500 and last 2,500 around `\n[cut]\n` (UTF-16 units, as upstream slices). Session
+  search (#68632): snippet terms are parsed once per search, and the snippet offsets take an ASCII fast path (only
+  `^` and `` ` `` drop out), with the same snippets and ranking as before; batch row decoding with a per-row fallback
+  was already how ocd decodes. Tests: upstream's cut, tag, retry-with-`pending` (a prompt made to fail with a SQLite
+  trigger) and cold-home activation cases, the existing daily run updated for a fresh session per run, and the two
+  new search cases (snippet offsets across backticks, carets, ligatures and emoji with a title-only hit; a corrupt
+  row skipped in a read window) plus the terms parsing. Side by side with the 2.4.6 binary (`opt246`,
+  docs/PARITY.md): 2 of 2 identical, two maintenance runs (state, session metadata and archiving, the cut prompt,
+  answers, session lists, the first run's session left out of the second by its tag alone) and 13 queries' search
+  snippets. Fenced suite: 4,346 passed, 14 ignored, none failed.

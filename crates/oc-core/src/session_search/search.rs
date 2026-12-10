@@ -284,6 +284,7 @@ fn search_sessions(db: &Database, input: &SearchInput, query: &str) -> Result<Va
     let message_ids: Vec<String> =
         grouped.iter().flat_map(|(session, sources)| sources.iter().filter(move |s| *s != session).cloned()).collect();
     let messages = decode_window_rows(db, &rows_by_id(db, &message_ids));
+    let terms = parse_snippet_terms(query);
 
     let mut results = Vec::new();
     for (session_id, sources) in &grouped {
@@ -292,7 +293,7 @@ fn search_sessions(db: &Database, input: &SearchInput, query: &str) -> Result<Va
         for source in sources {
             if source == session_id {
                 let Some(title) = session.title.as_deref().filter(|t| !t.is_empty()) else { continue };
-                matches.push(json!({ "type": "title", "time": format_time(session.created), "snippet": make_snippet(title, query) }));
+                matches.push(json!({ "type": "title", "time": format_time(session.created), "snippet": make_snippet(title, &terms) }));
                 continue;
             }
             let Some((row, message)) = messages.iter().find(|(row, _)| &row.id == source) else { continue };
@@ -304,7 +305,7 @@ fn search_sessions(db: &Database, input: &SearchInput, query: &str) -> Result<Va
                 "messageID": row.id,
                 "type": row.kind,
                 "time": format_time(row.created),
-                "snippet": make_snippet(&text, query),
+                "snippet": make_snippet(&text, &terms),
             }));
         }
         if matches.is_empty() {
@@ -396,12 +397,22 @@ fn normalize_text(value: &str) -> String {
 }
 
 /// `normalizeWithOffsets`: the normalized text in UTF-16 units, each mapped to its source character's UTF-16 offset.
+/// ASCII is lowercased as it is (only `^` and `` ` ``, which `\p{Diacritic}` strips, drop out); other characters are
+/// normalized one at a time.
 fn normalize_with_offsets(value: &str) -> (Vec<u16>, Vec<usize>) {
-    let mut normalized = Vec::new();
-    let mut offsets = Vec::new();
+    let mut normalized = Vec::with_capacity(value.len());
+    let mut offsets = Vec::with_capacity(value.len());
     let mut offset = 0;
     let mut buf = [0u8; 4];
     for ch in value.chars() {
+        if ch.is_ascii() {
+            if ch != '^' && ch != '`' {
+                normalized.push(ch.to_ascii_lowercase() as u16);
+                offsets.push(offset);
+            }
+            offset += 1;
+            continue;
+        }
         for unit in normalize_text(ch.encode_utf8(&mut buf)).encode_utf16() {
             normalized.push(unit);
             offsets.push(offset);
@@ -437,10 +448,9 @@ fn stem_prefix(term: &str) -> String {
     stripped
 }
 
-/// `makeSnippet`: up to [`SNIPPET_CONTEXT`] characters each side of the first query word found, matched the way the
-/// index folds and stems them, in the text's original spelling.
-pub fn make_snippet(text: &str, query: &str) -> String {
-    let (normalized, offsets) = normalize_with_offsets(text);
+/// `parseSnippetTerms`: the query's normalized words (no `and`/`or`/`not`), each once, longest first. Parsed once per
+/// search and shared by every snippet.
+pub fn parse_snippet_terms(query: &str) -> Vec<String> {
     let mut terms: Vec<String> = Vec::new();
     for term in NOT_LETTER_OR_NUMBER.split(&normalize_text(query)) {
         if !term.is_empty() && term != "and" && term != "or" && term != "not" && !terms.iter().any(|t| t == term) {
@@ -448,6 +458,13 @@ pub fn make_snippet(text: &str, query: &str) -> String {
         }
     }
     terms.sort_by_key(|t| std::cmp::Reverse(len16(t)));
+    terms
+}
+
+/// `makeSnippet`: up to [`SNIPPET_CONTEXT`] characters each side of the first query word found, matched the way the
+/// index folds and stems them, in the text's original spelling.
+pub fn make_snippet(text: &str, terms: &[String]) -> String {
+    let (normalized, offsets) = normalize_with_offsets(text);
     let find = |needle: &str| index_of(&normalized, &needle.encode_utf16().collect::<Vec<_>>());
     let exact = terms.iter().find_map(|t| find(t));
     let at = exact.or_else(|| terms.iter().find_map(|t| find(&stem_prefix(t))));

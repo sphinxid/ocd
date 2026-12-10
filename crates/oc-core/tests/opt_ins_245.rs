@@ -1,4 +1,5 @@
-//! 2.4.5's core opt-ins as a location loads them: `home_memory` (`home-memory.test.ts`), `project_overlay`
+//! 2.4.5's core opt-ins as a location loads them: `home_memory` (`home-memory.test.ts`, with 2.4.6's maintenance
+//! fixes of #67230), `project_overlay`
 //! (`config/overlay.test.ts`) and the `sqlite_fts` plugin wiring (`opencode.config.session-search` starting the build,
 //! `opencode.tool.session-search` adding `opencode.session.search`/`read` for Code Mode). Each stays off unless its
 //! flag is on, as in a release build. The home memory tick runs its sessions against a mock OpenAI-compatible
@@ -199,8 +200,9 @@ async fn mock_provider() -> u16 {
 }
 
 /// The daily maintenance: the first tick marks where to start, a tick within the day does nothing, and a tick a day
-/// on prompts an archived "Memory maintenance" session in the home directory with the conversations since, which
-/// runs against the mock provider; later days reuse it, and a day with nothing new only moves the mark.
+/// on prompts an archived "Memory maintenance" session in the home directory, tagged `homeMemoryMaintenance`, with
+/// the conversations since, which runs against the mock provider; each later day gets a fresh one (2.4.6), and a day
+/// with nothing new only moves the mark.
 #[tokio::test]
 async fn home_memory_runs_a_daily_maintenance_session_archived_in_home() {
     let tmp = tempfile::tempdir().unwrap();
@@ -261,6 +263,7 @@ async fn home_memory_runs_a_daily_maintenance_session_archived_in_home() {
     assert_eq!(info.title.as_deref(), Some("Memory maintenance"));
     assert!(info.time.archived.is_some());
     assert_eq!(Path::new(&info.location.directory), app.global.home.as_path());
+    assert_eq!(info.metadata.as_ref().and_then(|m| m.get("homeMemoryMaintenance")), Some(&json!(true)));
     let texts = |id: &str| -> Vec<String> {
         app.db
             .session_messages(id)
@@ -279,16 +282,187 @@ async fn home_memory_runs_a_daily_maintenance_session_archived_in_home() {
     assert!(prompts[0].contains(&format!("Your personal workspace is {}, with memory/", oc_core::home_memory::directory(&app.global).display())));
     assert!(prompts[0].contains(&oc_core::home_memory::skills(&app.global).display().to_string()));
 
-    // A day on, the same session takes the next run; it never reads itself.
+    // A day on, a fresh session takes the next run; no run reads a maintenance session.
     oc_core::home_memory::tick(&app, start + 2 * DAY + 1).await.unwrap();
-    idle(maintenance.clone()).await;
     let state = app.db.kv_get(&state_key).unwrap().unwrap();
-    assert_eq!(state["session"], json!(maintenance));
-    let prompts = texts(&maintenance);
-    assert_eq!(prompts.len(), 2);
-    assert!(!prompts[1].contains("Memory maintenance\""));
+    let second = state["session"].as_str().expect("a second maintenance session").to_string();
+    assert_ne!(second, maintenance);
+    idle(second.clone()).await;
+    assert_eq!(texts(&maintenance).len(), 1);
+    let prompts = texts(&second);
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("The login button is misaligned on mobile"));
+    assert!(!prompts[0].contains("Memory maintenance\""));
     // With nothing new since, a day on only moves the mark.
     oc_core::home_memory::tick(&app, now + 3 * DAY).await.unwrap();
-    assert_eq!(app.db.kv_get(&state_key).unwrap(), Some(json!({"session": maintenance, "last": now + 3 * DAY})));
-    assert_eq!(texts(&maintenance).len(), 2);
+    assert_eq!(app.db.kv_get(&state_key).unwrap(), Some(json!({"session": second, "last": now + 3 * DAY})));
+    assert_eq!(texts(&second).len(), 1);
+}
+
+fn mock_config(port: u16) -> Value {
+    json!({
+        "experimental": {"home_memory": true},
+        "model": "mock/m1",
+        "providers": {"mock": {
+            "name": "Mock",
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {"baseURL": format!("http://127.0.0.1:{port}/v1"), "apiKey": "test"},
+            "models": {"m1": {"name": "Mock One", "limit": {"context": 100000, "output": 4096}}}
+        }}
+    })
+}
+
+fn user_texts(app: &App, id: &str) -> Vec<String> {
+    app.db
+        .session_messages(id)
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, m)| match m {
+            oc_schema::Message::User { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+fn maintenance_sessions(app: &App) -> Vec<String> {
+    app.db
+        .with(|c| {
+            let mut s = c.prepare(
+                "SELECT id FROM session_v2 WHERE json_extract(metadata, '$.homeMemoryMaintenance') = 1 ORDER BY time_created, id",
+            )?;
+            s.query_map([], |r| r.get(0))?.collect()
+        })
+        .unwrap()
+}
+
+/// "retries without advancing state.last or orphaning sessions, then creates fresh tagged sessions per cycle": a
+/// prompt that fails leaves the watermark where it was and remembers the session as `pending`, the retry reuses it,
+/// the accepted prompt moves the watermark and clears `pending`, and the next cycle creates a new session and leaves
+/// the earlier one out by its tag alone.
+#[tokio::test]
+async fn home_memory_retries_a_failed_prompt_with_its_pending_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = oc_util::fs::canonicalize(tmp.path()).unwrap();
+    let port = mock_provider().await;
+    let (app, engine) = boot(&root, mock_config(port)).await;
+    engine.install();
+    let idle = |id: String| {
+        let app = app.clone();
+        async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::timeout(std::time::Duration::from_secs(60), app.coordinator().await_idle(&id)).await.unwrap();
+        }
+    };
+    let state_key = format!("{}state/global", oc_plugin::storage::namespace(oc_core::home_memory::PLUGIN_ID));
+    let project = root.join("work");
+    std::fs::create_dir_all(&project).unwrap();
+    let at = oc_schema::types::LocationRef { directory: project.display().to_string(), workspace_id: None };
+    let recent = app
+        .sessions
+        .create(oc_core::session::CreateInput { location: Some(at), title: Some("Recent chat".into()), ..Default::default() })
+        .await
+        .unwrap();
+    app.sessions
+        .prompt(&recent.id, oc_core::session::PromptInput { text: "Remember that I prefer concise replies.".into(), ..Default::default() })
+        .await
+        .unwrap();
+    app.coordinator().wake(&recent.id, oc_core::inbox::Scope::Input);
+    idle(recent.id.clone()).await;
+
+    // Every prompt fails while this trigger stands.
+    app.db
+        .with(|c| c.execute_batch("CREATE TRIGGER fail_prompts BEFORE INSERT ON session_inbox BEGIN SELECT RAISE(ABORT, 'prompt failed'); END;"))
+        .unwrap();
+    let now = oc_storage::db::now_ms();
+    app.db.kv_set(&state_key, &json!({"last": 0})).unwrap();
+    assert!(oc_core::home_memory::tick(&app, now).await.is_err());
+    assert!(oc_core::home_memory::tick(&app, now).await.is_err());
+    let created = maintenance_sessions(&app);
+    assert_eq!(created.len(), 1, "{created:?}");
+    let first = created[0].clone();
+    assert_eq!(app.db.kv_get(&state_key).unwrap(), Some(json!({"last": 0, "pending": first})));
+    assert!(app.sessions.get(&first).unwrap().time.archived.is_some());
+
+    // The retry prompts the pending session, then moves the mark and clears `pending`; a tick right after does nothing.
+    app.db.with(|c| c.execute_batch("DROP TRIGGER fail_prompts;")).unwrap();
+    oc_core::home_memory::tick(&app, now).await.unwrap();
+    assert_eq!(app.db.kv_get(&state_key).unwrap(), Some(json!({"session": first, "last": now})));
+    idle(first.clone()).await;
+    assert_eq!(user_texts(&app, &first).len(), 1);
+    oc_core::home_memory::tick(&app, now).await.unwrap();
+    assert_eq!(user_texts(&app, &first).len(), 1);
+    assert_eq!(maintenance_sessions(&app).len(), 1);
+
+    // The next cycle gets a new session; the first one (updated, with user text, not named in the state) stays out
+    // by its tag.
+    app.db.kv_set(&state_key, &json!({"session": "ses_unrelated_old", "last": 0})).unwrap();
+    oc_core::home_memory::tick(&app, now).await.unwrap();
+    let created = maintenance_sessions(&app);
+    assert_eq!(created.len(), 2);
+    let second = app.db.kv_get(&state_key).unwrap().unwrap()["session"].as_str().unwrap().to_string();
+    assert_eq!(second, created[1]);
+    assert_ne!(second, first);
+    idle(second.clone()).await;
+    let prompt = user_texts(&app, &second).remove(0);
+    assert!(prompt.contains("Remember that I prefer concise replies."));
+    assert!(!prompt.contains("<conversation title=\"Memory maintenance\""), "{prompt}");
+    assert_eq!(prompt.matches("Daily maintenance of your personal workspace").count(), 1);
+}
+
+/// "activates cold global.home from a project location without deadlocking and queues a tagged archived session":
+/// loading only a project, with the home location not loaded yet, runs the tick, whose prompt loads the home location
+/// while the tick holds the maintenance lock.
+#[tokio::test]
+async fn home_memory_activates_a_cold_home_from_a_project_without_deadlocking() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = oc_util::fs::canonicalize(tmp.path()).unwrap();
+    let port = mock_provider().await;
+    let (app, engine) = boot(&root, mock_config(port)).await;
+    engine.install();
+    let state_key = format!("{}state/global", oc_plugin::storage::namespace(oc_core::home_memory::PLUGIN_ID));
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let two_days_ago = oc_storage::db::now_ms() - 2 * 24 * 60 * 60 * 1000;
+    app.db.kv_set(&state_key, &json!({"last": two_days_ago})).unwrap();
+    let now = oc_storage::db::now_ms();
+    let message: oc_schema::Message = serde_json::from_value(json!({
+        "type": "user", "id": "msg_hm_user_1", "text": "Please remember my preferred test command.", "time": {"created": now - 1_000}
+    }))
+    .unwrap();
+    app.db
+        .with(|c| {
+            c.execute("INSERT OR IGNORE INTO project (id, worktree, sandboxes, time_created, time_updated) VALUES ('global', ?1, '[]', 0, 0)", [project.display().to_string()])?;
+            c.execute(
+                "INSERT INTO session_v2 (id, project_id, slug, directory, title, version, time_created, time_updated) VALUES ('ses_home_mem_recent', 'global', 'ses_home_mem_recent', ?1, 'Project chat', 'test', ?2, ?2)",
+                rusqlite::params![project.display().to_string(), now - 1_000],
+            )?;
+            c.execute(
+                "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('msg_hm_user_1', 'ses_home_mem_recent', 'user', 1, ?1, ?1, ?2)",
+                rusqlite::params![now - 1_000, message.to_row_data()],
+            )
+        })
+        .unwrap();
+
+    engine.location(&project.display().to_string()).await.unwrap();
+    let committed = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if let Some(state) = app.db.kv_get(&state_key).unwrap()
+                && let (Some(session), Some(last)) = (state["session"].as_str(), state["last"].as_i64())
+                && last > two_days_ago
+            {
+                return session.to_string();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the home memory tick deadlocked or timed out");
+    let info = app.sessions.get(&committed).unwrap();
+    assert!(info.time.archived.is_some());
+    assert!(oc_core::home_memory::is_maintenance_session(info.metadata.as_ref()));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(60), app.coordinator().await_idle(&committed)).await.unwrap();
+    let prompts = user_texts(&app, &committed);
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("Please remember my preferred test command."));
 }

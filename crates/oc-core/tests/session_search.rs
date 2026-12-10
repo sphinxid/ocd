@@ -752,6 +752,59 @@ fn reads_windows_around_messages_from_start_and_end_across_compactions_with_curs
     assert_eq!(missing.message(), "Message msg_missing not found in session ses_a");
 }
 
+/// "preserves snippet offsets across backticks, carets, ligatures, and emoji, and handles title-only hits" (2.4.6):
+/// `^` and `` ` `` drop out of the normalized text, `ß`/`æ`/`œ` grow and emoji take two UTF-16 units, and the snippet
+/// still centers on the match in the original text.
+#[test]
+fn keeps_snippet_offsets_across_backticks_carets_ligatures_and_emoji_and_title_only_hits() {
+    let db = database();
+    let prefix = "log `code` ^2 😀 ß æ œ ".repeat(25);
+    add_session(&db, "ses_title-only", Some("Zeppelin roadmap"));
+    add_session(&db, "ses_mixed", Some("Mixed notes"));
+    let text = format!("{prefix}targetneedle after unicode prefix");
+    add_messages(&db, "ses_mixed", &[user("m1", &text)], 1);
+    build_index(&db);
+
+    let title = search::search(&db, &q("zeppelin")).unwrap();
+    assert_eq!(title["results"][0]["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(title["results"][0]["matches"][0]["type"], "title");
+    assert_eq!(title["results"][0]["matches"][0]["snippet"], "Zeppelin roadmap");
+
+    let mixed = search::search(&db, &q("targetneedle")).unwrap();
+    let snippet = mixed["results"][0]["matches"][0]["snippet"].as_str().unwrap().to_string();
+    assert!(snippet.contains("targetneedle after unicode prefix"), "{snippet}");
+    // Exactly the 120 UTF-16 units before the match and the rest, whitespace collapsed.
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let origin = prefix.encode_utf16().count();
+    let body = String::from_utf16(&units[origin - 120..]).unwrap();
+    assert_eq!(snippet, format!("…{}", body.split_whitespace().collect::<Vec<_>>().join(" ")));
+
+    assert_eq!(index::fold_text("plain ASCII 123"), "plain ASCII 123");
+    assert_eq!(index::fold_text("Łódź Straße æon œil þorn đĐ"), "Lódź Strasse aeon oeil thorn dD");
+}
+
+/// Terms are parsed once per search: normalized, `and`/`or`/`not` left out, each once, longest first.
+#[test]
+fn parses_snippet_terms_once_longest_first() {
+    assert_eq!(search::parse_snippet_terms("Walrus AND déploy OR walrus not ab"), ["walrus", "deploy", "ab"]);
+    assert_eq!(search::parse_snippet_terms("\"blue green\" NEAR("), ["green", "blue", "near"]);
+    assert!(search::parse_snippet_terms("  --  ").is_empty());
+    let terms = search::parse_snippet_terms("Straße");
+    assert_eq!(terms, ["strasse"]);
+    assert_eq!(search::make_snippet("Die Straße ist lang", &terms), "Die Straße ist lang");
+}
+
+/// "skips corrupt message rows when batch window decode falls back to per-row decoding" (2.4.6).
+#[test]
+fn skips_corrupt_message_rows_in_a_window() {
+    let db = database();
+    add_session(&db, "ses_a", Some("Partial corrupt"));
+    add_messages(&db, "ses_a", &[user("01", "first valid"), user("02", "will corrupt"), user("03", "last valid")], 1);
+    exec(&db, "UPDATE session_message SET data = '{\"broken\":true}' WHERE id = 'msg_02'");
+    let page = read(&db, r(None, Some("after"), Some(5)));
+    assert_eq!(message_ids(&page), [id("01"), id("03")]);
+}
+
 // ---- SessionSearchBuild ----------------------------------------------------------------------
 
 use oc_core::session_search::build::{Outcome, SearchBuild};
