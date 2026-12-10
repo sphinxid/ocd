@@ -338,7 +338,10 @@ fn tool_message(input: &Message) -> Result<(Vec<Value>, Vec<Value>), AIError> {
         let mut kept = vec![];
         for item in items {
             match item {
-                ToolContent::File { uri, mime, name } if mime.starts_with("image/") || mime == "application/pdf" => {
+                // 2.4.6 (#68388): audio and video go out as media too.
+                ToolContent::File { uri, mime, name }
+                    if ["image/", "audio/", "video/"].iter().any(|p| mime.starts_with(p)) || mime == "application/pdf" =>
+                {
                     let lifted = tool_file_media(uri, mime, name.as_deref());
                     let mut file = Object::new();
                     file.insert("type".into(), json!("file"));
@@ -1020,6 +1023,36 @@ mod tests {
         );
         assert_eq!(body["tools"], json!([]));
         assert_eq!(body["providerOptions"], json!({ "fixture": { "custom": 1 } }));
+    }
+
+    /// 2.4.6 (#68388): audio and video tool-result files go out as media, like images and PDFs.
+    #[test]
+    fn tool_result_audio_and_video_go_out_as_media() {
+        let message = Message::tool(ToolResultPart {
+            id: "c1".into(),
+            name: "read".into(),
+            namespace: None,
+            result: ToolResultValue::Content(vec![
+                ToolContent::Text { text: "Audio read successfully".into() },
+                ToolContent::File { uri: "data:audio/mpeg;base64,AAAA".into(), mime: "audio/mpeg".into(), name: Some("a.mp3".into()) },
+                ToolContent::File { uri: "data:video/mp4;base64,BBBB".into(), mime: "video/mp4".into(), name: None },
+                ToolContent::File { uri: "data:application/zip;base64,CCCC".into(), mime: "application/zip".into(), name: None },
+            ]),
+            provider_executed: None,
+            cache: None,
+            metadata: None,
+            provider_metadata: None,
+        });
+        let (content, media) = tool_message(&message).unwrap();
+        assert_eq!(
+            media,
+            vec![
+                json!({ "type": "file", "mediaType": "audio/mpeg", "data": "AAAA", "filename": "a.mp3" }),
+                json!({ "type": "file", "mediaType": "video/mp4", "data": "BBBB" }),
+            ]
+        );
+        assert_eq!(content.len(), 1, "{content:?}");
+        assert!(!content[0].to_string().contains("audio/mpeg"), "{content:?}");
     }
 
     #[test]

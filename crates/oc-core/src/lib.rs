@@ -49,6 +49,7 @@ pub mod mcp;
 pub mod mcp_events;
 pub mod mcp_skills;
 pub mod lower;
+pub mod media_limit;
 pub mod model_transport;
 pub mod models;
 pub mod openai;

@@ -14,48 +14,27 @@ pub struct AttachmentError {
     pub message: String,
 }
 
-/// `Mime.detect`
+/// `Mime.detect` (core's sniffer, which hands audio, video and ISO-BMFF images to the model layer's).
 pub fn detect(bytes: &[u8]) -> &'static str {
-    let at = |off: usize, p: &[u8]| bytes.len() >= off + p.len() && &bytes[off..off + p.len()] == p;
-    if at(0, &[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) {
-        return "image/png";
-    }
-    if at(0, &[0xff, 0xd8, 0xff]) {
-        return "image/jpeg";
-    }
-    if at(0, b"GIF8") {
-        return "image/gif";
-    }
-    if at(0, b"BM") {
-        return "image/bmp";
-    }
-    if at(0, b"%PDF-") {
-        return "application/pdf";
-    }
-    if at(0, b"RIFF") && at(8, b"WEBP") {
-        return "image/webp";
-    }
-    if let Some(mime) = oc_ai::media::iso_bmff_media_type(bytes) {
-        return mime;
-    }
-    if is_text(bytes) { "text/plain" } else { "application/octet-stream" }
+    oc_tools::mime::detect(bytes)
 }
 
-fn is_text(bytes: &[u8]) -> bool {
-    if bytes.is_empty() {
-        return true;
-    }
-    if bytes.contains(&0) {
-        return false;
-    }
-    // TextDecoder fatal + stream: an incomplete trailing sequence is allowed.
-    match std::str::from_utf8(bytes) {
-        Ok(_) => {}
-        Err(e) if e.error_len().is_none() => {}
-        Err(_) => return false,
-    }
-    let controls = bytes.iter().filter(|b| **b < 9 || (**b > 13 && **b < 32)).count();
-    controls as f64 / bytes.len() as f64 <= 0.3
+/// `fallbackMime`: unrecognized bytes take the client's declared type, then the file extension's. Sniffing already
+/// recognizes every image, PDF and UTF-8 text the session can use, so those labels are not trusted on bytes it
+/// rejected.
+fn fallback_mime(candidates: &[Option<String>]) -> String {
+    candidates
+        .iter()
+        .flatten()
+        .find(|mime| {
+            !mime.is_empty()
+                && *mime != "application/octet-stream"
+                && !mime.starts_with("image/")
+                && *mime != "application/pdf"
+                && !oc_tools::mime::is_textual(mime)
+        })
+        .cloned()
+        .unwrap_or_else(|| "application/octet-stream".into())
 }
 
 pub struct Input {
@@ -117,6 +96,8 @@ struct Resolved {
     end: Option<usize>,
     name: Option<String>,
     mime: Option<String>,
+    /// The type a data URL declares (`data:<type>;…`), bare and lowercased.
+    declared: Option<String>,
 }
 
 fn read_file(uri: &str) -> Result<Resolved, AttachmentError> {
@@ -152,6 +133,7 @@ fn read_file(uri: &str) -> Result<Resolved, AttachmentError> {
             end: None,
             name,
             mime: Some("application/x-directory".into()),
+            declared: None,
         });
     }
     if !meta.is_file() {
@@ -161,7 +143,7 @@ fn read_file(uri: &str) -> Result<Resolved, AttachmentError> {
         return Err(e(format!("Attachment exceeds the {MAX_ATTACHMENT_BYTES} byte limit: {uri}")));
     }
     let bytes = std::fs::read(&target).map_err(|_| unable())?;
-    Ok(Resolved { bytes, source: AttachmentSource::Uri { uri: uri.into() }, start, end, name, mime: None })
+    Ok(Resolved { bytes, source: AttachmentSource::Uri { uri: uri.into() }, start, end, name, mime: None, declared: None })
 }
 
 /// Optional image normalizer (resize/re-encode); returns (base64, mime).
@@ -203,6 +185,7 @@ pub fn materialize_with(input: &Input, normalize: Option<ImageNormalizer>, blobs
             end: None,
             name: None,
             mime: None,
+            declared: Some(input.uri[5..input.uri.find(',').unwrap_or(input.uri.len())].split(';').next().unwrap_or("").trim().to_lowercase()),
         }
     } else {
         read_file(&input.uri)?
@@ -210,7 +193,14 @@ pub fn materialize_with(input: &Input, normalize: Option<ImageNormalizer>, blobs
     if resolved.bytes.len() > MAX_ATTACHMENT_BYTES {
         return Err(AttachmentError { uri: label.clone(), message: format!("Attachment exceeds the {MAX_ATTACHMENT_BYTES} byte limit: {label}") });
     }
-    let mime = resolved.mime.clone().unwrap_or_else(|| detect(&resolved.bytes).to_string());
+    let detected = resolved.mime.clone().unwrap_or_else(|| detect(&resolved.bytes).to_string());
+    let file_name = resolved.name.clone().or_else(|| input.name.clone());
+    let mime = if detected == "application/octet-stream" {
+        let by_name = file_name.as_deref().map(|name| oc_tools::mime::lookup_str(name).unwrap_or("application/octet-stream").to_string());
+        fallback_mime(&[resolved.declared.clone(), by_name])
+    } else {
+        detected
+    };
     let content = match (mime.as_str(), resolved.start) {
         ("text/plain", Some(start)) => {
             let text = String::from_utf8_lossy(&resolved.bytes);
@@ -256,6 +246,23 @@ mod tests {
         assert_eq!(materialize(&bad, None).unwrap_err().message, "Invalid attachment data URL: inline attachment");
         assert_eq!(detect(b"\x89PNG\r\n\x1a\n...."), "image/png");
         assert_eq!(detect(&[0xff, 0xfe, 0x00]), "application/octet-stream");
+    }
+
+    /// session-prompt.test.ts (2.4.6, #68384): "falls back to the declared MIME, then the extension, for
+    /// unrecognized binary data".
+    #[test]
+    fn falls_back_to_declared_then_extension_mime_for_binary_data() {
+        let data = base64::engine::general_purpose::STANDARD.encode([0u8, 0, 1, 2]);
+        let attach = |uri: String, name: &str| {
+            let input = Input { uri, source: None, name: Some(name.into()), description: None, mention: None };
+            materialize(&input, None).unwrap()
+        };
+        let mpeg = attach(format!("data:audio/mpeg;base64,{data}"), "padded");
+        assert_eq!((mpeg.mime.as_str(), mpeg.data.as_str(), mpeg.name.as_deref()), ("audio/mpeg", data.as_str(), Some("padded")));
+        assert_eq!(attach(format!("data:;base64,{data}"), "clip.wav").mime, "audio/wav");
+        assert_eq!(attach(format!("data:text/plain;base64,{data}"), "notes.txt").mime, "application/octet-stream");
+        assert_eq!(attach(format!("data:Audio/AIFF; x=1;base64,{data}"), "a").mime, "audio/aiff");
+        assert_eq!(attach(format!("data:image/png;base64,{data}"), "a.mp3").mime, "audio/mpeg");
     }
 
     // test/mime.test.ts: HEIC and QuickTime are told apart from MP4 by brand.

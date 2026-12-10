@@ -175,7 +175,8 @@ pub fn normalize_content(content: Vec<ToolContent>, limits: &ImageLimits) -> Vec
             out.push(item);
             continue;
         };
-        if !mime.starts_with("image/") {
+        let declared = crate::mime::essence(mime);
+        if !declared.starts_with("image/") {
             out.push(item);
             continue;
         }
@@ -183,8 +184,20 @@ pub fn normalize_content(content: Vec<ToolContent>, limits: &ImageLimits) -> Vec
             out.push(item);
             continue;
         };
+        // 2.4.6 (#69008): empty or invalid base64, and bytes that sniff as something other than an image, can't be
+        // decoded; bytes that sniff as another image type are labelled as what they are.
+        if !crate::mime::is_valid_base64(&b64) {
+            decode_failures += 1;
+            continue;
+        }
+        let detected = crate::mime::detect_media_from_base64(&b64);
+        if detected.is_some_and(|d| !d.starts_with("image/")) {
+            decode_failures += 1;
+            continue;
+        }
+        let mime = detected.map(str::to_string).unwrap_or(declared);
         let resource = name.clone().unwrap_or_else(|| format!("{mime} tool output"));
-        match normalize(&resource, &b64, mime, limits) {
+        match normalize(&resource, &b64, &mime, limits) {
             Ok(result) => out.push(ToolContent::File {
                 uri: format!("data:{};base64,{}", result.mime, result.content),
                 mime: result.mime,
@@ -299,5 +312,33 @@ mod tests {
         ];
         let out = normalize_content(content, &limits);
         assert_eq!(out, vec![ToolContent::Text { text: "t".into() }, ToolContent::Text { text: "[2 images omitted: could not be decoded.]".into() }]);
+    }
+
+    /// tool-registry.test.ts (2.4.6, #69008): "repairs tool image MIME from magic bytes and omits invalid base64 or
+    /// non-image payloads"; image-photon.test.ts "rejects invalid or empty base64 as DecodeError".
+    #[test]
+    fn repairs_tool_image_mime_from_magic_bytes_and_omits_invalid_base64_or_non_image_payloads() {
+        let limits = ImageLimits::default();
+        let png = png(4, 4);
+        let pdf = base64::engine::general_purpose::STANDARD.encode("%PDF-1.7");
+        let file = |uri: String, mime: &str, name: &str| ToolContent::File { uri, mime: mime.into(), name: Some(name.into()) };
+        let out = normalize_content(
+            vec![
+                file(format!("data:image/jpeg;base64,{png}"), "IMAGE/JPEG; charset=binary", "passthrough.jpg"),
+                file("data:image/png;base64,not!valid".into(), "image/png", "bad.png"),
+                file(format!("data:image/png;base64,{pdf}"), "image/png", "doc.png"),
+                file("data:image/png;base64,".into(), "image/png", "empty.png"),
+            ],
+            &limits,
+        );
+        assert_eq!(
+            out,
+            vec![
+                file(format!("data:image/png;base64,{png}"), "image/png", "passthrough.jpg"),
+                ToolContent::Text { text: "[3 images omitted: could not be decoded.]".into() },
+            ]
+        );
+        assert!(matches!(normalize("x", "", "image/png", &limits), Err(ImageError::Decode { .. })));
+        assert!(matches!(normalize("x", "not!valid!base64", "image/png", &limits), Err(ImageError::Decode { .. })));
     }
 }

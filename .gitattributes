@@ -1,3 +1,5 @@
 # Check out text files with LF line endings everywhere, as upstream does for its prompt text: embedded prompts and
 # test fixtures must not pick up CRLF from a Windows checkout.
 * text=auto eol=lf
+# Upstream's PDF password fixtures are binary.
+crates/oc-util/tests/fixtures/pdf/*.pdf binary

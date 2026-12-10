@@ -30,6 +30,9 @@ use crate::permission::evaluate;
 use crate::retry::{Policy, MAX_STEPS_PROMPT};
 use crate::step::{self, Outcome, StepError, ToolCall, ToolRun, ToolRunner};
 
+/// How many times a step trims older media and retries after a media-count or payload-too-large rejection.
+const MAX_MEDIA_RECOVERIES: u32 = 4;
+
 pub const CONTINUE_AFTER_OUTPUT_LIMIT: &str = "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.";
 
 pub struct Engine {
@@ -1182,8 +1185,8 @@ impl Engine {
         if step_limit {
             messages.push(LlmMessage::assistant(vec![ContentPart::text(MAX_STEPS_PROMPT)]));
         }
-        crate::prompt::unsupported_parts(&mut messages, &model.capabilities().input, &model.model.provider_id);
-        crate::prompt::bound_images(&mut messages);
+        crate::prompt::unsupported_parts(&mut messages, &model.capabilities().input, &model.model.provider_id, Some(model.language_model.route.api_name()));
+        crate::prompt::bound_media(&mut messages, crate::media_limit::bounds(&loaded.sel.session.id, model).as_ref());
         let mut req = LLMRequest::new(model.language_model.clone());
         req.system = crate::prompt::system_request(system, &loaded.initial, &loaded.rendered);
         req.messages = messages;
@@ -1428,6 +1431,8 @@ impl Engine {
                         }
                         .await;
                         match result {
+                            // A completed compaction shrank the history, so the media caps learned for it lapse.
+                            Ok(crate::compaction::CompactOutcome::Completed) => crate::media_limit::clear_session(session_id),
                             Ok(_) => {}
                             Err(e) if e.downcast_ref::<crate::compaction::Interrupted>().is_some() || cancel.is_cancelled() => {
                                 fail(SessionError::new("aborted", "Compaction cancelled"))?;
@@ -1534,6 +1539,8 @@ impl Engine {
         let mut recover_continuation = true;
         let mut recover_overflow = true;
         let mut recover_signature = true;
+        // Trims after a media-count or payload-too-large rejection (`MAX_MEDIA_RECOVERIES`, 2.4.6 #68824).
+        let mut media_recoveries = MAX_MEDIA_RECOVERIES;
         loop {
             let loaded = match initial.take() {
                 Some(l) => l,
@@ -1545,6 +1552,7 @@ impl Engine {
             match self.compact(&loaded, crate::compaction::Trigger::Auto, cancel.clone()).await {
                 Ok(crate::compaction::CompactOutcome::Failed(e)) => return Err(DrainError::Failed(crate::errors::StepFailed(e).into())),
                 Ok(crate::compaction::CompactOutcome::Completed) => {
+                    crate::media_limit::clear_session(&session_id);
                     assistant = oc_schema::id::message();
                     continue;
                 }
@@ -1648,6 +1656,27 @@ impl Engine {
                         })
                     })
                 },
+                recover_media: {
+                    let loaded_ref = &loaded;
+                    let session_id = session_id.clone();
+                    let remaining = media_recoveries;
+                    Box::new(move |failure: &oc_ai::AIError, request: &oc_ai::LLMRequest| {
+                        if remaining == 0 {
+                            return false;
+                        }
+                        let (counts, bytes) = crate::prompt::measure_media(&request.messages);
+                        if failure.classification() == Some(oc_ai::error::FailureClassification::MediaLimit) {
+                            let detail = [Some(failure.message.as_str()), failure.body.as_deref()]
+                                .into_iter()
+                                .flatten()
+                                .filter(|v| !v.is_empty())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            return crate::media_limit::record_count_failure(&session_id, &loaded_ref.resolved, &detail, counts);
+                        }
+                        crate::media_limit::record_payload_failure(&session_id, &loaded_ref.resolved, bytes)
+                    })
+                },
                 recover_signature: {
                     let loaded_ref = &loaded;
                     let enabled = recover_signature;
@@ -1720,8 +1749,10 @@ impl Engine {
                 }
                 Ok(Outcome::Compacted) => {
                     recover_overflow = false;
+                    crate::media_limit::clear_session(&session_id);
                     assistant = oc_schema::id::message();
                 }
+                Ok(Outcome::TrimMedia) => media_recoveries -= 1,
                 Ok(Outcome::RecoverFull) => recover_continuation = false,
                 Ok(Outcome::RequireSignature) => recover_signature = false,
                 Err(StepError::Interrupted) => return Err(DrainError::Interrupted),

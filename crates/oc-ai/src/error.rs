@@ -14,6 +14,8 @@ use std::fmt;
 pub enum FailureClassification {
     ContextOverflow,
     PayloadTooLarge,
+    /// The request carries more images, PDFs, audio or video than the provider allows (2.4.6, #68824).
+    MediaLimit,
     /// The provider rejected reasoning state sent back to it, such as a thinking signature (2.4.5, #68182).
     InvalidReasoning,
 }
@@ -23,6 +25,7 @@ impl FailureClassification {
         match self {
             Self::ContextOverflow => "context-overflow",
             Self::PayloadTooLarge => "payload-too-large",
+            Self::MediaLimit => "media-limit",
             Self::InvalidReasoning => "invalid-reasoning",
         }
     }
@@ -379,7 +382,6 @@ static OVERFLOW_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
         r"(?i)range of input length should be",
         r"(?i)too many tokens",
         r"(?i)token limit exceeded",
-        r"(?i)request_too_large",
     ]
     .iter()
     .map(|p| re(p))
@@ -387,14 +389,55 @@ static OVERFLOW_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
 });
 
 static PAYLOAD_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
-    [r"(?i)request entity too large", r"(?i)payload too large", r"(?i)request too large"].iter().map(|p| re(p)).collect()
+    [
+        r"(?i)request entity too large",
+        r"(?i)payload too large",
+        r"(?i)request too large",
+        r"(?i)\bdecoded body exceeds \d+ bytes\b",
+        r"(?i)\brequest bodies must be at most \d+(?:\.\d+)?\s*(?:b|bytes|kb|kib|mb|mib|gb|gib)\b",
+        r"(?i)\bmessage size \(\d+ bytes\) exceeds [\d.]+\s*mb limit\b",
+        r"(?i)\brequest body(?: is)? too large\b",
+        r"(?i)\brequest size exceeds the limit of\b",
+        r"(?i)\bexceeds the body size limit\b",
+        r"(?i)\brequest exceeds the maximum (?:size|number of bytes)\b",
+    ]
+    .iter()
+    .map(|p| re(p))
+    .collect()
 });
+
+const MEDIA_LIMIT_CODES: &[&str] = &["too_many_images", "too_many_videos", "too_many_pdfs", "too_many_audios"];
+
+/// `mediaLimitPatterns`; some use look-ahead, so they run on `fancy-regex`.
+static MEDIA_LIMIT_PATTERNS: Lazy<Vec<fancy_regex::Regex>> = Lazy::new(|| {
+    [
+        r"(?i)\btoo many (?:images?|pdfs?|videos?|audios?|media files?)\b(?!\s*(?:pages?|tokens?|pixels?|px|bytes?))",
+        r"(?i)\btoo much media\b",
+        r"(?i)\b(?:image|pdf|video|audio) count exceeds (?:the )?(?:max(?:imum)?|limit)\b",
+        r"(?i)\brequest contains \d+ (?:images?|pdfs?|videos?|audios?),?\s*exceeding (?:the )?(?:max(?:imum)?|limit)\b",
+        r"(?i)\b(?:total )?number of (?:the )?(?:input )?(?:images?|pdfs?|videos?|audios?)\b(?!\s*(?:pages?|tokens?|pixels?|px|bytes?)).{0,20}\bexceeds?\b.{0,25}\b(?:max(?:imum)?|limit)\b",
+        r"(?i)\bexceed(?:s|ed|ing) (?:the )?max(?:imum)? (?:allowed )?(?:number|count) of (?:images?|pdfs?|videos?|audios?)\b(?!\s*(?:pages?|tokens?|pixels?|px|bytes?))",
+        r"(?i)\bat most \d+ (?:new )?(?:image|pdf|video|audio)(?:s|\(s\))?\b(?!\s*(?:pixels?|px|mb|mib|kb|kib|gb|gib|bytes?|pages?|tokens?))",
+        r"(?i)\b(?:images?|pdfs?|videos?|audios?) exceed(?:s|ed)? the api limit\b",
+        r"(?i)\ba request may include (?:one|\d+) (?:images?|pdfs?|videos?|audios?)\b",
+    ]
+    .iter()
+    .map(|p| fancy_regex::Regex::new(p).expect("valid regex"))
+    .collect()
+});
+
+pub fn is_media_limit(message: &str) -> bool {
+    MEDIA_LIMIT_PATTERNS.iter().any(|p| p.is_match(message).unwrap_or(false))
+}
 
 static EXCLUSIONS: Lazy<Vec<Regex>> = Lazy::new(|| {
     [
         r"(?i)^(throttling error|service unavailable):",
         r"(?i)rate limit",
         r"(?i)too many requests",
+        // Request-body byte caps such as Z.ai's and Console's 64 MiB 413 are payload-too-large, not token overflow.
+        r"(?i)\brequest size exceeds the limit of\b",
+        r"(?i)\brequest bodies must be at most\b",
         r"(?i)max[_ ]tokens must be less than",
         // Bedrock phrases throttling as "Too many tokens[, per day], please wait..."; it is a 429 to retry.
         r"(?i)too many tokens(?: per day)?, please wait",
@@ -609,18 +652,33 @@ pub fn classify_provider_failure(input: ProviderFailure) -> AIError {
         cause: input.cause.clone(),
     };
 
+    let throttling = codes.iter().any(|c| c == "throttlingexception");
+    let media_status = matches!(status, None | Some(400) | Some(413) | Some(422));
+    if media_status && !throttling && (has(MEDIA_LIMIT_CODES) || is_media_limit(&text)) {
+        return make(ErrorKind::InvalidRequest { parameter: None, classification: Some(FailureClassification::MediaLimit) });
+    }
+    // Explicit byte-size failures come before context-overflow so gateways that wrap a body cap in
+    // context_length_exceeded (Console's 64 MiB 413) or request_too_large (Anthropic's 32 MB 413) trim inline media
+    // before falling back to compaction. A bare 413 stays below so Workers AI token 413s still classify as
+    // context-overflow.
+    if status != Some(429) && !throttling && (codes.iter().any(|c| c == "request_too_large") || is_payload_too_large(&text)) {
+        return make(ErrorKind::InvalidRequest {
+            parameter: None,
+            classification: Some(FailureClassification::PayloadTooLarge),
+        });
+    }
     if client_scoped
-        && (codes.iter().any(|c| c == "context_length_exceeded" || c == "model_context_window_exceeded" || c == "request_too_large")
+        && (codes.iter().any(|c| c == "context_length_exceeded" || c == "model_context_window_exceeded")
             // 429 bodies are throttles even when their wording matches an overflow phrase (Cerebras's
             // "too many tokens processed"); text matching stays on for 4xx and statusless stream errors.
-            || (status != Some(429) && !codes.iter().any(|c| c == "throttlingexception") && is_context_overflow(&text)))
+            || (status != Some(429) && !throttling && is_context_overflow(&text)))
     {
         return make(ErrorKind::InvalidRequest {
             parameter: None,
             classification: Some(FailureClassification::ContextOverflow),
         });
     }
-    if status == Some(413) || is_payload_too_large(&text) {
+    if status == Some(413) {
         return make(ErrorKind::InvalidRequest {
             parameter: None,
             classification: Some(FailureClassification::PayloadTooLarge),

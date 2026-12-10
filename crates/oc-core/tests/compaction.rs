@@ -15,7 +15,7 @@ use oc_schema::event::SessionEvent;
 use oc_schema::message::{CompactionReason, CompactionStatus};
 use oc_schema::types::{LocationRef, ModelRef};
 use oc_schema::Message;
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 fn msg(v: serde_json::Value) -> Message {
@@ -210,6 +210,8 @@ fn estimate_prompt_anchors_on_measured_response() {
         model: model_ref(),
         provider_metadata_key: "mock".into(),
         input_modalities: &[],
+        provider: "mock",
+        api: None,
         system: vec!["system prompt".into()],
         tools: &[],
     };
@@ -224,6 +226,38 @@ fn estimate_prompt_anchors_on_measured_response() {
         + token_estimate("first answer")
         + token_estimate("hello world!");
     assert_eq!(estimate_prompt_view(&view), (0, expected));
+}
+
+/// 2.4.6 (#68645): on a model that takes them, audio and video count by their size, a video at least as much as an
+/// image.
+#[test]
+fn estimates_audio_and_video_by_their_size() {
+    let modalities = vec!["text".to_string(), "video".to_string(), "audio".to_string()];
+    let estimate = |files: Value| {
+        let messages = vec![msg(json!({"type": "user", "id": "u1", "time": {"created": 1}, "text": "", "files": files}))];
+        let view = PromptView {
+            messages: &messages,
+            model: model_ref(),
+            provider_metadata_key: "mock".into(),
+            input_modalities: &modalities,
+            provider: "google",
+            api: Some("generate-content"),
+            system: vec![],
+            tools: &[],
+        };
+        estimate_prompt_view(&view).1
+    };
+    let base = estimate(json!([]));
+    for (video, audio, tokens) in [(100_000, 0, 1_500), (3_000_000, 0, 6_000), (0, 650_000, 1_000), (3_000_000, 650_000, 7_000)] {
+        let mut files = vec![];
+        if video > 0 {
+            files.push(json!({"mime": "video/mp4", "data": "a".repeat(video), "source": {"type": "inline"}}));
+        }
+        if audio > 0 {
+            files.push(json!({"mime": "audio/mpeg", "data": "a".repeat(audio), "source": {"type": "inline"}}));
+        }
+        assert_eq!(estimate(Value::Array(files)), base + tokens, "video {video}, audio {audio}");
+    }
 }
 
 // ------------------------------------------------------------------------------------------
@@ -742,10 +776,10 @@ fn without_tail_cuts_at_kept_message() {
 #[test]
 fn recent_user_messages_within_keep() {
     let msgs = vec![user("u1", &"x".repeat(400)), assistant("a1", "r"), user("u2", "short")];
-    let kept = recent_user_messages(&msgs, &model_ref(), &[], 50);
+    let kept = recent_user_messages(&msgs, &model_ref(), &[], "mock", None, 50);
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].id.as_deref(), Some("u2"));
-    assert_eq!(recent_user_messages(&msgs, &model_ref(), &[], 1_000).len(), 2);
+    assert_eq!(recent_user_messages(&msgs, &model_ref(), &[], "mock", None, 1_000).len(), 2);
 }
 
 // ------------------------------------------------------------------------------------------

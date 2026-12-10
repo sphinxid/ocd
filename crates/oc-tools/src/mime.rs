@@ -59,8 +59,11 @@ pub fn detect_media(bytes: &[u8]) -> Option<&'static str> {
     if starts_with(bytes, &[0x52, 0x49, 0x46, 0x46]) && bytes.len() >= 8 && starts_with(&bytes[8..], &[0x57, 0x45, 0x42, 0x50]) {
         return Some("image/webp");
     }
-    if let Some(media) = iso_bmff(bytes) {
-        return Some(media);
+    // Audio, video and ISO-BMFF images share the model layer's sniffer so attachments, reads and stored blobs agree.
+    if let Some(container) = detect_media_type(bytes)
+        && (container.starts_with("audio/") || container.starts_with("video/") || container == "image/avif" || container == "image/heic")
+    {
+        return Some(container);
     }
     // 2.4.3 (#65967): a PDF header within the first kilobyte after text, in a file that isn't text.
     match pdf_header(&bytes[..bytes.len().min(1024)]) {
@@ -86,29 +89,98 @@ fn pdf_header(bytes: &[u8]) -> Option<usize> {
     })
 }
 
-/// An `ftyp` box: AVIF, HEIC, QuickTime and M4A share MP4's container; the major brand tells them apart, and
-/// generic HEIF brands list `avif`/`avis` among the compatible brands that follow the minor version. (The same
-/// rule as `oc_ai::media::iso_bmff_media_type`.)
-fn iso_bmff(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+/// `Mime.essence`: the bare type, lowercased and without parameters: `Application/PDF; name=a.pdf` is
+/// `application/pdf`.
+pub fn essence(mime: &str) -> String {
+    mime.split(';').next().unwrap_or("").trim().to_lowercase()
+}
+
+fn valid_base64(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let pad = bytes.iter().rev().take_while(|b| **b == b'=').count();
+    !bytes.is_empty()
+        && bytes.len() % 4 != 1
+        && pad <= 2
+        && bytes[..bytes.len() - pad].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
+        && (pad == 0 || bytes.len() % 4 == 0)
+}
+
+/// JavaScript's `\s`: ASCII and Unicode white space.
+fn js_space(c: char) -> bool {
+    c.is_whitespace() || c == '\u{feff}'
+}
+
+/// `Mime.isValidBase64`: non-empty standard base64, white space ignored.
+pub fn is_valid_base64(value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    if !value.chars().any(js_space) {
+        return valid_base64(value);
+    }
+    valid_base64(&value.chars().filter(|c| !js_space(*c)).collect::<String>())
+}
+
+/// `Mime.detectMediaFromBase64`: sniffs media magic bytes from the leading 48 decoded bytes of a base64 string.
+pub fn detect_media_from_base64(value: &str) -> Option<&'static str> {
+    let prefix = |s: &str, n: usize| -> String { s.chars().take(n).collect() };
+    let head96 = prefix(value, 96);
+    let sample = if head96.chars().any(js_space) { prefix(value, 256).chars().filter(|c| !js_space(*c)).collect() } else { prefix(value, 64) };
+    let head: Vec<char> = sample.chars().take(64).collect();
+    if head.len() < 4 {
         return None;
     }
-    let brand = &bytes[8..12];
-    let box_end = (u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize).min(bytes.len());
-    let compatible: Vec<&[u8]> =
-        if box_end > 16 { (0..(box_end - 16) / 4).map(|i| &bytes[16 + i * 4..20 + i * 4]).collect() } else { vec![] };
-    let generic = brand == b"mif1" || brand == b"msf1";
-    if brand == b"avif" || brand == b"avis" || (generic && compatible.iter().any(|b| *b == b"avif" || *b == b"avis")) {
-        return Some("image/avif");
+    detect_media(&decode_base64_lenient(&head[..head.len() - head.len() % 4].iter().collect::<String>()))
+}
+
+/// `Buffer.from(text, "base64")`: characters outside the alphabet are skipped, `=` ends the data, and the URL-safe
+/// alphabet is accepted too.
+pub fn decode_base64_lenient(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in text.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => (c - b'A') as u32,
+            b'a'..=b'z' => (c - b'a') as u32 + 26,
+            b'0'..=b'9' => (c - b'0') as u32 + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            _ => continue,
+        };
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
     }
-    if generic || [b"heic", b"heix", b"hevc", b"hevx"].iter().any(|b| brand == *b) {
-        return Some("image/heic");
-    }
-    Some(match brand {
-        b"qt  " => "video/quicktime",
-        b"M4A " => "audio/mp4",
-        _ => "video/mp4",
-    })
+    out
+}
+
+/// `Mime.audioVideo`: the audio and video formats Gemini, the main model family that accepts them, documents. Other
+/// containers stay binary files, since a stored attachment the provider rejects would fail every later request.
+pub const AUDIO_VIDEO: [&str; 15] = [
+    "audio/wav",
+    "audio/mpeg",
+    "audio/aiff",
+    "audio/aac",
+    "audio/ogg",
+    "audio/flac",
+    "audio/mp4",
+    "video/mp4",
+    "video/mpeg",
+    "video/quicktime",
+    "video/x-msvideo",
+    "video/x-flv",
+    "video/webm",
+    "video/x-ms-wmv",
+    "video/3gpp",
+];
+
+pub fn is_audio_video(mime: &str) -> bool {
+    AUDIO_VIDEO.contains(&mime)
 }
 
 /// `Mime.isTextual`: text the model can read as-is (shared by webfetch and MCP results).
@@ -245,6 +317,45 @@ mod tests {
         }
     }
 
+    /// mime.test.ts (2.4.6, #68384): "detects audio and video containers", and a UTF-16LE byte order mark is not
+    /// MPEG audio.
+    #[test]
+    fn detects_audio_and_video_containers() {
+        let latin1 = |text: &str| text.chars().map(|c| c as u32 as u8).collect::<Vec<u8>>();
+        for (header, mime) in [
+            ("ID3\x04\0\0\0\0\0\0", "audio/mpeg"),
+            ("\u{ff}\u{fb}\u{90}\x64", "audio/mpeg"),
+            ("RIFF\0\0\0\0WAVEfmt ", "audio/wav"),
+            ("\x1a\x45\u{df}\u{a3}\u{9f}\x42\u{86}\u{81}\x01\x42\u{82}\u{84}webm", "video/webm"),
+            ("\x1a\x45\u{df}\u{a3}\u{a3}\x42\u{86}\u{81}\x01\x42\u{82}\u{88}matroska", "video/x-matroska"),
+            ("OggS\0\x02", "audio/ogg"),
+            ("fLaC\0\0\0\x22", "audio/flac"),
+            ("\u{ff}\u{f1}\x50\u{80}", "audio/aac"),
+            ("FORM\0\0\0\0AIFFCOMM", "audio/aiff"),
+        ] {
+            assert_eq!(detect(&latin1(header)), mime, "{header:?}");
+        }
+        assert_eq!(detect_media(&[0xff, 0xfe, 0x61, 0x00]), None);
+        assert_eq!(detect(&[0xff, 0xfe, 0x61, 0x00]), "application/octet-stream");
+    }
+
+    #[test]
+    fn essence_base64_and_audio_video() {
+        assert_eq!(essence("Application/PDF; name=a.pdf"), "application/pdf");
+        assert_eq!(essence(" image/PNG "), "image/png");
+        for valid in ["AAAA", "AAA=", "AA==", "AAA", "AAAAAA", "AA AA\n"] {
+            assert!(is_valid_base64(valid), "{valid}");
+        }
+        for invalid in ["", "A", "AAAAA", "A===", "AA=A", "AA$A", "   "] {
+            assert!(!is_valid_base64(invalid), "{invalid}");
+        }
+        assert_eq!(detect_media_from_base64("iVBORw0KGgoAAAANSUhEUg=="), Some("image/png"));
+        assert_eq!(detect_media_from_base64("iVBO Rw0K\nGgoA"), Some("image/png"));
+        assert_eq!(detect_media_from_base64("aGVsbG8gd29ybGQ="), None);
+        assert_eq!(detect_media_from_base64("iVB"), None);
+        assert!(is_audio_video("video/webm") && is_audio_video("audio/aiff") && !is_audio_video("video/x-matroska"));
+    }
+
     #[test]
     fn textual_and_extensions() {
         for mime in ["", "text/markdown", "application/json", "application/ld+json", "application/xml", "image/svg+xml", "application/javascript", "application/x-javascript"] {
@@ -273,47 +384,6 @@ mod tests {
     }
 }
 
-/// `Media.detectMediaType` (`ai/src/utils/media-type.ts`, the same rule as `oc_ai::media::detect_media_type`): the
-/// image, video and audio signatures the generation tools accept, plus PDF.
-pub fn detect_media_type(bytes: &[u8]) -> Option<&'static str> {
-    let starts = |prefix: &[u8]| bytes.len() >= prefix.len() && &bytes[..prefix.len()] == prefix;
-    if starts(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) {
-        return Some("image/png");
-    }
-    if starts(&[0xff, 0xd8, 0xff]) {
-        return Some("image/jpeg");
-    }
-    if starts(&[0x47, 0x49, 0x46, 0x38]) {
-        return Some("image/gif");
-    }
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" {
-        if &bytes[8..12] == b"WEBP" {
-            return Some("image/webp");
-        }
-        if &bytes[8..12] == b"WAVE" {
-            return Some("audio/wav");
-        }
-    }
-    if starts(&[0x25, 0x50, 0x44, 0x46]) {
-        return Some("application/pdf");
-    }
-    if let Some(mime) = iso_bmff(bytes) {
-        return Some(mime);
-    }
-    if starts(&[0x1a, 0x45, 0xdf, 0xa3]) {
-        return Some("video/webm");
-    }
-    if starts(&[0x49, 0x44, 0x33]) {
-        return Some("audio/mpeg");
-    }
-    if bytes.len() >= 2 && bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0 {
-        return Some(if (bytes[1] & 0x06) == 0 { "audio/aac" } else { "audio/mpeg" });
-    }
-    if starts(&[0x4f, 0x67, 0x67, 0x53]) {
-        return Some("audio/ogg");
-    }
-    if starts(&[0x66, 0x4c, 0x61, 0x43]) {
-        return Some("audio/flac");
-    }
-    None
-}
+/// `Media.detectMediaType` (`ai/src/utils/media-type.ts`): the image, video and audio signatures the model layer
+/// knows, plus PDF.
+pub use oc_util::media_type::detect_media_type;

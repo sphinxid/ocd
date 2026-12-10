@@ -453,7 +453,8 @@ where
     W: std::future::Future<Output = Result<Vec<u8>, ReadError>>,
 {
     let first = range(FIRST_CHUNK).await.map_err(io_error)?;
-    if let Some(media) = crate::mime::detect_media(&first).filter(|media| MEDIA_MIMES.contains(media)) {
+    // 2.4.6 (#68388): the audio and video formats Gemini documents are read as media too.
+    if let Some(media) = crate::mime::detect_media(&first).filter(|media| MEDIA_MIMES.contains(media) || crate::mime::is_audio_video(media)) {
         if size > MAX_MEDIA_INGEST_BYTES {
             return Err(ReadError::MediaLimit { resource: resource.to_string() });
         }
@@ -630,14 +631,25 @@ fn too_large(line: &Oversized, next: Option<usize>) -> String {
     message
 }
 
+/// `mediaKind`: how a read media file is named in its success line.
+fn media_kind(mime: &str) -> &'static str {
+    if mime == "application/pdf" {
+        "PDF"
+    } else if mime.starts_with("audio/") {
+        "Audio"
+    } else if mime.starts_with("video/") {
+        "Video"
+    } else {
+        "Image"
+    }
+}
+
 /// `toModelContent(path, offset, output)`.
 pub fn to_model_content(path: &str, offset: Option<i64>, output: &ReadOutput) -> Vec<ToolContent> {
     let continuation = |next: &Option<usize>| next.map(|next| format!("[Output truncated. Continue reading with offset: {next}]"));
     match output {
         ReadOutput::Media { mime, bytes, .. } => vec![
-            ToolContent::Text {
-                text: if mime == "application/pdf" { "PDF read successfully".into() } else { "Image read successfully".into() },
-            },
+            ToolContent::Text { text: format!("{} read successfully", media_kind(mime)) },
             ToolContent::File {
                 uri: format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)),
                 mime: mime.clone(),
@@ -2004,5 +2016,37 @@ mod tests {
             listing.to_json(),
             json!({"type": "directory", "entries": [format!("folder{sep}"), "document.pdf", "pixel", "pixel.txt"]})
         );
+    }
+
+    /// tool-read.test.ts (2.4.6, #68388): "returns audio as native media"; video too, while a Matroska file (not a
+    /// Gemini format) stays binary.
+    #[test]
+    fn audio_and_video_are_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let m4a = b"\0\0\0\x18ftypM4A \0\0\0\0M4A isom".to_vec();
+        let file = dir.path().join("clip.m4a");
+        std::fs::write(&file, &m4a).unwrap();
+        let out = read(&file, "clip.m4a", Page::default()).unwrap();
+        assert_eq!(out, ReadOutput::Media { uri: file_uri(&file), mime: "audio/mp4".into(), name: "clip.m4a".into(), bytes: m4a.clone() });
+        assert_eq!(
+            to_model_content("clip.m4a", None, &out),
+            vec![
+                ToolContent::Text { text: "Audio read successfully".into() },
+                ToolContent::File {
+                    uri: format!("data:audio/mp4;base64,{}", base64::engine::general_purpose::STANDARD.encode(&m4a)),
+                    mime: "audio/mp4".into(),
+                    name: Some("clip.m4a".into()),
+                },
+            ]
+        );
+        let webm = [0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0x82, 0x84, b'w', b'e', b'b', b'm', 0, 0];
+        let file = dir.path().join("clip.webm");
+        std::fs::write(&file, webm).unwrap();
+        let out = read(&file, "clip.webm", Page::default()).unwrap();
+        assert_eq!(to_model_content("clip.webm", None, &out)[0], ToolContent::Text { text: "Video read successfully".into() });
+        let mkv = [0x1a, 0x45, 0xdf, 0xa3, 0xa3, 0x42, 0x86, 0x81, 0x01, 0x42, 0x82, 0x88, b'm', b'a', b't', b'r', b'o', b's', b'k', b'a', 0];
+        let file = dir.path().join("clip.mkv");
+        std::fs::write(&file, mkv).unwrap();
+        assert!(matches!(read(&file, "clip.mkv", Page::default()), Err(ReadError::Binary { .. })));
     }
 }

@@ -8,6 +8,7 @@ use futures::future::FutureExt;
 use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 
+use oc_ai::error::FailureClassification;
 use oc_ai::{AIError, Client, ErrorKind, LLMEvent, LLMRequest};
 use oc_schema::event::SessionEvent;
 use oc_schema::types::{FinishReason, Metadata, ModelRef, SessionError, ToolContent};
@@ -61,6 +62,9 @@ pub enum Outcome {
     Retry { error: SessionError, decision: Decision, fresh_assistant: bool },
     RecoverFull,
     Compacted,
+    /// The provider rejected the request's media (a count or the body size): the learned caps shrank, so the step is
+    /// sent again with older media trimmed (2.4.6, #68824).
+    TrimMedia,
     /// The route rejected thinking sent back with an empty signature: retry the step requiring signatures.
     RequireSignature,
     /// The step finished with `length`.
@@ -107,6 +111,9 @@ pub struct Input<'a> {
     pub web_socket: Option<Arc<dyn oc_ai::route::websocket::ChannelExecutor>>,
     /// Runner-owned overflow recovery (compaction); returns whether it succeeded.
     pub recover_overflow: Box<dyn FnOnce() -> futures::future::BoxFuture<'a, bool> + Send + 'a>,
+    /// Tightens the learned media bounds after a media-limit or payload-too-large rejection before durable output;
+    /// returns whether the retry will send less (`recoverMedia`).
+    pub recover_media: Box<dyn FnOnce(&AIError, &LLMRequest) -> bool + Send + 'a>,
     /// Records that the route rejects empty thinking signatures, so the retry drops unsigned thinking; returns
     /// whether to retry (2.4.5, #68182).
     pub recover_signature: Box<dyn FnOnce() -> bool + Send + 'a>,
@@ -450,10 +457,34 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
     // (session/runner/step.ts `llmFailure = streamFailure instanceof AIError ? ...`).
     let provider_failure = if stream_interrupted { None } else { stream_failure.clone() };
 
-    // ---- overflow recovery ----
-    let overflow_failure = overflow.is_some() || provider_failure.as_ref().is_some_and(AIError::is_context_overflow);
+    // ---- media and overflow recovery ----
+    let classification = provider_failure.as_ref().and_then(AIError::classification);
+    let media_failure = matches!(classification, Some(FailureClassification::MediaLimit | FailureClassification::PayloadTooLarge));
+    if !publisher.record().output_started
+        && media_failure
+        && let Some(failure) = &provider_failure
+        && (input.recover_media)(failure, &input.request)
+    {
+        tracing::warn!(
+            sessionID = %input.session_id,
+            provider = %input.model.provider_id,
+            model = %input.model.id,
+            kind = classification.map_or("", |c| c.as_str()),
+            message = %failure.message,
+            "provider rejected request media; trimming older media and retrying"
+        );
+        return Ok(Outcome::TrimMedia);
+    }
+    let overflow_failure =
+        overflow.is_some() || matches!(classification, Some(FailureClassification::ContextOverflow | FailureClassification::PayloadTooLarge));
     if !publisher.record().output_started && overflow_failure && (input.recover_overflow)().await {
-        tracing::warn!(sessionID = %input.session_id, "provider rejected the request as too long; compacting");
+        tracing::warn!(
+            sessionID = %input.session_id,
+            provider = %input.model.provider_id,
+            model = %input.model.id,
+            kind = if overflow.is_some() { "context-overflow" } else { classification.map_or("", |c| c.as_str()) },
+            "provider rejected the request as too long; compacting"
+        );
         return Ok(Outcome::Compacted);
     }
     if !publisher.record().output_started
@@ -503,7 +534,13 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
         return Ok(Outcome::RecoverFull);
     }
     let retry = match (&llm_failure, &llm_error) {
-        (Some(f), Some(_)) if !f.is_context_overflow() => {
+        // Neither an overflow nor a rejection of the request's size or media is retried as sent.
+        (Some(f), Some(_))
+            if !matches!(
+                f.classification(),
+                Some(FailureClassification::ContextOverflow | FailureClassification::PayloadTooLarge | FailureClassification::MediaLimit)
+            ) =>
+        {
             let retryable = f.is_retryable() || (recorded.output_started && is_interrupted_stream(f));
             match (input.retry.decide_raw(f, retryable), &input.retry_hook, &llm_error) {
                 (None, _, _) => None,

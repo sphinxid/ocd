@@ -54,7 +54,50 @@ fn uri_of(f: &FileAttachment) -> Option<&str> {
     }
 }
 
-fn attachment_content(f: &FileAttachment) -> Vec<ContentPart> {
+/// `isMediaAttachment`: images, PDFs and (2.4.6, #68388) the audio and video formats Gemini documents go to the
+/// model as media.
+fn is_media_attachment(f: &FileAttachment) -> bool {
+    IMAGE_MIMES.contains(&f.mime.as_str()) || f.mime == "application/pdf" || oc_tools::mime::is_audio_video(&f.mime)
+}
+
+/// `getFilename`: the last path segment, ignoring trailing separators.
+fn file_name(path: &str) -> &str {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    trimmed.rfind(['/', '\\']).map_or(trimmed, |i| &trimmed[i + 1..])
+}
+
+/// `mediaLabel` (2.4.6, #68157): the line naming a media attachment. A file on disk is named by its path; inline
+/// media by the @-mention that named it, with the file's own name when that differs. Once any inline media was
+/// @-mentioned, every inline media attachment of the message is labelled.
+fn media_label(f: &FileAttachment, label_all_inline: bool) -> Option<String> {
+    if let Some(location) = location(f) {
+        return Some(format!("Attached file: {location}"));
+    }
+    if !matches!(f.source, AttachmentSource::Inline) {
+        return None;
+    }
+    let mention = f.mention.as_ref().map(|m| m.text.as_str());
+    if let Some(mention_name) = mention.and_then(|m| m.strip_prefix('@')).filter(|n| !n.is_empty()) {
+        if let Some(name) = f.name.as_deref().filter(|name| *name != mention_name && file_name(name) != mention_name) {
+            return Some(format!("Attached file ({}): {name}", mention.unwrap_or_default()));
+        }
+        return Some(format!("Attached file: {}", f.name.as_deref().unwrap_or(mention_name)));
+    }
+    if label_all_inline {
+        if let Some(mention) = mention.filter(|m| !m.is_empty()) {
+            return Some(match &f.name {
+                Some(name) => format!("Attached file ({mention}): {name}"),
+                None => format!("Attached file: {mention}"),
+            });
+        }
+        if let Some(name) = &f.name {
+            return Some(format!("Attached file: {name}"));
+        }
+    }
+    None
+}
+
+fn attachment_content(f: &FileAttachment, label_all_inline: bool) -> Vec<ContentPart> {
     if f.mime == "text/plain" {
         let mut lines = vec![format!("Attached file: {}", f.name.clone().or_else(|| uri_of(f).map(str::to_string)).unwrap_or_else(|| "inline attachment".into()))];
         if let Some(d) = &f.description {
@@ -76,10 +119,10 @@ fn attachment_content(f: &FileAttachment) -> Vec<ContentPart> {
         }
         return vec![text_part(format!("\n\n{}", lines.join("\n")), Some(attachment_meta(f)))];
     }
-    if IMAGE_MIMES.contains(&f.mime.as_str()) || f.mime == "application/pdf" {
+    if is_media_attachment(f) {
         let mut out = Vec::new();
-        if let Some(loc) = location(f) {
-            out.push(ContentPart::text(format!("Attached file: {loc}")));
+        if let Some(label) = media_label(f, label_all_inline) {
+            out.push(ContentPart::text(label));
         }
         out.push(ContentPart::Media(MediaPart {
             media: MediaAsset::base64(f.data.clone(), f.mime.clone()),
@@ -98,12 +141,14 @@ fn attachment_content(f: &FileAttachment) -> Vec<ContentPart> {
 }
 
 fn eligible(f: &FileAttachment) -> bool {
-    IMAGE_MIMES.contains(&f.mime.as_str())
-        && matches!(f.source, AttachmentSource::Inline)
-        && f.mention.as_ref().is_some_and(|m| !m.text.is_empty())
+    is_media_attachment(f) && matches!(f.source, AttachmentSource::Inline) && f.mention.as_ref().is_some_and(|m| !m.text.is_empty())
 }
 
 fn user_attachment_content(files: &[FileAttachment]) -> Vec<ContentPart> {
+    let label_all_inline = files.iter().any(|f| {
+        is_media_attachment(f) && matches!(f.source, AttachmentSource::Inline) && f.mention.as_ref().is_some_and(|m| m.text.starts_with('@'))
+    });
+    let attachment_content = |f: &FileAttachment| attachment_content(f, label_all_inline);
     if files.iter().filter(|f| eligible(f)).count() < 2 {
         return files.iter().flat_map(attachment_content).collect();
     }

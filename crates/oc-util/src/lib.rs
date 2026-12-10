@@ -10,6 +10,7 @@ pub mod jsonc;
 pub mod log;
 pub mod media_type;
 pub mod panic;
+pub mod pdf;
 pub mod proxy;
 pub mod qr;
 pub mod trace;

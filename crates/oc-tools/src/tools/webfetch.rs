@@ -27,7 +27,7 @@ pub fn accept_header(format: &str) -> &'static str {
 }
 
 pub fn mime_from(content_type: &str) -> String {
-    content_type.split(';').next().unwrap_or("").trim().to_lowercase()
+    crate::mime::essence(content_type)
 }
 
 pub fn is_image_attachment(mime: &str) -> bool {

@@ -169,3 +169,30 @@ Filled in as batches land.
   generator or iterator helper stops working, a pending promise never settles, and a function the host made
   (a held fetch response's methods, for one) throws upstream's "was lost when the run was suspended" error when
   called.
+- **S2** (done): media as 2.4.6 has it. One shared sniffer (`oc_util::media_type`) knows AVI, AIFF/AIFC, Matroska
+  (by its EBML DocType, else WebM), ID3 v2-4 only, ADTS and MPEG Layer II/III frames (not Layer I, which looks like a
+  UTF-16LE byte order mark), Ogg Theora as `video/ogg`, and the `mkv`/`avi`/`aif`/`aiff` extensions; the read tool,
+  attachments and stored media all use it, and an attachment whose bytes are binary takes its declared type, then
+  its extension's (#68384). The read tool returns the 15 Gemini audio and video types as media ("Audio/Video read
+  successfully"); requests refuse them unless the route's API is `generate-content` or `interactions`; audio and
+  video attachments and the AI SDK route's tool files go out as media; the media bound gives audio and video their
+  own budget (60 MiB or 4 items, down to 30 MiB or 2) with upstream's removal notice (#68388). Stored media is
+  classified by its bare type and MCP files and resource blobs carry it (#68390, #68361); compaction estimates video
+  and audio by size (#68645). Provider errors gain `media-limit` (400/413/422, never throttling), payload-too-large is
+  checked before context overflow with the new patterns (`request_too_large` moves there; a bare 413 counts only
+  after the overflow check); `oc_core::media_limit` learns per-route and per-session count and byte caps with 75%
+  windows; before any output a step trims older media and retries (at most 4 times, upstream's log line), a
+  payload-too-large error with no media to trim compacts like an overflow, neither is retried as is, a compaction
+  rejected for its media is resent as text, and compaction clears the learned caps (#68824). PDFs needing a
+  password (Standard security handler R2-R6 with RC4/AES and MD5/SHA-2, or any other filter; `/ID` must be an array)
+  become upstream's notice (#68911, #69022). Inline images with empty or invalid base64, or bytes that are not an
+  image, become notices, and a wrong declared image type is repaired, in tool outputs and outbound requests
+  (#69008). @-mentioned inline media gets upstream's attachment labels (#68157). Upstream's tests are ported (error
+  classification and executor, sniffer, read, image, MCP, media bound and hysteresis, unsupported media, PDF
+  password fixtures, compaction estimates, attachment labels, and the runner's media-limit, payload-too-large and
+  compaction cases against a scripted mock). Side by side with the 2.4.6 binary (`scripts/parity/media246.py`, 4
+  scenarios): reads of MP3, WAV, MP4, WebM, Matroska, AVI, a mislabelled JPEG and a broken PNG on the
+  OpenAI-compatible route, the same plus a password-protected, an owner-password and a plain PDF on generate-content,
+  a media-count 400 then success (3 images, retry trimmed to 1 with the removal notice), and a 413 that compacts and
+  continues. They are identical apart from the Code Mode instruction and system prompt texts (other batches) and the
+  completion order of parallel tool results.

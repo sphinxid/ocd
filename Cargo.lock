@@ -2489,6 +2489,7 @@ dependencies = [
  "crc32fast",
  "dirs",
  "eventsource-stream",
+ "fancy-regex 0.14.0",
  "flate2",
  "futures",
  "hex",

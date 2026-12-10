@@ -269,12 +269,24 @@ fn json_encode(v: &Value) -> String {
     oc_ai::json::encode(v)
 }
 
-fn estimate_media(mime: &str) -> u64 {
+/// Gemini spends about 300 tokens a second on video and 32 on audio. A 1 Mbit/s video is about 167 KB of base64 a
+/// second, and 128 kbit/s audio about 21 KB, so each token is about 500 or 650 base64 characters. Uncompressed audio
+/// estimates high, which only compacts early; a request past the window fails (2.4.6, #68645).
+const VIDEO_BASE64_PER_TOKEN: u64 = 500;
+const AUDIO_BASE64_PER_TOKEN: u64 = 650;
+
+/// `estimateMedia`: audio and video are counted by their size; a video costs at least what one frame, an image, does.
+fn estimate_media(mime: &str, base64_length: usize) -> u64 {
     let t = mime.to_lowercase();
+    let length = base64_length as u64;
     if t.starts_with("image/") {
         IMAGE_TOKEN_ESTIMATE
     } else if t == "application/pdf" {
         PDF_TOKEN_ESTIMATE
+    } else if t.starts_with("video/") {
+        IMAGE_TOKEN_ESTIMATE.max(length.div_ceil(VIDEO_BASE64_PER_TOKEN))
+    } else if t.starts_with("audio/") {
+        length.div_ceil(AUDIO_BASE64_PER_TOKEN)
     } else {
         0
     }
@@ -287,14 +299,14 @@ pub fn estimate_part(part: &ContentPart) -> u64 {
         ContentPart::Effort(_) => 0,
         ContentPart::Text(t) => token_estimate(&t.text),
         ContentPart::Reasoning(r) => token_estimate(&r.text),
-        ContentPart::Media(m) => estimate_media(&m.media.media_type()),
+        ContentPart::Media(m) => estimate_media(&m.media.media_type(), crate::prompt::media_bytes(&m.media)),
         ContentPart::ToolCall(c) => token_estimate(&format!("{}{}", c.name, json_encode(&c.input))),
         ContentPart::ToolResult(r) => match &r.result {
             ToolResultValue::Content(items) => items
                 .iter()
                 .map(|c| match c {
                     LlmToolContent::Text { text } => token_estimate(text),
-                    LlmToolContent::File { mime, .. } => estimate_media(mime),
+                    LlmToolContent::File { mime, uri, .. } => estimate_media(mime, uri.len()),
                 })
                 .sum(),
             ToolResultValue::Json(v) | ToolResultValue::Text(v) | ToolResultValue::Error(v) => match v {
@@ -407,6 +419,9 @@ pub struct PromptView<'a> {
     pub model: ModelRef,
     pub provider_metadata_key: String,
     pub input_modalities: &'a [String],
+    /// The model's provider and its route's API name, for the unsupported-media pass (2.4.6, #68388).
+    pub provider: &'a str,
+    pub api: Option<&'a str>,
     pub system: Vec<String>,
     pub tools: &'a [ToolEntry],
 }
@@ -417,8 +432,8 @@ pub fn estimate_prompt_view(view: &PromptView) -> (u64, u64) {
     let anchor = anchor_index.map(|i| &view.messages[i]);
     let slice = &view.messages[anchor_index.unwrap_or(0)..];
     let mut sent = crate::lower::to_llm_messages(slice, &view.model, Some(&view.provider_metadata_key));
-    crate::prompt::unsupported_parts(&mut sent, view.input_modalities, "");
-    crate::prompt::bound_images(&mut sent);
+    crate::prompt::unsupported_parts(&mut sent, view.input_modalities, view.provider, view.api);
+    crate::prompt::bound_media(&mut sent, None);
     // The anchor's usage covers its own output, but not its local tool results, which the provider never saw.
     let anchor_id = anchor.map(|a| a.id().to_string());
     let unmeasured: Vec<LlmMessage> = sent
@@ -769,6 +784,8 @@ pub fn estimate_prompt(loaded: &Loaded, tools: &[ToolEntry]) -> (u64, u64) {
         model: model.model_ref(),
         provider_metadata_key: metadata_key(model),
         input_modalities: &model.capabilities().input,
+        provider: &model.model.provider_id,
+        api: Some(model.language_model.route.api_name()),
         system: base_system(loaded, &names),
         tools,
     })
@@ -964,8 +981,8 @@ impl Run<'_> {
         );
         let key = metadata_key(model);
         let mut lowered = crate::lower::to_request_messages(messages, &model.model_ref(), Some(&key));
-        crate::prompt::unsupported_parts(&mut lowered, &model.capabilities().input, &model.model.provider_id);
-        crate::prompt::bound_images(&mut lowered);
+        crate::prompt::unsupported_parts(&mut lowered, &model.capabilities().input, &model.model.provider_id, Some(model.language_model.route.api_name()));
+        crate::prompt::bound_media(&mut lowered, crate::media_limit::bounds(&self.session_id, model).as_ref());
         req.messages = lowered;
         req.tool_choice = None;
         let max = crate::prompt::output_limit(
@@ -1009,6 +1026,8 @@ impl Run<'_> {
             model,
             provider_metadata_key: metadata_key(self.model),
             input_modalities: &self.model.capabilities().input,
+            provider: &self.model.model.provider_id,
+            api: Some(self.model.language_model.route.api_name()),
             // Unused: there is a measured response.
             system: vec![],
             tools: &[],
@@ -1026,6 +1045,7 @@ impl Run<'_> {
                         None => return Err(failure("provider.error", &message)),
                         Some("context-overflow") => Some(FailureClassification::ContextOverflow),
                         Some("payload-too-large") => Some(FailureClassification::PayloadTooLarge),
+                        Some("media-limit") => Some(FailureClassification::MediaLimit),
                         Some(_) => None,
                     };
                     return Err(Fail::Ai(AIError::new(ErrorKind::InvalidRequest { parameter: None, classification }, message)));
@@ -1172,7 +1192,9 @@ impl Run<'_> {
             };
             let error = crate::errors::from_ai(&cause);
             let too_large = cause.classification() == Some(FailureClassification::PayloadTooLarge);
-            if too_large && unchanged {
+            // 2.4.6 (#68824): a media-count rejection resends the conversation as text too.
+            let media_limit = cause.classification() == Some(FailureClassification::MediaLimit);
+            if (too_large || media_limit) && unchanged {
                 as_text = true;
                 continue;
             }
@@ -1603,7 +1625,7 @@ impl Engine {
 
 /// `recentUserMessages`: the newest whole, real user messages within `keep` tokens (no skills, no synthetic
 /// guidance), lowered for the model. Used by native trigger-mechanism compaction.
-pub fn recent_user_messages(messages: &[Message], model: &ModelRef, input_modalities: &[String], keep: u64) -> Vec<LlmMessage> {
+pub fn recent_user_messages(messages: &[Message], model: &ModelRef, input_modalities: &[String], provider: &str, api: Option<&str>, keep: u64) -> Vec<LlmMessage> {
     let users: Vec<Message> = messages
         .iter()
         .filter_map(|m| match m {
@@ -1618,8 +1640,8 @@ pub fn recent_user_messages(messages: &[Message], model: &ModelRef, input_modali
         })
         .collect();
     let mut sendable = crate::lower::to_llm_messages(&users, model, None);
-    crate::prompt::unsupported_parts(&mut sendable, input_modalities, "");
-    crate::prompt::bound_images(&mut sendable);
+    crate::prompt::unsupported_parts(&mut sendable, input_modalities, provider, api);
+    crate::prompt::bound_media(&mut sendable, None);
     let start = oldest_to_drop(&sendable, estimate_message, keep as i64);
     sendable.split_off(start)
 }
