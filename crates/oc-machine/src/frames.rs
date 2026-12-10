@@ -8,10 +8,12 @@
 //!
 //! Every failure to decrypt, reassemble, decode or validate ends the link: nothing is skipped and nothing answered.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use tokio::sync::mpsc;
+use parking_lot::Mutex;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::noise::{CipherState, Failure, Transport};
@@ -150,16 +152,73 @@ pub struct Opened {
     pub inbox: Inbox,
 }
 
-/// Queues a message for the link's writer. A message queued after the link ended is dropped.
+/// Queues a message for the link's writer. A message queued after the link ended is dropped. Two lanes (2.4.6
+/// `OpenOptions.prioritize`): `send` goes ahead of everything `send_bulk` queued, and each lane keeps its own order.
+/// Pieces of two messages never interleave: a message is written whole before the next one is taken.
 #[derive(Clone)]
 pub struct Outbox {
-    sender: mpsc::UnboundedSender<Vec<u8>>,
+    sink: Sink,
     ended: CancellationToken,
 }
 
+#[derive(Clone)]
+enum Sink {
+    Lanes(Arc<Lanes>),
+    Channel(mpsc::UnboundedSender<Vec<u8>>),
+}
+
+#[derive(Default)]
+struct Lanes {
+    queues: Mutex<Queues>,
+    wake: Notify,
+}
+
+#[derive(Default)]
+struct Queues {
+    prioritized: VecDeque<Vec<u8>>,
+    normal: VecDeque<Vec<u8>>,
+}
+
+impl Lanes {
+    fn take(&self) -> Option<Vec<u8>> {
+        let mut queues = self.queues.lock();
+        queues.prioritized.pop_front().or_else(|| queues.normal.pop_front())
+    }
+
+    fn clear(&self) {
+        let mut queues = self.queues.lock();
+        queues.prioritized.clear();
+        queues.normal.clear();
+    }
+}
+
 impl Outbox {
+    /// Queues `message` in the prioritized lane: control and small messages.
     pub fn send(&self, message: Vec<u8>) {
-        let _ = self.sender.send(message);
+        self.queue(message, true);
+    }
+
+    /// Queues `message` behind every prioritized one: a large file write.
+    pub fn send_bulk(&self, message: Vec<u8>) {
+        self.queue(message, false);
+    }
+
+    fn queue(&self, message: Vec<u8>, prioritized: bool) {
+        if self.ended.is_cancelled() {
+            return;
+        }
+        match &self.sink {
+            Sink::Lanes(lanes) => {
+                {
+                    let mut queues = lanes.queues.lock();
+                    if prioritized { queues.prioritized.push_back(message) } else { queues.normal.push_back(message) }
+                }
+                lanes.wake.notify_one();
+            }
+            Sink::Channel(sender) => {
+                let _ = sender.send(message);
+            }
+        }
     }
 
     pub fn ended(&self) -> CancellationToken {
@@ -168,7 +227,7 @@ impl Outbox {
 
     /// An outbox whose messages land in `sender`, for driving a machine in tests without a link.
     pub fn channel(sender: mpsc::UnboundedSender<Vec<u8>>, ended: CancellationToken) -> Self {
-        Self { sender, ended }
+        Self { sink: Sink::Channel(sender), ended }
     }
 }
 
@@ -191,7 +250,11 @@ impl Inbox {
         };
         match result {
             Ok(message) => Some(message),
-            Err(_) => {
+            Err(error) => {
+                // A closed carrier is how a link ends; anything else is a broken frame worth a line (#68810).
+                if error != FrameError::Closed {
+                    tracing::warn!("Link frame read failed: {error:?}");
+                }
                 self.ended.cancel();
                 None
             }
@@ -204,22 +267,33 @@ impl Inbox {
 }
 
 pub fn open(carrier: Arc<dyn Carrier>, send: SendCipher, receive: ReceiveCipher) -> Opened {
-    let (sender, mut queue) = mpsc::unbounded_channel::<Vec<u8>>();
+    let lanes = Arc::new(Lanes::default());
     let ended = CancellationToken::new();
     let writer_carrier = carrier.clone();
     let writer_ended = ended.clone();
+    let writer_lanes = lanes.clone();
     tokio::spawn(async move {
         let mut cipher = send;
-        loop {
-            let message = tokio::select! {
-                _ = writer_ended.cancelled() => break,
-                message = queue.recv() => match message { Some(m) => m, None => break },
+        'writing: loop {
+            let message = loop {
+                if writer_ended.is_cancelled() {
+                    break 'writing;
+                }
+                if let Some(message) = writer_lanes.take() {
+                    break message;
+                }
+                tokio::select! {
+                    _ = writer_ended.cancelled() => break 'writing,
+                    _ = writer_lanes.wake.notified() => {}
+                }
             };
             if write(writer_carrier.as_ref(), &mut cipher, &message).await.is_err() {
                 break;
             }
         }
         writer_ended.cancel();
+        // What was still queued is dropped with the link.
+        writer_lanes.clear();
     });
-    Opened { outbox: Outbox { sender, ended: ended.clone() }, inbox: Inbox { carrier, cipher: receive, ended } }
+    Opened { outbox: Outbox { sink: Sink::Lanes(lanes), ended: ended.clone() }, inbox: Inbox { carrier, cipher: receive, ended } }
 }

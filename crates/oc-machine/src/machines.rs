@@ -177,9 +177,17 @@ impl Machines {
         self.get(id)?.case_insensitive()
     }
 
-    /// Serves one worker's connection as the machine `id` until it is lost or replaced.
+    /// Serves one worker's connection as the machine `id` until it is lost or replaced. `id` is the one the link's
+    /// handshake proved, and a connection that proved a key the machine no longer wears is refused.
     pub async fn connect(&self, id: &str, connection: Connection) -> Result<(), Error> {
         let machine = self.get(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        // A key replaced since the handshake proves a worker that is no longer this machine, even one that got past the
+        // handshake before the replacement.
+        if let Some(key) = &connection.key
+            && self.inner.lock().keys.get(id) != Some(key)
+        {
+            return Err(Error::UnknownKey);
+        }
         machine.connect(connection).await;
         Ok(())
     }
@@ -268,11 +276,22 @@ impl Machines {
                 return Err(Error::InvalidJoin);
             }
         }
+        // Two names writing one key at the same instant are refused by the unique index, as any other join is.
         let written = self.db.with(|c| c.execute("UPDATE machine SET key = ? WHERE id = ?", [encoded.as_str(), id.as_str()])).unwrap_or(0);
         if written == 0 {
             return Err(Error::InvalidJoin);
         }
-        self.inner.lock().keys.insert(id.clone(), encoded);
+        let (previous, machine) = {
+            let mut inner = self.inner.lock();
+            (inner.keys.insert(id.clone(), encoded.clone()), inner.instances.get(&id).cloned())
+        };
+        // A replaced key is another worker: the one the old key proved is disconnected, and nothing it held survives
+        // into the machine the new key pairs. An unchanged key is the same worker re-pairing itself, left alone.
+        if let (Some(previous), Some(machine)) = (previous, machine)
+            && previous != encoded
+        {
+            machine.disconnect(MachineError::Unknown { machine: id.clone() });
+        }
         Ok(id)
     }
 

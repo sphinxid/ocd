@@ -12,11 +12,13 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::frames::{self, Outbox};
-use crate::link::Refusal;
+use crate::link::{self, Refusal};
 use crate::wire::{self, DirEntry, Exit, FileCall, FileInfo, FileType, FromWorker, FsError, FsResult, Hello, UpdateReply, to_worker};
 
 /// How long a start whose connection was lost waits for the worker to come back before it is reported unknown.
 pub const START_GRACE: Duration = Duration::from_secs(15);
+/// How long a link replaced by the same worker instance keeps draining the replies still owed on it (2.4.6).
+pub const DRAIN_GRACE: Duration = Duration::from_secs(5);
 /// How long an update waits for the worker's first answer.
 pub const UPDATE_DEADLINE: Duration = Duration::from_secs(30);
 /// The worker refuses a stdin write larger than 64 KiB.
@@ -155,11 +157,19 @@ impl Inbound {
         match self {
             Inbound::Link(inbox) => {
                 let bytes = inbox.next().await?;
-                let decoded = std::str::from_utf8(&bytes).ok().and_then(|t| serde_json::from_str::<Value>(t).ok()).and_then(|v| FromWorker::decode(&v));
-                if decoded.is_none() {
-                    inbox.end();
+                let decoded = std::str::from_utf8(&bytes)
+                    .map_err(|e| e.to_string())
+                    .and_then(|t| serde_json::from_str::<Value>(t).map_err(|e| e.to_string()))
+                    .and_then(|v| FromWorker::decode(&v).ok_or_else(|| "not a message from the worker".to_string()));
+                match decoded {
+                    Ok(message) => Some(message),
+                    Err(error) => {
+                        let error: String = error.chars().take(512).collect();
+                        tracing::warn!(bytes = bytes.len(), error = %error, "Link frame decode failed");
+                        inbox.end();
+                        None
+                    }
                 }
-                decoded
             }
             Inbound::Channel(receiver) => FromWorker::decode(&receiver.recv().await?),
         }
@@ -169,6 +179,9 @@ impl Inbound {
 /// One connection from the worker, as the endpoint that accepted it hands it over.
 pub struct Connection {
     pub hello: Hello,
+    /// The worker key the link's handshake proved, base64url: the home refuses the connection once its machine wears
+    /// another key.
+    pub key: Option<String>,
     pub outbox: Outbox,
     pub inbound: Inbound,
     pub describe: Option<Value>,
@@ -176,7 +189,8 @@ pub struct Connection {
 
 impl Connection {
     pub fn from_served(served: crate::link::Served) -> (String, Connection) {
-        (served.machine, Connection { hello: served.hello, outbox: served.outbox, inbound: Inbound::Link(served.inbox), describe: served.describe })
+        let connection = Connection { hello: served.hello, key: served.key, outbox: served.outbox, inbound: Inbound::Link(served.inbox), describe: served.describe };
+        (served.machine, connection)
     }
 }
 
@@ -238,13 +252,54 @@ struct LinkState {
     outbox: Outbox,
     describe: Option<Value>,
     lost: CancellationToken,
+    /// Cancelled once this link is no longer current: drained after a same-instance reconnect, or lost.
+    detached: CancellationToken,
     pending: HashMap<u64, Pending>,
     links: HashSet<String>,
 }
 
 impl LinkState {
     fn send(&self, message: Value) {
-        self.outbox.send(message.to_string().into_bytes());
+        link::send_to_worker(&self.outbox, &message);
+    }
+
+    /// Whether `message` is the reply the pending request `req` waits for.
+    fn awaits(&self, req: u64, message: &FromWorker) -> bool {
+        let Some(pending) = self.pending.get(&req) else { return false };
+        match message {
+            FromWorker::Stdin { id, .. } => pending.kind == "stdin" && pending.stdin_process.as_ref() == Some(id),
+            FromWorker::Fs { .. } => pending.kind == "fs",
+            FromWorker::Peer { .. } => pending.kind == "peer",
+            FromWorker::Update(_) => pending.kind == "update",
+            _ => false,
+        }
+    }
+}
+
+/// Whether a worker's answer fits the call it answers, rather than another call's result decoded into it.
+fn fits(call: &str, result: &FsResult) -> bool {
+    match call {
+        "stat" => matches!(result, FsResult::Info(_)),
+        "list" => matches!(result, FsResult::List(_)),
+        "read" => matches!(result, FsResult::Read(..)),
+        _ => matches!(result, FsResult::None),
+    }
+}
+
+/// Forgets a request whose waiter went away; a draining link owed nothing more is done.
+struct Forget<'a> {
+    machine: &'a Machine,
+    req: u64,
+}
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.machine.state.lock();
+        let state = &mut *guard;
+        let owed = state.link.iter_mut().chain(state.draining.iter_mut()).find_map(|l| l.pending.remove(&self.req).map(|_| l.generation));
+        if let Some(generation) = owed {
+            self.machine.settle_drained(state, generation);
+        }
     }
 }
 
@@ -265,6 +320,8 @@ struct Proc {
 
 struct State {
     link: Option<LinkState>,
+    /// Links replaced by a connection from the same worker instance, still owed replies, for up to `DRAIN_GRACE`.
+    draining: Vec<LinkState>,
     offline: Offline,
     processes: HashMap<String, Proc>,
     /// The worker behind the newest connection. Every tracked process was started on it.
@@ -311,6 +368,7 @@ impl Machine {
             id: id.into(),
             state: Mutex::new(State {
                 link: None,
+                draining: Vec::new(),
                 offline: Offline::Disconnected,
                 processes: HashMap::new(),
                 instance: None,
@@ -332,18 +390,53 @@ impl Machine {
         MachineError::Unknown { machine: self.id.clone() }
     }
 
-    /// Loses the connection of `generation`, if it is still current. Idempotent.
+    /// Loses the connection of `generation`, current or draining, failing what it still owed. Idempotent, so a
+    /// replaced or draining connection ending later changes nothing on the current one.
     fn lose(&self, state: &mut State, generation: u64) {
-        let Some(link) = state.link.as_ref() else { return };
-        if link.generation != generation {
-            return;
-        }
-        let mut link = state.link.take().expect("current link");
-        state.offline = Offline::Disconnected;
+        let link = if state.link.as_ref().is_some_and(|l| l.generation == generation) {
+            state.offline = Offline::Disconnected;
+            state.link.take()
+        } else {
+            state.draining.iter().position(|l| l.generation == generation).map(|i| state.draining.remove(i))
+        };
+        let Some(mut link) = link else { return };
         link.lost.cancel();
+        link.detached.cancel();
         for (_, pending) in link.pending.drain() {
             let _ = pending.reply.send(Err(self.unknown()));
         }
+    }
+
+    /// Loses every link: the current one and those draining.
+    fn lose_all(&self, state: &mut State) {
+        let generations: Vec<u64> = state.link.iter().chain(state.draining.iter()).map(|l| l.generation).collect();
+        for generation in generations {
+            self.lose(state, generation);
+        }
+    }
+
+    /// A draining link whose last reply landed is done.
+    fn settle_drained(&self, state: &mut State, generation: u64) {
+        if state.draining.iter().any(|l| l.generation == generation && l.pending.is_empty()) {
+            self.lose(state, generation);
+        }
+    }
+
+    /// Hands `message` to the request `req` waits on: on the link it came on, or, from the current link, on one still
+    /// draining (request numbers are unique per machine). Gives the message back when nothing waits for it.
+    fn deliver(&self, state: &mut State, generation: u64, active: bool, req: u64, message: FromWorker) -> Option<FromWorker> {
+        let own = state.link.iter().chain(state.draining.iter()).find(|l| l.generation == generation);
+        let target = match own {
+            Some(link) if link.awaits(req, &message) => Some(generation),
+            _ if active => state.draining.iter().find(|l| l.awaits(req, &message)).map(|l| l.generation),
+            _ => None,
+        };
+        let Some(target) = target else { return Some(message) };
+        let link = state.link.iter_mut().chain(state.draining.iter_mut()).find(|l| l.generation == target).expect("found");
+        let pending = link.pending.remove(&req).expect("awaited");
+        let _ = pending.reply.send(Ok(message));
+        self.settle_drained(state, target);
+        None
     }
 
     fn gone(proc: Proc, error: MachineError) {
@@ -354,16 +447,25 @@ impl Machine {
         }
     }
 
-    /// Ends the machine for good: loses its connection and fails every process still tracked with `error`.
-    pub fn close(&self, error: MachineError) {
+    /// Loses the current connection and any draining ones, and fails every process still tracked with `error`, so
+    /// nothing waits on a worker that will not serve the machine again. The next connection serves it as usual.
+    pub fn disconnect(&self, error: MachineError) {
         let mut state = self.state.lock();
-        state.closed = true;
-        if let Some(generation) = state.link.as_ref().map(|l| l.generation) {
-            self.lose(&mut state, generation);
-        }
+        self.disconnect_locked(&mut state, error);
+    }
+
+    fn disconnect_locked(&self, state: &mut State, error: MachineError) {
+        self.lose_all(state);
         for (_, proc) in state.processes.drain() {
             Self::gone(proc, error.clone());
         }
+    }
+
+    /// Ends the machine for good: `disconnect`, and no connection after it is served.
+    pub fn close(&self, error: MachineError) {
+        let mut state = self.state.lock();
+        state.closed = true;
+        self.disconnect_locked(&mut state, error);
     }
 
     /// Records why a connection was refused, for `NotSent` to say until the next connection is served.
@@ -409,22 +511,36 @@ impl Machine {
         self.connected().map(|h| h.home)
     }
 
-    /// Whether the machine has work in flight: a process, a request not yet answered.
+    /// Whether the machine has work in flight: a process, a request not yet answered, a link still draining.
     pub fn busy(&self) -> bool {
         let state = self.state.lock();
-        !state.processes.is_empty() || state.link.as_ref().is_some_and(|l| !l.pending.is_empty() || !l.links.is_empty())
+        !state.processes.is_empty()
+            || !state.draining.is_empty()
+            || state.link.as_ref().is_some_and(|l| !l.pending.is_empty() || !l.links.is_empty())
     }
 
-    /// Serves one connection until it is lost. A newer connection replaces it.
+    /// Serves one connection until it is lost. A newer connection replaces it for new calls at once. When it comes
+    /// from the same worker instance while the previous link still owes replies, that link keeps draining them for up
+    /// to `DRAIN_GRACE`; a restarted instance fails the previous link at once. Nothing is served after `close`.
     pub async fn connect(self: &Arc<Self>, connection: Connection) {
-        let Connection { hello, outbox, mut inbound, describe } = connection;
-        let (generation, lost) = {
+        let Connection { hello, outbox, mut inbound, describe, key: _ } = connection;
+        let (generation, lost, detached) = {
             let mut state = self.state.lock();
             if state.closed {
                 return;
             }
-            if let Some(previous) = state.link.as_ref().map(|l| l.generation) {
-                self.lose(&mut state, previous);
+            let restarted = state.instance.as_deref() != Some(hello.instance.as_str());
+            if restarted {
+                self.lose_all(&mut state);
+            } else if let Some(previous) = state.link.as_ref().map(|l| (l.generation, l.pending.is_empty())) {
+                match previous {
+                    (generation, true) => self.lose(&mut state, generation),
+                    (_, false) => {
+                        let previous = state.link.take().expect("current link");
+                        previous.detached.cancel();
+                        state.draining.push(previous);
+                    }
+                }
             }
             state.generation += 1;
             let generation = state.generation;
@@ -434,10 +550,10 @@ impl Machine {
                 outbox: outbox.clone(),
                 describe,
                 lost: CancellationToken::new(),
+                detached: CancellationToken::new(),
                 pending: HashMap::new(),
                 links: hello.links.iter().cloned().collect(),
             };
-            let restarted = state.instance.as_deref() != Some(hello.instance.as_str());
             state.instance = Some(hello.instance.clone());
             state.reported = Some(hello.clone());
             // A process this home does not know is stopped and forgotten.
@@ -472,20 +588,28 @@ impl Machine {
                 };
                 lost.push((proc, error));
             }
-            let token = link.lost.clone();
+            let tokens = (link.lost.clone(), link.detached.clone());
             state.link = Some(link);
             drop(state);
             for (proc, error) in lost {
                 Self::gone(proc, error);
             }
             self.next.notify_waiters();
-            (generation, token)
+            (generation, tokens.0, tokens.1)
         };
         let ended = outbox.ended();
+        // Set once a newer connection from the same instance replaced this one: it drains until then at the latest.
+        let mut drain_until: Option<tokio::time::Instant> = None;
         loop {
             let message = tokio::select! {
+                biased;
                 _ = lost.cancelled() => break,
                 _ = ended.cancelled() => break,
+                _ = detached.cancelled(), if drain_until.is_none() => {
+                    drain_until = Some(tokio::time::Instant::now() + DRAIN_GRACE);
+                    continue;
+                }
+                _ = tokio::time::sleep_until(drain_until.unwrap_or_else(tokio::time::Instant::now)), if drain_until.is_some() => break,
                 message = inbound.next() => match message { Some(m) => m, None => break },
             };
             self.receive(generation, message);
@@ -496,33 +620,36 @@ impl Machine {
 
     fn receive(&self, generation: u64, message: FromWorker) {
         let mut guard = self.state.lock();
-        let State { link, processes, .. } = &mut *guard;
-        let Some(link) = link.as_mut().filter(|l| l.generation == generation) else { return };
-        match message {
+        let active = guard.link.as_ref().is_some_and(|l| l.generation == generation);
+        if !active && !guard.draining.iter().any(|l| l.generation == generation) {
+            return;
+        }
+        // Replies land on whichever link they come on; everything else counts only on the current one.
+        let message = match message {
             FromWorker::Stdin { req, .. } | FromWorker::Fs { req, .. } | FromWorker::Peer { req, .. } => {
-                let kind = match &message {
-                    FromWorker::Stdin { .. } => "stdin",
-                    FromWorker::Fs { .. } => "fs",
-                    _ => "peer",
-                };
-                let matches = link.pending.get(&req).is_some_and(|p| {
-                    p.kind == kind && (kind != "stdin" || matches!(&message, FromWorker::Stdin { id, .. } if Some(id) == p.stdin_process.as_ref()))
-                });
-                if matches && let Some(pending) = link.pending.remove(&req) {
-                    let _ = pending.reply.send(Ok(message));
+                let _ = self.deliver(&mut guard, generation, active, req, message);
+                return;
+            }
+            FromWorker::Update(ref reply) if reply.req.is_some() => {
+                let req = reply.req.expect("checked");
+                match self.deliver(&mut guard, generation, active, req, message) {
+                    None => return,
+                    Some(message) => message,
                 }
             }
+            message => message,
+        };
+        if !active {
+            return;
+        }
+        let State { link, processes, .. } = &mut *guard;
+        let link = link.as_mut().expect("active");
+        match message {
+            FromWorker::Stdin { .. } | FromWorker::Fs { .. } | FromWorker::Peer { .. } => {}
             FromWorker::PeerClosed { link: peer } => {
                 link.links.remove(&peer);
             }
             FromWorker::Update(reply) => {
-                if let Some(req) = reply.req
-                    && link.pending.get(&req).is_some_and(|p| p.kind == "update")
-                    && let Some(pending) = link.pending.remove(&req)
-                {
-                    let _ = pending.reply.send(Ok(FromWorker::Update(reply)));
-                    return;
-                }
                 if !reply.ok {
                     tracing::warn!("{}'s worker update failed: {}", self.id, reply.message.or(reply.reason).unwrap_or_else(|| "no reason given".into()));
                 } else {
@@ -578,9 +705,10 @@ impl Machine {
         }
     }
 
-    /// Sends one request on the current connection and waits for its reply.
+    /// Sends one request on the current connection and waits for its reply. A request given up on (its future
+    /// dropped) is forgotten, so it no longer counts as owed.
     async fn request(&self, message: impl FnOnce(u64) -> Value, kind: &'static str, stdin_process: Option<String>) -> Result<Reply, MachineError> {
-        let receiver = {
+        let (req, receiver) = {
             let mut state = self.state.lock();
             if state.link.is_none() {
                 return Err(self.not_sent(&state));
@@ -591,8 +719,9 @@ impl Machine {
             let (reply, receiver) = oneshot::channel();
             link.pending.insert(req, Pending { stdin_process, kind, reply });
             link.send(message(req));
-            receiver
+            (req, receiver)
         };
+        let _forget = Forget { machine: self, req };
         receiver.await.unwrap_or_else(|_| Err(self.unknown()))
     }
 
@@ -612,36 +741,46 @@ impl Machine {
         }
         let reply = self.request(|req| call.encode(req), "fs", None).await.map_err(|cause| FileError::failed(path, cause, true))?;
         let FromWorker::Fs { result, .. } = reply else { unreachable!("matched as fs") };
+        let name = call.name();
+        let failed = |message: String| FileError::Failed { path: path.into(), message, cause: None, transient: false };
+        // Only the refusals the call's `Files` contract allows are reported as themselves; any other is `Failed`.
+        let (not_found, wrong_kind) = match name {
+            "stat" | "move" => (true, false),
+            "list" | "read" => (true, true),
+            _ => (false, false),
+        };
         match result {
-            Ok(result) => Ok(result),
-            Err(FsError::NotFound(_)) => Err(FileError::NotFound { path: path.into() }),
-            Err(FsError::WrongKind(_, actual)) => Err(FileError::WrongKind { path: path.into(), actual }),
-            Err(FsError::Failed(message)) => Err(FileError::Failed { path: path.into(), message, cause: None, transient: false }),
+            Ok(result) if fits(name, &result) => Ok(result),
+            // Another call's result decoded into this one's answer.
+            Ok(_) => Err(Self::unexpected(path, name)),
+            Err(FsError::NotFound(_)) if not_found => Err(FileError::NotFound { path: path.into() }),
+            Err(FsError::WrongKind(_, actual)) if wrong_kind => Err(FileError::WrongKind { path: path.into(), actual }),
+            Err(FsError::NotFound(message) | FsError::WrongKind(message, _) | FsError::Failed(message)) => Err(failed(message)),
         }
     }
 
-    fn unexpected(path: &str) -> FileError {
-        FileError::Failed { path: path.into(), message: "unexpected reply".into(), cause: None, transient: false }
+    fn unexpected(path: &str, call: &str) -> FileError {
+        FileError::Failed { path: path.into(), message: format!("Worker answered {call} with an unexpected result"), cause: None, transient: false }
     }
 
     pub async fn stat(&self, path: &str) -> Result<FileInfo, FileError> {
         match self.call(path, FileCall::Stat(path.into())).await? {
             FsResult::Info(info) => Ok(info),
-            _ => Err(Self::unexpected(path)),
+            _ => Err(Self::unexpected(path, "stat")),
         }
     }
 
     pub async fn list(&self, path: &str) -> Result<Vec<DirEntry>, FileError> {
         match self.call(path, FileCall::List(path.into())).await? {
             FsResult::List(entries) => Ok(entries),
-            _ => Err(Self::unexpected(path)),
+            _ => Err(Self::unexpected(path, "list")),
         }
     }
 
     pub async fn read(&self, path: &str, range: Option<(u64, u64)>) -> Result<(FileInfo, Vec<u8>), FileError> {
         match self.call(path, FileCall::Read(path.into(), range)).await? {
             FsResult::Read(info, bytes) => Ok((info, bytes)),
-            _ => Err(Self::unexpected(path)),
+            _ => Err(Self::unexpected(path, "read")),
         }
     }
 
@@ -665,14 +804,14 @@ impl Machine {
         self.call(from, FileCall::Move(from.into(), to.into())).await.map(drop)
     }
 
-    /// Waits for the next connection, or returns the current one's lost token.
+    /// Waits for the next connection, or returns the current one's token cancelled once it is no longer current.
     async fn online(&self) -> CancellationToken {
         loop {
             let notified = self.next.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if let Some(link) = self.state.lock().link.as_ref() {
-                return link.lost.clone();
+                return link.detached.clone();
             }
             notified.await;
         }
@@ -684,16 +823,17 @@ impl Machine {
             if exited.is_done() {
                 return;
             }
-            let lost = tokio::select! {
+            let detached = tokio::select! {
                 _ = exited.wait() => return,
-                lost = self.online() => lost,
+                detached = self.online() => detached,
             };
             if let Some(link) = self.state.lock().link.as_ref() {
                 link.send(to_worker::kill(id, signal));
             }
+            // Sent again on the next connection, even while this one still drains.
             tokio::select! {
                 _ = exited.wait() => return,
-                _ = lost.cancelled() => {}
+                _ = detached.cancelled() => {}
             }
         }
     }
@@ -812,7 +952,12 @@ impl Process {
             Some(data) => data.chunks(MAX_STDIN_CHUNK).map(Some).collect(),
         };
         for chunk in chunks {
-            if self.machine.state.lock().link.as_ref().is_some_and(|l| l.pending.values().any(|p| p.stdin_process.as_deref() == Some(&self.id))) {
+            // A write still owed on a draining link blocks a new one as one on the current link does.
+            let pending = {
+                let state = self.machine.state.lock();
+                state.link.iter().chain(state.draining.iter()).any(|l| l.pending.values().any(|p| p.stdin_process.as_deref() == Some(&self.id)))
+            };
+            if pending && self.machine.state.lock().link.is_some() {
                 return Err("stdin write already pending".into());
             }
             let reply = self.machine.request(|req| to_worker::stdin(&self.id, req, chunk), "stdin", Some(self.id.clone())).await;
@@ -823,6 +968,33 @@ impl Process {
                 Err(MachineError::Unknown { .. }) => return Err(format!("Lost connection to {}. The stdin operation's outcome is unknown.", self.machine.id)),
                 Err(error) => return Err(error.to_string()),
             }
+        }
+        Ok(())
+    }
+
+    /// Pipes a producer into the process's stdin, each chunk acknowledged (`spawn`'s `stdin` stream). Stdin is closed
+    /// when the producer ends, and also when it fails before its end so the child does not hang, unless `end_on_done`
+    /// is false.
+    pub async fn pipe_stdin<S, E>(&self, input: S, end_on_done: bool) -> Result<(), String>
+    where
+        S: futures::Stream<Item = Result<Vec<u8>, E>>,
+        E: std::fmt::Display,
+    {
+        use futures::StreamExt;
+        futures::pin_mut!(input);
+        while let Some(chunk) = input.next().await {
+            match chunk {
+                Ok(bytes) => self.write_stdin(Some(&bytes)).await?,
+                Err(error) => {
+                    if end_on_done {
+                        let _ = self.write_stdin(None).await;
+                    }
+                    return Err(error.to_string());
+                }
+            }
+        }
+        if end_on_done {
+            self.write_stdin(None).await?;
         }
         Ok(())
     }
