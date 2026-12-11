@@ -72,7 +72,17 @@ pub fn stateless_parts(system: Option<&str>, agent_system: bool, tools: &[&str],
 
 /// `IdentityPlugin.identity`.
 fn identity(model: &ModelIdentity) -> String {
-    format!("# Your Model\n- Name: {}\n- Provider ID: {}\n- Model ID: {}", model.name, model.provider_id, model.id)
+    identity_text(model.name, model.provider_id, model.id)
+}
+
+/// `IdentityPlugin.identity({name, ref})`.
+pub fn identity_text(name: &str, provider_id: &str, model_id: &str) -> String {
+    format!("# Your Model\n- Name: {name}\n- Provider ID: {provider_id}\n- Model ID: {model_id}")
+}
+
+/// `OptimizePlugin.apply` (2.4.6, #68429): the model-family hooks applied to `base` for the model `model_id`.
+pub fn optimize(base: String, model_id: &str, tools: &[&str]) -> String {
+    family(base, tools, &ModelIdentity { id: model_id, name: model_id, provider_id: "" })
 }
 
 /// The model-family hooks (`OptimizePlugin`): each matching family's template overrides or is appended to `base`.

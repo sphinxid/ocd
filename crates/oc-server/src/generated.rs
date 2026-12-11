@@ -15235,7 +15235,7 @@ pub struct ExperimentalSessionContextUsageRequest {
     /// path parameter `sessionID`.
     pub session_id: SessionID,
     /// query parameter `topItems`. Maximum number of top items returned per bucket (1-50). Defaults to 12.
-    pub top_items: Option<String>,
+    pub top_items: Option<i64>,
     /// query parameter `includeText`. When true, include verbatim text/JSON bodies on prompt.system[] and prompt.tools[] entries. Defaults to false.
     pub include_text: Option<bool>,
 }
@@ -19232,7 +19232,7 @@ pub(crate) async fn dispatch(
         Op::ExperimentalSessionContextUsage => {
             let req = ExperimentalSessionContextUsageRequest {
                 session_id: call.path_str("sessionID", Some("^ses"))?,
-                top_items: call.query_str("topItems", None)?,
+                top_items: call.query_int("topItems", Some(1), Some(50))?,
                 include_text: call.query_bool("includeText")?,
             };
             let out = backend.experimental_session_context_usage(&call.ctx, req).await?;

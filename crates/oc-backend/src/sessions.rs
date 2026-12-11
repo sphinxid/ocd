@@ -724,6 +724,67 @@ impl Engine {
         store::context(&self.app.db, id).map_err(defect)?.iter().map(decode_message).collect()
     }
 
+    // ---- context usage (2.4.6, #68429) ---------------------------------------------------------
+
+    /// The active epoch of a session and what its location knows (`withLiveLocation`): a live location gives the
+    /// session's own selection, its model's catalog entry and the compaction buffer; otherwise the prompt is
+    /// rebuilt from stored values. A location is never booted to answer.
+    async fn context_usage_input(&self, id: &str) -> Result<(oc_core::context_usage::Loaded, oc_core::context_usage::Environment), ApiError> {
+        let session = self.session(id)?;
+        let db = self.app.db.clone();
+        let session_id = id.to_string();
+        let loaded = tokio::task::spawn_blocking(move || oc_core::context_usage::load(&db, &session_id))
+            .await
+            .map_err(defect)?
+            .map_err(defect_chain)?
+            .ok_or_else(|| ApiError::session_not_found(id))?;
+        let global = &self.app.global;
+        let mut env = oc_core::context_usage::Environment {
+            paths: oc_core::context_usage::GlobalPaths {
+                home: global.home.display().to_string(),
+                config: global.config.display().to_string(),
+            },
+            ..Default::default()
+        };
+        let Some(runner) = &self.runner else { return Ok((loaded, env)) };
+        if !self.locations.is_live(&session.location.directory) {
+            return Ok((loaded, env));
+        }
+        let Ok(location) = runner.location(&session.location.directory).await else { return Ok((loaded, env)) };
+        if let Some(model) = &loaded.model
+            && let Ok(catalog) = runner.models.catalog_at(&location.entries, Some(&location.key)).await
+            && let Some(info) = catalog.model(&model.provider_id, &model.id)
+        {
+            env.model = Some((info.name.clone(), info.limit.context, info.limit.input));
+        }
+        env.buffer = oc_core::compaction::Settings::from_entries(&location.entries).buffer;
+        // `SessionContext.select` only answers for the location the session is in.
+        if oc_core::location::canonical_directory(&loaded.directory) == oc_core::location::canonical_directory(&location.key)
+            && let Ok(sel) = runner.select(id).await
+        {
+            let tools = runner.selection_tools(&sel).into_iter().map(|d| (d.name, d.description, d.input_schema)).collect();
+            env.live = Some(oc_core::context_usage::LiveSelection {
+                agent_id: sel.agent.id.clone(),
+                agent_system: sel.agent.system.clone(),
+                sources: sel.sources.clone(),
+                tools,
+            });
+        }
+        Ok((loaded, env))
+    }
+
+    /// `experimental.session.contextUsage`
+    pub async fn context_usage(&self, id: &str, top_items: Option<i64>, include_text: bool) -> Result<api::SessionContextUsageInfo, ApiError> {
+        let (loaded, env) = self.context_usage_input(id).await?;
+        from_json(serde_json::to_value(oc_core::context_usage::usage(&loaded, &env, top_items, include_text)).map_err(defect)?)
+    }
+
+    /// `experimental.session.contextRaw`
+    pub async fn context_raw(&self, id: &str, include_prompt: bool) -> Result<api::SessionContextUsageRawInfo, ApiError> {
+        let (loaded, env) = self.context_usage_input(id).await?;
+        from_json(serde_json::to_value(oc_core::context_usage::raw(&loaded, &env, include_prompt)).map_err(defect)?)
+    }
+
     // ---- revert -----------------------------------------------------------------------------
 
     pub async fn revert_stage(&self, id: &str, message_id: &str, files: Option<bool>) -> Result<api::SessionRevert, ApiError> {

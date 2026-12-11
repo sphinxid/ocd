@@ -311,6 +311,11 @@ pub fn catalog_summary(snapshot: &Snapshot) -> Option<Summary> {
 }
 
 /// The `core/codemode` instruction source (`CodeModeInstructions.make`).
+/// `CodeModeInstructions.render` of a stored catalog summary, `None` when it doesn't decode.
+pub fn render_stored(value: &Value) -> Option<String> {
+    Some(catalog::render(&serde_json::from_value::<Summary>(value.clone()).ok()?))
+}
+
 pub fn instruction_source(snapshot: &Snapshot) -> Source {
     let inventory = snapshot.execute_enabled.then(|| catalog_inventory(snapshot));
     let read = match &inventory {

@@ -198,6 +198,7 @@ QUERY_NUMERIC = {
     ("vcs.branch.list", "limit"): ("pos", None, None),
     ("experimental.blob.list", "limit"): ("pos", None, None),
     ("vcs.diff", "context"): ("int", 0, None),
+    ("experimental.session.contextUsage", "topItems"): ("int", 1, 50),
 }
 
 

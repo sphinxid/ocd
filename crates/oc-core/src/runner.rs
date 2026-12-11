@@ -1165,13 +1165,22 @@ impl Engine {
     /// registered, before the session hooks that describe them for a request (the subagent list), then `execute`.
     /// Since 2.4.1 the shell registers its description with the shell's name, so the estimate counts that.
     pub fn estimate_tools(&self, loaded: &Loaded) -> Vec<ToolEntry> {
-        let snapshot = &loaded.sel.snapshot;
-        let ctx = DefinitionContext { shell: self.definition_context(loaded).shell, ..DefinitionContext::default() };
-        snapshot
-            .definitions(&ctx, crate::codemode::execute_definition(snapshot))
+        self.selection_tools(&loaded.sel)
             .into_iter()
             .map(|d| ToolEntry::Tool(ToolDefinition::new(d.name, d.description, d.input_schema)))
             .collect()
+    }
+
+    /// A selection's tool definitions (`context.tools.definitions`) as [`Engine::estimate_tools`] counts them; the
+    /// context usage routes list them too.
+    pub fn selection_tools(&self, sel: &Selected) -> Vec<oc_tools::ToolDefinition> {
+        let shell = oc_tools::shell::select::resolve(
+            oc_tools::shell::select::Priority::Compat,
+            oc_config::fold::shell(&sel.location.entries),
+            Some(&self.app.global.bin),
+        );
+        let ctx = DefinitionContext { shell: Some(shell), ..DefinitionContext::default() };
+        sel.snapshot.definitions(&ctx, crate::codemode::execute_definition(&sel.snapshot))
     }
 
     /// Build the primary request (`baseTranscript` + `request.primary`).

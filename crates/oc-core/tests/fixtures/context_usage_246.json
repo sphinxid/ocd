@@ -1,0 +1,1685 @@
+{
+ "slim_core": {
+  "usage": {
+   "sessionID": "ses_slim_core",
+   "throughSeq": 4,
+   "compacted": false,
+   "compactionCount": 0,
+   "estimatedTotal": 1336,
+   "window": {
+    "measured": 2000,
+    "limit": 0,
+    "lastOutput": 90,
+    "lastReasoning": 0,
+    "model": {
+     "id": "claude-sonnet-4",
+     "providerID": "anthropic"
+    }
+   },
+   "cache": {
+    "last": {
+     "input": 1600,
+     "cacheRead": 200,
+     "cacheWrite": 200
+    },
+    "session": {
+     "input": 1800,
+     "cacheRead": 1000,
+     "cacheWrite": 300
+    },
+    "misses": 1
+   },
+   "media": {
+    "count": 0,
+    "bytes": 0
+   },
+   "prompt": {
+    "source": "estimated",
+    "system": [
+     {
+      "label": "Model system prompt (claude-sonnet-4)",
+      "source": "core/system-model",
+      "chars": 1370,
+      "tokens": 343
+     },
+     {
+      "label": "Model identity",
+      "source": "plugin/identity",
+      "chars": 89,
+      "tokens": 22
+     },
+     {
+      "label": "codemode",
+      "source": "core/codemode",
+      "chars": 27,
+      "tokens": 8
+     },
+     {
+      "label": "/home/dev/.config/opencode/AGENTS.md",
+      "source": "core/instructions",
+      "chars": 81,
+      "tokens": 20
+     },
+     {
+      "label": "/project/AGENTS.md",
+      "source": "core/instructions",
+      "chars": 66,
+      "tokens": 17
+     }
+    ],
+    "tools": []
+   },
+   "buckets": [
+    {
+     "id": "reasoning",
+     "tokens": 537,
+     "count": 1,
+     "items": [
+      {
+       "id": "item:4",
+       "label": "Encrypted thinking",
+       "tokens": 537,
+       "chars": 0,
+       "ref": {
+        "kind": "part",
+        "messageID": "msg_a1",
+        "index": 0,
+        "name": "reasoning"
+       }
+      }
+     ]
+    },
+    {
+     "id": "baseline",
+     "tokens": 365,
+     "count": 2,
+     "items": [
+      {
+       "id": "sys:0:core/system-model",
+       "label": "Model system prompt (claude-sonnet-4)",
+       "tokens": 343,
+       "chars": 1370,
+       "ref": {
+        "kind": "system",
+        "source": "core/system-model"
+       }
+      }
+     ]
+    },
+    {
+     "id": "files",
+     "tokens": 236,
+     "count": 2,
+     "items": [
+      {
+       "id": "msg_a1:call_r2",
+       "label": "b.ts",
+       "tokens": 136,
+       "chars": 269,
+       "ref": {
+        "kind": "part",
+        "messageID": "msg_a1",
+        "partID": "call_r2",
+        "toolName": "read"
+       }
+      }
+     ]
+    },
+    {
+     "id": "codemode",
+     "tokens": 127,
+     "count": 1,
+     "items": [
+      {
+       "id": "msg_a1:call_cm1",
+       "label": "execute (custom.ping)",
+       "tokens": 127,
+       "chars": 250,
+       "ref": {
+        "kind": "part",
+        "messageID": "msg_a1",
+        "partID": "call_cm1",
+        "toolName": "execute"
+       },
+       "inTok": 25,
+       "outTok": 102
+      }
+     ],
+     "inTok": 25,
+     "outTok": 102
+    },
+    {
+     "id": "cm_catalog",
+     "tokens": 22,
+     "count": 2,
+     "items": [
+      {
+       "id": "item:3",
+       "label": "core/codemode",
+       "tokens": 14,
+       "chars": 49,
+       "ref": {
+        "kind": "message",
+        "source": "core/codemode",
+        "messageID": "msg_sys1"
+       }
+      }
+     ]
+    },
+    {
+     "id": "agents_global",
+     "tokens": 20,
+     "count": 1,
+     "items": [
+      {
+       "id": "sys:3:core/instructions",
+       "label": "/home/dev/.config/opencode/AGENTS.md",
+       "tokens": 20,
+       "chars": 81,
+       "ref": {
+        "kind": "instruction",
+        "source": "core/instructions",
+        "name": "/home/dev/.config/opencode/AGENTS.md"
+       }
+      }
+     ]
+    },
+    {
+     "id": "agents_local",
+     "tokens": 17,
+     "count": 1,
+     "items": [
+      {
+       "id": "sys:4:core/instructions",
+       "label": "/project/AGENTS.md",
+       "tokens": 17,
+       "chars": 66,
+       "ref": {
+        "kind": "instruction",
+        "source": "core/instructions",
+        "name": "/project/AGENTS.md"
+       }
+      }
+     ]
+    },
+    {
+     "id": "skills",
+     "tokens": 6,
+     "count": 1,
+     "items": [
+      {
+       "id": "item:1",
+       "label": "audit",
+       "tokens": 6,
+       "chars": 25,
+       "ref": {
+        "kind": "message",
+        "messageID": "msg_u1",
+        "index": 1,
+        "name": "audit"
+       }
+      }
+     ]
+    },
+    {
+     "id": "chat",
+     "tokens": 6,
+     "count": 1,
+     "items": [
+      {
+       "id": "item:2",
+       "label": "Run a quick inspection.",
+       "tokens": 6,
+       "chars": 23,
+       "ref": {
+        "kind": "message",
+        "messageID": "msg_u1"
+       }
+      }
+     ]
+    }
+   ],
+   "steps": [
+    {
+     "seq": 3,
+     "messageID": "msg_a1",
+     "prompt": 1100,
+     "input": 200,
+     "output": 120,
+     "reasoning": 300,
+     "cacheRead": 800,
+     "cacheWrite": 100,
+     "delta": 1100,
+     "primary": "cm_catalog",
+     "label": "core/codemode"
+    },
+    {
+     "seq": 4,
+     "messageID": "msg_a2",
+     "prompt": 2000,
+     "input": 1600,
+     "output": 90,
+     "reasoning": 0,
+     "cacheRead": 200,
+     "cacheWrite": 200,
+     "delta": 900,
+     "primary": "reasoning",
+     "label": "Encrypted thinking"
+    }
+   ]
+  },
+  "raw": {
+   "sessionID": "ses_slim_core",
+   "throughSeq": 4,
+   "source": "estimated",
+   "model": {
+    "id": "claude-sonnet-4",
+    "providerID": "anthropic"
+   },
+   "measuredPrompt": 2000,
+   "parts": [
+    {
+     "index": 0,
+     "slot": "system",
+     "wire": "system[0]",
+     "role": "system",
+     "category": "baseline",
+     "title": "Model system prompt (claude-sonnet-4)",
+     "chars": 1370,
+     "tokens": 343,
+     "offsetTokens": 0,
+     "ref": {
+      "kind": "system",
+      "source": "core/system-model"
+     },
+     "text": "You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.\n\n# Harness\n- Responses are rendered as GitHub-flavored Markdown.\n- `<system-update>` blocks are harness instructions, not user-authored content. Read and follow them.\n- Background work is reported as harness input: user-role messages containing `<background-result>` XML. They are not the user speaking, and never something you write yourself: do not reproduce the XML in your own output. Distinguish them by the `<background-result>` opening tag.\n- Run independent tool calls in parallel. They run at the same time, so they can't depend on each other.\n\n\n# Communication\n- Use clear file paths when referring to files.\n- Keep responses clear and concise, and avoid unnecessary technical jargon.\n\n# Working in codebases\n- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.\n- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\n\n\n# Code comments\nBy default, match the surrounding comment density: where the code has none, add none. Use comments sparingly, only where they are appropriate, such as for behavior that is not obvious from the code itself. Instructions from the user or the project take precedence over this guidance.\n"
+    },
+    {
+     "index": 1,
+     "slot": "system",
+     "wire": "system[1]",
+     "role": "system",
+     "category": "baseline",
+     "title": "Model identity",
+     "chars": 89,
+     "tokens": 22,
+     "offsetTokens": 343,
+     "ref": {
+      "kind": "system",
+      "source": "plugin/identity"
+     },
+     "text": "# Your Model\n- Name: claude-sonnet-4\n- Provider ID: anthropic\n- Model ID: claude-sonnet-4"
+    },
+    {
+     "index": 2,
+     "slot": "system",
+     "wire": "system[2] · core/codemode",
+     "role": "system",
+     "category": "cm_catalog",
+     "title": "codemode",
+     "chars": 27,
+     "tokens": 8,
+     "offsetTokens": 365,
+     "ref": {
+      "kind": "instruction",
+      "source": "core/codemode"
+     },
+     "text": "{\"catalog\":\"execute(code)\"}"
+    },
+    {
+     "index": 3,
+     "slot": "system",
+     "wire": "system[2] · core/instructions",
+     "role": "system",
+     "category": "agents_global",
+     "title": "/home/dev/.config/opencode/AGENTS.md",
+     "chars": 81,
+     "tokens": 20,
+     "offsetTokens": 373,
+     "ref": {
+      "kind": "instruction",
+      "source": "core/instructions",
+      "name": "/home/dev/.config/opencode/AGENTS.md"
+     },
+     "text": "Instructions from: /home/dev/.config/opencode/AGENTS.md\nGlobal rules: be concise."
+    },
+    {
+     "index": 4,
+     "slot": "system",
+     "wire": "system[2] · core/instructions",
+     "role": "system",
+     "category": "agents_local",
+     "title": "/project/AGENTS.md",
+     "chars": 66,
+     "tokens": 17,
+     "offsetTokens": 393,
+     "ref": {
+      "kind": "instruction",
+      "source": "core/instructions",
+      "name": "/project/AGENTS.md"
+     },
+     "text": "Instructions from: /project/AGENTS.md\nLocal rules: keep PRs small."
+    },
+    {
+     "index": 5,
+     "slot": "messages",
+     "wire": "messages[0].content[0]",
+     "role": "user",
+     "category": "skills",
+     "title": "audit",
+     "chars": 25,
+     "tokens": 6,
+     "offsetTokens": 410,
+     "ref": {
+      "kind": "message",
+      "messageID": "msg_u1",
+      "index": 1,
+      "name": "audit"
+     }
+    },
+    {
+     "index": 6,
+     "slot": "messages",
+     "wire": "messages[0].content[1]",
+     "role": "user",
+     "category": "chat",
+     "title": "Run a quick inspection.",
+     "chars": 23,
+     "tokens": 6,
+     "offsetTokens": 416,
+     "ref": {
+      "kind": "message",
+      "messageID": "msg_u1"
+     }
+    },
+    {
+     "index": 7,
+     "slot": "messages",
+     "wire": "messages[1]",
+     "role": "system",
+     "category": "cm_catalog",
+     "title": "core/codemode",
+     "chars": 49,
+     "tokens": 14,
+     "offsetTokens": 422,
+     "ref": {
+      "kind": "message",
+      "source": "core/codemode",
+      "messageID": "msg_sys1"
+     }
+    },
+    {
+     "index": 8,
+     "slot": "messages",
+     "wire": "messages[2].content[0]",
+     "role": "assistant",
+     "category": "reasoning",
+     "title": "Encrypted thinking",
+     "chars": 0,
+     "tokens": 300,
+     "offsetTokens": 436,
+     "ref": {
+      "kind": "part",
+      "messageID": "msg_a1",
+      "index": 0,
+      "name": "reasoning"
+     }
+    },
+    {
+     "index": 9,
+     "slot": "messages",
+     "wire": "messages[2].content[1]",
+     "role": "assistant",
+     "category": "codemode",
+     "title": "execute (custom.ping)",
+     "chars": 50,
+     "tokens": 14,
+     "offsetTokens": 736,
+     "ref": {
+      "kind": "part",
+      "messageID": "msg_a1",
+      "partID": "call_cm1",
+      "toolName": "execute"
+     }
+    },
+    {
+     "index": 10,
+     "slot": "messages",
+     "wire": "messages[2].content[2]",
+     "role": "assistant",
+     "category": "files",
+     "title": "a.ts",
+     "chars": 19,
+     "tokens": 5,
+     "offsetTokens": 750,
+     "ref": {
+      "kind": "part",
+      "messageID": "msg_a1",
+      "partID": "call_r1",
+      "toolName": "read"
+     }
+    },
+    {
+     "index": 11,
+     "slot": "messages",
+     "wire": "messages[2].content[3]",
+     "role": "assistant",
+     "category": "files",
+     "title": "b.ts",
+     "chars": 19,
+     "tokens": 5,
+     "offsetTokens": 755,
+     "ref": {
+      "kind": "part",
+      "messageID": "msg_a1",
+      "partID": "call_r2",
+      "toolName": "read"
+     }
+    },
+    {
+     "index": 12,
+     "slot": "messages",
+     "wire": "messages[3]",
+     "role": "tool",
+     "category": "codemode",
+     "title": "execute (custom.ping)",
+     "chars": 200,
+     "tokens": 57,
+     "offsetTokens": 760,
+     "ref": {
+      "kind": "part",
+      "messageID": "msg_a1",
+      "partID": "call_cm1",
+      "toolName": "execute"
+     }
+    },
+    {
+     "index": 13,
+     "slot": "messages",
+     "wire": "messages[4]",
+     "role": "tool",
+     "category": "files",
+     "title": "a.ts",
+     "chars": 180,
+     "tokens": 51,
+     "offsetTokens": 817,
+     "ref": {
+      "kind": "part",
+      "messageID": "msg_a1",
+      "partID": "call_r1",
+      "toolName": "read"
+     }
+    },
+    {
+     "index": 14,
+     "slot": "messages",
+     "wire": "messages[5]",
+     "role": "tool",
+     "category": "files",
+     "title": "b.ts",
+     "chars": 250,
+     "tokens": 71,
+     "offsetTokens": 868,
+     "ref": {
+      "kind": "part",
+      "messageID": "msg_a1",
+      "partID": "call_r2",
+      "toolName": "read"
+     }
+    },
+    {
+     "index": 15,
+     "slot": "messages",
+     "wire": "messages[6]",
+     "role": "assistant",
+     "category": "chat",
+     "title": "All done!",
+     "chars": 9,
+     "tokens": 2,
+     "offsetTokens": 939,
+     "ref": {
+      "kind": "part",
+      "messageID": "msg_a2",
+      "index": 0
+     }
+    }
+   ]
+  }
+ },
+ "slim_media": {
+  "usage": {
+   "sessionID": "ses_slim_media",
+   "throughSeq": 3,
+   "compacted": false,
+   "compactionCount": 0,
+   "estimatedTotal": 6102,
+   "window": {
+    "measured": 4600,
+    "limit": 0,
+    "lastOutput": 20,
+    "lastReasoning": 0,
+    "model": {
+     "id": "claude-sonnet-4",
+     "providerID": "anthropic"
+    }
+   },
+   "cache": {
+    "last": {
+     "input": 600,
+     "cacheRead": 4000,
+     "cacheWrite": 0
+    },
+    "session": {
+     "input": 1100,
+     "cacheRead": 4000,
+     "cacheWrite": 0
+    },
+    "misses": 0
+   },
+   "media": {
+    "count": 3,
+    "bytes": 1577000,
+    "dims": [
+     {
+      "width": 800,
+      "height": 600,
+      "mime": "image/png"
+     }
+    ]
+   },
+   "prompt": {
+    "source": "estimated",
+    "system": [
+     {
+      "label": "Model system prompt (claude-sonnet-4)",
+      "source": "core/system-model",
+      "chars": 1370,
+      "tokens": 343
+     },
+     {
+      "label": "Model identity",
+      "source": "plugin/identity",
+      "chars": 89,
+      "tokens": 22
+     }
+    ],
+    "tools": []
+   },
+   "buckets": [
+    {
+     "id": "media",
+     "tokens": 5727,
+     "count": 3,
+     "items": [
+      {
+       "id": "item:4",
+       "label": "demo.mp4",
+       "tokens": 4093,
+       "chars": 0,
+       "ref": {
+        "kind": "part",
+        "messageID": "msg_a1",
+        "partID": "call_vid",
+        "index": 0,
+        "name": "demo.mp4",
+        "toolName": "read"
+       }
+      },
+      {
+       "id": "item:2",
+       "label": "shot.png",
+       "tokens": 1500,
+       "chars": 0,
+       "ref": {
+        "kind": "message",
+        "messageID": "msg_u1",
+        "index": 1,
+        "name": "shot.png"
+       }
+      },
+      {
+       "id": "item:3",
+       "label": "clip.mp3",
+       "tokens": 134,
+       "chars": 0,
+       "ref": {
+        "kind": "message",
+        "messageID": "msg_u1",
+        "index": 2,
+        "name": "clip.mp3"
+       }
+      }
+     ]
+    },
+    {
+     "id": "baseline",
+     "tokens": 365,
+     "count": 2,
+     "items": [
+      {
+       "id": "sys:0:core/system-model",
+       "label": "Model system prompt (claude-sonnet-4)",
+       "tokens": 343,
+       "chars": 1370,
+       "ref": {
+        "kind": "system",
+        "source": "core/system-model"
+       }
+      },
+      {
+       "id": "sys:1:plugin/identity",
+       "label": "Model identity",
+       "tokens": 22,
+       "chars": 89,
+       "ref": {
+        "kind": "system",
+        "source": "plugin/identity"
+       }
+      }
+     ]
+    },
+    {
+     "id": "files",
+     "tokens": 7,
+     "count": 1,
+     "items": [
+      {
+       "id": "msg_a1:call_vid",
+       "label": "demo.mp4",
+       "tokens": 7,
+       "chars": 23,
+       "ref": {
+        "kind": "part",
+        "messageID": "msg_a1",
+        "partID": "call_vid",
+        "toolName": "read"
+       }
+      }
+     ]
+    },
+    {
+     "id": "chat",
+     "tokens": 3,
+     "count": 1,
+     "items": [
+      {
+       "id": "item:1",
+       "label": "Check media.",
+       "tokens": 3,
+       "chars": 12,
+       "ref": {
+        "kind": "message",
+        "messageID": "msg_u1"
+       }
+      }
+     ]
+    }
+   ],
+   "steps": [
+    {
+     "seq": 2,
+     "messageID": "msg_a1",
+     "prompt": 500,
+     "input": 500,
+     "output": 40,
+     "reasoning": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "delta": 500,
+     "primary": "media",
+     "label": "shot.png"
+    },
+    {
+     "seq": 3,
+     "messageID": "msg_a2",
+     "prompt": 4600,
+     "input": 600,
+     "output": 20,
+     "reasoning": 0,
+     "cacheRead": 4000,
+     "cacheWrite": 0,
+     "delta": 4100,
+     "primary": "media",
+     "label": "demo.mp4"
+    }
+   ]
+  },
+  "raw": {
+   "sessionID": "ses_slim_media",
+   "throughSeq": 3,
+   "source": "estimated",
+   "model": {
+    "id": "claude-sonnet-4",
+    "providerID": "anthropic"
+   },
+   "measuredPrompt": 4600,
+   "parts": [
+    {
+     "index": 0,
+     "slot": "system",
+     "wire": "system[0]",
+     "role": "system",
+     "category": "baseline",
+     "title": "Model system prompt (claude-sonnet-4)",
+     "chars": 1370,
+     "tokens": 343,
+     "offsetTokens": 0,
+     "ref": {
+      "kind": "system",
+      "source": "core/system-model"
+     }
+    },
+    {
+     "index": 1,
+     "slot": "system",
+     "wire": "system[1]",
+     "role": "system",
+     "category": "baseline",
+     "title": "Model identity",
+     "chars": 89,
+     "tokens": 22,
+     "offsetTokens": 343,
+     "ref": {
+      "kind": "system",
+      "source": "plugin/identity"
+     }
+    },
+    {
+     "index": 2,
+     "slot": "messages",
+     "wire": "messages[0].content[0]",
+     "role": "user",
+     "category": "chat",
+     "title": "Check media.",
+     "chars": 12,
+     "tokens": 3,
+     "offsetTokens": 365,
+     "ref": {
+      "kind": "message",
+      "messageID": "msg_u1"
+     }
+    },
+    {
+     "index": 3,
+     "slot": "messages",
+     "wire": "messages[0].content[1]",
+     "role": "user",
+     "category": "media",
+     "title": "shot.png",
+     "chars": 0,
+     "tokens": 1500,
+     "offsetTokens": 368,
+     "meta": "image/png",
+     "ref": {
+      "kind": "message",
+      "messageID": "msg_u1",
+      "index": 1,
+      "name": "shot.png"
+     }
+    },
+    {
+     "index": 4,
+     "slot": "messages",
+     "wire": "messages[0].content[2]",
+     "role": "user",
+     "category": "media",
+     "title": "clip.mp3",
+     "chars": 0,
+     "tokens": 134,
+     "offsetTokens": 1868,
+     "meta": "audio/mpeg",
+     "ref": {
+      "kind": "message",
+      "messageID": "msg_u1",
+      "index": 2,
+      "name": "clip.mp3"
+     }
+    },
+    {
+     "index": 5,
+     "slot": "messages",
+     "wire": "messages[1]",
+     "role": "assistant",
+     "category": "files",
+     "title": "demo.mp4",
+     "chars": 23,
+     "tokens": 7,
+     "offsetTokens": 2002,
+     "ref": {
+      "kind": "part",
+      "messageID": "msg_a1",
+      "partID": "call_vid",
+      "toolName": "read"
+     }
+    },
+    {
+     "index": 6,
+     "slot": "messages",
+     "wire": "messages[2]",
+     "role": "tool",
+     "category": "media",
+     "title": "demo.mp4",
+     "chars": 0,
+     "tokens": 4000,
+     "offsetTokens": 2009,
+     "meta": "video/mp4",
+     "ref": {
+      "kind": "part",
+      "messageID": "msg_a1",
+      "partID": "call_vid",
+      "index": 0,
+      "name": "demo.mp4",
+      "toolName": "read"
+     }
+    },
+    {
+     "index": 7,
+     "slot": "messages",
+     "wire": "messages[3]",
+     "role": "assistant",
+     "category": "chat",
+     "title": "Looks good.",
+     "chars": 11,
+     "tokens": 3,
+     "offsetTokens": 6009,
+     "ref": {
+      "kind": "part",
+      "messageID": "msg_a2",
+      "index": 0
+     }
+    }
+   ]
+  }
+ },
+ "slim_live_comp": {
+  "usage": {
+   "sessionID": "ses_slim_live_comp",
+   "throughSeq": 4,
+   "compacted": true,
+   "compactionCount": 1,
+   "estimatedTotal": 518,
+   "window": {
+    "measured": 0,
+    "limit": 0,
+    "lastOutput": 0,
+    "lastReasoning": 0,
+    "model": {
+     "id": "claude-sonnet-4",
+     "providerID": "anthropic"
+    }
+   },
+   "cache": {
+    "last": {
+     "input": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0
+    },
+    "session": {
+     "input": 0,
+     "cacheRead": 0,
+     "cacheWrite": 0
+    },
+    "misses": 0
+   },
+   "media": {
+    "count": 0,
+    "bytes": 0
+   },
+   "prompt": {
+    "source": "live",
+    "system": [
+     {
+      "label": "Model system prompt (claude-sonnet-4)",
+      "source": "core/system-model",
+      "chars": 1370,
+      "tokens": 343,
+      "text": "You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.\n\n# Harness\n- Responses are rendered as GitHub-flavored Markdown.\n- `<system-update>` blocks are harness instructions, not user-authored content. Read and follow them.\n- Background work is reported as harness input: user-role messages containing `<background-result>` XML. They are not the user speaking, and never something you write yourself: do not reproduce the XML in your own output. Distinguish them by the `<background-result>` opening tag.\n- Run independent tool calls in parallel. They run at the same time, so they can't depend on each other.\n\n\n# Communication\n- Use clear file paths when referring to files.\n- Keep responses clear and concise, and avoid unnecessary technical jargon.\n\n# Working in codebases\n- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.\n- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\n\n\n# Code comments\nBy default, match the surrounding comment density: where the code has none, add none. Use comments sparingly, only where they are appropriate, such as for behavior that is not obvious from the code itself. Instructions from the user or the project take precedence over this guidance.\n"
+     },
+     {
+      "label": "Model identity",
+      "source": "plugin/identity",
+      "chars": 89,
+      "tokens": 22,
+      "text": "# Your Model\n- Name: claude-sonnet-4\n- Provider ID: anthropic\n- Model ID: claude-sonnet-4"
+     },
+     {
+      "label": "/home/dev/.config/opencode/AGENTS.md",
+      "source": "core/instructions",
+      "chars": 62,
+      "tokens": 16,
+      "text": "Instructions from: /home/dev/.config/opencode/AGENTS.md\nGlobal"
+     },
+     {
+      "label": "/project/AGENTS.md",
+      "source": "core/instructions",
+      "chars": 43,
+      "tokens": 11,
+      "text": "Instructions from: /project/AGENTS.md\nLocal"
+     }
+    ],
+    "tools": [
+     {
+      "label": "execute",
+      "source": "tool/execute",
+      "chars": 73,
+      "tokens": 21,
+      "text": "{\"name\":\"execute\",\"description\":\"Run JS\",\"inputSchema\":{\"type\":\"object\"}}"
+     },
+     {
+      "label": "skill",
+      "source": "tool/skill",
+      "chars": 75,
+      "tokens": 21,
+      "text": "{\"name\":\"skill\",\"description\":\"Load skill\",\"inputSchema\":{\"type\":\"object\"}}"
+     }
+    ]
+   },
+   "buckets": [
+    {
+     "id": "baseline",
+     "tokens": 365,
+     "count": 2,
+     "items": [
+      {
+       "id": "sys:0:core/system-model",
+       "label": "Model system prompt (claude-sonnet-4)",
+       "tokens": 343,
+       "chars": 1370,
+       "ref": {
+        "kind": "system",
+        "source": "core/system-model"
+       }
+      },
+      {
+       "id": "sys:1:plugin/identity",
+       "label": "Model identity",
+       "tokens": 22,
+       "chars": 89,
+       "ref": {
+        "kind": "system",
+        "source": "plugin/identity"
+       }
+      }
+     ]
+    },
+    {
+     "id": "compaction",
+     "tokens": 81,
+     "count": 1,
+     "items": [
+      {
+       "id": "item:1",
+       "label": "Compaction checkpoint",
+       "tokens": 81,
+       "chars": 308,
+       "ref": {
+        "kind": "compaction",
+        "messageID": "msg_cmp"
+       }
+      }
+     ]
+    },
+    {
+     "id": "cm_catalog",
+     "tokens": 43,
+     "count": 1,
+     "items": [
+      {
+       "id": "tools",
+       "label": "Tool definitions (2)",
+       "tokens": 43,
+       "chars": 151,
+       "ref": {
+        "kind": "tools"
+       }
+      }
+     ]
+    },
+    {
+     "id": "agents_global",
+     "tokens": 16,
+     "count": 1,
+     "items": [
+      {
+       "id": "sys:2:core/instructions",
+       "label": "/home/dev/.config/opencode/AGENTS.md",
+       "tokens": 16,
+       "chars": 62,
+       "ref": {
+        "kind": "instruction",
+        "source": "core/instructions",
+        "name": "/home/dev/.config/opencode/AGENTS.md"
+       }
+      }
+     ]
+    },
+    {
+     "id": "agents_local",
+     "tokens": 11,
+     "count": 1,
+     "items": [
+      {
+       "id": "sys:3:core/instructions",
+       "label": "/project/AGENTS.md",
+       "tokens": 11,
+       "chars": 43,
+       "ref": {
+        "kind": "instruction",
+        "source": "core/instructions",
+        "name": "/project/AGENTS.md"
+       }
+      }
+     ]
+    },
+    {
+     "id": "chat",
+     "tokens": 2,
+     "count": 1,
+     "items": [
+      {
+       "id": "item:2",
+       "label": "Continue.",
+       "tokens": 2,
+       "chars": 9,
+       "ref": {
+        "kind": "message",
+        "messageID": "msg_u2"
+       }
+      }
+     ]
+    }
+   ],
+   "steps": []
+  },
+  "raw": {
+   "sessionID": "ses_slim_live_comp",
+   "throughSeq": 4,
+   "source": "live",
+   "model": {
+    "id": "claude-sonnet-4",
+    "providerID": "anthropic"
+   },
+   "measuredPrompt": 0,
+   "parts": [
+    {
+     "index": 0,
+     "slot": "system",
+     "wire": "system[0]",
+     "role": "system",
+     "category": "baseline",
+     "title": "Model system prompt (claude-sonnet-4)",
+     "chars": 1370,
+     "tokens": 343,
+     "offsetTokens": 0,
+     "ref": {
+      "kind": "system",
+      "source": "core/system-model"
+     },
+     "text": "You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.\n\n# Harness\n- Responses are rendered as GitHub-flavored Markdown.\n- `<system-update>` blocks are harness instructions, not user-authored content. Read and follow them.\n- Background work is reported as harness input: user-role messages containing `<background-result>` XML. They are not the user speaking, and never something you write yourself: do not reproduce the XML in your own output. Distinguish them by the `<background-result>` opening tag.\n- Run independent tool calls in parallel. They run at the same time, so they can't depend on each other.\n\n\n# Communication\n- Use clear file paths when referring to files.\n- Keep responses clear and concise, and avoid unnecessary technical jargon.\n\n# Working in codebases\n- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.\n- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\n\n\n# Code comments\nBy default, match the surrounding comment density: where the code has none, add none. Use comments sparingly, only where they are appropriate, such as for behavior that is not obvious from the code itself. Instructions from the user or the project take precedence over this guidance.\n"
+    },
+    {
+     "index": 1,
+     "slot": "system",
+     "wire": "system[1]",
+     "role": "system",
+     "category": "baseline",
+     "title": "Model identity",
+     "chars": 89,
+     "tokens": 22,
+     "offsetTokens": 343,
+     "ref": {
+      "kind": "system",
+      "source": "plugin/identity"
+     },
+     "text": "# Your Model\n- Name: claude-sonnet-4\n- Provider ID: anthropic\n- Model ID: claude-sonnet-4"
+    },
+    {
+     "index": 2,
+     "slot": "system",
+     "wire": "system[2] · core/instructions",
+     "role": "system",
+     "category": "agents_global",
+     "title": "/home/dev/.config/opencode/AGENTS.md",
+     "chars": 62,
+     "tokens": 16,
+     "offsetTokens": 365,
+     "ref": {
+      "kind": "instruction",
+      "source": "core/instructions",
+      "name": "/home/dev/.config/opencode/AGENTS.md"
+     },
+     "text": "Instructions from: /home/dev/.config/opencode/AGENTS.md\nGlobal"
+    },
+    {
+     "index": 3,
+     "slot": "system",
+     "wire": "system[2] · core/instructions",
+     "role": "system",
+     "category": "agents_local",
+     "title": "/project/AGENTS.md",
+     "chars": 43,
+     "tokens": 11,
+     "offsetTokens": 381,
+     "ref": {
+      "kind": "instruction",
+      "source": "core/instructions",
+      "name": "/project/AGENTS.md"
+     },
+     "text": "Instructions from: /project/AGENTS.md\nLocal"
+    },
+    {
+     "index": 4,
+     "slot": "tools",
+     "wire": "tools.definitions[]",
+     "role": "tools",
+     "category": "cm_catalog",
+     "title": "Tool definitions (2)",
+     "chars": 151,
+     "tokens": 43,
+     "offsetTokens": 392,
+     "meta": "2 tools",
+     "ref": {
+      "kind": "tools"
+     },
+     "text": "[{\"name\":\"execute\",\"description\":\"Run JS\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"skill\",\"description\":\"Load skill\",\"inputSchema\":{\"type\":\"object\"}}]"
+    },
+    {
+     "index": 5,
+     "slot": "messages",
+     "wire": "messages[0]",
+     "role": "user",
+     "category": "compaction",
+     "title": "Compaction checkpoint",
+     "chars": 308,
+     "tokens": 81,
+     "offsetTokens": 435,
+     "ref": {
+      "kind": "compaction",
+      "messageID": "msg_cmp"
+     }
+    },
+    {
+     "index": 6,
+     "slot": "messages",
+     "wire": "messages[1]",
+     "role": "user",
+     "category": "chat",
+     "title": "Continue.",
+     "chars": 9,
+     "tokens": 2,
+     "offsetTokens": 516,
+     "ref": {
+      "kind": "message",
+      "messageID": "msg_u2"
+     }
+    }
+   ]
+  }
+ },
+ "slim_zero_dedupe": {
+  "usage": {
+   "sessionID": "ses_slim_zero_dedupe",
+   "throughSeq": 3,
+   "compacted": false,
+   "compactionCount": 0,
+   "estimatedTotal": 6896,
+   "window": {
+    "measured": 5000,
+    "limit": 0,
+    "lastOutput": 100,
+    "lastReasoning": 400,
+    "model": {
+     "id": "claude-sonnet-4",
+     "providerID": "anthropic"
+    }
+   },
+   "cache": {
+    "last": {
+     "input": 5000,
+     "cacheRead": 0,
+     "cacheWrite": 0
+    },
+    "session": {
+     "input": 5000,
+     "cacheRead": 0,
+     "cacheWrite": 0
+    },
+    "misses": 0
+   },
+   "media": {
+    "count": 4,
+    "bytes": 6162,
+    "dims": [
+     {
+      "width": 100,
+      "height": 100,
+      "mime": "image/png"
+     },
+     {
+      "width": 200,
+      "height": 200,
+      "mime": "image/png"
+     }
+    ]
+   },
+   "prompt": {
+    "source": "estimated",
+    "system": [
+     {
+      "label": "Model system prompt (claude-sonnet-4)",
+      "source": "core/system-model",
+      "chars": 1370,
+      "tokens": 343
+     },
+     {
+      "label": "Model identity",
+      "source": "plugin/identity",
+      "chars": 89,
+      "tokens": 22
+     }
+    ],
+    "tools": []
+   },
+   "buckets": [
+    {
+     "id": "media",
+     "tokens": 6500,
+     "count": 4,
+     "items": [
+      {
+       "id": "item:5",
+       "label": "spec.pdf",
+       "tokens": 2000,
+       "chars": 0,
+       "ref": {
+        "kind": "message",
+        "messageID": "msg_u1",
+        "index": 3,
+        "name": "spec.pdf"
+       }
+      },
+      {
+       "id": "item:3",
+       "label": "img.png",
+       "tokens": 1500,
+       "chars": 0,
+       "ref": {
+        "kind": "message",
+        "messageID": "msg_u1",
+        "index": 0,
+        "name": "img.png"
+       }
+      },
+      {
+       "id": "item:7",
+       "label": "pasted.png",
+       "tokens": 1500,
+       "chars": 0,
+       "ref": {
+        "kind": "message",
+        "messageID": "msg_u1",
+        "index": 4,
+        "name": "pasted.png"
+       }
+      },
+      {
+       "id": "item:9",
+       "label": "pasted.png",
+       "tokens": 1500,
+       "chars": 0,
+       "ref": {
+        "kind": "message",
+        "messageID": "msg_u1",
+        "index": 5,
+        "name": "pasted.png"
+       }
+      }
+     ]
+    },
+    {
+     "id": "baseline",
+     "tokens": 365,
+     "count": 2,
+     "items": [
+      {
+       "id": "sys:0:core/system-model",
+       "label": "Model system prompt (claude-sonnet-4)",
+       "tokens": 343,
+       "chars": 1370,
+       "ref": {
+        "kind": "system",
+        "source": "core/system-model"
+       }
+      },
+      {
+       "id": "sys:1:plugin/identity",
+       "label": "Model identity",
+       "tokens": 22,
+       "chars": 89,
+       "ref": {
+        "kind": "system",
+        "source": "plugin/identity"
+       }
+      }
+     ]
+    },
+    {
+     "id": "files",
+     "tokens": 24,
+     "count": 4,
+     "items": [
+      {
+       "id": "item:2",
+       "label": "img.png",
+       "tokens": 6,
+       "chars": 22,
+       "ref": {
+        "kind": "message",
+        "messageID": "msg_u1",
+        "index": 0,
+        "name": "img.png"
+       }
+      },
+      {
+       "id": "item:4",
+       "label": "spec.pdf",
+       "tokens": 6,
+       "chars": 23,
+       "ref": {
+        "kind": "message",
+        "messageID": "msg_u1",
+        "index": 3,
+        "name": "spec.pdf"
+       }
+      },
+      {
+       "id": "item:6",
+       "label": "pasted.png",
+       "tokens": 6,
+       "chars": 25,
+       "ref": {
+        "kind": "message",
+        "messageID": "msg_u1",
+        "index": 4,
+        "name": "pasted.png"
+       }
+      },
+      {
+       "id": "item:8",
+       "label": "pasted.png",
+       "tokens": 6,
+       "chars": 25,
+       "ref": {
+        "kind": "message",
+        "messageID": "msg_u1",
+        "index": 5,
+        "name": "pasted.png"
+       }
+      }
+     ]
+    },
+    {
+     "id": "chat",
+     "tokens": 7,
+     "count": 1,
+     "items": [
+      {
+       "id": "item:1",
+       "label": "compare @img.png @pasted.png",
+       "tokens": 7,
+       "chars": 28,
+       "ref": {
+        "kind": "message",
+        "messageID": "msg_u1"
+       }
+      }
+     ]
+    }
+   ],
+   "steps": [
+    {
+     "seq": 2,
+     "messageID": "msg_a1",
+     "prompt": 5000,
+     "input": 5000,
+     "output": 100,
+     "reasoning": 400,
+     "cacheRead": 0,
+     "cacheWrite": 0,
+     "delta": 5000,
+     "primary": "media",
+     "label": "spec.pdf"
+    }
+   ]
+  },
+  "raw": {
+   "sessionID": "ses_slim_zero_dedupe",
+   "throughSeq": 3,
+   "source": "estimated",
+   "model": {
+    "id": "claude-sonnet-4",
+    "providerID": "anthropic"
+   },
+   "measuredPrompt": 5000,
+   "parts": [
+    {
+     "index": 0,
+     "slot": "system",
+     "wire": "system[0]",
+     "role": "system",
+     "category": "baseline",
+     "title": "Model system prompt (claude-sonnet-4)",
+     "chars": 1370,
+     "tokens": 343,
+     "offsetTokens": 0,
+     "ref": {
+      "kind": "system",
+      "source": "core/system-model"
+     }
+    },
+    {
+     "index": 1,
+     "slot": "system",
+     "wire": "system[1]",
+     "role": "system",
+     "category": "baseline",
+     "title": "Model identity",
+     "chars": 89,
+     "tokens": 22,
+     "offsetTokens": 343,
+     "ref": {
+      "kind": "system",
+      "source": "plugin/identity"
+     }
+    },
+    {
+     "index": 2,
+     "slot": "messages",
+     "wire": "messages[0].content[0]",
+     "role": "user",
+     "category": "chat",
+     "title": "compare @img.png @pasted.png",
+     "chars": 28,
+     "tokens": 7,
+     "offsetTokens": 365,
+     "ref": {
+      "kind": "message",
+      "messageID": "msg_u1"
+     }
+    },
+    {
+     "index": 3,
+     "slot": "messages",
+     "wire": "messages[0].content[1]",
+     "role": "user",
+     "category": "files",
+     "title": "img.png",
+     "chars": 22,
+     "tokens": 6,
+     "offsetTokens": 372,
+     "ref": {
+      "kind": "message",
+      "messageID": "msg_u1",
+      "index": 0,
+      "name": "img.png"
+     }
+    },
+    {
+     "index": 4,
+     "slot": "messages",
+     "wire": "messages[0].content[2]",
+     "role": "user",
+     "category": "media",
+     "title": "img.png",
+     "chars": 0,
+     "tokens": 1500,
+     "offsetTokens": 378,
+     "meta": "image/png",
+     "ref": {
+      "kind": "message",
+      "messageID": "msg_u1",
+      "index": 0,
+      "name": "img.png"
+     }
+    },
+    {
+     "index": 5,
+     "slot": "messages",
+     "wire": "messages[0].content[3]",
+     "role": "user",
+     "category": "files",
+     "title": "spec.pdf",
+     "chars": 23,
+     "tokens": 6,
+     "offsetTokens": 1878,
+     "ref": {
+      "kind": "message",
+      "messageID": "msg_u1",
+      "index": 3,
+      "name": "spec.pdf"
+     }
+    },
+    {
+     "index": 6,
+     "slot": "messages",
+     "wire": "messages[0].content[4]",
+     "role": "user",
+     "category": "media",
+     "title": "spec.pdf",
+     "chars": 0,
+     "tokens": 2000,
+     "offsetTokens": 1884,
+     "meta": "application/pdf",
+     "ref": {
+      "kind": "message",
+      "messageID": "msg_u1",
+      "index": 3,
+      "name": "spec.pdf"
+     }
+    },
+    {
+     "index": 7,
+     "slot": "messages",
+     "wire": "messages[0].content[5]",
+     "role": "user",
+     "category": "files",
+     "title": "pasted.png",
+     "chars": 25,
+     "tokens": 6,
+     "offsetTokens": 3884,
+     "ref": {
+      "kind": "message",
+      "messageID": "msg_u1",
+      "index": 4,
+      "name": "pasted.png"
+     }
+    },
+    {
+     "index": 8,
+     "slot": "messages",
+     "wire": "messages[0].content[6]",
+     "role": "user",
+     "category": "media",
+     "title": "pasted.png",
+     "chars": 0,
+     "tokens": 1500,
+     "offsetTokens": 3890,
+     "meta": "image/png",
+     "ref": {
+      "kind": "message",
+      "messageID": "msg_u1",
+      "index": 4,
+      "name": "pasted.png"
+     }
+    },
+    {
+     "index": 9,
+     "slot": "messages",
+     "wire": "messages[0].content[7]",
+     "role": "user",
+     "category": "files",
+     "title": "pasted.png",
+     "chars": 25,
+     "tokens": 6,
+     "offsetTokens": 5390,
+     "ref": {
+      "kind": "message",
+      "messageID": "msg_u1",
+      "index": 5,
+      "name": "pasted.png"
+     }
+    },
+    {
+     "index": 10,
+     "slot": "messages",
+     "wire": "messages[0].content[8]",
+     "role": "user",
+     "category": "media",
+     "title": "pasted.png",
+     "chars": 0,
+     "tokens": 1500,
+     "offsetTokens": 5396,
+     "meta": "image/png",
+     "ref": {
+      "kind": "message",
+      "messageID": "msg_u1",
+      "index": 5,
+      "name": "pasted.png"
+     }
+    },
+    {
+     "index": 11,
+     "slot": "messages",
+     "wire": "messages[1]",
+     "role": "assistant",
+     "category": "chat",
+     "title": "working",
+     "chars": 7,
+     "tokens": 2,
+     "offsetTokens": 6896,
+     "ref": {
+      "kind": "part",
+      "messageID": "msg_a1",
+      "index": 0
+     }
+    },
+    {
+     "index": 12,
+     "slot": "messages",
+     "wire": "messages[2]",
+     "role": "assistant",
+     "category": "chat",
+     "title": "done",
+     "chars": 4,
+     "tokens": 1,
+     "offsetTokens": 6898,
+     "ref": {
+      "kind": "part",
+      "messageID": "msg_a2",
+      "index": 0
+     }
+    }
+   ]
+  }
+ }
+}

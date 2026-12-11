@@ -302,6 +302,22 @@ impl Backend for Engine {
         self.revert_commit(&req.session_id).await
     }
 
+    async fn experimental_session_context_usage(
+        &self,
+        _ctx: &RequestContext,
+        req: ExperimentalSessionContextUsageRequest,
+    ) -> Result<SessionContextUsageInfo, ApiError> {
+        self.context_usage(&req.session_id, req.top_items, req.include_text == Some(true)).await
+    }
+
+    async fn experimental_session_context_raw(
+        &self,
+        _ctx: &RequestContext,
+        req: ExperimentalSessionContextRawRequest,
+    ) -> Result<SessionContextUsageRawInfo, ApiError> {
+        self.context_raw(&req.session_id, req.include_prompt == Some(true)).await
+    }
+
     async fn session_context(&self, _ctx: &RequestContext, req: SessionContextRequest) -> Result<Vec<SessionMessageInfo>, ApiError> {
         self.context(&req.session_id)
     }

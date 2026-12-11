@@ -23,6 +23,7 @@ pub mod codemode_snapshots;
 pub mod compaction;
 pub mod compaction_lists;
 pub mod config_watch;
+pub mod context_usage;
 pub mod console_artifacts;
 pub mod console_config;
 pub mod console_watches;

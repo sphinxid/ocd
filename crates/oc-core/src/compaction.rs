@@ -276,7 +276,7 @@ const VIDEO_BASE64_PER_TOKEN: u64 = 500;
 const AUDIO_BASE64_PER_TOKEN: u64 = 650;
 
 /// `estimateMedia`: audio and video are counted by their size; a video costs at least what one frame, an image, does.
-fn estimate_media(mime: &str, base64_length: usize) -> u64 {
+pub fn estimate_media(mime: &str, base64_length: usize) -> u64 {
     let t = mime.to_lowercase();
     let length = base64_length as u64;
     if t.starts_with("image/") {
