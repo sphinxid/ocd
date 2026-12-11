@@ -22,6 +22,8 @@ enum Reply {
     Tool(&'static str, Value),
     /// Wait for the notify, then answer with text.
     Gated(Arc<tokio::sync::Notify>, String),
+    /// Wait for the notify, then call the tool.
+    GatedTool(Arc<tokio::sync::Notify>, &'static str, Value),
 }
 
 /// A request as the responder sees it: whether it is a subagent's (its history holds the subagent prefix), the last
@@ -173,12 +175,25 @@ fn wait_command(app: &App, release: &std::path::Path) -> String {
     }
 }
 
+/// Creates the release files when dropped, so a failure while a background command still waits for one ends the test
+/// rather than hanging it: dropping the runtime waits for the blocking task reading that command's output.
+struct ReleaseOnDrop(Vec<std::path::PathBuf>);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::write(path, "go");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subagent_reports() {
     let root = std::env::temp_dir().join(format!("oc-subreport-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let project = root.join("project");
     std::fs::create_dir_all(&project).unwrap();
+    let _release = ReleaseOnDrop(vec![root.join("release-a"), root.join("release-b")]);
     for (k, v) in [("XDG_DATA_HOME", "data"), ("XDG_CONFIG_HOME", "config"), ("XDG_STATE_HOME", "state"), ("XDG_CACHE_HOME", "cache")] {
         unsafe { std::env::set_var(k, root.join(v)) };
     }
@@ -210,6 +225,10 @@ async fn subagent_reports() {
                     Reply::Gated(gate, t) => {
                         gate.notified().await;
                         text(&t)
+                    }
+                    Reply::GatedTool(gate, name, args) => {
+                        gate.notified().await;
+                        tool(name, &args, n)
                     }
                 }
             }
@@ -360,6 +379,10 @@ async fn subagent_reports() {
     let p = h.session("Parent", None).await;
     let args = launch("child review", "review the child fixture");
     let cmd = command.clone();
+    // The grandchild starts its work once the child's first busy period has ended: a grandchild report arriving while
+    // the child is still answering its launch joins that period, and the root would see one report, not two.
+    let go = Arc::new(tokio::sync::Notify::new());
+    let gate = go.clone();
     h.respond(move |req| {
         if !req.child {
             return parent(req, &args);
@@ -372,7 +395,7 @@ async fn subagent_reports() {
             } else if req.last.contains("\"tool\"") {
                 Reply::Text("grandchild started tests".into())
             } else {
-                Reply::Tool("shell", json!({"command": cmd, "background": true, "description": "Wait"}))
+                Reply::GatedTool(gate.clone(), "shell", json!({"command": cmd, "background": true, "description": "Wait"}))
             }
         } else if req.last.contains("grandchild finished") {
             Reply::Text("child saw grandchild finish".into())
@@ -388,6 +411,7 @@ async fn subagent_reports() {
     let first_root = h.wait_reports(&p, 1).await;
     let child = h.child_of(&p);
     assert!(first_root[0].1.contains("child launched grandchild") && first_root[0].1.contains("Background work still running:"), "{}", first_root[0].1);
+    go.notify_one();
     let first_child = h.wait_reports(&child, 1).await;
     let grandchild = first_child[0].2["childID"].as_str().unwrap().to_string();
     assert!(first_child[0].1.contains("grandchild started tests") && first_child[0].1.contains("Background work still running:\n- shell ("));
