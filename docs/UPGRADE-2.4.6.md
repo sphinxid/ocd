@@ -535,11 +535,12 @@ Filled in as batches land.
   (`metadata.notice: "repl-reset"`) once the REPL is empty after a completed `execute` call or a compaction, except on
   a retry. The projector forks the row (if the cell is within the fork), deletes it on a committed revert at or before
   its cell and on removal; a staged revert cancels the session's background REPL scripts (`markBackground`) and drops
-  the interpreter, and closing a subagent child forgets its REPL (#68385, #68401). Tests: `tests/codemode_repl.rs`
-  (upstream's `repl.test.ts` without its suspend and resume cases, plus another build's row, a missing blob and
-  overlapping cells) and `tests/codemode_repl_session.rs` (flags, description, fork, revert, notice, removal). Side by
-  side with the 2.4.6 binary (`repl246`, 3 scenarios): 3 identical; `fcm231`, `fcm245` and `fcm246` unchanged. For
-  S16 (resume by replay): a cell's run ID is the durable run's, `Repl::active_runs` lists a session's live runs, the
-  saved row is the state at the last finished cell, and `oc_core::codemode_runs` still refuses every suspend, so a
-  resumed run starts on that row; upstream's `suspendEntryOnce`, `resume` and `dropResumed` are the parts left.
-  Fenced suite: 4,446 passed, 14 ignored, none failed.
+  the interpreter, and closing a subagent child forgets its REPL (#68385, #68401; the TODO S13 left in `close_agent`).
+  Tests: `tests/codemode_repl.rs` (upstream's `repl.test.ts` without its suspend and resume cases, plus another
+  build's row, a missing blob and overlapping cells) and `tests/codemode_repl_session.rs` (flags, description, fork,
+  revert, notice, a closed child's REPL forgotten, removal). Side by side with the 2.4.6 binary (`repl246`, 3
+  scenarios): 3 identical; `fcm231`, `fcm245` and `fcm246` unchanged. For S16 (resume by replay): a cell's run ID is
+  the durable run's, `Repl::active_runs` lists a session's live runs, the saved row is the state at the last finished
+  cell, and `oc_core::codemode_runs` still refuses every suspend, so a resumed run starts on that row; upstream's
+  `suspendEntryOnce`, `resume` and `dropResumed` are the parts left. Fenced suite (on main with S13): 4,448 passed,
+  14 ignored, none failed.

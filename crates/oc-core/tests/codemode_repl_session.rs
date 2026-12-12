@@ -236,6 +236,24 @@ async fn repl_in_a_session() {
     prompt(s1.id.clone(), vec![text("Still fine.")]).await;
     assert_eq!(notices(&app, &s1.id), 1, "the REPL has state again");
 
+    // Closing a subagent child (`agent()` close) forgets its REPL interpreter; its saved state stays.
+    let child = app
+        .sessions
+        .create(CreateInput {
+            location: Some(LocationRef { directory: on.display().to_string(), workspace_id: None }),
+            parent_id: Some(s1.id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(engine.select(&child.id).await.unwrap().snapshot.subagent);
+    prompt(child.id.clone(), vec![execute("call_child", "const inChild = 3; inChild"), text("Child.")]).await;
+    assert!(output(&app, &child.id, "call_child").contains("3"), "{}", output(&app, &child.id, "call_child"));
+    assert!(oc_core::codemode_repl::global().is_warm(&child.id));
+    oc_core::codemode_agents::close_agent(&app, &child.id).await;
+    assert!(!oc_core::codemode_repl::global().is_warm(&child.id));
+    assert!(saved(&app, &child.id).is_some());
+
     // Removing the session deletes its saved state.
     assert!(saved(&app, &s1.id).is_some());
     app.sessions.remove(&s1.id).unwrap();
