@@ -131,7 +131,7 @@ build` of `packages/app` with `OPENCODE_CHANNEL`, `VITE_OPENCODE_SERVER_MODE=ori
 git-ignored `packages/app/dist`, as upstream's build does), every file but source maps
 brotli-compressed at quality 11, sorted, in `app-archive.ts`'s format. The result is
 byte-identical to the archive upstream's `script/build.ts` embeds for the same channel and
-version (the 2.4.5 release serves the same index page, which names the hashed assets); the script
+version (the 2.4.6 release serves the same index page, which names the hashed assets); the script
 refuses output that mentions the checkout, the repo or `$HOME`. `build.rs` embeds
 `OCD_WEB_UI_ARCHIVE` (build-time env) or `crates/ocd/web-ui/app-archive.bin` with
 `include_bytes!` after checking that its index decodes (a bad file is skipped with a cargo

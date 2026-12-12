@@ -2,8 +2,9 @@
 
 [← Compatibility](COMPATIBILITY.md)
 
-Status: planned (2026-12-10). ocd tracks opencode 2.4.5 ([UPGRADE-2.4.5.md](UPGRADE-2.4.5.md)) and was released
-as v0.5.5. Upstream released 2.4.6 (commit `9f37636`) on Dec 8, 186 commits after 2.4.5.
+Status: done (2026-12-12); ocd now reports 2.4.6, and its releases, web UI and plugin helper are built from the
+`v2.4.6` tag (commit `9f37636`). Before, ocd tracked opencode 2.4.5 ([UPGRADE-2.4.5.md](UPGRADE-2.4.5.md)) and was
+released as v0.5.5. Upstream released 2.4.6 (commit `9f37636`) on Dec 8, 186 commits after 2.4.5.
 
 How it was planned: six read-only reviews of the tree diff `v2.4.5..v2.4.6`, one each for core, Code Mode and
 automations, providers and MCP, the TUI and CLI, machines and the rest, and the Code Mode language (psychoscript
@@ -99,8 +100,6 @@ Left out:
   (40–60 days).
 
 ## Checks
-
-Filled in as batches land.
 
 - **S0** (done): the flag registry follows 2.4.6 (`model_speeds` gone from the registry and the config, so service
   tiers are never listed as speeds; `codemode_repl` added with upstream's text and opt-in only like `todo`, so `all`
@@ -516,9 +515,9 @@ Filled in as batches land.
   foreground call (`tests/codemode_restart.rs`); the last two fail without the change. Side by side with the 2.4.6
   binary (`cma246`, 3 scenarios): all identical (the child's background script outliving its turn, a child without
   `full_codemode`, and the guide's drop, return and removal); 2.4.5 against 2.4.6 on the same group returns the
-  interim text and shows no notice. `cma245` is unchanged (5 of 6, `cma245_script_end` as before). Left: closing a
-  child also forgets its REPL in 2.4.6 (`repl.forget`), which comes with the REPL host (S15; a TODO marks the spot in
-  `close_agent`). Fenced suite: 4,433 passed, 14 ignored, 1 failed under load (`oc-git`
+  interim text and shows no notice. `cma245` is unchanged (5 of 6, `cma245_script_end` as before). Closing a
+  child also forgets its REPL in 2.4.6 (`repl.forget`); that came with the REPL host (S15 calls
+  `codemode_repl::global().forget(child_id)` in `close_agent`). Fenced suite: 4,433 passed, 14 ignored, 1 failed under load (`oc-git`
   `captures_concurrently_from_independent_services`, which this batch does not touch; it passed when rerun alone).
 - **S15** (done): the Code Mode REPL host (`oc_core::codemode_repl`), on only when both `codemode_repl` and
   `full_codemode` apply (`Snapshot::repl`; `subagent` marks a child session). Each session keeps one warm S14
@@ -587,3 +586,58 @@ Filled in as batches land.
   a REPL cell, a live fetch body refused), as in `fcm246_restart_foreground_script`; the run found the notice's
   location (fixed). `fcm246`, `repl246` and `daemon231` unchanged or better; `fcm231` and `fcm245` as before.
   Fenced suite: 4,462 passed, 14 ignored, none failed.
+- **S17** (done): ocd reports 2.4.6 (`--version`, the service registration, the User-Agent, and `ocd-2.4.6` as the
+  models.dev cache's version, so its `v5` rows are fenced from 2.4.5's); the release workflows, the web UI build and
+  `host.js` use the `v2.4.6` tag (2.4.6 still pins bun 1.4.4, in `packageManager` and its release workflow). The
+  plugin helper bundles 2.4.6's plugin package: a Promise plugin's artifact provider reaches the host whole
+  (`...definition`: audiences, `defaultAudience`, `destination(target)`, an optional `read(id, receipt)`,
+  `delete(id, receipt)`), so S9's Promise test now always runs, and a Promise sign-in's `authorize` or `refresh` that
+  rejects is a failure rather than a defect. The hook chain follows core's `PluginHooks.trigger` (S4's carry-over,
+  #68531): after each plugin's `session.context`, `.compaction`, `.generate` or `.title` hook, a `native` it set on a
+  message or part is shown to the next plugin as `providerMetadata`. `host.js` is 2.6 MiB (2,759,086 bytes, sha256
+  `f5cc1306…d868e`) and the same on three rebuilds. The bundled catalog was already 2.4.6's (S1). The web UI is built
+  from v2.4.6 with the release's version, and ocd serves the same pages as the 2.4.6 binary (`errors_not_found`).
+  Fixed after the side-by-side run: with `home_memory` on, a booting location announces `reference.updated` right
+  after `agent.updated`, where `opencode.home-memory` adds the `files` reference (`fcm231_all_flags`). Tests: two
+  plugins in a row through the real helper (one rebuilding messages with `native`, one reporting what it sees), the
+  Promise artifact provider, and the boot order with `home_memory`. Side by side with the 2.4.6 binary, a release build
+  of ocd, every group (426 scenarios; `fcm231_all_flags` runs again now that the harness forces `machines: false`), two
+  shards and then every difference rerun alone: **402 of 426 identical**. Left, 24, recorded in
+  [PARITY.md](PARITY.md): the order of a foreground job's `experimental.job.updated` against the step's usage update
+  (13: `loop_shell_tool`, `tools227_shell`, `tools22_repair_builtin`, `session225_tool_misses`,
+  `session241_tool_repair`, `stop_long_run_compaction`, `fcm231_tools`, `fcm231_env_flag`, `fcm231_all_flags`,
+  `fcm245_bun`, `session241_structured_order`, `fcm246_handoff_refuses_scripts`, `fcm246_cancel_foreground_script`);
+  `seq` numbers one lower after a planned restart (`fcm246_restart_foreground_script` and three `resume246`
+  scenarios); the completion order of parallel tool results (two `media246` scenarios); the unawaited `llm()` of
+  `cma245_script_end`; timing (`stop_retry_exhausted`); tied fuzzy matches (`readonly_fs`); the renames (`cli_help`);
+  and the random push key (`push243_devices`). Fenced suite (next to the side-by-side shards, before the boot-order
+  fix and its test): 4,463 passed, 14 ignored, none failed.
+
+## Left after the catch-up
+
+- **Not ported (decided):** `rich_media` (inline images and video in the TUI, the media viewer, picture-in-picture,
+  and the prompt videos kept in `<state>/prompt-media`); Google AI plan (local-only upstream).
+- **Opt-in, ported differently:** Code Mode resume replays a script from its journal instead of restoring an
+  interpreter snapshot (S16), so a durable shell or `agent()` call in flight, any Bun call and overlapping REPL cells
+  refuse the save, the agents' limit counters are not replayed, a re-run that goes another way is reported lost, and
+  refusal reasons are logged rather than shown; a restored REPL session loses suspended generators, pending promises
+  and host-made functions (S14). Not ported from upstream's tests for the same reason: execute-durable's reconnect to
+  a durable call's work, its ordering across a suspend and its wait/cancel races during a slow save,
+  durable-tool-restart's shell reattach and two scripts in one step, and repl.test's staged blobs and multi-cell
+  siblings on resume.
+- **Opt-in in a release build, left from 2.4.5:** Code Mode's `Bun` file and glob API and image or video references on a machine path,
+  video-generate's chunked machine input (#68810), the shell's `retain`/`release` around a durable call, and the
+  compaction collect step for `agent()` marker children. `opencode_api` and `google_ai_plan` are never on in a
+  release build.
+- **Excluded:** iroh relays (`machine_relays`, relay throttling, invite relay URLs) and peer links between machines
+  (with #68363's grant revocation and `peer-accept` on a draining link), workerd's resumable link state, worker pull
+  mode and self-update, the S3, Cloudflare and Vercel artifact publishers, OpenTunnel's public relay, real push relays,
+  and workspace provider alarms.
+- **Not compared side by side:** machines (2.4.6 runs them only with `machines` on, which the machines rule forbids
+  outside tests; the ported tests stand in), a non-loopback peer under the remote access policy (checked with
+  injected peer addresses, as upstream's test does), sending push notifications (a local mock relay stands in), and
+  the TUI changes (compared in a pty instead).
+- **Small known differences:** the Code Mode number formats of `es-AR`, `es-419`, `ar-EG`, `hi-IN` and `tr-TR`,
+  upstream's lazy read of an iterator's `next`, three of upstream's `parity.test.ts` entries skipped in the replay, an
+  `llm()` call a script returns before awaiting is never sent, the order of description matches in slash autocomplete, the
+  unreachable-host wording of `--server`, and the event-order and timing differences above.

@@ -5,7 +5,7 @@ It has the same CLI, TUI, HTTP API, config files and data folders, and it starts
 
 - **Drop-in:** it reads your `opencode.json`, `.opencode/`, `~/.config/opencode`, sessions, credentials, plugins
   and `OPENCODE_*` variables. Only the program is renamed: the binary is `ocd` and the logo reads `opencode-d`.
-- **Up to date:** it tracks opencode **2.4.5** (tag `v2.4.5`, commit `891bb1b`) and is compared against it side by
+- **Up to date:** it tracks opencode **2.4.6** (tag `v2.4.6`, commit `9f37636`) and is compared against it side by
   side ([how](docs/COMPATIBILITY.md#how-it-is-compared)).
 - **One self-contained binary:** TUI, server and web UI. It upgrades itself from its own releases with `ocd upgrade`.
 
@@ -50,28 +50,28 @@ instantly. Manage it with `ocd service status|stop|restart`, or run `ocd --stand
 
 ## Speed and size
 
-Linux x86_64, the official opencode 2.4.5 release binary and the ocd v0.5.5 release binary, the same mock model and
-isolated folders; medians of 9 runs (5 server starts), measured 2026-12-07:
+Linux x86_64, the official opencode 2.4.6 release binary and a release build of ocd tracking 2.4.6, the same mock
+model and isolated folders; medians of 9 runs (5 server starts), measured 2026-12-12:
 
-| Measure | opencode 2.4.5 | ocd v0.5.5 |
+| Measure | opencode 2.4.6 | ocd |
 |---|---:|---:|
-| `run` with one tool call | 2.07 s | **0.71 s** |
-| Server ready after start | 383 ms | **79 ms** |
-| Idle server memory | 141 MB | **35 MB** |
-| Peak memory during `run` | 298 MB | **245 MB** |
-| Binary size (web UI included) | 272 MB | **113 MB** |
+| `run` with one tool call | 1.87 s | **0.60 s** |
+| Server ready after start | 290 ms | **57 ms** |
+| Idle server memory | 133 MB | **36 MB** |
+| Peak memory during `run` | 298 MB | **242 MB** |
+| Binary size (web UI included) | 273 MB | **117 MB** |
 
 ## Compatibility at a glance
 
 | Status | Areas |
 |---|---|
-| ✅ **Same as upstream** | Sessions and history, the agent loop, permissions, built-in tools, Code Mode, agents/commands/skills, config and policies, all chat providers and sign-in methods (API keys, OAuth, ChatGPT, GitHub Copilot, Azure, AWS and Google cloud credentials, the Claude Agent provider), MCP servers, server plugins and AI SDK packages, the editor integration (ACP), the full TUI (Markdown math and Mermaid diagrams included) and `ocd mini`, web UI, HTTP API (205 endpoints), `/goal`, session warming, background compaction, background service, push notifications for the mobile apps, git and worktrees, Mercurial, the desktop browser attachment, `--wizard`, v1 history import, and the opt-in features of 2.4.3 and 2.4.5 (full Code Mode, Code Mode agents, MCP skills, model speeds and others) |
-| 🟡 **Small differences** | Plugins run in a Bun helper that is downloaded on first use; a few error texts; code-block colours in `ocd mini` |
-| ⛔ **Not yet** | TUI plugins, speech models, machines beyond HTTP and WebSocket (iroh, peer links), resuming a Code Mode script after a restart, a few other experimental features |
+| ✅ **Same as upstream** | Sessions and history, the agent loop, permissions, built-in tools, Code Mode, agents/commands/skills, config and policies, all chat providers and sign-in methods (API keys, OAuth, ChatGPT, GitHub Copilot, Azure, AWS and Google cloud credentials, the Claude Agent provider), MCP servers, server plugins and AI SDK packages, the editor integration (ACP), the full TUI (Markdown math and Mermaid diagrams included) and `ocd mini`, web UI, HTTP API (207 endpoints, context usage included), `/goal`, session warming, background compaction, background service, push notifications for the mobile apps, git and worktrees, Mercurial, the desktop browser attachment, `--wizard`, v1 history import, and the opt-in features of 2.4.3, 2.4.5 and 2.4.6 (full Code Mode with resume after a restart, the Code Mode REPL, Code Mode agents, artifacts, home memory, MCP skills and others) |
+| 🟡 **Small differences** | Plugins run in a Bun helper that is downloaded on first use; a few error texts; code-block colours in `ocd mini`; Code Mode scripts resume after a restart by replay rather than from a snapshot, so a few more are reported interrupted |
+| ⛔ **Not yet** | TUI plugins, speech models, machines beyond HTTP and WebSocket (iroh, peer links), the TUI's inline images and video (`rich_media`), a few other experimental features |
 | ✨ **Different on purpose** | A working status line in the TUI, `ocd upgrade` from ocd's own releases, `ocd --version` shows ocd's own version |
 
-364 of 380 side-by-side scenarios produce identical output against opencode 2.4.5; the others differ by the renames,
-timing, event order and the random push notification key. Details: **[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)**.
+402 of 426 side-by-side scenarios produce identical output against opencode 2.4.6; the others differ by the renames,
+timing, event order, event numbering after a planned restart and the random push notification key. Details: **[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)**.
 
 CI runs the whole test suite on macOS, Windows and Linux ARM on every push to main; the side-by-side comparison with
 upstream runs on Linux x86_64.
@@ -81,7 +81,7 @@ upstream runs on Linux x86_64.
 ```sh
 git clone https://github.com/sphinxid/ocd.git && cd ocd
 cargo build --release -p ocd          # needs Rust 1.88+ and a C compiler
-./target/release/ocd --version        # ocd v0.5.5+1a2b3c4 (opencode 2.4.5)
+./target/release/ocd --version        # ocd v0.5.5+3.1a2b3c4 (opencode 2.4.6)
 ```
 
 Web UI, version stamping, tests and releases: **[docs/BUILDING.md](docs/BUILDING.md)**.

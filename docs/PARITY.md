@@ -1,9 +1,11 @@
 # Differential parity: upstream opencode v2 vs ocd
 
-Upstream reference: since the 2.4.5 catch-up (2026-12-06), the official opencode 2.4.5 release binary for Linux x64
-(tag `v2.4.5`, commit `891bb1b`, checksum-verified; reports `2.4.5`, channel `latest`, and serves its web UI). Port:
-`target/debug/ocd` (workspace version 2.4.5, channel `latest`, with the 2.4.5 release's web UI embedded). From
-2026-12-01 to 2026-12-05 the reference was the official 2.4.3 release binary (tag `v2.4.3`, commit `4e517ca`).
+Upstream reference: since the 2.4.6 catch-up (2026-12-10), the official opencode 2.4.6 release binary for Linux x64
+(tag `v2.4.6`, commit `9f37636`, checksum-verified; reports `2.4.6`, channel `latest`, and serves its web UI). Port:
+`target/debug/ocd`, or for the release batch's run `target/release/ocd` (workspace version 2.4.6, channel `latest`,
+with the 2.4.6 release's web UI embedded). From 2026-12-06 to 2026-12-09 the reference was the official 2.4.5 release
+binary (tag `v2.4.5`, commit `891bb1b`); from 2026-12-01 to 2026-12-05 the official 2.4.3 release binary (tag
+`v2.4.3`, commit `4e517ca`).
 From 2026-11-26 to 2026-11-30 the reference was a local
 build of `anomalyco/opencode` at tag `v2.4.1` (commit `6f05140`, built in `packages/cli` with
 `OPENCODE_CHANNEL=detached bun run script/build.ts --single`; reports `0.0.0-detached-<timestamp>`, channel
@@ -24,8 +26,8 @@ upstream sources cited below are relative to `packages/` of that commit unless t
 export PATH=$HOME/.cargo/bin:$PATH
 cargo build -p ocd                          # debug build is enough
 python3 scripts/parity.py --list            # scenarios and groups
-python3 scripts/parity.py -q                # everything (about 25 minutes with a debug build)
-python3 scripts/parity.py --group session   # one group: loop session permission form readonly errors cli plugin websocket stop todo wire22 goal background tools22 hg browser shell225 api225 session225 claude automation image artifact media api227 wire227 tools227 mcp227 run227 acp local api230 freeform230 auth230 subagent tls230 codemode231 api231 providers231 daemon231 partrows mcpopt231 mcp241 warming231 console231 clientmcp231 fcm231 fcm245 claude241 api243 session243 cli243 providers243 mcp243 space243 push243 session245 providers245 mcp245 tools245 opt245 optmcp245 cma245 stream245 providers246 codemode246 automation246 opt246 artifact246 context246 fcm246 cma246 repl246 resume246
+python3 scripts/parity.py -q                # everything (about 2.5 hours; split it with --group to run shards side by side)
+python3 scripts/parity.py --group session   # one group: loop session permission form readonly errors cli plugin websocket stop todo wire22 goal compaction tools22 tools227 hg browser shell225 api225 api227 claude session225 automation image artifact media wire227 run227 mcp227 acp session243 local api230 freeform230 auth230 subagent codemode230 codemode231 tls230 api231 providers231 daemon231 partrows mcpopt231 mcp241 warming231 console231 clientmcp231 fcm231 fcm245 wire241 session241 video claude241 api243 cli243 providers243 mcp243 space243 push243 session245 providers245 mcp245 tools245 opt245 optmcp245 cma245 stream245 automation246 codemode246 providers246 media246 fcm246 context246 artifact246 opt246 cma246 repl246 resume246
 python3 scripts/parity.py 'loop_*' cli_run  # by name or glob
 ```
 
@@ -83,7 +85,7 @@ upgrade while this is the first unused turn). The mock records every upgrade (he
 - epoch-millisecond numbers (any key), ISO timestamps, `duration`/`elapsed`-style keys, `pid` (and the number of a
   backgrounded shell result's `PID:` line);
 - session `slug`s;
-- the build version (`0.0.0-v2-…` or `0.0.0-detached-…` upstream, `2.0.26`, `2.1.4`, `2.2.2`, `2.2.5` or `2.2.7` port) wherever it appears,
+- the build version (`0.0.0-v2-…` or `0.0.0-detached-…` upstream, and every version the port has reported, `2.0.26` to `2.4.6`) wherever it appears,
   the channel in the User-Agent and in the report skill's diagnostics (`v2`/`detached` vs `latest`);
 - the per-run project/state/server paths and URL (identical between runs; masked for readability);
 - pagination cursors are base64url-decoded and normalized instead of masked;
@@ -127,7 +129,7 @@ are also 2.4.5's. The replay corpora above stay as recorded (2.2.2, 2.3.0, 2.3.1
 to theirs, and the records whose result a later version changed are in the skip lists, most of them naming the
 2.4.5 recording that holds the new result.
 
-## Scenarios (381)
+## Scenarios (426)
 
 | group | scenarios |
 |---|---|
@@ -144,7 +146,7 @@ to theirs, and the records whose result a later version changed are in the skip 
 | todo | the experimental todo list (`experimental.todo`). `todo_loop`: the model writes a three-item list, sends an invalid status (input validation error), updates it (a completed long item, a cancelled one, quotes in the in-progress summary), clears it and answers; every full model request (the `todowrite` definition and description, the `execute` catalog without it), the tool results, stored parts, durable and ephemeral events and `plugin.list`. `todo_off`: with `todo: false` the tool is not offered and a call is an unknown tool while `opencode.tool.todo` stays listed; then the config file turns it on (file watching enabled for this scenario) and the next request offers and runs it. `todo_permission`: `permission: {todowrite: "ask"}`, the first ask rejected with feedback, the second answered `always` (saved `todowrite *`) |
 | wire22 | provider wire changes of 2.2: typed Go, budget, model-budget and ChatGPT limit errors, provider-reported costs (incl. a reported 0), shared OpenAI Chat options, an unknown finish reason, text after the finish reason, throttling that mentions tokens (retried, not an overflow), the 1% output headroom, and an MCP server with malformed tools |
 | goal | `/goal`: the reviewer loop to "met", pause/resume/clear, no verdict, pausing by command and by interrupt, and the command/plugin inventory; command replies and errors, `opencode.goal` RPC replies, `rpc.opencode.goal.changed` sequences and the reviewer requests |
-| background | background compaction on (the 2.3.1 default; the retired `experimental.background_compaction: false` no longer turns it off) and off (`compaction.background: false`): the event sequence and the requests the provider receives (group `compaction`) |
+| compaction | background compaction on (the 2.3.1 default; the retired `experimental.background_compaction: false` no longer turns it off) and off (`compaction.background: false`): the event sequence and the requests the provider receives |
 | tools22 | tool changes of 2.2: webfetch redirects (a chain, a denied target, a `file:` target), patch moves, a subagent asked to use a decision model, `$0` in commands |
 | hg | Mercurial repositories (needs `hg` on `PATH`, otherwise recorded as skipped; the helper fixes author, date and config so changeset and project IDs match): a clean repo with every vcs endpoint and mode, worktree list/create, every kind of change (modified, added, removed, missing, moved, untracked files and folders, binary and BOM files), named branches and `.hg/branch` changes, a repo with no commits, git and hg nested both ways, `vcs.init?provider=hg`, a session with a write tool |
 | browser | the desktop browser attachment against a stand-in desktop (`scripts/parity/browser.py`, answering like a 2.4.1 desktop): attach, replace and detach with the control events and session permissions, the `browser.*` Code Mode tools and what the model receives, tool errors, a desktop leaving mid-request, the 60 s timeout, tunnels, the attachment ending with its session, its location or the plugin; from 2.4.1 workspace files in tabs (`path`: an HTML file in a tab, another in the file panel, line links and `file:`/`workspace:` addresses, and the refusals before the desktop hears of a call), `wait` (pauses, text, a URL, an element polled until visible, `met: false`), `tabs.list` and `[browser.not_attached]` without a desktop, the open tabs an unknown tab lists, aliases and async scripts, configured `[browser.denied]` refusals, and a subagent's session losing its copied grant |
@@ -166,6 +168,7 @@ to theirs, and the records whose result a later version changed are in the skip 
 | providers243 | 2.4.3 provider changes at the mock (`scripts/parity/providers243.py`): a plugin tool declaring `freeform: {type: "text", field: "script"}` beside `timeout` and `background` (fixture `freeform-options-plugin`) as a custom tool with the `// @options:` line's grammar and description, a streamed call with the line run with its parsed input and replayed as written, a malformed line, and the same tool on a text-only model; the base system prompt by model ID (GPT-6.2, GPT, the default for Kimi, Meta appended for Muse); the catalog v4 embedding, transcription and realtime models of the bundled snapshot listed by type |
 | providers245 | 2.4.5 provider changes at the mock (`scripts/parity/providers245.py`): the catalog's Gemini models routed by models.dev's `recommended_api` (Interactions for 3.5 Flash, streamGenerateContent for 2.5 Flash), an Interactions error naming the API (`google/interactions`), thinking streamed with an empty signature replayed until the gateway rejects it and then left out, a NewAPI `sensitive_words_detected` 500 as content policy, and an OpenAI-compatible model without a base URL |
 | providers246 | 2.4.6 provider changes at the mock (`scripts/parity/providers246.py`): a Responses read tool round trip whose replayed `function_call` carries `status: "completed"`, a Responses WebSocket chain that continues (`previous_response_id` and only the new input) across steps whose `max_output_tokens` changed (the context left after large reported inputs), choice options without a description on the OpenAI decisions route (`description: ""`) and in System One criteria (`""`), and the provider sign-ins' loopback servers (Poe, OpenAI's browser login, ChatGPT token sharing, GitLab on a local instance): another path, a POST (which OpenAI's handlers accept, ending that sign-in), the wrong state with an error, no code, a declined sign-in, a good redirect (held until GitLab's local token endpoint refuses it, a second one meanwhile getting 409), with the pages and the attempts' outcomes (only the status of an exchange that met the dead proxy) |
+| media246 | 2.4.6 media (`scripts/parity/media246.py`): the read tool on MP3, WAV, MP4, WebM, Matroska and AVI files, a mislabelled JPEG and a broken PNG on the OpenAI-compatible route; the same plus a password-protected, an owner-password and a plain PDF on Gemini's generate-content route, where audio and video go out as media; a media-count 400 then success (the retry trimmed to the newest image with the removal notice); a 413 before any output that compacts and continues |
 | context246 | 2.4.6's context usage routes (`scripts/parity/context246.py`): `GET /api/experimental/session/{id}/context/usage` and `.../context/raw` in every shape (plain, `topItems=1`, `topItems=50&includeText=true`, raw with and without `includePrompt`), while the location is live and again after a restart (estimated from the stored instruction values, the request sent without a directory so nothing boots it): two text turns with cached tokens (and before any turn; a 404 for an unknown session, a 400 for a bad ID, `topItems` 0, 51, 2.5 or a word, and booleans that aren't `true`/`false`), shell, a text read and an image read after a prompt image, the same with `experimental.media_blob` (blobs sized from their rows), a direct MCP tool call, a loaded project skill, a manual compaction (before, right after and a turn later), and Code Mode programs that only read, only run the shell and mix an MCP call with a read. Code Mode is denied outside its scenario, and `classify`, `opencode_session_interrupt`, `opencode_models` and `automation_create` everywhere: other batches change their definitions |
 | space243 | 2.4.3 experimental spaces (`scripts/parity/space243.py`, each event stream read on its own `/api/event` connection): `space243_write_sync`, writes across spaces (heads in first-appearance order, deletes as tombstones, a delete of an unset key taking no revision), snapshots and deltas from a cursor, unusable cursors (ahead, another epoch, unparsed, a snapshot continuation), a 510-key snapshot in pages with writes between them, several spaces sharing the 500-row batch, the 1 MiB cap on a write's values, the request checks, and the `space` table with the epoch the server made at start; `space243_streams`, a stream's catch-up and live changes of its spaces only whatever its `types`, a stream following nothing, a subscription replaced and a space unsubscribed, resync for unusable cursors and a catch-up past the batch, the errors (unknown and closed streams, repeated, missing and too many spaces); `space243_restart_and_reset`, the epoch and revisions kept across a restart, a new stream catching up from a cursor saved before it, a reset making saved cursors unusable |
 | push243 | 2.4.3 push notifications (`scripts/parity/push243.py`; no scenario lets either binary send one: no turn, question, permission or failure while a phone is registered, and nothing sent, so nothing to clear): `push243_devices`, registering, renewing and replacing a phone (the server key kept for the same phone key; with the P-256 generator as the phone's key, the stored secret checked against the HKDF of the server key's x coordinate), updates, a phone's and the shared bells, the pause, every refusal (13 callback URLs, bare `?` and `#` accepted, 6 bad keys, past times, unknown phones, bad IDs and levels, bells on a subagent), removal and the `kv` rows; `push243_events_and_sessions`, `experimental.push.updated` for each change and none for a change that changes nothing, a deleted session's bells dropped and an archived one's kept, everything kept across a restart, an expired phone dropped |
@@ -215,6 +218,34 @@ to theirs, and the records whose result a later version changed are in the skip 
 | cma246 | 2.4.6 opt-in `codemode_agents` (`scripts/parity/codemodeagents246.py`): with `full_codemode` too, an `agent()` child that starts a background script and ends its turn while the script still runs; the wait takes the script's notice as the child's next turn and returns that turn's text, not the interim one, without cancelling the script; without `full_codemode`, a child that runs a script and answers; and the guide following the session's agent: the full guide, then (switched to a primary agent denying `subagent`) the notice that agent() and agent.start() went before the `llm()`-only guide, the full guide again, and (an agent denying `execute`) the removal notice |
 
 ## Results
+
+**Run after the 2.4.6 catch-up (batch S17; release build, 2026-12-12):** all 426 scenarios against the official 2.4.6
+binary, ocd built with `cargo build --release` and the 2.4.6 release's web UI embedded (`fcm231_all_flags` runs again:
+the harness now forces `machines: false` under `experimental.all_flags`; no scenario registers a phone with a real
+relay): **402 of 426 identical**. The run (two parallel shards next to the workspace test suite, then every difference
+rerun alone) found one difference that is fixed: with `home_memory` on, the built-in `opencode.home-memory` plugin adds
+the `files` reference between the agents and the commands, so a booting location announces `reference.updated` right
+after `agent.updated` (`fcm231_all_flags`, whose `all_flags` turns `home_memory` on). `tools22_repair_codemode_mcp`
+(a nested call's last progress row) and `hg_init` (upstream's first `vcs.get` answering `{"branch": {}}`) differed
+only in the loaded shard run. The 2.4.5 run's `run227_signal` and `stop_shell_keeps_output` are identical this time.
+Left, 24:
+- a foreground job's `experimental.job.updated` arriving before the step's `session.usage.updated` (2.4.6, like 2.4.5,
+  publishes it after resuming the call): the shell scenarios `loop_shell_tool`, `tools227_shell`,
+  `tools22_repair_builtin` (also the order of two `glob` results, ripgrep's parallel walk), `session225_tool_misses`,
+  `session241_tool_repair`, `stop_long_run_compaction`, and with full Code Mode `fcm231_tools`, `fcm231_env_flag`,
+  `fcm231_all_flags`, `fcm245_bun`, `session241_structured_order`, `fcm246_handoff_refuses_scripts` and
+  `fcm246_cancel_foreground_script`;
+- a planned restart: `seq` numbers one lower in ocd from the restart on (2.4.6 writes one more durable event while the
+  old service shuts down) in `fcm246_restart_foreground_script`, `resume246_foreground_script`, `resume246_repl_cell`
+  and `resume246_refused_live_body`;
+- the completion order of parallel tool results (`media246_read_audio_video_openai_compatible`,
+  `media246_read_media_generate_content`: every read gives the same result);
+- `cma245_script_end` (an `llm()` call the script returns before awaiting: 2.4.6 sends it and aborts it, ocd never
+  sends it);
+- timing: `stop_retry_exhausted` (upstream's extra ephemeral `project.updated`);
+- `readonly_fs` (two directories with the same fuzzy score);
+- `cli_help` (the renames, `upgrade`'s own help and `--version`);
+- `push243_devices` (each server's push key is random).
 
 **2.4.6 `home_memory` and `sqlite_fts` fixes (batch S10; debug build, 2026-12-10):** against the official 2.4.6
 binary, the new `opt246` group is **2 of 2 identical**: two home memory maintenance runs (the state with `pending`
