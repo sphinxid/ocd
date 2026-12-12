@@ -473,8 +473,15 @@ impl Engine {
     /// `recoverCodeModeCalls` (2.4.5): a running execute call whose run has no job row (a foreground script, or one a
     /// handoff settled before its row was written) still names its run. No boot resumes it here: the run is
     /// discarded, and with `full_codemode` on the session is told and the call failed. With the flag off it is
-    /// discarded silently, as a restart did before. Returns the calls it settled.
-    async fn recover_code_mode_calls(&self, session_id: &str, notices: &Notices, pending: &HashSet<String>) -> anyhow::Result<Vec<String>> {
+    /// discarded silently, as a restart did before. A dead Code Mode worker's call is failed without a notice, which
+    /// would wake it for a turn nobody waits on (`cleanupDeadWorker`, 2.4.6 #68401). Returns the calls it settled.
+    async fn recover_code_mode_calls(
+        &self,
+        session_id: &str,
+        notices: &Notices,
+        pending: &HashSet<String>,
+        dead: bool,
+    ) -> anyhow::Result<Vec<String>> {
         if self.app.sessions.get(session_id).is_err() {
             return Ok(Vec::new());
         }
@@ -499,6 +506,11 @@ impl Engine {
                 continue;
             }
             crate::codemode_runs::cancel(&self.app.global.cache, &call.run_id, session_id);
+            if dead {
+                self.fail_code_mode_call(session_id, &call);
+                settled.push(call.call_id);
+                continue;
+            }
             if !full {
                 continue;
             }
@@ -674,6 +686,14 @@ impl Engine {
                 JobRecovery::Subagent { child_session_id, .. } if !active.contains(child_session_id) => {
                     self.app.db.with(|c| crate::session::Sessions::release(c, child_session_id))?;
                 }
+                // A dead worker's script is discarded and its running call failed, with no notice to wake it (2.4.6,
+                // #68401).
+                JobRecovery::Codemode { session_id, .. } => {
+                    crate::codemode_runs::cancel(&self.app.global.cache, &bg.id, session_id);
+                    if let Some(call) = self.code_mode_call_for_run(session_id, &bg.id).filter(|call| call.running) {
+                        self.fail_code_mode_call(session_id, &call);
+                    }
+                }
                 _ => {}
             }
             self.app.jobs.complete_background(&bg.notification_id);
@@ -760,7 +780,7 @@ impl Engine {
         // A foreground execute leaves no job row, so its running call is recovered from the run it saved.
         let pending_ids: HashSet<String> = pending.iter().map(|b| b.id.clone()).collect();
         for session in &suspended {
-            match self.recover_code_mode_calls(session, notices, &pending_ids).await {
+            match self.recover_code_mode_calls(session, notices, &pending_ids, dead.contains(session)).await {
                 Ok(calls) => settled_calls.extend(calls),
                 Err(error) => tracing::warn!(sessionID = %session, error = %error, "failed to recover Code Mode calls"),
             }

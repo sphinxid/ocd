@@ -2,7 +2,7 @@
 //! no interpreter snapshots, so no restart resumes a script: a running execute call whose run saved `{runID}` is
 //! reported interrupted with `full_codemode` on and its part failed, a script job is reported and its running call
 //! failed, the run's snapshot (if one was left) is discarded, and the commands such a call started are stopped. With
-//! the flag off a saved run is discarded silently.
+//! the flag off a saved run is discarded silently. A dead Code Mode worker's call is failed without a notice (2.4.6).
 
 use std::collections::HashSet;
 
@@ -160,9 +160,43 @@ async fn code_mode_runs_are_reported_after_a_restart() {
     running_execute(&app, &flag_off, "msg_off", "call_off", Some(json!({ "runID": "cmr_0001off" })));
     store.write("cmr_0001off", &header("cmr_0001off", &flag_off), &[1]).unwrap();
 
+    // Closed Code Mode workers (session-execution.test.ts, 2.4.6 #68401): one whose script job was still running, one
+    // with a foreground call. Their scripts are discarded and their calls failed, with no notice to wake them.
+    let worker = |parent: String| {
+        let app = app.clone();
+        let directory = on.display().to_string();
+        async move {
+            let id = app
+                .sessions
+                .create(CreateInput {
+                    location: Some(LocationRef { directory, workspace_id: None }),
+                    parent_id: Some(parent),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .id;
+            let mut metadata = oc_schema::Metadata::new();
+            metadata.insert("codemodeAgent".into(), json!({ "childID": id, "structured": false, "closed": true }));
+            app.sessions.set_metadata(&id, metadata).unwrap();
+            id
+        }
+    };
+    let owner = session(&on).await;
+    let dead_job = worker(owner.clone()).await;
+    running_execute(&app, &dead_job, "msg_deadjob", "call_deadjob", Some(json!({ "runID": "cm_0001deadjob" })));
+    insert_job(&app, "msg_deadjobnotice", "cm_0001deadjob", &dead_job, "running");
+    store.write("cm_0001deadjob", &header("cm_0001deadjob", &dead_job), &[1]).unwrap();
+    let dead_fg = worker(owner.clone()).await;
+    running_execute(&app, &dead_fg, "msg_deadfg", "call_deadfg", Some(json!({ "runID": "cmr_0001deadfg" })));
+    store.write("cmr_0001deadfg", &header("cmr_0001deadfg", &dead_fg), &[1]).unwrap();
+
     // `CodeModeSnapshotSweep.keep`: runs referenced by a running call of a claimed session or a running job.
     let kept: HashSet<String> = app.db.with(oc_core::codemode_snapshots::keep).unwrap();
-    assert_eq!(kept, ["cmr_0001fg", "cm_0001job", "cmr_0001off"].into_iter().map(String::from).collect());
+    assert_eq!(
+        kept,
+        ["cmr_0001fg", "cm_0001job", "cmr_0001off", "cm_0001deadjob", "cmr_0001deadfg"].into_iter().map(String::from).collect()
+    );
 
     let engine = Engine::new(app.clone(), &oc_core::services::default_services(&app));
     engine.install();
@@ -219,6 +253,19 @@ async fn code_mode_runs_are_reported_after_a_restart() {
     assert!(app.jobs.pending_background().is_empty());
     // Another session's snapshot is left to its own caller.
     assert!(store.read("cmr_0001other").is_some());
+
+    // "does not wake a dead worker for its interrupted Code Mode call": no notice in its inbox or history, the call
+    // failed, the run discarded, the claim released and nothing running.
+    for (dead, call, run) in [(&dead_job, "call_deadjob", "cm_0001deadjob"), (&dead_fg, "call_deadfg", "cmr_0001deadfg")] {
+        assert!(codemode_notices(&app, dead).is_empty(), "{dead}");
+        assert!(app.db.session_inbox(dead).unwrap().is_empty(), "{dead}");
+        assert_eq!(failed(tool_state(&app, dead, call)), ("aborted".into(), "Interrupted by server restart.".into()));
+        assert!(store.read(run).is_none(), "{run}");
+        let suspended: Option<i64> =
+            app.db.with(|c| c.query_row("SELECT time_suspended FROM session_v2 WHERE id = ?", [dead], |r| r.get(0))).unwrap();
+        assert_eq!(suspended, None, "{dead}");
+        assert!(!app.coordinator().is_active(dead), "{dead}");
+    }
 
     // A call without saved data gets no Code Mode notice here.
     assert!(codemode_notices(&app, &plain).is_empty());

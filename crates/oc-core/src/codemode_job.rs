@@ -271,8 +271,66 @@ pub async fn run(app: Arc<App>, id: String, ctx: ToolContext, output: Output, op
     let Some(notification_id) = job.and_then(|job| job.notification_id) else { return Err(ToolError::interrupted()) };
     // The last progress update is out before the tool row becomes terminal.
     *attached.detached.lock() = true;
-    tokio::spawn(report(app, id.clone(), session_id, notification_id, result_rx, output, worker));
+    let delivery = Delivery::register(&session_id);
+    let job = id.clone();
+    tokio::spawn(async move {
+        let _delivery = delivery;
+        report(app, job, session_id, notification_id, result_rx, output, worker).await;
+    });
     Ok(receipt(&id, options))
+}
+
+/// The deliveries a session's settled scripts are writing, so a wait sees a notice without polling the job table
+/// (`deliveries`, 2.4.6 #68401). Each entry's sender is dropped when its delivery ends.
+type Deliveries = std::collections::HashMap<String, std::collections::HashMap<u64, tokio::sync::watch::Receiver<()>>>;
+static DELIVERIES: std::sync::LazyLock<parking_lot::Mutex<Deliveries>> = std::sync::LazyLock::new(Default::default);
+static DELIVERY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One script's delivery to `session_id`, registered until it is dropped.
+pub struct Delivery {
+    session_id: String,
+    key: u64,
+    _done: tokio::sync::watch::Sender<()>,
+}
+
+impl Delivery {
+    /// Registered before the delivery runs, so a wait that starts meanwhile sees it.
+    pub fn register(session_id: &str) -> Delivery {
+        let key = DELIVERY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (done, rx) = tokio::sync::watch::channel(());
+        DELIVERIES.lock().entry(session_id.to_string()).or_default().insert(key, rx);
+        Delivery { session_id: session_id.to_string(), key, _done: done }
+    }
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        let mut deliveries = DELIVERIES.lock();
+        if let Some(active) = deliveries.get_mut(&self.session_id) {
+            active.remove(&self.key);
+            if active.is_empty() {
+                deliveries.remove(&self.session_id);
+            }
+        }
+        // `_done` drops after this, which ends every wait on it.
+    }
+}
+
+/// `CodeModeJob.waitBackground`: waits for the session's script notices being delivered now to be admitted, and says
+/// whether there were any. A job settles before its delivery runs, so the outbox row alone cannot tell an `agent()`
+/// wait that the script's result reached the child.
+pub async fn wait_background(session_id: &str) -> bool {
+    let active: Vec<tokio::sync::watch::Receiver<()>> =
+        DELIVERIES.lock().get(session_id).map(|active| active.values().cloned().collect()).unwrap_or_default();
+    if active.is_empty() {
+        return false;
+    }
+    futures::future::join_all(active.into_iter().map(|mut rx| async move {
+        // Nothing is ever sent: this returns once the delivery drops its sender.
+        while rx.changed().await.is_ok() {}
+    }))
+    .await;
+    true
 }
 
 /// Admits the script's result in its session once its job settles, and acknowledges the job's row.

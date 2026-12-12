@@ -2205,6 +2205,7 @@ impl ToolRunner for LocalTools {
                         let agents = self.snapshot.agents.then(|| crate::codemode_agents::Setup {
                             app: self.engine.app.clone(),
                             engine: Arc::downgrade(&self.engine),
+                            full_codemode: self.full_codemode,
                         });
                         let mut tool =
                             crate::codemode::ExecuteTool(self.snapshot.clone(), hooks.clone(), self.full_codemode, durable(None), agents);

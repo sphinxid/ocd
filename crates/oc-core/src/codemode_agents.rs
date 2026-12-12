@@ -1,4 +1,4 @@
-//! `codemode_agents` (2.4.5, off in a release build): Code Mode's `agent()`, `agent.start()` and `llm()`
+//! `codemode_agents` (2.4.6, off in a release build): Code Mode's `agent()`, `agent.start()` and `llm()`
 //! (`codemode/agents.ts`, `tool/plugin/codemode-agents.ts`, `tool/plugin/codemode-worker.ts`).
 //!
 //! - `agent(prompt, { schema, agent, model, label, retries })` runs a subagent in a child session marked
@@ -9,6 +9,8 @@
 //! - `llm(prompt, { schema, system, model, label, retries })` is one model call without tools or history, on the
 //!   model's `low` variant unless one is named, asked again up to 3 times while its answer misses the schema.
 //! - After a usage or rate limit no new call starts in that script.
+//! - With `full_codemode` too, an `agent()` wait lets its child take its own background scripts' notices before it
+//!   reads the reply (2.4.6).
 //!
 //! ocd keeps no interpreter snapshots, so a script never resumes after a restart: an `agent()` child whose script
 //! is gone is released and closed at boot, like a worker.
@@ -64,6 +66,9 @@ Scripts you run with `execute` also have this global:
 - `await llm(prompt, { schema?, system?, model?, label?, retries? })` makes one fast model call with no tools and no history (defaults to the model's low variant; pass `model: \"providerID/modelID#variant\"` to pick another, see `tools.opencode.models`). Use it whenever the script already has the text to classify, extract, summarize or verify. After any usage/rate limit, no more calls start.";
 
 pub const REMOVED: &str = "agent(), agent.start() and llm() are no longer available in Code Mode scripts.";
+
+/// Put before the `llm()`-only guide when it replaces the full one.
+pub const GUIDE_DROPPED: &str = "agent() and agent.start() are no longer available in Code Mode scripts; llm() still is.\n\n";
 
 const REMINDER: &str = "You ended without calling structured_output. Call it now with your result, and do nothing else.";
 
@@ -183,7 +188,14 @@ pub fn instruction_source(enabled: bool, can_spawn_agents: bool) -> Source {
         key: INSTRUCTIONS_KEY.into(),
         read,
         initial: Box::new(|v| v.as_str().map(String::from)),
-        changed: Box::new(|previous, current| if previous == current { None } else { current.as_str().map(String::from) }),
+        // Dropping to the `llm()`-only guide says what went (2.4.6, #68998).
+        changed: Box::new(|previous, current| {
+            let current = current.as_str()?;
+            if current == LLM_ONLY_GUIDE && previous.as_str().is_some_and(|p| p.starts_with("## agent()")) {
+                return Some(format!("{GUIDE_DROPPED}{current}"));
+            }
+            Some(current.to_string())
+        }),
         removed: Box::new(|_| Some(REMOVED.into())),
     }
 }
@@ -465,6 +477,39 @@ async fn resume(app: &Arc<App>, session_id: &str) -> Result<(), CallError> {
     }
 }
 
+/// Rounds an `agent()` wait allows its child to take its own script notices before giving up (`BACKGROUND_ROUNDS`).
+const BACKGROUND_ROUNDS: usize = 100;
+
+/// `awaitScripts` (2.4.6, #68385, #68401): a child can end its turn while its own Code Mode script still runs in the
+/// background. The script's notice is a later turn that wakes the child, so wait for it and resume the child again
+/// before reading its reply; closing the child first would cancel the script and report the interim text. A settled
+/// script is no longer in the job table while its delivery admits the notice, so this waits on the delivery.
+async fn await_scripts(app: &Arc<App>, child: &str) -> Option<CallError> {
+    let mut turn = 0;
+    while turn < BACKGROUND_ROUNDS {
+        if crate::codemode_job::wait_background(child).await {
+            continue;
+        }
+        // A wake may already have started the child's next turn, which promotes the notice and leaves none in the
+        // inbox while it still runs. Wait for that turn before reading the reply.
+        if app.coordinator().is_active(child) {
+            app.coordinator().await_idle(child).await;
+            continue;
+        }
+        let notice = crate::inbox::list(&app.bus, child).unwrap_or_default().iter().any(|item| {
+            item.kind == "synthetic" && item.payload.pointer("/metadata/source").and_then(Value::as_str) == Some("codemode")
+        });
+        if !notice {
+            return None;
+        }
+        turn += 1;
+        if let Err(error) = resume(app, child).await {
+            return Some(error);
+        }
+    }
+    None
+}
+
 /// `closeAgent`: marks the child durably closed and stops everything it owns.
 pub async fn close_agent(app: &Arc<App>, child_id: &str) {
     release_worker(child_id);
@@ -476,6 +521,7 @@ pub async fn close_agent(app: &Arc<App>, child_id: &str) {
         let _ = app.sessions.set_metadata(child_id, metadata);
     }
     stop_tree(app, child_id).await;
+    // TODO(REPL host): 2.4.6 also forgets the child's Code Mode REPL here (`repl.forget(childID)`).
 }
 
 fn children(app: &App, session: &str) -> Vec<String> {
@@ -546,6 +592,9 @@ pub fn stop_tree<'a>(app: &'a App, session: &'a str) -> BoxFuture<'a, ()> {
 pub struct Setup {
     pub app: Arc<App>,
     pub engine: Weak<crate::runner::Engine>,
+    /// `full_codemode` at the location: only then does a script outlive its session's turn as a background job, so an
+    /// `agent()` wait also waits for its child's own scripts.
+    pub full_codemode: bool,
 }
 
 /// A run's limit state: once a call hits a usage or rate limit, no more start (`RunState`).
@@ -839,6 +888,7 @@ impl Run {
         let task_prompts = || user_texts(app, child).iter().filter(|t| **t == task).count();
         loop {
             let resumed = resume(app, child).await;
+            let background = if self.setup.full_codemode { await_scripts(app, child).await } else { None };
             let last = last_assistant(app, child);
             let retry = |error: CallError| -> Result<(), CallError> {
                 if error.limit || task_prompts() > retries { Err(error) } else { Ok(()) }
@@ -849,6 +899,9 @@ impl Run {
                 continue;
             }
             resumed?;
+            if let Some(error) = background {
+                return Err(error);
+            }
             let Some(output) = &input.output else {
                 return Ok(Value::String(last.as_ref().map(assistant_text).unwrap_or_default()));
             };
@@ -1570,6 +1623,53 @@ mod tests {
         assert_eq!(title(&long), format!("{}…", "y".repeat(59)));
         assert!(frame("do it", true).ends_with("Task:\ndo it"));
         assert!(frame("do it", false).contains("If asked for JSON, reply with only the JSON"));
+    }
+
+    /// `readInitial` (no `previous`) or `readUpdate`: the values stored after reading `source`, and the text rendered.
+    fn read(source: Source, previous: Option<&Map<String, Value>>) -> (Map<String, Value>, String) {
+        use crate::instructions as i;
+        let hashes: Option<Map<String, Value>> =
+            previous.map(|p| p.iter().map(|(k, v)| (k.clone(), Value::String(i::hash(v)))).collect());
+        let admission = i::diff(std::slice::from_ref(&source), hashes.as_ref()).unwrap();
+        let mut values = previous.cloned().unwrap_or_default();
+        let mut delta = Vec::new();
+        for (key, hash) in &admission.delta {
+            let value = admission.blobs.iter().find(|(h, _)| Some(h.as_str()) == hash.as_str()).map(|(_, v)| v.clone());
+            match &value {
+                Some(v) => values.insert(key.clone(), v.clone()),
+                None => values.remove(key),
+            };
+            delta.push((key.clone(), value));
+        }
+        let text = match previous {
+            None => i::render_initial(std::slice::from_ref(&source), &values),
+            Some(previous) => i::render_update(std::slice::from_ref(&source), previous, &delta),
+        };
+        (values, text)
+    }
+
+    // instructions.test.ts (2.4.6, #68998) "says agent() is gone when the guide drops to llm() only"
+    #[test]
+    fn says_agent_is_gone_when_the_guide_drops_to_llm_only() {
+        let (full, text) = read(instruction_source(true, true), None);
+        assert_eq!(text, GUIDE);
+        let (_, dropped) = read(instruction_source(true, false), Some(&full));
+        assert!(
+            dropped.starts_with(
+                "agent() and agent.start() are no longer available in Code Mode scripts; llm() still is.\n\n## llm() in Code Mode"
+            ),
+            "{dropped}"
+        );
+        assert_eq!(dropped, format!("{GUIDE_DROPPED}{LLM_ONLY_GUIDE}"));
+
+        // Coming back from no guide at all, there was no agent() to take away.
+        let (removed, text) = read(instruction_source(false, true), Some(&full));
+        assert_eq!(text, REMOVED);
+        let (llm_only, text) = read(instruction_source(true, false), Some(&removed));
+        assert!(text.starts_with("## llm() in Code Mode"), "{text}");
+        // Back to the full guide: just the guide.
+        let (_, text) = read(instruction_source(true, true), Some(&llm_only));
+        assert_eq!(text, GUIDE);
     }
 
     #[test]
