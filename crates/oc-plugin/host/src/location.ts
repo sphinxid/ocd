@@ -12,6 +12,7 @@ import { Tool } from "@opencode/schema/tool"
 import { OpenCodeEvent } from "@opencode/protocol/groups/event"
 import { Cause, Deferred, Effect, Exit, Logger, PubSub, Schema, Scope, Stream } from "effect"
 import { execute as executeTool } from "@upstream-core/tool/runtime"
+import { SessionHookMessage } from "@upstream-core/session/hook-message"
 import { fromWire, Handles, stub, toWire, type Remote } from "./codec.js"
 import { makeContext } from "./context.js"
 import { decodeTool, SPECS, type Codec, type Domain } from "./domains.js"
@@ -54,6 +55,9 @@ type HookEntry = {
 }
 
 type TransformEntry = { readonly owner: Slot; readonly callback: (editor: unknown) => void }
+
+/** The session hooks whose event carries model messages (`MESSAGE_HOOKS` in core's plugin/hooks.ts). */
+const MESSAGE_HOOKS = new Set(["session.context", "session.compaction", "session.generate", "session.title"])
 
 const decodeEvent = Schema.decodeUnknownEffect(OpenCodeEvent as unknown as Schema.Codec<unknown, unknown>)
 
@@ -359,6 +363,10 @@ export class LocationRuntime {
         { signal },
       )
       if (Exit.isFailure(exit)) throw hookFailure(exit.cause)
+      // 2.4.6 (#68531): the next plugin sees `providerMetadata` too, even if this one rebuilt messages with
+      // `@opencode/ai` constructors (which say `native`). Only objects carrying `native` change.
+      if (MESSAGE_HOOKS.has(key) && Array.isArray(event?.messages))
+        event.messages = event.messages.map(SessionHookMessage.toHook)
     }
     return dehydrateEvent(key, event, this)
   }

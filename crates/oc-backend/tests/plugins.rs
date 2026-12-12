@@ -953,17 +953,6 @@ async fn successive_live_plugin_changes() {
     s.shutdown().await;
 }
 
-/// Whether the plugin helper the tests run carries 2.4.6's Promise artifact adapter (`destination`, receipts, an
-/// optional `read`). The committed bundle is built at the pinned 2.4.5 commit, whose adapter drops a definition's
-/// destination; `OCD_PLUGIN_HOST_JS` points at one built against 2.4.6.
-fn promise_artifacts_supported() -> bool {
-    let bundle = match std::env::var_os("OCD_PLUGIN_HOST_JS").filter(|v| !v.is_empty()) {
-        Some(path) => std::fs::read_to_string(path).unwrap_or_default(),
-        None => oc_plugin::host::HOST_JS.to_string(),
-    };
-    regex::Regex::new(r"\.destination\([A-Za-z_$][\w$]*,\{signal:").unwrap().is_match(&bundle)
-}
-
 /// `ctx.experimental.artifact.transform` from a Promise plugin with 2.4.6's definition (`core/test/artifact.test.ts`,
 /// `server/test/artifact.test.ts`): a plugin's providers are listed with their audiences, named in
 /// `artifact_create`'s description, become the default when it says so, and serve create/read/update/delete for the
@@ -971,10 +960,6 @@ fn promise_artifacts_supported() -> bool {
 #[tokio::test]
 async fn plugin_artifact_providers_back_the_tools_and_routes() {
     require_bun!();
-    if !promise_artifacts_supported() {
-        eprintln!("skipping: the plugin helper's Promise adapter is 2.4.5's; set OCD_PLUGIN_HOST_JS to one built against 2.4.6");
-        return;
-    }
     let s = setup_with(
         json!([{ "package": fixture("artifact-plugin"), "options": { "default": "pages" } }]),
         vec![

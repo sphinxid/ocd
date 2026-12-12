@@ -412,6 +412,43 @@ async fn effect_plugin_transforms_and_hooks() {
     s.host.shutdown().await;
 }
 
+/// plugin/hooks.ts `trigger` (2.4.6, #68531): after each callback of a session message hook, a `native` a plugin set
+/// on a message or a part moves back to `providerMetadata` (replacing it), so the next plugin and Rust see the old
+/// name; values without `native` are left as they were.
+#[tokio::test]
+async fn message_hooks_show_native_as_provider_metadata_to_the_next_plugin() {
+    require_bun!();
+    let s = setup();
+    let result = s
+        .host
+        .load(request(&s, vec![add(fixture("v246-native-writer"), json!({})), add(fixture("v246-native-reader"), json!({}))]))
+        .await;
+    let states: Vec<Value> = result.packages.iter().map(|p| p["state"]["status"].clone()).collect();
+    assert_eq!(states, vec![json!("active"), json!("active")], "{:?}", result.packages);
+    let messages = json!([
+        { "role": "user", "content": [{ "type": "text", "text": "hi" }] },
+        { "role": "assistant", "providerMetadata": { "openai": { "id": "old" } }, "content": [
+            { "type": "text", "text": "hello", "providerMetadata": { "openai": { "itemId": "old" } } },
+            { "type": "reasoning", "text": "r", "providerMetadata": { "anthropic": { "signature": "s" } } },
+        ] },
+    ]);
+    let event = json!({ "sessionID": "ses_test", "agent": "build", "model": { "providerID": "openai", "modelID": "m" }, "system": [], "messages": messages, "options": {}, "tools": {} });
+    let out = s.host.trigger_hook(&s.location, "session.context", event).await.unwrap();
+    let expected = json!([
+        { "role": "user", "providerMetadata": { "fixture": { "message": "writer" } }, "content": [
+            { "type": "text", "text": "hi", "providerMetadata": { "fixture": { "part": "writer" } } },
+        ] },
+        { "role": "assistant", "providerMetadata": { "fixture": { "message": "writer" } }, "content": [
+            { "type": "text", "text": "hello", "providerMetadata": { "fixture": { "part": "writer" } } },
+            { "type": "reasoning", "text": "r", "providerMetadata": { "anthropic": { "signature": "s" } } },
+        ] },
+    ]);
+    let seen: Value = serde_json::from_str(out["system"][0]["text"].as_str().expect("the reader ran")).unwrap();
+    assert_eq!(seen, expected);
+    assert_eq!(out["messages"], expected);
+    s.host.shutdown().await;
+}
+
 /// skill.test.ts "stores virtual skill files ..." through the sidecar: a skill's files (`Skill.Data.files`, which the
 /// Console plugin fills) cross with the snapshot. A plugin's `add` takes only the skill (plugin/host.ts), so the files
 /// a plugin passes are dropped and re-adding a skill drops its files; untouched skills keep theirs.

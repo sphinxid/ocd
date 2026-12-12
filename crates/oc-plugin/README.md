@@ -30,7 +30,9 @@ image,decisions}` (`ctx.generate.text` is deprecated), `ctx.event.subscribe({typ
 reload}` (2.2.5) is the `artifact` transform domain (`host/src/domains.ts`): Rust sends the native `local` provider
 (`native: true`), plugins add (an id replaces in place, `local` too), remove (never `local`) and set the default;
 a plugin provider's functions cross wrapped so files travel as base64 and a typed failure comes back as
-`{error: message|null}` (`oc_core::artifact`).
+`{error: message|null}` (`oc_core::artifact`). Since 2.4.6 a definition also names its `audiences`,
+`defaultAudience` and `destination(target)`, `read(id, receipt)` is optional and `delete` takes the receipt; the
+Promise adapter passes them through (`...definition`).
 
 ## Architecture
 
@@ -173,7 +175,7 @@ with HTTP endpoints, is in `src/api.rs`.
 | `command.transform` / `reload` | S | transform domain `command`; commands carry `execute` handles |
 | `event.subscribe({types?})` | S | `publish_event` → `event` notification; decoded with `OpenCodeEvent`, filtered to server + `rpc.*` events; with `types` only those (unknown types are dropped with the warning `ignoring unknown event types` `{pluginID, types}`, and none left never emits), filtered in the sidecar |
 | `experimental.terminal.read` | S | api `persistentPty.read` |
-| `experimental.push.hook("send")`, `experimental.push.send/clear` | S\* | hook `push.send` (also run on OpenCode's own phone notifications, on their own task); api `push.send` / `push.clear`, answered by `oc_core::push::Push::plugin_send` / `plugin_clear` (2.4.5; Effect plugins only until the pinned upstream adapter is 2.4.5) |
+| `experimental.push.hook("send")`, `experimental.push.send/clear` | S\* | hook `push.send` (also run on OpenCode's own phone notifications, on their own task); api `push.send` / `push.clear`, answered by `oc_core::push::Push::plugin_send` / `plugin_clear` (2.4.5) |
 | `experimental.generate.text/image/decisions` | S | api `generate.text` / `generate.image` / `generate.decisions` (operations `experimental.generate.*`, answered like the HTTP endpoints) |
 | `generate.text` (deprecated) | S | api `generate.text` |
 | `integration.list/get/connect.*/oauth.*/command.*` | S | api `integration.*` |
@@ -189,7 +191,7 @@ with HTTP endpoints, is in `src/api.rs`.
 | `rpc(definition)` client | S | local RPCs run in the sidecar; others go to api `rpc.call`; `events.subscribe` uses the forwarded event stream |
 | `rpc.register` | S | registry in the sidecar (port of `core/src/rpc.ts`, same failure types and messages); `events.emit` → api `event.publish` |
 | `session.create/get/remove/switchAgent/switchModel/prompt/generate/command/compact/synthetic/interrupt/update/move/wait/context` | S | api `session.*` |
-| `session.form.list/create/get/reply/cancel` | S\* | api `session.form.*`, in the session's own location (2.4.5; Effect plugins only until the pinned upstream adapter is 2.4.5) |
+| `session.form.list/create/get/reply/cancel` | S\* | api `session.form.*`, in the session's own location (2.4.5) |
 | `session.instructions.entry.list/put/remove` | S | api `session.instructions.entry.*` (operations `experimental.session.instructions.entry.*`: the session must exist, the key is an `InstructionEntry.Key`) |
 | `session.hook(...)` | S\* | see the hook table below |
 | `shell.hook("create.before")` | S | hook `shell.create.before` |
@@ -234,6 +236,11 @@ with upstream's field names. Use the returned event.
 providerID)` matches upstream `PluginHooks.has`.
 
 Callbacks scoped by `providerID` are filtered in the sidecar using `event.model.providerID`.
+
+The messages of `session.context`, `.compaction`, `.generate` and `.title` carry provider metadata as
+`providerMetadata` (2.4.6, #68531): after each callback the sidecar moves a `native` a plugin set back there
+(`SessionHookMessage.toHook`), so the next plugin sees the old name too, and Rust takes the last `native` or
+`providerMetadata` (`oc_core::hook_message::from_hook`).
 
 | key | event (mutable fields **bold**) | upstream site | ocd site | status |
 |---|---|---|---|---|
@@ -558,7 +565,7 @@ BUN=/path/to/bun-1.4.4 scripts/build-plugin-host.sh /path/to/opencode-checkout
 ```
 
 The checkout must be at the pinned upstream commit (`UPSTREAM_COMMIT` in `.github/workflows/release.yml`, now the
-`v2.4.5` tag), with `bun install` run at its root (the committed bundle was built that way with Bun 1.4.4, the
+`v2.4.6` tag), with `bun install` run at its root (the committed bundle was built that way with Bun 1.4.4, the
 version the sidecar runs on). `host/build.ts` bundles `host/src/main.ts` with `Bun.build` into `host/dist/host.js`
 (about 2.6 MiB):
 
@@ -570,7 +577,9 @@ version the sidecar runs on). `host/build.ts` bundles `host/src/main.ts` with `B
 - the HttpApi Scalar/Swagger assets are stubbed, as in upstream's build;
 - the tool runtime's import of core's `permission.js` (2.4.5) resolves to `host/src/permission.ts`, which has the
   two error classes the runtime checks for, so core's config, machines and database layer stay out of the bundle
-  (their import cycles made bun 1.4.4's output differ from run to run).
+  (their import cycles made bun 1.4.4's output differ from run to run);
+- `host/src/location.ts` imports core's `session/hook-message.ts` (types only otherwise) for the hook chain's
+  `toHook` between plugins (2.4.6).
 
 `host/dist/host.js` is committed and embedded with `include_str!`, so building ocd needs neither
 bun nor the checkout. After rebuilding, run the tests.
@@ -601,6 +610,8 @@ bun nor the checkout. After rebuilding, run the tests.
   - a selected `vcs` provider and a `worktree` strategy (`vcs-plugin`);
   - 2.4.5's session forms, `experimental.push` with a `push.send` hook, and an `http.request` hook answering a
     request itself (`v245-plugin`);
+  - two `session.context` hooks, the first rebuilding messages with `native`, the second reporting what it sees
+    (`v246-native-writer`, `v246-native-reader`);
   - `experimental.ws.handshake/send/receive` hooks marking the Responses WebSocket upgrade, sent
     and received frames, next to a `session.http.request` hook (`ws-plugin`, used by the parity
     scenario `ws_plugin_hooks`);
