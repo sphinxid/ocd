@@ -17,6 +17,7 @@ pub mod codemode_agents;
 pub mod codemode_bun;
 pub mod codemode_diffs;
 pub mod codemode_job;
+pub mod codemode_journal;
 pub mod codemode_repl;
 pub mod codemode_runs;
 pub mod codemode_schema;

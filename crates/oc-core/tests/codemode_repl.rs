@@ -138,6 +138,7 @@ impl<'a> Run<'a> {
             code: code.into(),
             bindings: self.bindings.clone(),
             on_parse_error: None,
+            journal: None,
         }
     }
 }

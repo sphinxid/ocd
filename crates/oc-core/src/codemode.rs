@@ -167,24 +167,43 @@ fn runtime(
     path: Option<String>,
     bun: Option<&Arc<crate::codemode_bun::BunHost>>,
     agents: Option<Arc<dyn oc_codemode::host::Extension>>,
+    journal: Option<&Arc<crate::codemode_journal::Journal>>,
 ) -> CodeMode {
-    CodeMode::new(entries(snapshot), host, extensions(checks, path, bun, agents), ExecutionLimits::default())
-        .expect("CodeMode tool names are validated at registration")
+    let runtime = CodeMode::new(entries(snapshot), host, extensions(checks, path, bun, agents, journal), ExecutionLimits::default())
+        .expect("CodeMode tool names are validated at registration");
+    match journal {
+        Some(journal) => runtime.with_recorder(journal.recorder.clone()),
+        None => runtime,
+    }
 }
 
 /// A run's extension globals: `fetch`, and with full Code Mode `path` and `Bun`, and with Code Mode agents `agent`
-/// and `llm`.
+/// and `llm`. A durable full run journals what they do outside the interpreter: each HTTP exchange and fetch check,
+/// and each `Bun`, `agent` and `llm` call.
 fn extensions(
     checks: Option<FetchChecks>,
     path: Option<String>,
     bun: Option<&Arc<crate::codemode_bun::BunHost>>,
     agents: Option<Arc<dyn oc_codemode::host::Extension>>,
+    journal: Option<&Arc<crate::codemode_journal::Journal>>,
 ) -> Vec<Arc<dyn oc_codemode::host::Extension>> {
+    let checks = match (checks, journal) {
+        (Some(checks), Some(journal)) => Some(journaled_checks(checks, journal)),
+        (checks, _) => checks,
+    };
     let (authorize, redirect, api) = match checks {
         Some((authorize, redirect, api)) => (Some(authorize), Some(redirect), Some(api)),
         None => (None, None, None),
     };
-    let client = Arc::new(oc_codemode::web::ReqwestClient::manual());
+    let client: Arc<dyn oc_codemode::host::HttpClient> = Arc::new(oc_codemode::web::ReqwestClient::manual());
+    let client: Arc<dyn oc_codemode::host::HttpClient> = match journal {
+        Some(journal) => Arc::new(crate::codemode_journal::JournalClient { inner: client, journal: journal.clone() }),
+        None => client,
+    };
+    let journaled = |extension: Arc<dyn oc_codemode::host::Extension>| match journal {
+        Some(journal) => crate::codemode_journal::extension(extension, journal.clone()),
+        None => extension,
+    };
     // A session's `opencode://` request: the local-only `opencode_api` flag is off in a release build (2.4.1, #65725).
     let refusal = Some(oc_codemode::web::OPENCODE_DISABLED.to_string());
     let mut extensions = vec![oc_codemode::web::extension_full(client, authorize, redirect, refusal, api)];
@@ -192,10 +211,44 @@ fn extensions(
     // starting from the session's directory. Its calls show no progress rows (only `fetch`'s do).
     extensions.extend(path.map(oc_codemode::path::extension));
     // `codemode/bun.ts` (2.4.5): with `full_codemode`, Bun's file APIs over the session's files.
-    extensions.extend(bun.map(crate::codemode_bun::extension));
+    extensions.extend(bun.map(crate::codemode_bun::extension).map(journaled));
     // `codemode/agents.ts` (2.4.5): with `codemode_agents`, `agent` (with `agent.start`) and `llm`.
-    extensions.extend(agents);
+    extensions.extend(agents.map(journaled));
     extensions
+}
+
+/// A journaled run's fetch checks: a permission answered before a restart isn't asked again when the run is re-run.
+fn journaled_checks(checks: FetchChecks, journal: &Arc<crate::codemode_journal::Journal>) -> FetchChecks {
+    use crate::codemode_journal::{args_digest, check, fetch_idempotent};
+    let (authorize, redirect, api) = checks;
+    let authorize: oc_codemode::web::Authorize = {
+        let journal = journal.clone();
+        Arc::new(move |url: String, args: Vec<HostValue>| {
+            let digest = format!("{url} {}", args_digest(&args));
+            let idempotent = fetch_idempotent(&args);
+            let authorize = authorize.clone();
+            check(&journal, "fetch", digest, idempotent, move || authorize(url, args))
+        })
+    };
+    let redirect: oc_codemode::web::CheckRedirect = {
+        let journal = journal.clone();
+        Arc::new(move |next: String, args: Vec<HostValue>, from: String| {
+            let digest = format!("{next} {from} {}", args_digest(&args));
+            let idempotent = fetch_idempotent(&args);
+            let redirect = redirect.clone();
+            check(&journal, "redirect", digest, idempotent, move || redirect(next, args, from))
+        })
+    };
+    let api: oc_codemode::web::ApiAuthorize = {
+        let journal = journal.clone();
+        Arc::new(move |url: String, method: String, path: String, args: Vec<HostValue>| {
+            let digest = format!("{method} {url} {}", args_digest(&args));
+            let idempotent = method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD");
+            let api = api.clone();
+            check(&journal, "opencode", digest, idempotent, move || api(url, method, path, args))
+        })
+    };
+    (authorize, redirect, api)
 }
 
 /// `codemode/fetch.ts`: the same rules as the webfetch tool, so a URL denied there is denied here; "Allow always"
@@ -309,7 +362,7 @@ pub fn catalog_inventory(snapshot: &Snapshot) -> Vec<catalog::CatalogEntry> {
         .collect();
     let namespaces: Vec<(String, Option<String>)> =
         snapshot.namespaces.iter().map(|n| (n.name.clone(), Some(n.description.clone()))).collect();
-    let descriptions = runtime(snapshot, Arc::new(CatalogOnly), None, None, None, None).catalog();
+    let descriptions = runtime(snapshot, Arc::new(CatalogOnly), None, None, None, None, None).catalog();
     catalog::inventory(&descriptions, &namespaces, &pinned)
 }
 
@@ -392,6 +445,37 @@ struct ExecuteHost {
     this: std::sync::Weak<ExecuteHost>,
     /// The `Bun` global's side of the run, with `full_codemode`.
     bun: std::sync::OnceLock<Arc<crate::codemode_bun::BunHost>>,
+    /// A durable full run's journal (S16): each call's outcome, which a re-run after a restart takes from here.
+    journal: Option<Arc<crate::codemode_journal::Journal>>,
+}
+
+/// A nested call's outcome as its journal keeps it: the result, with the name it ran under and the input it ran with
+/// (so a re-run collects the same file changes), or the failure the program saw.
+fn journaled(name: &str, called: &Value, executed: &Result<ToolResult, String>) -> Value {
+    match executed {
+        Ok(result) => json!({
+            "name": name,
+            "called": called,
+            "output": result.output,
+            "content": result.content,
+            "metadata": result.metadata,
+        }),
+        Err(message) => json!({ "error": message }),
+    }
+}
+
+/// A journaled outcome back as the call's result.
+fn rejournaled(outcome: &Value) -> Result<(String, Value, ToolResult), String> {
+    if let Some(message) = outcome.get("error").and_then(Value::as_str) {
+        return Err(message.to_string());
+    }
+    let result = ToolResult {
+        output: outcome.get("output").filter(|v| !v.is_null()).cloned(),
+        content: serde_json::from_value(outcome.get("content").cloned().unwrap_or(Value::Array(Vec::new()))).unwrap_or_default(),
+        metadata: outcome.get("metadata").and_then(Value::as_object).cloned(),
+    };
+    let name = outcome.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+    Ok((name, outcome.get("called").cloned().unwrap_or(Value::Null), result))
 }
 
 impl ExecuteHost {
@@ -518,6 +602,42 @@ impl Host for ExecuteHost {
         let hooks = self.hooks.clone();
         let stop = self.stop.clone();
         let tools = self.tools.clone();
+        // A durable full run journals the call: a re-run after a restart answers it from there, and a call that may
+        // run again (`codemode: { idempotent }`) keeps what its before hook produced.
+        let token = match &self.journal {
+            None => None,
+            Some(journal) => {
+                let idempotent = found.as_ref().is_some_and(|(_, _, tool)| tool.options().idempotent);
+                let digest = crate::codemode_journal::digest(input.as_ref().unwrap_or(&Value::Null));
+                match journal.begin("tool", path, &digest, idempotent) {
+                    crate::codemode_journal::Begin::Live(token) => Some(token),
+                    crate::codemode_journal::Begin::Frozen | crate::codemode_journal::Begin::Diverged => {
+                        return Box::pin(std::future::pending());
+                    }
+                    crate::codemode_journal::Begin::Replay(outcome) => {
+                        return Box::pin(async move {
+                            let (name, called, executed) = rejournaled(&outcome).map_err(ToolCallError::Failure)?;
+                            let changed = crate::codemode_diffs::changes(&name, &called, &executed);
+                            if !changed.is_empty() {
+                                let mut collector = diffs.lock().unwrap();
+                                for change in changed {
+                                    collector.record(change);
+                                }
+                                drop(collector);
+                                if let Some(host) = this.upgrade() {
+                                    host.record(true);
+                                }
+                            }
+                            let collected = output_files(&executed.content);
+                            if !collected.is_empty() {
+                                files.lock().unwrap().push(Collected { index, files: collected });
+                            }
+                            Ok(Some(result_value(&executed)))
+                        });
+                    }
+                }
+            }
+        };
         Box::pin(async move {
             let Some((_, name, tool)) = found else {
                 return Err(ToolCallError::failure("Execute context is unavailable"));
@@ -534,10 +654,31 @@ impl Host for ExecuteHost {
             };
             let mut input = input.unwrap_or(Value::Null);
             let mut hooked = name.clone();
-            hooks.before(&mut hooked, &mut input, &ctx).await.map_err(fail)?;
+            match token.as_ref().and_then(|token| token.before.clone()) {
+                // Run again after a restart: its before hook already ran, and produced this.
+                Some(before) => {
+                    hooked = before.tool;
+                    input = before.input;
+                }
+                None => {
+                    hooks.before(&mut hooked, &mut input, &ctx).await.map_err(fail)?;
+                    if let Some(token) = &token {
+                        token.record_before(&hooked, &input);
+                    }
+                }
+            }
             let (name, tool) = renamed(&tools, name, tool, hooked).map_err(fail)?;
             let called = input.clone();
-            let executed = run_tool(tool.as_ref(), &name, input, ctx, hooks.as_ref()).await.map_err(fail)?;
+            let executed = run_tool(tool.as_ref(), &name, input, ctx, hooks.as_ref()).await;
+            if let Some(token) = token {
+                match &executed {
+                    Ok(result) => token.finish(journaled(&name, &called, &Ok(result.clone()))),
+                    // A defect ends the run: there is nothing to give a re-run.
+                    Err(error) if error.is_defect() => drop(token),
+                    Err(error) => token.finish(journaled(&name, &called, &Err(error.model_message()))),
+                }
+            }
+            let executed = executed.map_err(fail)?;
             // The name the program called, so a namespaced tool that happens to be named edit or write records nothing.
             let changed = crate::codemode_diffs::changes(&name, &called, &executed);
             if !changed.is_empty() {
@@ -635,7 +776,7 @@ pub async fn execute_in(
     hooks: Arc<dyn ExecuteHooks>,
     path: Option<String>,
 ) -> Result<ToolResult, ToolError> {
-    execute_run(snapshot, input, ctx, hooks, path, None, None).await
+    execute_run(snapshot, input, ctx, hooks, path, None, None, None).await
 }
 
 /// What a run's `agent()`, `agent.start()` and `llm()` act through, with `codemode_agents`, and the durable run's ID
@@ -663,7 +804,9 @@ impl ReplUse {
 }
 
 /// [`execute_in`], with Code Mode agents when `agents` is given and the snapshot has them, and as a cell of the
-/// session's REPL when `repl` is given and the snapshot has the REPL.
+/// session's REPL when `repl` is given and the snapshot has the REPL. A durable full run journals its calls in
+/// `journal`, and when that journal holds a run saved before a restart, re-runs it from there.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_run(
     snapshot: &Snapshot,
     input: Value,
@@ -672,6 +815,7 @@ pub async fn execute_run(
     path: Option<String>,
     agents: Option<Agents>,
     repl: Option<ReplUse>,
+    journal: Option<Arc<crate::codemode_journal::Journal>>,
 ) -> Result<ToolResult, ToolError> {
     let Some(code) = input.get("code").and_then(|c| c.as_str()).map(String::from) else {
         return Err(ToolError::new(
@@ -700,6 +844,7 @@ pub async fn execute_run(
         stop: stop.clone(),
         this: this.clone(),
         bun: std::sync::OnceLock::new(),
+        journal: journal.clone(),
     });
     // Full Code Mode's `Bun` global writes through the session's files and records its changes with the tools'.
     let bun = path.is_some().then(|| {
@@ -743,7 +888,8 @@ pub async fn execute_run(
         match oc_codemode::input_blocks::parse(&code) {
             Err(error) => oc_codemode::codemode::ExecResult::Failure { error, logs: None, truncated: false, tool_calls: Vec::new() },
             Ok(parsed) => {
-                let extensions = extensions(Some(checks), path, bun.as_ref(), agents.as_ref().map(|run| run.extension()));
+                let extensions =
+                    extensions(Some(checks), path, bun.as_ref(), agents.as_ref().map(|run| run.extension()), journal.as_ref());
                 let runtime = crate::codemode_repl::Runtime::new(entries(snapshot), ExecutionLimits::default(), host.clone(), extensions);
                 let bindings = parsed.inputs.as_ref().map(|inputs| {
                     vec![("inputs".to_string(), Value::Object(inputs.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect()))]
@@ -761,6 +907,7 @@ pub async fn execute_run(
                     code: parsed.code,
                     bindings: bindings.unwrap_or_default(),
                     on_parse_error: Some(Box::new(move |error| oc_codemode::input_blocks::explain(&explain, error))),
+                    journal: journal.clone(),
                 };
                 let result = tokio::select! {
                     result = repl.repl.run(cell) => Ok(result),
@@ -781,7 +928,8 @@ pub async fn execute_run(
             }
         }
     } else {
-        let runtime = runtime(snapshot, host.clone(), Some(checks), path, bun.as_ref(), agents.as_ref().map(|run| run.extension()));
+        let runtime =
+            runtime(snapshot, host.clone(), Some(checks), path, bun.as_ref(), agents.as_ref().map(|run| run.extension()), journal.as_ref());
         // Input blocks are taken out and bound as `inputs`, and the rest is checked to compile, in every mode (2.4.5).
         match oc_codemode::input_blocks::prepare(&code) {
         Err(error) => oc_codemode::codemode::ExecResult::Failure { error, logs: None, truncated: false, tool_calls: Vec::new() },
@@ -1004,7 +1152,7 @@ impl Tool for ExecuteTool {
             )
         })
     }
-    async fn execute(&self, input: Value, mut ctx: ToolContext) -> Result<ToolResult, ToolError> {
+    async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
         let path = self.2.then(|| ctx.directory.to_string_lossy().into_owned());
         // `start`: a planned handoff saves every running script and blocks new ones (2.4.6, #68168).
         if self.0.full && self.3.as_ref().is_some_and(|durable| durable.app.server_handoff.active()) {
@@ -1013,24 +1161,95 @@ impl Tool for ExecuteTool {
         // A direct call runs durably (`runDurable`); nested and Code Mode calls run the execute itself.
         let Some(durable) = self.3.as_ref().filter(|_| !ctx.codemode && ctx.parent_call_id.is_none()) else {
             let agents = self.4.clone().map(|setup| (setup, None));
-            return execute_run(&self.0, input, ctx, self.1.clone(), path, agents, self.5.clone()).await;
+            return execute_run(&self.0, input, ctx, self.1.clone(), path, agents, self.5.clone(), None).await;
         };
         // start: the run is registered under its ID, which the running part saves.
         let run_id = crate::codemode_runs::run_id(durable.job.as_deref());
-        ctx.cancel = ctx.cancel.child_token();
-        let _registered = crate::codemode_runs::register(&run_id, &ctx.session_id, ctx.cancel.clone());
         let (session_id, host) = (ctx.session_id.clone(), ctx.host.clone());
         // A job's run was saved as the job started (the runner), before its receipt.
         if durable.job.is_none() {
             host.tool_durable(&session_id, &ctx.message_id, &ctx.call_id, serde_json::json!({ "runID": run_id })).await;
         }
-        // wait: the run settles here. One that ends without a result is cancelled (2.4.6: a handoff that could not
-        // save the run no longer leaves it for the next server).
-        let agents = self.4.clone().map(|setup| (setup, Some(run_id.clone())));
-        let result = execute_run(&self.0, input, ctx, self.1.clone(), path, agents, self.5.clone().map(|repl| repl.with_run(&run_id))).await;
-        if result.is_err() {
-            crate::codemode_runs::cancel(&durable.app.global.cache, &run_id, &session_id);
+        // wait: the run settles here.
+        let repl = self.5.clone().filter(|_| self.0.full && self.0.repl);
+        self.durable_run(durable, &run_id, input, ctx, path, repl, crate::codemode_journal::Journal::new()).await
+    }
+}
+
+impl ExecuteTool {
+    /// `waitSaved`: runs the durable run `run_id`, journaled so a planned handoff can save it for the next server. One
+    /// that ends without a result is cancelled, unless the handoff saved it (2.4.6: a handoff that could not save the
+    /// run no longer leaves it for the next server). A re-run that goes another way than the run it replays is lost.
+    async fn durable_run(
+        &self,
+        durable: &crate::codemode_runs::Durable,
+        run_id: &str,
+        input: Value,
+        mut ctx: ToolContext,
+        path: Option<String>,
+        repl: Option<ReplUse>,
+        journal: Arc<crate::codemode_journal::Journal>,
+    ) -> Result<ToolResult, ToolError> {
+        let session_id = ctx.session_id.clone();
+        let cache = durable.app.global.cache.clone();
+        ctx.cancel = ctx.cancel.child_token();
+        let repl = repl.map(|repl| repl.with_run(run_id));
+        let full = crate::codemode_runs::Full { journal: journal.clone(), input: input.clone(), cache: cache.clone(), repl: repl.is_some() };
+        let _registered = crate::codemode_runs::register_full(run_id, &session_id, ctx.cancel.clone(), full);
+        // A re-run that went another way stops at once rather than wait on calls that never start.
+        let cancel = ctx.cancel.clone();
+        let stop = journal.stop.clone();
+        let _diverged = tokio::spawn(async move {
+            stop.cancelled().await;
+            cancel.cancel();
+        })
+        .abort_handle();
+        struct Abort(tokio::task::AbortHandle);
+        impl Drop for Abort {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _diverged = Abort(_diverged);
+        let agents = self.4.clone().map(|setup| (setup, Some(run_id.to_string())));
+        let replaying = journal.recorder.replaying_now();
+        let result = execute_run(&self.0, input, ctx, self.1.clone(), path, agents, repl, Some(journal.clone())).await;
+        if replaying && result.is_ok() {
+            journal.check_spent();
+        }
+        if let Some(reason) = journal.diverged() {
+            tracing::warn!(runID = run_id, reason = %reason, "a resumed Code Mode script went another way than before the restart");
+            crate::codemode_runs::cancel(&cache, run_id, &session_id);
+            return Err(ToolError::new(crate::codemode_runs::lost(run_id)));
+        }
+        if result.is_err() && !crate::codemode_runs::saved_run(run_id) {
+            crate::codemode_runs::cancel(&cache, run_id, &session_id);
         }
         result
+    }
+
+    /// Re-runs the durable run `run_id` a handoff saved before a restart (`resume` + `waitSaved`): from the start, with
+    /// its journaled calls answered from the journal, live from the first call it doesn't hold. A REPL cell re-runs on
+    /// the saved REPL state it started from, and is lost when that state changed since.
+    pub async fn resume(&self, run_id: &str, state: crate::codemode_runs::State, ctx: ToolContext) -> Result<ToolResult, ToolError> {
+        let Some(durable) = self.3.as_ref() else { return Err(ToolError::new(crate::codemode_runs::lost(run_id))) };
+        let path = self.2.then(|| ctx.directory.to_string_lossy().into_owned());
+        let journal = crate::codemode_journal::Journal::resume(state.journal);
+        // A cell re-runs as a cell, on the REPL state it started from; a script as a script.
+        let repl = match &state.repl {
+            None => None,
+            Some(base) => {
+                let repl = self.5.clone().filter(|_| self.0.full && self.0.repl);
+                let current = repl.as_ref().and_then(|repl| repl.repl.base(repl.db.as_ref(), &ctx.session_id));
+                if current.as_ref() != Some(base) {
+                    crate::codemode_runs::cancel(&durable.app.global.cache, run_id, &ctx.session_id);
+                    return Err(ToolError::new(crate::codemode_runs::lost(run_id)));
+                }
+                repl
+            }
+        };
+        // The saved run is spent once resumed; a later handoff saves a new one.
+        crate::codemode_snapshots::Store::new(&durable.app.global.cache).remove(run_id);
+        self.durable_run(durable, run_id, state.input, ctx, path, repl, journal).await
     }
 }

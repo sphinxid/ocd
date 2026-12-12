@@ -147,6 +147,95 @@ fn text_of(result: &ToolResult) -> String {
 type Exit = Result<ToolResult, ToolError>;
 pub type Execute = Box<dyn FnOnce(ToolContext) -> BoxFuture<'static, Exit> + Send>;
 
+/// `finish`: the job's outcome of the script's exit, which the call (or the notice) reads from `result_tx`.
+async fn finish(exit: Exit, run_id: &str, output: &Output, result_tx: &tokio::sync::watch::Sender<Option<Exit>>) -> Result<String, String> {
+    // With one text part, bounding the result gives the same text as bounding the body, so the full output is saved
+    // once and the step's own truncation keeps the bounded result (2.4.5).
+    let single = exit.as_ref().is_ok_and(|result| {
+        result.metadata.as_ref().is_none_or(|m| !m.contains_key("truncated"))
+            && result.content.iter().filter(|part| matches!(part, ToolContent::Text { .. })).count() == 1
+    });
+    let exit = match exit {
+        Ok(result) if single => Ok(output.bound(result)),
+        other => other,
+    };
+    let _ = result_tx.send(Some(exit.clone()));
+    match exit {
+        Err(error) if error.kind == ToolErrorKind::Interrupted => {
+            // A handoff that saved this script leaves it to the next server, which resumes it and reports how it
+            // ended; parking returns once a failed handoff released it (at once for an unsaved run). No next server
+            // will report this script, so it settles as failed rather than leaving its notice to a restart.
+            crate::codemode_runs::park_saved(run_id).await;
+            Err(INTERRUPTED.to_string())
+        }
+        Err(error) => Err(output.truncate(error.model_message())),
+        Ok(result) => {
+            let body = if single { text_of(&result) } else { output.truncate(text_of(&result)) };
+            let failed = result.metadata.as_ref().and_then(|m| m.get("error")) == Some(&Value::Bool(true));
+            if failed { Err(body) } else { Ok(body) }
+        }
+    }
+}
+
+/// `CodeModeJob.resume` (2.4.6): a script a handoff saved runs again in this process as a background job under its
+/// run's ID (reusing `notification_id`, the row of a job that was already in the background). Its result arrives in
+/// the session as a notice; a worker's is admitted for its own turn and wakes nothing.
+pub fn resume(
+    app: Arc<App>,
+    id: String,
+    session_id: String,
+    notification_id: Option<String>,
+    output: Output,
+    execute: BoxFuture<'static, Exit>,
+    worker: bool,
+) {
+    let (result_tx, result_rx) = tokio::sync::watch::channel::<Option<Exit>>(None);
+    // A resumed REPL script is a background one: a revert cancels it (`markBackground`).
+    crate::codemode_repl::global().mark_background(&session_id, &id);
+    let run_output = output.clone();
+    let run_id = id.clone();
+    let run = Box::pin(async move { finish(execute.await, &run_id, &run_output, &result_tx).await });
+    let info = app.jobs.start_input(crate::job::StartInput {
+        id: id.clone(),
+        kind: KIND.into(),
+        title: Some(TITLE.into()),
+        metadata_session: None,
+        recovery: Some(JobRecovery::Codemode { session_id: session_id.clone(), job_id: id.clone() }),
+        notification_id,
+        background: true,
+        run,
+    });
+    let Some(notification_id) = info.notification_id else { return };
+    let delivery = Delivery::register(&session_id);
+    tokio::spawn(async move {
+        let _delivery = delivery;
+        struct Unmark(String);
+        impl Drop for Unmark {
+            fn drop(&mut self) {
+                crate::codemode_repl::global().unmark_background(&self.0);
+            }
+        }
+        let _unmark = Unmark(id.clone());
+        report(app, id, session_id, notification_id, result_rx, output, Reporter::Resumed { worker }).await;
+    });
+}
+
+/// Who reports a script's result: the call that started it (a worker's only while it is open), or a restart that
+/// resumed it.
+#[derive(Clone, Copy)]
+enum Reporter {
+    Call { worker: bool },
+    Resumed { worker: bool },
+}
+
+impl Reporter {
+    fn worker(self) -> bool {
+        match self {
+            Reporter::Call { worker } | Reporter::Resumed { worker } => worker,
+        }
+    }
+}
+
 /// Whether the call's progress may still reach its row: cleared once the script detaches.
 #[derive(Default)]
 struct Attached {
@@ -202,32 +291,7 @@ pub async fn run(app: Arc<App>, id: String, ctx: ToolContext, output: Output, op
         let cancel = job_ctx.cancel.clone();
         let _interrupt = cancel.clone().drop_guard();
         let exit = execute(job_ctx).await;
-        // With one text part, bounding the result gives the same text as bounding the body, so the full output is
-        // saved once and the step's own truncation keeps the bounded result (2.4.5).
-        let single = exit.as_ref().is_ok_and(|result| {
-            result.metadata.as_ref().is_none_or(|m| !m.contains_key("truncated"))
-                && result.content.iter().filter(|part| matches!(part, ToolContent::Text { .. })).count() == 1
-        });
-        let exit = match exit {
-            Ok(result) if single => Ok(run_output.bound(result)),
-            other => other,
-        };
-        let _ = result_tx.send(Some(exit.clone()));
-        match exit {
-            Err(error) if error.kind == ToolErrorKind::Interrupted => {
-                // A handoff that saved this script leaves it to the next server, which resumes it and reports how it
-                // ended; parking returns once a failed handoff released it (at once for an unsaved run). No next
-                // server will report this script, so it settles as failed rather than leaving its notice to a restart.
-                crate::codemode_runs::park_saved(&run_id).await;
-                Err(INTERRUPTED.to_string())
-            }
-            Err(error) => Err(run_output.truncate(error.model_message())),
-            Ok(result) => {
-                let body = if single { text_of(&result) } else { run_output.truncate(text_of(&result)) };
-                let failed = result.metadata.as_ref().and_then(|m| m.get("error")) == Some(&Value::Bool(true));
-                if failed { Err(body) } else { Ok(body) }
-            }
-        }
+        finish(exit, &run_id, &run_output, &result_tx).await
     });
     let mut started = Metadata::new();
     started.insert("background".into(), Value::Bool(true));
@@ -287,7 +351,7 @@ pub async fn run(app: Arc<App>, id: String, ctx: ToolContext, output: Output, op
             }
         }
         let _unmark = Unmark(job.clone());
-        report(app, job, session_id, notification_id, result_rx, output, worker).await;
+        report(app, job, session_id, notification_id, result_rx, output, Reporter::Call { worker }).await;
     });
     Ok(receipt(&id, options))
 }
@@ -353,8 +417,9 @@ async fn report(
     notification_id: String,
     mut result: tokio::sync::watch::Receiver<Option<Exit>>,
     output: Output,
-    worker: bool,
+    reporter: Reporter,
 ) {
+    let worker = reporter.worker();
     let Some(info) = app.jobs.wait(&id).await else { return };
     // Session removal or worker teardown cancels the job and removes its outbox row. A quiet cancel leaves no info; a
     // caller's cancel is reported like any other outcome, while a teardown cancel stays silent so it does not wake the
@@ -362,7 +427,14 @@ async fn report(
     if info.status == JobStatus::Cancelled && !app.jobs.is_cancelled(&id) {
         return;
     }
-    if crate::codemode_agents::is_stopping(&session_id) || (worker && !crate::codemode_agents::is_open_worker(&session_id)) {
+    // A resumed worker's script reports unless its worker was closed.
+    let closed = match reporter {
+        Reporter::Call { worker } => worker && !crate::codemode_agents::is_open_worker(&session_id),
+        Reporter::Resumed { worker } => {
+            worker && app.sessions.get(&session_id).is_ok_and(|session| crate::codemode_agents::is_closed_worker(&session.id, session.metadata.as_ref()))
+        }
+    };
+    if crate::codemode_agents::is_stopping(&session_id) || closed {
         app.jobs.complete_background(&notification_id);
         return;
     }

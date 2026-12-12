@@ -450,6 +450,26 @@ pub struct Cell {
     pub bindings: Vec<(String, Json)>,
     /// Rewrites a failure's diagnostic (`CodeModeInputBlocks.explain`).
     pub on_parse_error: Option<Box<dyn Fn(Diagnostic) -> Diagnostic + Send + Sync>>,
+    /// A durable full run's journal (S16): the cell records into it, and a cell re-run after a restart replays it.
+    pub journal: Option<Arc<crate::codemode_journal::Journal>>,
+}
+
+/// What a cell can't be saved with: another cell shares its interpreter, or the state it started from isn't saved.
+const SHARED: &str = "The session can't be suspended while its cells share unsaved state.";
+
+/// The digest of a session's saved REPL state (`none` without one): what a cell saved at a handoff started from, which
+/// its re-run after the restart must find again.
+fn row_digest(db: &Database, session: &str) -> String {
+    use sha2::Digest as _;
+    match db.with(|c| oc_storage::codemode_repl::row(c, session)).ok().flatten() {
+        None => "none".into(),
+        Some(row) => {
+            let mut hash = sha2::Sha256::new();
+            hash.update(row.metadata.as_deref().unwrap_or_default().as_bytes());
+            hash.update(&row.root_blob);
+            hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -883,6 +903,25 @@ impl Repl {
         }
     }
 
+    /// The digest of the saved REPL state a cell would start from now, when it is all there is: none while a cell runs
+    /// or the warm interpreter holds changes not yet saved (S16: a cell re-run after a restart checks it).
+    pub fn base(&self, db: Option<&Database>, session: &str) -> Option<String> {
+        let db = db?;
+        {
+            let inner = self.inner.lock();
+            if let Some(lock) = inner.locks.get(session) {
+                let state = lock.state.lock();
+                if state.acquiring > 0 || !state.live.is_empty() {
+                    return None;
+                }
+            }
+            if inner.warm.get(session).is_some_and(|entry| entry.busy() || entry.state.lock().dirty) {
+                return None;
+            }
+        }
+        Some(row_digest(db, session))
+    }
+
     /// `isWarm`: whether `session` has a live interpreter in memory.
     pub fn is_warm(&self, session: &str) -> bool {
         self.inner.lock().warm.contains_key(session)
@@ -980,6 +1019,23 @@ impl Repl {
             lock.state.lock().pending_runs.remove(&run_id);
             let role = if self.inner.lock().pending_background.remove(&run_id) { Role::Background } else { Role::Foreground };
             entry.state.lock().runs.insert(run_id.clone(), role);
+            // A journaled cell can be re-run after a restart only on the saved state it started from, by itself.
+            let (others, dirty) = {
+                let state = entry.state.lock();
+                (state.runs.keys().filter(|id| **id != run_id).cloned().collect::<Vec<_>>(), state.dirty)
+            };
+            if let Some(journal) = &cell.journal {
+                match (&cell.db, others.is_empty() && !dirty && lock.state.lock().live.len() == 1) {
+                    (Some(db), true) => *journal.base.lock() = Some(row_digest(db, &session_id)),
+                    _ => journal.unsaveable(SHARED),
+                }
+            }
+            for other in &others {
+                if let Some(journal) = crate::codemode_runs::journal(other) {
+                    journal.unsaveable(SHARED);
+                    *journal.base.lock() = None;
+                }
+            }
             entry
         };
         drop(acquiring);
@@ -1000,7 +1056,8 @@ impl Repl {
             }
         }
         let _unroute = Unroute(entry.router.clone(), run_id.clone());
-        let options = CellOptions { bindings: cell.bindings.clone(), run_id: Some(run_id.clone()) };
+        let recorder = cell.journal.as_ref().map(|journal| journal.recorder.clone());
+        let options = CellOptions { bindings: cell.bindings.clone(), run_id: Some(run_id.clone()), recorder };
         let raw = entry.session.eval(&cell.code, options).await;
         let blob_failed = entry.store.failed.lock().take();
         let outcome = match blob_failed {

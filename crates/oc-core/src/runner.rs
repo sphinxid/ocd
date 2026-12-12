@@ -1293,10 +1293,48 @@ impl Engine {
     }
 
     fn tool_runner(self: &Arc<Self>, loaded: &Loaded, assistant: &str, renamed: Option<HashMap<String, String>>) -> Arc<dyn ToolRunner> {
-        let entries = &loaded.sel.location.entries;
+        // The tools advertised in this request: a call to a known tool that was not offered (e.g. `patch`
+        // for models that edit with `edit`/`write`) fails with "Tool is not available for this request"
+        // (core/src/tool.ts Snapshot.execute `input.definitions`).
+        let ctx = self.definition_context(loaded);
+        let advertised: HashMap<String, String> = renamed.unwrap_or_else(|| {
+            loaded
+                .sel
+                .snapshot
+                .definitions(&ctx, crate::codemode::execute_definition(&loaded.sel.snapshot))
+                .into_iter()
+                .map(|d| (d.name.clone(), d.name))
+                .collect()
+        });
+        Arc::new(self.local_tools(&loaded.sel, assistant, advertised))
+    }
+
+    /// `resumeCodeModeCall` (2.4.6, S16): the session's execute tool, built as a turn builds it, re-running the run a
+    /// handoff saved for its call; with the output limits its job bounds the result by. None with `full_codemode` off
+    /// at the session's location, or without full Code Mode there.
+    pub(crate) async fn resume_codemode(
+        self: &Arc<Self>,
+        session_id: &str,
+        message_id: &str,
+        call_id: &str,
+        run_id: &str,
+        state: crate::codemode_runs::State,
+    ) -> anyhow::Result<Option<(futures::future::BoxFuture<'static, Result<oc_tools::ToolResult, oc_tools::ToolError>>, crate::codemode_job::Output)>> {
+        let sel = self.select(session_id).await?;
+        if !full_codemode(&sel.location.entries) || !sel.snapshot.full {
+            return Ok(None);
+        }
+        // Cold-boot Locations activate plugins asynchronously; their tools and hooks take part in the re-run.
+        self.app.plugins.await_activation(&sel.location.key).await;
+        let tools = self.local_tools(&sel, message_id, HashMap::new());
+        Ok(Some(tools.resume(call_id, run_id, state)))
+    }
+
+    fn local_tools(self: &Arc<Self>, sel: &Selected, assistant: &str, advertised: HashMap<String, String>) -> LocalTools {
+        let entries = &sel.location.entries;
         // The location's web search registry with its config selection (`opencode.config.websearch`).
         if let Some(selection) = crate::plugins::config_websearch_selection(entries)
-            && let Some(websearch) = self.app.plugins.websearch_for(&loaded.sel.location.key)
+            && let Some(websearch) = self.app.plugins.websearch_for(&sel.location.key)
         {
             websearch.set_config_selection(Some(selection));
         }
@@ -1322,41 +1360,21 @@ impl Engine {
             },
             ..Default::default()
         };
-        // The tools advertised in this request: a call to a known tool that was not offered (e.g. `patch`
-        // for models that edit with `edit`/`write`) fails with "Tool is not available for this request"
-        // (core/src/tool.ts Snapshot.execute `input.definitions`).
-        let ctx = self.definition_context(loaded);
-        let advertised: HashMap<String, String> = renamed.unwrap_or_else(|| {
-            loaded
-                .sel
-                .snapshot
-                .definitions(&ctx, crate::codemode::execute_definition(&loaded.sel.snapshot))
-                .into_iter()
-                .map(|d| (d.name.clone(), d.name))
-                .collect()
-        });
-        Arc::new(LocalTools {
-            key: loaded.sel.location.key.clone(),
+        LocalTools {
+            key: sel.location.key.clone(),
             engine: self.clone(),
             advertised,
-            snapshot: loaded.sel.snapshot.clone(),
+            snapshot: sel.snapshot.clone(),
             config: Arc::new(config),
-            session: loaded.sel.session.clone(),
-            agent: loaded.sel.agent.id.clone(),
+            session: sel.session.clone(),
+            agent: sel.agent.id.clone(),
             message_id: assistant.into(),
-            project: loaded.sel.location.project.clone(),
-            mcp: loaded.sel.mcp.clone(),
+            project: sel.location.project.clone(),
+            mcp: sel.mcp.clone(),
             full_codemode: full_codemode(entries),
-            environments: environments(&self.app, entries, &loaded.sel.session),
-            skills: Arc::new(
-                loaded
-                    .sel
-                    .skills
-                    .iter()
-                    .map(crate::host::skill_info)
-                    .collect(),
-            ),
-        })
+            environments: environments(&self.app, entries, &sel.session),
+            skills: Arc::new(sel.skills.iter().map(crate::host::skill_info).collect()),
+        }
     }
 
     /// `drain`: `Effect.fn("SessionRunner.drain", { root: true })`, so each drain is one turn under a trace of its
@@ -2117,6 +2135,85 @@ impl LocalTools {
             automation: false,
             environments: self.environments.clone(),
         })
+    }
+}
+
+impl LocalTools {
+    /// The execute call `call_id`'s job re-running the run `run_id` a handoff saved (`CodeModeJob.resume`'s
+    /// `execute`): its nested calls run through this step's hooks, and the call's own `tool.execute.after` runs once
+    /// when the script settles, as its before hook ran before the restart.
+    fn resume(
+        self,
+        call_id: &str,
+        run_id: &str,
+        state: crate::codemode_runs::State,
+    ) -> (futures::future::BoxFuture<'static, Result<oc_tools::ToolResult, oc_tools::ToolError>>, crate::codemode_job::Output) {
+        let data = self.engine.app.global.data.clone();
+        let (max_lines, max_bytes) = (self.config.tool_output_max_lines.unwrap_or(2000), self.config.tool_output_max_bytes.unwrap_or(51200));
+        let output = crate::codemode_job::Output { max_lines, max_bytes, data };
+        let ctx = ToolContext {
+            codemode: false,
+            parent_call_id: None,
+            calls: None,
+            session_id: self.session.id.clone(),
+            message_id: self.message_id.clone(),
+            call_id: call_id.to_string(),
+            agent: self.agent.clone(),
+            directory: PathBuf::from(&self.session.location.directory),
+            worktree: self.project.canonical.clone(),
+            project_id: self.session.project_id.clone(),
+            workspace_id: self.session.location.workspace_id.clone(),
+            global: self.engine.app.global.clone(),
+            cancel: CancellationToken::new(),
+            stop: Default::default(),
+            progress: Arc::new(|_| {}),
+            config: self.config.clone(),
+            // Its nested waits name the job as their blocking parent.
+            host: self.host(Some(run_id.to_string())),
+        };
+        let core_hooks = Arc::new(CoreHooks {
+            snapshot: self.snapshot.clone(),
+            repair: self.engine.app.plugins.builtin_enabled(&self.key, oc_tools::repair::PLUGIN_ID),
+            plan: (self.agent == "plan").then(|| PlanHooks { dir: crate::agent::plan_dir(&self.engine.app.global.home).display().to_string() }),
+            plugins: self.engine.app.plugins.clone(),
+            key: self.key.clone(),
+            notes: Default::default(),
+            in_program: Default::default(),
+            nested: Default::default(),
+        });
+        let hooks: Arc<dyn oc_tools::registry::ExecuteHooks> = core_hooks.clone();
+        let mut ctx = ctx;
+        ctx.calls = Some(Arc::new(NestedCalls { hooks: core_hooks }));
+        let durable = Some(crate::codemode_runs::Durable { app: self.engine.app.clone(), job: Some(run_id.to_string()) });
+        let repl = self.snapshot.repl.then(|| crate::codemode::ReplUse::new(Some(self.engine.app.db.clone())));
+        let agents = self.snapshot.agents.then(|| crate::codemode_agents::Setup {
+            app: self.engine.app.clone(),
+            engine: Arc::downgrade(&self.engine),
+            full_codemode: self.full_codemode,
+        });
+        let tool = crate::codemode::ExecuteTool(self.snapshot.clone(), hooks.clone(), true, durable, agents, repl);
+        let run_id = run_id.to_string();
+        let execute = Box::pin(async move {
+            let input = state.input.clone();
+            let limits = ctx.config.image;
+            let hook_ctx = ctx.clone();
+            let mut result = tool
+                .resume(&run_id, state, ctx)
+                .await
+                .map_err(oc_tools::registry::settle_error)
+                .map(|result| oc_tools::ToolResult {
+                    content: oc_tools::registry::normalize_content(result.content, result.output.as_ref()),
+                    ..result
+                });
+            hooks.after(oc_codemode::execute_tool::NAME, &input, &mut result, &hook_ctx).await;
+            let mut result = result?;
+            result.content = oc_tools::image::normalize_content(
+                oc_tools::registry::normalize_content(result.content, result.output.as_ref()),
+                &limits,
+            );
+            Ok(result)
+        });
+        (execute, output)
     }
 }
 
