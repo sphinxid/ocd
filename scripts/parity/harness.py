@@ -6,11 +6,13 @@ only genuinely volatile values need masking.
 """
 import base64
 import glob
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -175,15 +177,34 @@ SCRATCH = os.environ.get("OCD_SCRATCH", "/tmp/ocd-scratch")
 
 # The pinned `@opencode/pty` daemon (0.6.0, protocol 9): upstream installs its embedded copy at this path, so placing
 # the same bytes there first lets ocd (which downloads it otherwise) run terminals and shell commands in the same
-# daemon without a download. Taken from a 2.3.x checkout with its dependencies installed.
+# daemon without a download. Taken from any opencode checkout with its dependencies installed (2.3.1 and later all
+# pin 0.6.0). Without it ocd cannot fetch the daemon through the dead proxy, runs shell commands without it and
+# answers the PTY handoff with `handoff: null`, so the `daemon231` scenarios differ.
 PTY_VERSION = "0.6.0"
 PTY_DIR = "0.6.0-3a781ac5ff8bc189"
+_pty_warned = False
+
+
+def pty_source():
+    """The pinned daemon binary from a checkout under `$OCD_SCRATCH/src` (checksum-checked), or None."""
+    pattern = os.path.join(SCRATCH, "src/opencode-*/node_modules/.bun/@opencode+pty-linux-x64-gnu@"
+                                    f"{PTY_VERSION}/node_modules/@opencode/pty-linux-x64-gnu/bin/opencode-pty")
+    prefix = PTY_DIR.split("-", 1)[1]
+    for path in sorted(glob.glob(pattern), reverse=True):
+        with open(path, "rb") as f:
+            if hashlib.sha256(f.read()).hexdigest().startswith(prefix):
+                return path
+    return None
 
 
 def install_pty(cache_root):
-    found = sorted(glob.glob(os.path.join(SCRATCH, "src/opencode-2.3.*/node_modules/.bun/@opencode+pty-linux-x64-gnu@"
-                                                   f"{PTY_VERSION}/node_modules/@opencode/pty-linux-x64-gnu/bin/opencode-pty")))
-    if not found:
+    global _pty_warned
+    source = pty_source()
+    if not source:
+        if not _pty_warned:
+            _pty_warned = True
+            print(f"parity: no opencode-pty {PTY_VERSION} under {SCRATCH}/src/opencode-*/node_modules; ocd runs without "
+                  "the process daemon, so the daemon231 and terminal scenarios differ", file=sys.stderr, flush=True)
         return
     target = os.path.join(cache_root, "opencode", "bin", "opencode-pty", PTY_DIR)
     os.makedirs(target, mode=0o700, exist_ok=True)
@@ -191,7 +212,7 @@ def install_pty(cache_root):
         os.chmod(d, 0o700)
     path = os.path.join(target, "opencode-pty")
     if not os.path.exists(path):
-        shutil.copy(found[-1], path)
+        shutil.copy(source, path)
         os.chmod(path, 0o755)
 
 

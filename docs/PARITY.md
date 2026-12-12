@@ -778,10 +778,14 @@ build's database file name), `stop_retry_exhausted` and `loop_http_400` (upstrea
 (Effect's scheduler), the same five as against 2.2.7. The normalizer now masks 2.3.x versions and the shell PID
 inside `run --format json` lines.
 
-**Process daemon 0.6.0 (2026-11-18):** the harness installs the 0.6.0 `opencode-pty` from a 2.3.x checkout at
+**Process daemon 0.6.0 (2026-11-18):** the harness installs the 0.6.0 `opencode-pty` from an opencode checkout at
 `<cache>/opencode/bin/opencode-pty/0.6.0-3a781ac5ff8bc189/` for every scenario, where upstream 2.3.1 puts its embedded
 copy, so both binaries run terminals (and, since the 2.3.1 catch-up, shell commands) in the same daemon without a
-download. `session225_terminal_rename_and_delete` is identical against the 2.3.1 build.
+download. `session225_terminal_rename_and_delete` is identical against the 2.3.1 build. Since 2026-12-12 the
+harness takes the binary from any `$OCD_SCRATCH/src/opencode-*` checkout with its dependencies installed (2.3.1 and
+later all pin 0.6.0; the bytes are checked against the directory's hash) and warns when there is none: with only
+2.4.x checkouts left it had found nothing, ocd could not download the daemon through the dead proxy, ran shell
+commands without it and answered the handoff with `handoff: null`, so both `daemon231` scenarios differed.
 
 **Shell commands in the process daemon (2.3.1 catch-up, debug build, 2026-11-18):** against the 2.3.1 build, with
 both binaries running shell commands in their daemons: `loop_shell_tool`, every `stop_*` scenario but
