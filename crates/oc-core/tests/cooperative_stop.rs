@@ -508,7 +508,13 @@ async fn user_stop_lets_tools_settle_their_own_calls() {
     assert!(app.coordinator().interrupt(&sid, Some(Reason::User), true).await);
     let msgs = messages(&app, &sid);
     let (error, metadata) = failure(&msgs);
-    let notice = format!("[full output saved to {}]\n\nCommand interrupted by the user (shell ID: {}).", info.file, info.id);
+    // On a slow machine the command may not have ended when the call settles, and the notice says it's still being
+    // stopped (as upstream's does); either way it ends killed below.
+    let stopped = format!("[full output saved to {}]\n\nCommand interrupted by the user (shell ID: {})", info.file, info.id);
+    let notice = [format!("{stopped}."), format!("{stopped}; it is still being stopped.")]
+        .into_iter()
+        .find(|n| error.message == format!("first\nsecond\n\n{n}"))
+        .unwrap_or_else(|| format!("{stopped}."));
     assert_eq!(error.kind, "tool.execution");
     assert_eq!(error.message, format!("first\nsecond\n\n{notice}"));
     assert_eq!(serde_json::Value::Object(metadata), json!({"interrupted": true, "truncated": false, "shellID": info.id, "notice": notice}));
@@ -523,7 +529,12 @@ async fn user_stop_lets_tools_settle_their_own_calls() {
     let info = running(&shells, false).unwrap();
     assert!(app.coordinator().interrupt(&sid, Some(Reason::User), true).await);
     let (error, _) = failure(&messages(&app, &sid));
-    assert_eq!(error.message, format!("[no output; output file: {}]\n\nCommand interrupted by the user (shell ID: {}).", info.file, info.id));
+    let stopped = format!("[no output; output file: {}]\n\nCommand interrupted by the user (shell ID: {})", info.file, info.id);
+    assert!(
+        [format!("{stopped}."), format!("{stopped}; it is still being stopped.")].contains(&error.message),
+        "{:?}",
+        error.message
+    );
     shells.wait(&info.id).await.unwrap();
 
     // A command that ignores SIGTERM: the call settles after the short wait, not the 3 s grace before SIGKILL.
