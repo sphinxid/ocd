@@ -463,7 +463,8 @@ Filled in as batches land.
   test unwinds (a forced failure now ends in 44 s instead of hanging; the fixed test passed 4 runs under load). Fenced suite: 4,342
   passed, 14 ignored, none failed.
 - **S12** (done): `full_codemode` handoff and restart as 2.4.6 has them, without interpreter snapshots (every
-  suspend is refused, as upstream refuses one for a run holding a live fetch body). While a handoff is in flight no
+  suspend was refused, as upstream refuses one for a run holding a live fetch body; since S16 a handoff saves what it
+  can for resume by replay). While a handoff is in flight no
   full script starts: `execute` (foreground or `background: true`) and a Code Mode tool the model called at the top
   level fail on the call, before any job, with "The server is restarting, so this Code Mode script was not started.
   Run it again after the restart.", and the execute tool's own start refuses too (#68168, #68400). The handoff route
@@ -540,7 +541,49 @@ Filled in as batches land.
   build's row, a missing blob and overlapping cells) and `tests/codemode_repl_session.rs` (flags, description, fork,
   revert, notice, a closed child's REPL forgotten, removal). Side by side with the 2.4.6 binary (`repl246`, 3
   scenarios): 3 identical; `fcm231`, `fcm245` and `fcm246` unchanged. For S16 (resume by replay): a cell's run ID is
-  the durable run's, `Repl::active_runs` lists a session's live runs, the saved row is the state at the last finished
-  cell, and `oc_core::codemode_runs` still refuses every suspend, so a resumed run starts on that row; upstream's
-  `suspendEntryOnce`, `resume` and `dropResumed` are the parts left. Fenced suite (on main with S13): 4,448 passed,
+  the durable run's, `Repl::active_runs` lists a session's live runs, and the saved row is the state at the last
+  finished cell; S16 saves a cell running alone and re-runs it on that row (in place of upstream's
+  `suspendEntryOnce`, `resume` and `dropResumed`). Fenced suite (on main with S13): 4,448 passed,
   14 ignored, none failed.
+- **S16** (done): resume after a restart, by replay rather than interpreter snapshots, behind `full_codemode` (and
+  `codemode_repl` for a REPL cell). The interpreter records a run's draws (`Date.now`, `Math.random`,
+  `crypto.getRandomValues`/`randomUUID` and the like) and the order its host work settles in
+  (`oc_codemode::replay::Recorder`); a re-run takes both from the recording and goes on live where it ends, and a
+  re-run stuck on settlements its recording promised goes "another way". `oc_core::codemode_journal` keeps each host
+  call's outcome under its identity (kind, name and a digest of its input, then a count), so concurrent calls that
+  start in another order find their own: tool results (with the input the before hook produced; diffs and output files
+  are recomputed), extension calls, `fetch` exchanges at the HTTP level with their body chunks, and the permission
+  checks behind them. A planned handoff (`codemode_runs::suspend_all`) saves each live full run into the snapshot
+  store as the execute input, the journal and the recording, under a fingerprint of its own and with no program
+  bytes, and stops it there; its job is parked for the next server or a failed handoff (`discard_saved` cancels it).
+  The save is refused where 2.4.6 refuses one: a call in flight that isn't safe to repeat (a tool not marked
+  idempotent, `agent()`, a fetch other than GET or HEAD), a response whose body can still deliver data (#68386,
+  #68959), and a value the journal can't keep (a Bun file or glob, an `agent.start()` worker); an idempotent call in
+  flight is left out and runs again with its before hook's outcome kept. A refused run keeps going until it ends here,
+  and the next boot reports it "Interrupted by server restart." as before. At the next boot a running script job
+  (`recoverCodeModeJobs`) or a running execute call with a saved run and no job row (`recoverCodeModeCalls`) re-runs as
+  a background job under the run's ID, after the shell sweeps: its call settles as "Script X is still running; its
+  result will arrive in this session." with `{jobID}`, the result arrives as a notice admitted outside any location,
+  and the outer execute's after hook runs once when it settles. A REPL cell running alone on the saved state it
+  started from is saved too, and re-runs on that state (checked by a digest of the saved row, `Repl::base`). A re-run
+  that goes another way (stuck, another draw, or journaled calls it never makes again) or whose REPL state changed
+  ends as 2.4.6's failed resume: "Script X was lost: its saved state is gone or from another OpenCode build."
+  Differences from 2.4.6, all from replay: a durable shell or `agent()` call in flight refuses the save (2.4.6
+  reattaches to it); any Bun call makes the run unsaveable (2.4.6 refuses only while a Bun file is reachable);
+  overlapping REPL cells refuse the save (2.4.6 saves the whole group); the agents' limit counters are not replayed; a
+  diverged re-run is reported as lost; refusal reasons are logged rather than shown. Tests: `oc-codemode`
+  `tests/replay_resume.rs` (settlement order, going on live, divergence, a session cell); `oc-core`
+  `codemode_journal` and `codemode_runs` unit tests; `tests/codemode_journal.rs` (execute-durable's GET and HEAD in
+  flight sent again, a POST in flight refusing, an unconsumed response and a held reader refusing, a body read to the
+  end, by a reader or by invalid JSON, not refusing; the same draws on a re-run; another script diverging);
+  `tests/codemode_resume.rs` (a run saved during a slow idempotent call resumes with the same result, its side effect
+  once and its before hook's outcome kept; a run with a non-idempotent call in flight refused and reported
+  interrupted; a REPL cell resumed with its binding and a `globalThis` closure). Not ported, as replay can't match
+  them: execute-durable's reconnect to a durable call's work, its output-file and change-record ordering across a
+  suspend, its wait/cancel races during a slow save (ocd has no wait on a saved run; only the boot resumes one), and
+  the JSON checks on before-hook outcomes; durable-tool-restart's shell reattach and its two-scripts-in-one-step case;
+  repl.test's staged blobs and multi-cell siblings on resume. Side by side with the 2.4.6 binary (`resume246`, 4
+  scenarios): 1 identical (a background script) and 3 differing only in `seq` numbers one lower (a foreground script,
+  a REPL cell, a live fetch body refused), as in `fcm246_restart_foreground_script`; the run found the notice's
+  location (fixed). `fcm246`, `repl246` and `daemon231` unchanged or better; `fcm231` and `fcm245` as before.
+  Fenced suite: 4,462 passed, 14 ignored, none failed.
