@@ -25,7 +25,7 @@ export PATH=$HOME/.cargo/bin:$PATH
 cargo build -p ocd                          # debug build is enough
 python3 scripts/parity.py --list            # scenarios and groups
 python3 scripts/parity.py -q                # everything (about 25 minutes with a debug build)
-python3 scripts/parity.py --group session   # one group: loop session permission form readonly errors cli plugin websocket stop todo wire22 goal background tools22 hg browser shell225 api225 session225 claude automation image artifact media api227 wire227 tools227 mcp227 run227 acp local api230 freeform230 auth230 subagent tls230 codemode231 api231 providers231 daemon231 partrows mcpopt231 mcp241 warming231 console231 clientmcp231 fcm231 fcm245 claude241 api243 session243 cli243 providers243 mcp243 space243 push243 session245 providers245 mcp245 tools245 opt245 optmcp245 cma245 stream245 providers246 codemode246 automation246 opt246 artifact246 context246 fcm246
+python3 scripts/parity.py --group session   # one group: loop session permission form readonly errors cli plugin websocket stop todo wire22 goal background tools22 hg browser shell225 api225 session225 claude automation image artifact media api227 wire227 tools227 mcp227 run227 acp local api230 freeform230 auth230 subagent tls230 codemode231 api231 providers231 daemon231 partrows mcpopt231 mcp241 warming231 console231 clientmcp231 fcm231 fcm245 claude241 api243 session243 cli243 providers243 mcp243 space243 push243 session245 providers245 mcp245 tools245 opt245 optmcp245 cma245 stream245 providers246 codemode246 automation246 opt246 artifact246 context246 fcm246 cma246
 python3 scripts/parity.py 'loop_*' cli_run  # by name or glob
 ```
 
@@ -210,6 +210,7 @@ to theirs, and the records whose result a later version changed are in the skip 
 | fcm245 | 2.4.5 full Code Mode (`scripts/parity/fullcodemode231.py`): `background: true` starting a script as a job at once (a Code Mode shell's `timeout` dropped, so the command runs until it exits), the `Bun` global and `bun` module (a write, a read, a glob scan, a missing file's error, `typeof Bun.spawn`), and the `cancel` tool cancelling a background script quietly and answering an unknown ID as missing |
 | fcm246 | 2.4.6 `full_codemode` handoff and restart (`scripts/parity/fullcodemode246.py`): during a handoff (`POST /api/experimental/persistent-pty/handoff`) a foreground `execute`, a `background: true` one and a Code Mode tool called at the top level fail on their calls with the restart message and start no job, and after the fallback (`persistentPty.shutdown`) a script runs again; a background or foreground script holding a live fetch body (which 2.4.6 refuses to snapshot) when the service is replaced through the handoff: the next service reports it interrupted, and the background one's notice wakes the idle session; a caller's cancel of a background script's job (`POST /api/experimental/job/{id}/cancel`) reported as a `cancelled` notice that wakes the session, and of a foreground script's job ending its call interrupted and its turn failed (`Step interrupted`), so a later service replacement resumes nothing; a direct shell call (Code Mode off for the agent) saving no `session.tool.durable` data |
 | cma245 | 2.4.5 opt-in `codemode_agents` (`scripts/parity/codemodeagents245.py`): the globals' shape and the argument errors a script catches; `agent()` with a schema, its first answer corrected and the second returned, the child marked closed and refusing a prompt with a 409; a worker's two asks answered in call order (one with a wrapped string schema), `jobs()`, `close()` and the closed handle's errors; `llm()` with a schema (forced `respond`, the system text and the identity, a retry naming what was wrong) and without; an `agent()` call the script never yields after starting nothing while an unawaited `llm()` is sent; and the script's end closing two workers and stopping an `agent()` child while their turns hang |
+| cma246 | 2.4.6 opt-in `codemode_agents` (`scripts/parity/codemodeagents246.py`): with `full_codemode` too, an `agent()` child that starts a background script and ends its turn while the script still runs; the wait takes the script's notice as the child's next turn and returns that turn's text, not the interim one, without cancelling the script; without `full_codemode`, a child that runs a script and answers; and the guide following the session's agent: the full guide, then (switched to a primary agent denying `subagent`) the notice that agent() and agent.start() went before the `llm()`-only guide, the full guide again, and (an agent denying `execute`) the removal notice |
 
 ## Results
 
@@ -226,6 +227,16 @@ which ocd reported as `unknown` with a repair note where 2.4.6 reports `tool.exe
 reach the session as the cause of the failure that wraps them). `artifact` (4 of 6 identical; `artifact_tools_direct`
 and `artifact_plugin_provider` differ only in the automation tool's `model` field, batch S7) and `console231` (5 of 5)
 are unchanged.
+**2.4.6 Code Mode agents (batch S13; debug build, 2026-12-12):** against the official 2.4.6 binary, the new `cma246`
+group (3 scenarios) is **3 of 3 identical**: with `full_codemode` on, an `agent()` child whose background script
+outlives its turn ("Still running") is woken by the script's notice and the wait returns its next turn
+(`child-final`), with the script completed rather than cancelled; without `full_codemode` a child's answer comes back
+as before; and the guide drops to the `llm()`-only text with "agent() and agent.start() are no longer available in
+Code Mode scripts; llm() still is." in front, comes back in full, and is removed. 2.4.5 against 2.4.6 on the same
+group shows what changed: 2.4.5 returned the interim "Still running" and closed the child, and its guide update had no
+notice. `cma245` against 2.4.6 is unchanged: 5 of 6 identical, `cma245_script_end` still differing in the unawaited
+`llm()` as under 2.4.5.
+
 **2.4.6 `full_codemode` handoff and restart (batch S12; debug build, 2026-12-12):** against the official 2.4.6
 binary, the new `fcm246` group (6 scenarios) is **3 of 6 identical**: a background script holding a live fetch body
 when the service is replaced (the next service's `Interrupted by server restart.` notice, admitted without a

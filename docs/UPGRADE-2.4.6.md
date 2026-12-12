@@ -494,3 +494,28 @@ Filled in as batches land.
   refusal and the foreground cancel differ only in where a foreground script's `experimental.job.updated` lands (as
   under 2.4.5), and the foreground restart only in `seq` numbers one lower (2.4.6 writes one more durable event while
   the old service shuts down). Fenced suite: 4,347 passed, 14 ignored, none failed.
+- **S13** (done): `codemode_agents` as 2.4.6 has it, still off unless its flag is on. When the guide drops from the full
+  text to the `llm()`-only one (the agent now denies `subagent`), the update starts "agent() and agent.start() are no
+  longer available in Code Mode scripts; llm() still is." (#68998); coming back from no guide at all, or to the full
+  guide, renders the guide alone, and the update no longer returns nothing for an unchanged value, as upstream's.
+  With `full_codemode` on too, an `agent()` attempt waits for its child's own background scripts before reading the
+  reply (`awaitScripts`, #68385, #68401), in upstream's order: wait for every notice the child's settled scripts are
+  delivering (`CodeModeJob.waitBackground`: a per-session set of deliveries registered before the delivery task starts
+  and cleared when it ends), else wait out a turn the child is already running, else resume the child once for a
+  Code Mode notice left in its inbox (at most 100 such resumes), else stop; a failed resume fails the attempt after an
+  assistant error and the resume's own failure are checked. The flag is the location's, as upstream reads it at
+  plugin activation. The rest of #68401 that ocd can show: a dead Code Mode worker (closed, or orphaned with no script
+  left) is never told its script was interrupted, since the notice would wake it for a turn nobody waits on; its saved
+  run is discarded and its running execute call failed (`cleanupDeadWorker`), whether the script had a job row or ran
+  in the foreground, and whatever `full_codemode` says. Tests: instructions.test's "says agent() is gone when the
+  guide drops to llm() only" (plus the way back to the full guide), durable-tool-restart's "waits for a resumed
+  agent() child's own background job before reading its reply" without the restart (ocd resumes no scripts, and the
+  child's turn ends while its script still runs all the same; `tests/codemode_agents_scripts.rs`), and
+  session-execution's "does not wake a dead worker for its interrupted Code Mode call" with a job row and with a
+  foreground call (`tests/codemode_restart.rs`); the last two fail without the change. Side by side with the 2.4.6
+  binary (`cma246`, 3 scenarios): all identical (the child's background script outliving its turn, a child without
+  `full_codemode`, and the guide's drop, return and removal); 2.4.5 against 2.4.6 on the same group returns the
+  interim text and shows no notice. `cma245` is unchanged (5 of 6, `cma245_script_end` as before). Left: closing a
+  child also forgets its REPL in 2.4.6 (`repl.forget`), which comes with the REPL host (S15; a TODO marks the spot in
+  `close_agent`). Fenced suite: 4,433 passed, 14 ignored, 1 failed under load (`oc-git`
+  `captures_concurrently_from_independent_services`, which this batch does not touch; it passed when rerun alone).
