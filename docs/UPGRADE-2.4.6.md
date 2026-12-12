@@ -428,3 +428,37 @@ Filled in as batches land.
   Not ported (excluded): the S3, Cloudflare and Vercel publishers. Fenced suite: 4,363 passed, 14 ignored, none
   failed. Left for S17: rebuild the helper at 2.4.6 (2.4.6's Promise adapter: `...definition` spread with
   `destination(target)`, an optional `read(id, receipt)`, `delete(id, receipt)`), after which the Promise test runs.
+- **S3** (done): `GET /api/experimental/session/{id}/context/usage` and `.../context/raw` (#68429), in
+  `oc_core::context_usage`. They read the active epoch (after the last completed compaction that can be replayed,
+  its kept tail rebuilt as the checkpoint text), project it the way requests are built (instruction updates routed by
+  source, skills, synthetic `<system-update>` blocks split by `Instructions from:` into global and local AGENTS.md,
+  user files and tool results kept as blob refs and sized from the `blob` rows, never loaded) and attribute each
+  step's provider delta to what was added since the step before: estimates at upstream's chars per token (4 for
+  prose, 3.5 for tool calls, tool definitions and the Code Mode catalog, 3.1 for a checkpoint's recent context),
+  calibrated to the delta between 0.3 and 3 times, the remainder on the last item, a negative delta rescaling
+  reasoning, encrypted reasoning seeded from its step's reasoning tokens, Code Mode calls classified by the tools
+  they ran (files, shell, codemode with in and out tokens), steps with no usage ignored, deduplicated media keeping
+  its file index; buckets and items in upstream's order, `topItems` (1-50, default 12) and `includeText`. While the
+  session's location is live the prompt is the session's own (`source: "live"`: the agent prompt or the model's
+  prompt re-derived as `OptimizePlugin.apply` does, instructions from the live sources, the tool definitions it
+  would send, the model's window and compaction trigger); otherwise it is rebuilt from the stored instruction values
+  (`source: "estimated"`, window limit 0, the tools only `execute` when a Code Mode catalog is stored). `raw` lists
+  the parts in wire order with offsets, and the system prompt and tools as sent with `includePrompt`. Numbers follow
+  JavaScript: UTF-16 lengths, `Math.round`, `JSON.stringify` key order. Upstream's 5 tests are ported
+  (`context_usage.rs`); each also compares the whole output of both routes with what upstream's code returned for
+  the same rows (recorded by running a copy of upstream's test in the 2.4.6 checkout). Side by side with the 2.4.6
+  binary (`context246`, 7 scenarios, 5 shapes of the two routes each, live and after a restart): identical for
+  plain text turns with cached tokens (and the 404, 400 and query checks), shell with a text read and an image read
+  after a prompt image, the same with `media_blob`, a direct MCP tool, a loaded skill and a manual compaction
+  (before, right after and a turn later); the Code Mode scenario (programs that read, run the shell, and call an MCP
+  tool) matches in every bucket, item, label and step and differs only by `execute`'s 2.4.6 description (69
+  characters, S6), which moves the tool definitions' size and the offsets after it. The scenarios deny the tools
+  other batches change (`classify`, `opencode_session_interrupt`, `opencode_models`, `automation_create`) and set a
+  title, which otherwise races the first step for the session's seqs. In a debug build a live answer takes about 1 s
+  (selecting the session's tools and instructions as a step does); an estimated one a few milliseconds.
+  `subagent_report` hung a suite run: under load the nested case's grandchild reported while the child was still
+  answering its launch, so the root got one report instead of two, and the failure then hung for good (dropping the
+  runtime waits for the blocking reader of the background command still waiting for its release file). The
+  grandchild now starts its work after the child's first busy period, and the release files are written when the
+  test unwinds (a forced failure now ends in 44 s instead of hanging; the fixed test passed 4 runs under load). Fenced suite: 4,342
+  passed, 14 ignored, none failed.
