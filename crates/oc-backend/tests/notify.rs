@@ -176,3 +176,44 @@ async fn mcp_servers_start_before_the_boot_burst() {
         "{seen:?}"
     );
 }
+
+/// With `home_memory` on (2.4.5 opt-in), the built-in `opencode.home-memory` plugin, which runs after
+/// `opencode.agent` and before `opencode.command`, adds the `files` reference, so the reference State announces right
+/// after the agents (core/src/plugin/internal.ts order, core/src/state.ts `batch`; recorded from the 2.4.6 binary with
+/// `experimental.all_flags`).
+#[tokio::test]
+async fn home_memory_announces_references_after_the_agents() {
+    unsafe { std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1") };
+    let root = tempfile::tempdir().unwrap();
+    let root_path = oc_util::fs::canonicalize(root.path()).unwrap();
+    let project = root_path.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("opencode.json"), r#"{"experimental": {"home_memory": true}}"#).unwrap();
+    let db = oc_storage::Database::memory().unwrap();
+    let app = oc_core::app::App::new(global(&root_path), db, "1.2.3");
+    let runner = oc_core::runner::Engine::new(app.clone(), &oc_core::services::default_services(&app));
+    let opts = oc_server::ServerOptions { cwd: Some(project.display().to_string()), version: "1.2.3".into(), ready: true, ..Default::default() };
+    let (router, _) = oc_backend::router(app.clone(), Some(runner), &opts).unwrap();
+    let mut rx = app.bus.subscribe();
+    {
+        use tower::ServiceExt;
+        let res = router.oneshot(axum::http::Request::get("/api/agent").body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), 200);
+    }
+    let boot = wait_for(&mut rx, "plugin.updated").await;
+    assert_eq!(
+        boot,
+        [
+            "integration.updated",
+            "provider.updated",
+            "model.updated",
+            "agent.updated",
+            "reference.updated",
+            "command.updated",
+            "skill.updated",
+            "artifact.updated",
+            "websearch.updated",
+            "plugin.updated"
+        ]
+    );
+}

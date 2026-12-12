@@ -379,6 +379,9 @@ async fn boot_notifications(app: &Arc<App>, git: &Git, loc: &Arc<Loc>, at: &oc_s
     // 2.3.1: the built-in `opencode.provider.opencode` plugin transforms the artifact State too (its OpenCode Console
     // provider, added only while Console offers artifacts), after the skills and before web search.
     let console_artifacts = app.plugins.builtin_enabled(&loc.key, "opencode.provider.opencode");
+    // With `home_memory` on, the `pre` plugin `opencode.home-memory` (after `opencode.agent`, before
+    // `opencode.command`) adds the `files` reference, so the reference State first changes right after the agents.
+    let home_memory = oc_core::home_memory::active(app, &loc.location);
     // Upstream's local model discovery plugins ask their servers while the boot batch runs: an answer that comes
     // at once is part of these notifications (a server that does not answer within the budget announces later).
     app.plugins.local.first_round(&loc.key, std::time::Duration::from_millis(250)).await;
@@ -389,7 +392,13 @@ async fn boot_notifications(app: &Arc<App>, git: &Git, loc: &Arc<Loc>, at: &oc_s
         if kind == "reference.updated" && artifacts && !console_artifacts {
             app.bus.publish("artifact.updated", json!({}), Some(at.clone()));
         }
+        if kind == "reference.updated" && home_memory {
+            continue;
+        }
         app.bus.publish(kind, json!({}), Some(at.clone()));
+        if kind == "agent.updated" && home_memory {
+            app.bus.publish("reference.updated", json!({}), Some(at.clone()));
+        }
         if kind == "skill.updated" {
             if hg {
                 crate::vcs_watch::refresh(app, loc).await;
