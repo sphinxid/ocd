@@ -216,6 +216,26 @@ def install_pty(cache_root):
         os.chmod(path, 0o755)
 
 
+def no_machines(cfg):
+    """SAFETY: `machines` opens an iroh endpoint that may reach public relays over UDP, which the proxy fence can't
+    stop, so no scenario may turn it on. `experimental.all_flags` would, so a config that sets it gets an explicit
+    `machines: false` (a per-flag setting wins over `all_flags` in both binaries)."""
+    experimental = cfg.get("experimental") if isinstance(cfg, dict) else None
+    if not isinstance(experimental, dict):
+        return
+    if experimental.get("machines") is True:
+        raise RuntimeError("parity: a scenario may not turn on `machines`")
+    if experimental.get("all_flags") is True:
+        experimental["machines"] = False
+
+
+def no_machine_flags(env):
+    """SAFETY: the same for `OPENCODE_FLAGS` (`all`, `machines`) in a server's or CLI's environment."""
+    items = [x.strip() for x in (env.get("OPENCODE_FLAGS") or "").split(",") if x.strip()]
+    if ("all" in items or "machines" in items) and "-machines" not in items:
+        raise RuntimeError("parity: OPENCODE_FLAGS may not turn on `machines`; add -machines")
+
+
 def isolated_env(state_root, extra=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("OPENCODE")}
     for key, sub in [("XDG_DATA_HOME", "data"), ("XDG_CONFIG_HOME", "config"), ("XDG_STATE_HOME", "state"),
@@ -259,6 +279,7 @@ def isolated_env(state_root, extra=None):
     env.update({key: DEAD_PROXY for key in PROXY_KEYS})
     env.update({"NO_PROXY": "127.0.0.1,localhost,::1", "no_proxy": "127.0.0.1,localhost,::1"})
     env.update(extra or {})
+    no_machine_flags(env)
     for key in PROXY_KEYS:
         if env.get(key) != DEAD_PROXY:
             raise RuntimeError(f"parity scenarios must keep {key} at the dead proxy {DEAD_PROXY}")
@@ -431,6 +452,7 @@ class Ctx:
             # the part-row writer).
             for k, v in json.loads(os.environ.get("PARITY_CONFIG_EXTRA") or "{}").items():
                 cfg = {**cfg, k: {**cfg[k], **v} if isinstance(v, dict) and isinstance(cfg.get(k), dict) else v}
+            no_machines(cfg)
             files = dict(files or {})
             files.setdefault("opencode.json", json.dumps(cfg, indent=2))
         for rel, content in (files or {}).items():
@@ -567,6 +589,7 @@ class Ctx:
     def cli(self, label, args, cwd=None, stdin=None, timeout=60, env_extra=None):
         env = self.env()
         env.update(env_extra or {})
+        no_machine_flags(env)
         # A shell sets PWD to cwd (releases before 2.4.3 took `run`'s directory from PWD; 2.4.3 takes the process's).
         env["PWD"] = cwd or self.project
         try:

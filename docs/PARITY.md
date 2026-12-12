@@ -1118,7 +1118,10 @@ flag on, and ocd is run with it on only by its own Rust tests. Machines were che
 tests (ported as Rust tests) and its pinned fixtures: `noise-xx-vectors.json` and `link-v1-transcript.json`
 reproduce byte for byte, and the driver's messages match `machine-v3.json`. Every worker in those tests is a
 stand-in written in Rust that speaks the link protocol on 127.0.0.1; no public host, model provider or local model
-server is reached.
+server is reached. The harness enforces this: a scenario config that sets `experimental.all_flags` gets an explicit
+`machines: false` (a per-flag setting wins over `all_flags` in both binaries), and a config with `machines: true` or
+an `OPENCODE_FLAGS` naming `all` or `machines` without `-machines` is refused (`no_machines` and `no_machine_flags`
+in `scripts/parity/harness.py`).
 
 The environment layer, the `cd` and `machine` tools and the machine instructions (S15, second part) were checked the
 same way: against upstream's source (`file-access.ts`, `environment/`, `shell.ts`, `shell/capture.ts`,
