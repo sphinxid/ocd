@@ -1,11 +1,17 @@
-//! Durable `execute` runs (`codemode/tool.ts` `runs`, `cancelLive`, 2.4.5). With `full_codemode` on, a direct
-//! execute call saves `{runID}` on its running part (`session.tool.durable`) once its program starts, so a restarted
-//! server can tell which run the call was waiting on. Inside a Code Mode job the run is the job (`cm_<id>`); otherwise
-//! it gets a fresh `cmr_<id>`.
+//! Durable `execute` runs (`codemode/tool.ts` `runs`, `suspendAll`, `discardSaved`, 2.4.6). With `full_codemode` on,
+//! a direct execute call saves `{runID}` on its running part (`session.tool.durable`) once its program starts, so a
+//! restarted server can tell which run the call was waiting on. Inside a Code Mode job the run is the job
+//! (`cm_<id>`); otherwise it gets a fresh `cmr_<id>`. Only `execute` saves durable data (2.4.6, #68371).
 //!
-//! ocd has no interpreter snapshots, so a run is never suspended or resumed: a call that ends without a result is
-//! cancelled here, and its snapshot (if 2.4.5 left one) removed. A planned handoff leaves the call running for the
-//! next server, which reports it interrupted.
+//! ocd has no interpreter snapshots, so a run is never suspended or resumed here: a planned handoff finds the live
+//! runs (and caps the daemon's share of the request budget) but saves none, as upstream does when it refuses a
+//! suspend (a run holding a live fetch body, say). Those runs keep going until this process exits, and the next
+//! server reports them interrupted. A call that ends without a result is cancelled here, and its snapshot (if 2.4.5
+//! left one) removed.
+//!
+//! The seam for resume by replay (S16): [`suspend_all`] is where a handoff saves the live runs (registering each as
+//! saved, so [`saved_run`] answers true and [`park_saved`] holds its job until a failed handoff releases it), and
+//! [`discard_saved`] is where a failed or abandoned handoff cancels them again.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -72,19 +78,29 @@ pub struct Durable {
     pub job: Option<String>,
 }
 
-impl Durable {
-    /// `handoff`: the server is handing its Code Mode scripts to the next one, and nobody stopped this session.
-    pub fn handing_off(&self, session_id: &str) -> bool {
-        handing_off(&self.app, session_id)
-    }
+/// `suspendAll`: saves every live full run for a planned handoff, one attempt each, and says whether there were runs
+/// to save, which caps the daemon's share of the client's request budget. Every run registered here is a full one
+/// (only `full_codemode` registers runs). ocd keeps no snapshots yet, so every save is refused and the runs keep
+/// going; S16 saves them here for resume by replay.
+pub async fn suspend_all() -> bool {
+    !RUNS.lock().is_empty()
 }
 
-/// The step's handoff signal with `full_codemode` on: a planned Code Mode handoff is in flight and the execution is
-/// not being stopped by the user.
-pub fn handing_off(app: &crate::app::App, session_id: &str) -> bool {
-    app.server_handoff.active()
-        && app.coordinator.get().and_then(|c| c.interruption(session_id)) != Some(crate::coordinator::Reason::User)
+/// `savedRun`: whether the run with this ID was saved for the next server. None is yet (see [`suspend_all`]).
+pub fn saved_run(_run_id: &str) -> bool {
+    false
 }
+
+/// `parkSaved`: holds a saved script's job until a failed handoff releases it to settle. Returns at once for a run
+/// that wasn't saved, which is every run until S16.
+pub async fn park_saved(run_id: &str) {
+    // Nothing is saved yet, so nothing waits for a release.
+    debug_assert!(!saved_run(run_id));
+}
+
+/// `discardSaved`: cancels the runs a failed or abandoned handoff saved, removing their snapshots so they end
+/// interrupted instead of resuming. Nothing is saved yet (see [`suspend_all`]).
+pub async fn discard_saved() {}
 
 /// Whether a run is registered in this process.
 pub fn is_live(run_id: &str) -> bool {

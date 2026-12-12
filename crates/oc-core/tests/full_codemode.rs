@@ -372,7 +372,7 @@ async fn full_codemode_end_to_end() {
 
     // A fast script returns normally.
     let id = launch(on.clone(), vec![tool_call("call_fast", "execute", script.clone()), text("Finished the step")]).await;
-    started.recv().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), started.recv()).await.expect("the hold tool started").unwrap();
     // A direct execute call saves its run on its running part (2.4.5): inside its job, the run is the job.
     let data = running_data(tool_part(&app, &id, "call_fast")).expect("the call's durable data");
     let run = data["runID"].as_str().unwrap().to_string();
@@ -386,7 +386,7 @@ async fn full_codemode_end_to_end() {
 
     // With the flag off a script is no job: a session-wide background request leaves it in the foreground.
     let id = launch(off.clone(), vec![tool_call("call_off", "execute", script.clone()), text("Finished the step")]).await;
-    started.recv().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), started.recv()).await.expect("the hold tool started").unwrap();
     // Nor does it save durable data.
     assert_eq!(running_data(tool_part(&app, &id, "call_off")), None);
     assert!(app.jobs.background_all(&id, None).is_empty());
@@ -413,7 +413,7 @@ async fn full_codemode_end_to_end() {
             vec![tool_call(call, "execute", input), text("Finished the step"), text("Received the result")],
         )
         .await;
-        started.recv().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(60), started.recv()).await.expect("the hold tool started").unwrap();
         if by_request {
             let data = running_data(tool_part(&app, &id, call)).expect("the call's durable data");
             assert!(data["runID"].as_str().is_some_and(|run| run.starts_with("cm_")), "{data}");
@@ -470,7 +470,7 @@ async fn full_codemode_end_to_end() {
     let requests = mock.requests.lock().len();
     let media = json!({ "code": "await tools.hold({}); await tools.read({ path: \"pixel.png\" }); return \"done\"", "background": true });
     let id = launch(on.clone(), vec![tool_call("call_media", "execute", media), text("Finished the step"), text("Received the result")]).await;
-    started.recv().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), started.recv()).await.expect("the hold tool started").unwrap();
     wait_until("the receipt step", || mock.requests.lock().len() >= requests + 2).await;
     idle(&app, &id).await;
     release.add_permits(1);
@@ -510,6 +510,154 @@ async fn full_codemode_end_to_end() {
         assert!(!part.contains("started in the background"), "{part}");
         assert!(app.jobs.pending_background().is_empty());
     }
+
+    // codemode-execute-options.test.ts (2.4.6) "a caller cancel of a background script delivers its cancelled notice
+    // and completes its outbox row".
+    let requests = mock.requests.lock().len();
+    let background = json!({ "code": "return await tools.hold({})", "background": true });
+    let id = launch(on.clone(), vec![tool_call("call_cancelled", "execute", background.clone()), self::text("Started"), self::text("Noted")]).await;
+    tokio::time::timeout(Duration::from_secs(60), started.recv()).await.expect("the hold tool started").unwrap();
+    wait_until("the receipt step", || mock.requests.lock().len() >= requests + 2).await;
+    idle(&app, &id).await;
+    let job = app.jobs.pending_background()[0]["id"].as_str().unwrap().to_string();
+    app.jobs.cancel(&job);
+    wait_until("the cancel's notice step", || mock.requests.lock().len() >= requests + 3).await;
+    idle(&app, &id).await;
+    let notice = format!("<background-result kind=\"codemode\" id=\"{job}\" state=\"cancelled\">\ncancelled\n</background-result>");
+    let synthetic: Vec<(String, Value)> = app
+        .db
+        .session_messages(&id)
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, m)| match m {
+            Message::Synthetic { text, metadata, .. } => Some((text, serde_json::to_value(metadata).unwrap())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(synthetic, [(notice, json!({ "source": "codemode", "jobID": job, "state": "cancelled" }))]);
+    assert!(app.jobs.pending_background().is_empty());
+
+    // "a teardown session cancel keeps its cancelled background script silent".
+    let requests = mock.requests.lock().len();
+    let id = launch(on.clone(), vec![tool_call("call_teardown", "execute", background.clone()), self::text("Started")]).await;
+    tokio::time::timeout(Duration::from_secs(60), started.recv()).await.expect("the hold tool started").unwrap();
+    wait_until("the receipt step", || mock.requests.lock().len() >= requests + 2).await;
+    idle(&app, &id).await;
+    app.jobs.cancel_session(&id);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(mock.requests.lock().len(), requests + 2);
+    assert!(app.db.session_messages(&id).unwrap().iter().all(|(_, m)| !matches!(m, Message::Synthetic { .. })));
+    assert!(app.db.session_inbox(&id).unwrap().is_empty());
+
+    // "a cancelled foreground script's call ends interrupted instead of waiting on a result its run can no longer
+    // report": a caller's cancel of the job (`POST /api/experimental/job/{id}/cancel`); the run is the job. The
+    // interrupted call ends the turn, so no answer follows it (an extra turn would answer the next test's step).
+    let id = launch(on.clone(), vec![tool_call("call_quiet", "execute", script.clone())]).await;
+    tokio::time::timeout(Duration::from_secs(60), started.recv()).await.expect("the hold tool started").unwrap();
+    let job = running_data(tool_part(&app, &id, "call_quiet")).expect("the call's durable data")["runID"].as_str().unwrap().to_string();
+    app.jobs.cancel_unlocated(&job);
+    wait_until("the interrupted call", || matches!(tool_part(&app, &id, "call_quiet"), Some(AssistantContent::Tool { state: ToolState::Error { .. }, .. })))
+        .await;
+    match tool_part(&app, &id, "call_quiet") {
+        Some(AssistantContent::Tool { state: ToolState::Error { error, .. }, .. }) => {
+            assert_eq!(error.message, "Tool execution interrupted");
+        }
+        other => panic!("{other:?}"),
+    }
+    idle(&app, &id).await;
+
+    // "a background script started during a handoff fails on its call and starts no job", and a Code Mode tool called
+    // at the top level too (tool-registry.test.ts): neither runs while a handoff is in flight.
+    app.server_handoff.begin();
+    let calls = [
+        tool_call("call_handoff", "execute", json!({ "code": "return 1", "background": true })),
+        tool_call("call_handoff_read", "read", json!({ "path": "README.md" })),
+    ];
+    for (call, turn) in ["call_handoff", "call_handoff_read"].into_iter().zip(calls) {
+        let id = launch(on.clone(), vec![turn, self::text("Refused")]).await;
+        idle(&app, &id).await;
+        match tool_part(&app, &id, call) {
+            Some(AssistantContent::Tool { state: ToolState::Error { error, .. }, .. }) => {
+                assert_eq!(error.message, oc_core::codemode::RESTARTING);
+                assert_eq!(error.kind, "tool.execution");
+            }
+            other => panic!("{call}: {other:?}"),
+        }
+        assert!(app.jobs.pending_background().is_empty());
+        assert!(app.jobs.background_jobs().is_empty());
+    }
+    app.server_handoff.clear();
+    // Once the handoff is dropped, a script runs again.
+    let id = launch(on.clone(), vec![tool_call("call_after_handoff", "execute", json!({ "code": "return 3" })), self::text("Ran")]).await;
+    idle(&app, &id).await;
+    assert_eq!(completed_text(tool_part(&app, &id, "call_after_handoff")), "3");
+
+    // durable-tool-restart.test.ts (2.4.6) "wakes an idle session when a running codemode job's snapshot is missing":
+    // with `full_codemode`, the next server's interruption notice wakes the idle owner; with the flag off it stays
+    // admit-only, and a worker is never woken (it keeps the notice for its own turn).
+    let insert_job = |notification: &str, id: &str, session: &str| {
+        app.db
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO job (notification_id, id, session_id, child_session_id, kind, title, status, output, error, recovery, time_created, time_updated) VALUES (?, ?, ?, NULL, 'codemode', 'Code Mode script', 'running', NULL, NULL, ?, 1, 1)",
+                    rusqlite::params![notification, id, session, json!({"kind": "codemode", "sessionID": session, "jobID": id}).to_string()],
+                )
+            })
+            .unwrap();
+    };
+    let interrupted = |run: &str| {
+        format!("<background-result kind=\"codemode\" id=\"{run}\" state=\"cancelled\">\nInterrupted by server restart.\n</background-result>")
+    };
+    let requests = mock.requests.lock().len();
+    mock.turns.lock().push_back(self::text("Noted the restart"));
+    let idle_on = session(&on).await.id;
+    insert_job("msg_0001idlenotice", "cm_0001idle", &idle_on);
+    let idle_off = session(&off).await.id;
+    insert_job("msg_0001offnotice", "cm_0001off", &idle_off);
+    let parent = session(&on).await.id;
+    let worker = app
+        .sessions
+        .create(CreateInput {
+            location: Some(LocationRef { directory: on.display().to_string(), workspace_id: None }),
+            parent_id: Some(parent.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id;
+    let mut metadata = oc_schema::Metadata::new();
+    metadata.insert("codemodeAgent".into(), json!({ "childID": worker, "structured": false, "kind": "worker" }));
+    app.sessions.set_metadata(&worker, metadata).unwrap();
+    // A live handle keeps recovery from treating the worker as a dead tree, so its job is recovered normally.
+    oc_core::codemode_agents::open_worker(&worker);
+    insert_job("msg_0001workernotice", "cm_0001worker", &worker);
+    tokio::time::timeout(Duration::from_secs(60), engine.resume_suspended()).await.unwrap().unwrap();
+    wait_until("the woken turn", || mock.requests.lock().len() > requests).await;
+    idle(&app, &idle_on).await;
+    let last = mock.requests.lock().last().unwrap().to_string();
+    let escaped = serde_json::to_string(&interrupted("cm_0001idle")).unwrap();
+    assert!(last.contains(escaped.trim_matches('"')), "{last}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // One snapshot: a lock guard held by `assert_eq!` would deadlock against its own message.
+    let woken: Vec<String> = mock.requests.lock()[requests..].iter()
+        .map(|r| {
+            let messages = r["messages"].as_array().cloned().unwrap_or_default();
+            messages.iter().skip(1).map(|m| m["content"].to_string().chars().take(200).collect::<String>()).collect::<Vec<_>>().join(" | ")
+        })
+        .collect();
+    assert_eq!(woken.len(), 1, "only the full_codemode owner was woken: {woken:#?}");
+    for (session, run) in [(&idle_off, "cm_0001off"), (&worker, "cm_0001worker")] {
+        let inbox: Vec<String> = app
+            .db
+            .session_inbox(session)
+            .unwrap()
+            .into_iter()
+            .map(|(_, _, payload, ..)| payload["text"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(inbox, [interrupted(run)], "{session}");
+    }
+    assert!(app.jobs.pending_background().is_empty());
+    oc_core::codemode_agents::release_worker(&worker);
 
     std::fs::remove_dir_all(&root).ok();
 }

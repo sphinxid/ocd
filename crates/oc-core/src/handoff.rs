@@ -1,6 +1,7 @@
 //! `ServerHandoff` (`codemode/handoff-signal.ts`, 2.4.5, #68329): "this server is handing its Code Mode scripts to
 //! the next one". The persistent PTY handoff endpoint raises it; with `full_codemode` on, a step interrupted while it
-//! is active is left unsettled like a crash, and a durable execute call keeps its saved run for the next server.
+//! is active is left unsettled like a crash, a call that only ended interrupted doesn't stop its siblings, and no new
+//! full script starts (2.4.6).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};

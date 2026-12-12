@@ -18,6 +18,8 @@ use tokio_util::sync::CancellationToken;
 use crate::app::App;
 
 pub const KIND: &str = "codemode";
+/// How a script job whose run was interrupted (not by its own cancel) settles.
+const INTERRUPTED: &str = "Interrupted by server restart.";
 pub const TITLE: &str = "Code Mode script";
 /// How long a session's `execute` call waits for its script before moving it to the background, when the call names
 /// no `timeout` (`BLOCK_TIMEOUT`).
@@ -151,7 +153,8 @@ struct Attached {
     detached: parking_lot::Mutex<bool>,
 }
 
-/// Cancels the script's job when the call is dropped while it still waits for it (`onInterrupt` → `jobs.cancel`).
+/// Cancels the script's job when the call is dropped while it still waits for it (`onInterrupt` → `jobs.cancel`). A
+/// saved script's job belongs to the next server; only an unsaved one is cancelled with this step (2.4.6).
 struct CancelOnDrop {
     app: Arc<App>,
     id: String,
@@ -160,7 +163,7 @@ struct CancelOnDrop {
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        if self.armed {
+        if self.armed && !crate::codemode_runs::saved_run(&self.id) {
             self.app.jobs.cancel(&self.id);
         }
     }
@@ -192,6 +195,9 @@ pub async fn run(app: Arc<App>, id: String, ctx: ToolContext, output: Output, op
         job_ctx
     };
     let run_output = output.clone();
+    let run_id = id.clone();
+    // Cancelling the job drops this future, and with it `result_tx`: a blocked call never waits on a result the
+    // interrupted run can no longer report (`finish` is uninterruptible upstream, 2.4.6).
     let run = Box::pin(async move {
         let cancel = job_ctx.cancel.clone();
         let _interrupt = cancel.clone().drop_guard();
@@ -208,7 +214,13 @@ pub async fn run(app: Arc<App>, id: String, ctx: ToolContext, output: Output, op
         };
         let _ = result_tx.send(Some(exit.clone()));
         match exit {
-            Err(error) if error.kind == ToolErrorKind::Interrupted => Err(error.message),
+            Err(error) if error.kind == ToolErrorKind::Interrupted => {
+                // A handoff that saved this script leaves it to the next server, which resumes it and reports how it
+                // ended; parking returns once a failed handoff released it (at once for an unsaved run). No next
+                // server will report this script, so it settles as failed rather than leaving its notice to a restart.
+                crate::codemode_runs::park_saved(&run_id).await;
+                Err(INTERRUPTED.to_string())
+            }
             Err(error) => Err(run_output.truncate(error.model_message())),
             Ok(result) => {
                 let body = if single { text_of(&result) } else { run_output.truncate(text_of(&result)) };
@@ -244,8 +256,12 @@ pub async fn run(app: Arc<App>, id: String, ctx: ToolContext, output: Output, op
             }
         }
     };
-    if let Some(JobBlockResult::Finished(_)) = &blocked {
+    if let Some(JobBlockResult::Finished(info)) = &blocked {
         cancel_job.armed = false;
+        // A cancelled job's run ends interrupted, so its result would be work this stop cancelled (2.4.6).
+        if info.status == JobStatus::Cancelled {
+            return Err(ToolError::interrupted());
+        }
         // A job cancelled before its script settled has no result: the call ends interrupted.
         let settled = result_rx.wait_for(Option::is_some).await.ok().and_then(|exit| exit.clone());
         return settled.unwrap_or_else(|| Err(ToolError::interrupted()));
@@ -270,8 +286,10 @@ async fn report(
     worker: bool,
 ) {
     let Some(info) = app.jobs.wait(&id).await else { return };
-    // Session removal or worker teardown cancels the job and removes its outbox row.
-    if info.status == JobStatus::Cancelled {
+    // Session removal or worker teardown cancels the job and removes its outbox row. A quiet cancel leaves no info; a
+    // caller's cancel is reported like any other outcome, while a teardown cancel stays silent so it does not wake the
+    // session it interrupted (2.4.6, #68387).
+    if info.status == JobStatus::Cancelled && !app.jobs.is_cancelled(&id) {
         return;
     }
     if crate::codemode_agents::is_stopping(&session_id) || (worker && !crate::codemode_agents::is_open_worker(&session_id)) {
@@ -300,7 +318,8 @@ async fn report(
         let body = output.truncate(lines.join("\n"));
         notice(&id, info.status, Some(&body), None)
     };
-    deliver(&app, &session_id, &notification_id, message).await;
+    // A worker's notice is admitted for its own turn to take; it doesn't wake the worker.
+    deliver(&app, &session_id, &notification_id, message, !worker).await;
 }
 
 /// `output.save` of a file result: a data URI's bytes under the tool-output directory, any other URI as is.
@@ -319,13 +338,19 @@ fn save(output: &Output, uri: &str, mime: &str) -> String {
     }
 }
 
-/// Admits the notice (from the call's own context, so at the session's location) and wakes the session.
-async fn deliver(app: &Arc<App>, session_id: &str, notification_id: &str, (description, text, metadata): (String, String, Metadata)) {
+/// Admits the notice (from the call's own context, so at the session's location) and, with `wake`, wakes the session.
+async fn deliver(
+    app: &Arc<App>,
+    session_id: &str,
+    notification_id: &str,
+    (description, text, metadata): (String, String, Metadata),
+    wake: bool,
+) {
     let admitted =
         app.sessions.synthetic(session_id, Some(notification_id.to_string()), text, Some(description), Some(metadata), None).await;
     match admitted {
         Ok(_) => {
-            if let (Some(c), Ok(session)) = (app.coordinator.get(), app.sessions.get(session_id))
+            if let (true, Some(c), Ok(session)) = (wake, app.coordinator.get(), app.sessions.get(session_id))
                 && session.revert.is_none()
             {
                 c.wake(session_id, crate::inbox::Scope::Input);

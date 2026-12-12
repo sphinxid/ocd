@@ -117,8 +117,9 @@ pub struct Input<'a> {
     /// Records that the route rejects empty thinking signatures, so the retry drops unsigned thinking; returns
     /// whether to retry (2.4.5, #68182).
     pub recover_signature: Box<dyn FnOnce() -> bool + Send + 'a>,
-    /// Whether this server is handing its work to the next one (`handingOff`, 2.4.5, #68329): with `full_codemode`, a
-    /// planned Code Mode handoff is in flight. An interrupted step then ends unsettled, as a crash would.
+    /// Whether this server is handing its work to the next one (`handoffPrepared`, 2.4.6): with `full_codemode`, a
+    /// planned Code Mode handoff is in flight (ocd doesn't model the daemon ticket here). An interrupted step then ends
+    /// unsettled, as a crash would, and a call that only ended interrupted doesn't stop its siblings.
     pub handing_off: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// A tool whose successful call ends this turn without another model step (`endsTurnTool`, 2.4.5): Code Mode
     /// agents' `structured_output` in a child that must answer with a schema.
@@ -355,6 +356,8 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
         publisher.streamed().await?;
     }
     let user_stop = || input.interruption.as_ref().and_then(|f| f()) == Some(crate::coordinator::Reason::User);
+    // `handingOff`: a daemon ticket or, with `full_codemode`, a Code Mode handoff in flight.
+    let handing_off = || input.handing_off.as_ref().is_some_and(|handing_off| handing_off());
     if stream_interrupted {
         stop_tools(&mut runs, user_stop());
     }
@@ -363,7 +366,9 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
 
     // ---- join tools ----
     // Await every call. The first call that fails (a decline, an interruption, a defect) stops its siblings rather
-    // than leaving the step waiting behind one that keeps running (#68077). Interrupted while waiting, the step stops
+    // than leaving the step waiting behind one that keeps running (#68077). During a handoff a call that only ended
+    // interrupted is not a failure: a call that already saved its work ends that way, and stopping its siblings would
+    // take them down mid-save (2.4.6, #68168). Interrupted while waiting, the step stops
     // its tools (`stopTools`) too. Either way it still reads each exit once all have ended, so what they raised while
     // stopping (a decline, a defect) counts; a user's stop waits up to `COOPERATIVE_STOP` for the calls it asked to
     // stop before interrupting them.
@@ -402,7 +407,12 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
             tokio::select! {
                 next = pending.next() => {
                     let Some((index, run)) = next else { break };
-                    if !stopping && !matches!(run, ToolRun::Ok { .. } | ToolRun::Failed { .. }) {
+                    let failed = match run {
+                        ToolRun::Ok { .. } | ToolRun::Failed { .. } => false,
+                        ToolRun::Interrupted => !handing_off(),
+                        _ => true,
+                    };
+                    if !stopping && failed {
                         stopping = true;
                         if !stop_tools(&mut runs, user_stop()) {
                             deadline = Some(tokio::time::Instant::now() + COOPERATIVE_STOP);
@@ -447,7 +457,7 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
     if (stream_interrupted || tools_interrupted)
         && declines.is_empty()
         && !user_stop()
-        && input.handing_off.as_ref().is_some_and(|handing_off| handing_off())
+        && handing_off()
     {
         return Err(StepError::Interrupted);
     }
@@ -670,7 +680,13 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
         if let Some(d) = tool_defect {
             return Err(StepError::Defect(anyhow::anyhow!(d)));
         }
-        return Err(StepError::Interrupted);
+        // Only the step's own interruption (a stop or a shutdown while it waited) leaves it interrupted. A call that
+        // ended interrupted on its own (a cancelled script job's call, a sibling the failure watch stopped) fails the
+        // step with "Step interrupted" below, which releases the claim instead of resuming the turn on restart
+        // (`tools.interrupted && Exit.isFailure(joined)`).
+        if interrupted_while_waiting || input.cancel.is_cancelled() {
+            return Err(StepError::Interrupted);
+        }
     }
     if let Some(f) = record.failure {
         return Err(StepError::Failed(StepFailed(f)));

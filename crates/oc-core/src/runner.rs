@@ -2174,7 +2174,12 @@ impl ToolRunner for LocalTools {
                         && self.advertised.values().any(|n| n == oc_codemode::execute_tool::NAME))
                     .then(|| crate::codemode::find(&self.snapshot, &real))
                     .flatten();
-                    if let Some((id, tool)) = found {
+                    let script = found.is_some() || (real == oc_codemode::execute_tool::NAME && execute_enabled);
+                    if script && self.snapshot.full && self.engine.app.server_handoff.active() {
+                        // A planned handoff saves every running script and blocks new ones. Refuse this on the call,
+                        // before a background receipt could start a job its script would never get to run (2.4.6).
+                        Err(oc_tools::ToolError::new(crate::codemode::RESTARTING))
+                    } else if let Some((id, tool)) = found {
                         core_hooks.in_program.lock().insert(ctx.call_id.clone());
                         let mut ctx = ctx;
                         ctx.codemode = true;

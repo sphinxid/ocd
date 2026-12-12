@@ -684,18 +684,7 @@ impl Tool for ShellTool {
         };
         let info = created.map_err(|m| ToolError::with_cause(leaf.clone(), ErrorCause::Error(m)))?;
         ctx.progress(meta(vec![("shellID", json!(info.id))]));
-        // A direct durable call saves what a restarted server needs to know about it (`full_codemode` only).
-        if !ctx.codemode && ctx.parent_call_id.is_none() {
-            let data = json!({
-                "shellID": info.id,
-                "command": input.command,
-                "timeout": final_timeout,
-                "background": background,
-                "automation": automation,
-                "timeoutBackgrounds": timeout_backgrounds,
-            });
-            ctx.host.tool_durable(&ctx.session_id, &ctx.message_id, &ctx.call_id, data).await;
-        }
+        // 2.4.6 (#68371): only `execute` saves durable data on its running part, so a direct call saves nothing here.
         // Settled or not, the call ends here unless it is dropped (interrupted) first.
         let mut interrupted = StopOnDrop { service: self.service.clone(), id: info.id.clone(), armed: true, job: None };
         let mode = Mode { background, timeout_backgrounds, automation };

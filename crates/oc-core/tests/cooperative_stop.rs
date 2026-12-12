@@ -18,7 +18,7 @@ use oc_core::step::{self, Progress, StepError, ToolCall, ToolRun, ToolRunner};
 use oc_core::{app::App, inbox::Scope, runner::Engine, session::{CreateInput, PromptInput}};
 use oc_schema::message::{AssistantContent, ShellStatus, ToolState};
 use oc_schema::types::{LocationRef, SessionError};
-use oc_schema::Message;
+use oc_schema::{Message, ToolContent};
 use parking_lot::Mutex;
 use serde_json::json;
 use tokio::sync::Notify;
@@ -118,13 +118,17 @@ impl ToolRunner for TwoTools {
     }
 }
 
-/// 2.4.5 (#68077): the first call to fail on its own (a decline, a defect) stops its siblings instead of leaving the
-/// step waiting for them; outside a user's stop that interrupts them at once.
+/// 2.4.5 (#68077): the first call to fail on its own (a decline, a defect, an interrupt) stops its siblings instead of
+/// leaving the step waiting for them; outside a user's stop that interrupts them at once. 2.4.6 (#68168): during a
+/// handoff a call that only ended interrupted doesn't stop them.
 struct FirstFails {
-    declines: bool,
+    /// How the first call ends: "declines", "dies" or "interrupts".
+    how: &'static str,
     stuck_started: Notify,
     stuck_stopped: AtomicBool,
     stuck_interrupted: AtomicBool,
+    /// Lets the sibling finish on its own.
+    release: Notify,
 }
 
 #[async_trait]
@@ -132,7 +136,11 @@ impl ToolRunner for FirstFails {
     async fn run(&self, call: ToolCall, _progress: Progress, cancel: CancellationToken, stop: oc_tools::Stop) -> ToolRun {
         if call.id == "call-cooperative" {
             self.stuck_started.notified().await;
-            return if self.declines { ToolRun::Declined { question: None } } else { panic!("tool broke") };
+            return match self.how {
+                "declines" => ToolRun::Declined { question: None },
+                "interrupts" => ToolRun::Interrupted,
+                _ => panic!("tool broke"),
+            };
         }
         let listener = stop.listen().expect("a step call can be stopped");
         self.stuck_started.notify_one();
@@ -145,6 +153,7 @@ impl ToolRunner for FirstFails {
                 self.stuck_interrupted.store(true, Ordering::SeqCst);
                 ToolRun::Interrupted
             }
+            _ = self.release.notified() => ToolRun::Ok { content: vec![ToolContent::Text { text: "done".into() }], metadata: None },
         }
     }
 }
@@ -356,8 +365,8 @@ async fn user_stop_lets_tools_settle_their_own_calls() {
         }
     }
 
-    // ---- the first failing tool stops its siblings (2.4.5, #68077) ----
-    for declines in [true, false] {
+    // ---- the first failing tool stops its siblings (2.4.5, #68077), but not an interrupt during a handoff (2.4.6) ----
+    for (how, handoff) in [("declines", false), ("dies", false), ("interrupts", false), ("interrupts", true)] {
         let s = session(&project, "two tools").await;
         let selected = engine.select(&s.id).await.unwrap();
         oc_core::instruction_state::prepare(&app.bus, &selected.sources, &s.id).unwrap();
@@ -365,11 +374,20 @@ async fn user_stop_lets_tools_settle_their_own_calls() {
         let (request, _) = engine.request(&loaded, false);
         let mut policy = oc_core::retry::Policy::default();
         let tools = Arc::new(FirstFails {
-            declines,
+            how,
             stuck_started: Notify::new(),
             stuck_stopped: AtomicBool::new(false),
             stuck_interrupted: AtomicBool::new(false),
+            release: Notify::new(),
         });
+        if handoff {
+            // Nothing stops the sibling during a handoff, so it finishes on its own a moment later.
+            let tools = tools.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                tools.release.notify_one();
+            });
+        }
         let stops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = stops.clone();
         let stop_reason: step::StopReason = Arc::new(move || {
@@ -402,20 +420,42 @@ async fn user_stop_lets_tools_settle_their_own_calls() {
             recover_overflow: Box::new(|| Box::pin(async { false })),
             recover_media: Box::new(|_, _| false),
             recover_signature: Box::new(|| false),
-            handing_off: None,
+            handing_off: handoff.then(|| {
+                let handing_off: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| true);
+                handing_off
+            }),
             ends_turn_tool: None,
         })
         .await;
-        let label = if declines { "declines" } else { "dies" };
+        let label = if handoff { "interrupts during a handoff" } else { how };
         assert!(started.elapsed() < Duration::from_secs(2), "{label}: {:?}", started.elapsed());
-        assert!(tools.stuck_interrupted.load(Ordering::SeqCst), "{label}: the sibling is interrupted");
         assert!(!tools.stuck_stopped.load(Ordering::SeqCst), "{label}: not a user's stop");
         let msgs = messages(&app, &s.id);
+        if handoff {
+            // session-step.test.ts "does not stop a sibling when a call ends interrupted during a Code Mode handoff":
+            // the sibling finishes, and the interrupted call is left for the next server, as a crash would.
+            assert!(!tools.stuck_interrupted.load(Ordering::SeqCst), "{label}: the sibling was stopped");
+            assert!(matches!(tool_state(&msgs, "call-stuck"), Some(ToolState::Completed { .. })), "{label}");
+            assert!(matches!(tool_state(&msgs, "call-cooperative"), Some(ToolState::Running { .. })), "{label}");
+            assert!(matches!(outcome, Err(StepError::Interrupted)), "{label}");
+            continue;
+        }
+        assert!(tools.stuck_interrupted.load(Ordering::SeqCst), "{label}: the sibling is interrupted");
         match tool_state(&msgs, "call-stuck") {
             Some(ToolState::Error { error, .. }) => assert_eq!(error.message, "Tool execution interrupted", "{label}"),
             other => panic!("{label}: {other:?}"),
         }
-        if declines {
+        if how == "interrupts" {
+            // "stops a sibling when a call ends interrupted outside a handoff". The step was not interrupted itself,
+            // so it fails ("Step interrupted") as upstream's does, which releases the claim instead of leaving the
+            // turn for a restart to resume.
+            match &outcome {
+                Err(StepError::Failed(failed)) => assert_eq!(failed.0.message, "Step interrupted", "{label}"),
+                Err(other) => panic!("{label}: {other:?}"),
+                Ok(_) => panic!("{label}: the step completed"),
+            }
+            assert_eq!(stops.load(Ordering::SeqCst), 0, "{label}");
+        } else if how == "declines" {
             assert!(matches!(outcome, Err(StepError::Interrupted)), "{label}");
             // A decline stops the execution as the user's stop, so it settles as one rather than as a shutdown.
             assert_eq!(stops.load(Ordering::SeqCst), 1, "{label}");

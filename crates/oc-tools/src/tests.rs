@@ -1263,23 +1263,8 @@ async fn code_mode_shell_has_no_timeout_or_background() {
     // Called directly, the same tool keeps the direct 2-minute default.
     run(tool.as_ref(), json!({"command": "printf direct"}), ctx.clone()).await.unwrap();
     assert_eq!(host.shell_timeouts.lock().last(), Some(&120_000));
-    // A direct call saves what a restarted server needs to know about its command (2.4.5).
-    let durable = host.durable.lock().clone();
-    assert_eq!(durable.len(), 1);
-    let (call, data) = &durable[0];
-    assert_eq!(call, &ctx.call_id);
-    assert!(data["shellID"].as_str().is_some_and(|id| id.starts_with("sh")), "{data}");
-    assert_eq!(
-        data,
-        &json!({
-            "shellID": data["shellID"],
-            "command": "printf direct",
-            "timeout": 120_000,
-            "background": false,
-            "automation": false,
-            "timeoutBackgrounds": true,
-        })
-    );
+    // Only `execute` saves durable data on its running part (2.4.6, #68371): a direct shell call saves nothing.
+    assert!(host.durable.lock().is_empty());
 }
 
 /// tool-shell.test.ts (2.4.3, #65626): "stops an automation's command at its timeout and fails the call" and "keeps

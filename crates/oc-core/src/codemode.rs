@@ -892,6 +892,10 @@ pub async fn check(
     runtime.execute(&prepared.code).await
 }
 
+/// What a full script started during a planned handoff fails with (2.4.6, #68168, #68400).
+pub const RESTARTING: &str =
+    "The server is restarting, so this Code Mode script was not started. Run it again after the restart.";
+
 /// The `execute` tool over a request snapshot, so it runs through the same hooks and normalization as direct tools.
 /// The flag is `full_codemode`, which gives programs the `path` global for the call's directory.
 /// The execute tool: the request's snapshot, the hooks its calls run through, whether `full_codemode` is on, and
@@ -917,6 +921,10 @@ impl Tool for ExecuteTool {
     }
     async fn execute(&self, input: Value, mut ctx: ToolContext) -> Result<ToolResult, ToolError> {
         let path = self.2.then(|| ctx.directory.to_string_lossy().into_owned());
+        // `start`: a planned handoff saves every running script and blocks new ones (2.4.6, #68168).
+        if self.0.full && self.3.as_ref().is_some_and(|durable| durable.app.server_handoff.active()) {
+            return Err(ToolError::new(RESTARTING));
+        }
         // A direct call runs durably (`runDurable`); nested and Code Mode calls run the execute itself.
         let Some(durable) = self.3.as_ref().filter(|_| !ctx.codemode && ctx.parent_call_id.is_none()) else {
             let agents = self.4.clone().map(|setup| (setup, None));
@@ -931,13 +939,11 @@ impl Tool for ExecuteTool {
         if durable.job.is_none() {
             host.tool_durable(&session_id, &ctx.message_id, &ctx.call_id, serde_json::json!({ "runID": run_id })).await;
         }
-        // wait: the run settles here. One that ends without a result is cancelled, unless a planned handoff
-        // interrupted it: then its saved run is left for the next server.
+        // wait: the run settles here. One that ends without a result is cancelled (2.4.6: a handoff that could not
+        // save the run no longer leaves it for the next server).
         let agents = self.4.clone().map(|setup| (setup, Some(run_id.clone())));
         let result = execute_run(&self.0, input, ctx, self.1.clone(), path, agents).await;
-        if let Err(error) = &result
-            && !(error.kind == oc_tools::tool::ToolErrorKind::Interrupted && durable.handing_off(&session_id))
-        {
+        if result.is_err() {
             crate::codemode_runs::cancel(&durable.app.global.cache, &run_id, &session_id);
         }
         result

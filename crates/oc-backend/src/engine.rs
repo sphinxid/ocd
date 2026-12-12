@@ -229,9 +229,15 @@ impl Engine {
 
     /// Restart handoff (`prepare_handoff` on the daemon owner connection) for the CLI's service
     /// stop/restart (spec 01 §7.5); also served by `POST /api/experimental/persistent-pty/handoff`.
-    /// Concurrent and repeated requests within the ticket's lifetime share one run (2.4.5, #68329).
+    /// Concurrent and repeated requests within the ticket's lifetime share one run (2.4.5, #68329); Code Mode's
+    /// live full scripts cap the daemon's share at 1 s (2.4.6).
     pub async fn prepare_pty_handoff(&self) -> Result<Option<oc_persistent_pty::handoff::Handoff>, oc_persistent_pty::Error> {
-        self.pty_handoff.handoff(|| async { self.persistent().await.handoff().await }).await
+        self.pty_handoff
+            .handoff(
+                || async { self.persistent().await.handoff().await },
+                || oc_persistent_pty::Error::Unavailable(crate::pty_handoff::TIMED_OUT.into()),
+            )
+            .await
     }
 
     /// The shell command service.
