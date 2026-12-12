@@ -1,8 +1,8 @@
-//! Restart recovery of Code Mode runs (`durable-tool-restart.test.ts` and `snapshot-sweep.test.ts`, 2.4.5). ocd keeps
-//! no interpreter snapshots, so no restart resumes a script: a running execute call whose run saved `{runID}` is
-//! reported interrupted with `full_codemode` on and its part failed, a script job is reported and its running call
-//! failed, the run's snapshot (if one was left) is discarded, and the commands such a call started are stopped. With
-//! the flag off a saved run is discarded silently. A dead Code Mode worker's call is failed without a notice (2.4.6).
+//! Restart recovery of Code Mode runs that can't be resumed (`durable-tool-restart.test.ts` and
+//! `snapshot-sweep.test.ts`, 2.4.5): a running execute call whose run saved `{runID}` but left nothing this build can
+//! resume (no file, or upstream's or another build's) is reported interrupted with `full_codemode` on and its part
+//! failed, a script job is reported and its running call failed, the run's file is discarded, and the commands such a
+//! call started are stopped. With the flag off a saved run is discarded silently. (`codemode_resume.rs` resumes one.) A dead Code Mode worker's call is failed without a notice (2.4.6).
 
 use std::collections::HashSet;
 

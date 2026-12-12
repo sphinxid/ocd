@@ -74,6 +74,11 @@ fn runtime(journal: &Arc<Journal>, host: Arc<dyn Host>) -> CodeMode {
         .with_recorder(journal.recorder.clone())
 }
 
+/// Runs `code` to its end, which mustn't take long.
+async fn run(runtime: CodeMode, code: &str) -> ExecResult {
+    tokio::time::timeout(Duration::from_secs(60), runtime.execute(code)).await.expect("the run ended")
+}
+
 fn value(result: ExecResult) -> Json {
     match result {
         ExecResult::Success { value, .. } => value,
@@ -118,7 +123,7 @@ async fn a_get_in_flight_is_sent_again_when_the_run_is_re_run() {
     let journal = Journal::resume(saved);
     let runtime = runtime(&journal, Arc::new(WaitHost { gate: Arc::new(tokio::sync::Semaphore::new(0)), entered: tokio::sync::mpsc::unbounded_channel().0 }));
     let code = code.replace("$BASE", &format!("http://127.0.0.1:{}", server.port));
-    assert_eq!(value(runtime.execute(&code).await), json!(["first#1", "slow#3"]));
+    assert_eq!(value(run(runtime, &code).await), json!(["first#1", "slow#3"]));
     assert_eq!(server.hits.load(Ordering::SeqCst), 3);
     journal.check_spent();
     assert!(journal.diverged().is_none());
@@ -157,4 +162,30 @@ async fn a_live_body_refuses_the_save_and_a_spent_one_does_not() {
         let (saved, _) = save_at_wait(&server, code, false).await;
         assert!(saved.is_ok(), "{code}: {saved:?}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_re_run_draws_the_same_clock_and_random_values_and_a_different_script_diverges() {
+    let server = server().await;
+    // The URL carries the draws: a re-run that drew others would ask for an exchange the journal doesn't hold.
+    let code = "const t = Date.now()\nconst r = Math.random()\nconst u = crypto.randomUUID()\nconst a = await (await fetch(`$BASE/first?${t}-${r}-${u}`)).text()\nawait tools.wait()\nreturn [a, Date.now() >= t]";
+    let (saved, _) = save_at_wait(&server, code, false).await;
+    let saved = saved.unwrap();
+    assert_eq!(saved.entries.len(), 1);
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
+    let host = || Arc::new(WaitHost { gate: gate.clone(), entered: tokio::sync::mpsc::unbounded_channel().0 });
+    let journal = Journal::resume(saved.clone());
+    let base = format!("http://127.0.0.1:{}", server.port);
+    assert_eq!(value(run(runtime(&journal, host()), &code.replace("$BASE", &base)).await), json!(["first#1", true]));
+    journal.check_spent();
+    assert!(journal.diverged().is_none(), "{:?}", journal.diverged());
+    assert_eq!(server.hits.load(Ordering::SeqCst), 1, "the journaled exchange isn't sent again");
+
+    // Another script on the same journal leaves its exchange unspent: the re-run went another way.
+    gate.add_permits(1);
+    let journal = Journal::resume(saved);
+    let other = "await (await fetch(\"$BASE/second\")).text()\nawait tools.wait()\nreturn 1".replace("$BASE", &base);
+    let _ = run(runtime(&journal, host()), &other).await;
+    journal.check_spent();
+    assert!(journal.diverged().is_some());
 }

@@ -195,6 +195,12 @@ async fn a_saved_script_resumes_by_replay_after_a_restart() {
         "experimental": { "full_codemode": true }
     });
     std::fs::write(dir.join("opencode.json"), config.to_string()).unwrap();
+    // A project with the Code Mode REPL too.
+    let repl_dir = root.join("repl");
+    std::fs::create_dir_all(&repl_dir).unwrap();
+    let mut repl_config = config.clone();
+    repl_config["experimental"]["codemode_repl"] = json!(true);
+    std::fs::write(repl_dir.join("opencode.json"), repl_config.to_string()).unwrap();
 
     // The tools, shared by both servers as a real service's would be.
     let effects = Arc::new(Mutex::new(Vec::new()));
@@ -217,7 +223,7 @@ async fn a_saved_script_resumes_by_replay_after_a_restart() {
     let engine = Engine::new(app.clone(), &oc_core::services::default_services(&app));
     engine.install();
     engine.extra_tools.lock().extend(tools());
-    let session = || {
+    let session_in = |dir: &std::path::Path| {
         let app = app.clone();
         let directory = dir.display().to_string();
         async move {
@@ -228,6 +234,7 @@ async fn a_saved_script_resumes_by_replay_after_a_restart() {
                 .id
         }
     };
+    let session = || session_in(&dir);
     let prompt = |id: String| {
         let app = app.clone();
         async move {
@@ -255,11 +262,24 @@ async fn a_saved_script_resumes_by_replay_after_a_restart() {
     assert_eq!(name, "slowwrite");
     let refused_run = run_of(tool_state(&app, &refused, "call_refused"));
 
+    // A REPL cell waiting on the read, after an earlier cell declared a binding and a closure on `globalThis`.
+    let cell = session_in(&repl_dir).await;
+    mock.turns.lock().extend([
+        tool_call("call_first", "execute", json!({ "code": "let base = 40\nglobalThis.twice = () => base * 2\nreturn base" })),
+        tool_call("call_cell", "execute", json!({ "code": "const b = await tools.slowread({})\nreturn base + globalThis.twice() + b.length" })),
+    ]);
+    prompt(cell.clone()).await;
+    let name = tokio::time::timeout(Duration::from_secs(60), started.recv()).await.expect("the cell's read started").unwrap();
+    assert_eq!(name, "slowread");
+    assert_eq!(completed_text(tool_state(&app, &cell, "call_first")), "40");
+    let cell_run = run_of(tool_state(&app, &cell, "call_cell"));
+
     // The planned handoff (`suspendAll`): the first run is saved and stops here, its job parked and its call still
     // running; the second keeps going.
     assert!(oc_core::codemode_runs::suspend_all().await);
     assert!(oc_core::codemode_runs::saved_run(&run));
     assert!(!oc_core::codemode_runs::saved_run(&refused_run));
+    assert!(oc_core::codemode_runs::saved_run(&cell_run));
     assert!(oc_core::codemode_runs::is_live(&refused_run));
     let store = oc_core::codemode_snapshots::Store::new(&app.global.cache);
     let file = store.read(&run).expect("the saved run");
@@ -283,7 +303,7 @@ async fn a_saved_script_resumes_by_replay_after_a_restart() {
     engine2.install();
     engine2.extra_tools.lock().extend(tools());
     // The read runs again and answers at once; each session's continued turn and the notice's wake take a turn.
-    read_gate.add_permits(1);
+    read_gate.add_permits(2);
     mock.turns.lock().extend([text("Waiting for the script."), text("Waiting."), text("Got the result."), text("Noted.")]);
     engine2.resume_suspended().await.unwrap();
 
@@ -298,8 +318,19 @@ async fn a_saved_script_resumes_by_replay_after_a_restart() {
     let r = effects[0]["r"].as_f64().unwrap();
     let body = notice.lines().nth(1).unwrap();
     let result: Value = serde_json::from_str(body).unwrap_or_else(|_| panic!("{notice}"));
-    assert_eq!(result, json!(["effect#1", "slowread#2", r, true]));
-    assert_eq!(reads.lock().len(), 2);
+    assert_eq!(result[0], json!("effect#1"));
+    assert!(result[1].as_str().is_some_and(|read| read.starts_with("slowread#")), "{result}");
+    assert_eq!(result[2], json!(r));
+    assert_eq!(result[3], json!(true));
+    // The cell resumed on the saved REPL state: its binding and closure are there.
+    assert_eq!(completed_text(tool_state(&next, &cell, "call_cell")), format!("Script {cell_run} is still running; its result will arrive in this session."));
+    wait_until("the resumed cell's notice", || !notices(&next, &cell).is_empty()).await;
+    assert_eq!(
+        notices(&next, &cell)[0],
+        format!("<background-result kind=\"codemode\" id=\"{cell_run}\" state=\"completed\">\n130\n</background-result>")
+    );
+    // Each read in flight ran again; nothing else did.
+    assert_eq!(reads.lock().len(), 4);
     // The saved run is spent.
     assert!(store.read(&run).is_none());
 

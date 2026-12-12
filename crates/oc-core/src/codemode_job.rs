@@ -216,7 +216,9 @@ pub fn resume(
             }
         }
         let _unmark = Unmark(id.clone());
-        report(app, id, session_id, notification_id, result_rx, output, Reporter::Resumed { worker }).await;
+        // Reported outside any location, as upstream's boot resumes the script outside one.
+        let report = report(app, id, session_id, notification_id, result_rx, output, Reporter::Resumed { worker });
+        crate::bus::without_location_async(report).await;
     });
 }
 

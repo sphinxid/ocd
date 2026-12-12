@@ -17,7 +17,10 @@
 //! extension globals reach the cell that made them. Cells may overlap (a foreground call while a background script
 //! still runs).
 //!
-//! Not here: suspending a cell for a planned handoff and resuming it (S16's resume by replay).
+//! A planned handoff saves a cell for resume by replay (S16, `codemode_runs`) only when it runs alone on the saved
+//! state it started from ([`Repl::base`] names that state); the next server re-runs it on that state, which it must
+//! find unchanged. Upstream saves the whole interpreter, overlapping cells and all; ocd refuses a cell that shares
+//! its interpreter with another.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Weak};

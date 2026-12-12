@@ -1,7 +1,9 @@
 //! The Code Mode snapshot store (`codemode/snapshots.ts`, `snapshot-file.ts` and `snapshot-sweep.ts`, 2.4.5): a
-//! suspended run is kept at `<cache>/codemode/<runID>.snapshot` until a wait resumes it. ocd never suspends a run, so
-//! it writes no snapshots of its own; it reads, removes and sweeps the files as 2.4.5 does, so a run 2.4.5 saved is
-//! discarded with its call, and stale files are cleaned up. The sweep only runs with `full_codemode` on.
+//! suspended run is kept at `<cache>/codemode/<runID>.snapshot` until a wait resumes it. ocd saves no interpreter
+//! snapshot: a run a planned handoff saves for resume by replay (S16, `codemode_runs`) is a header whose state holds
+//! the run's input and journal, under a fingerprint of ocd's own, with no program bytes. A file from upstream (or
+//! another build) is discarded with its call, and stale files are cleaned up as 2.4.5 does. The sweep only runs with
+//! `full_codemode` on.
 //!
 //! A file is the magic `OPENCODE_CODEMODE_SNAPSHOT`, a version byte (1), the header's length as a little-endian u32,
 //! the header JSON (`{fingerprint, runID, sessionID, state}`) and then the program's bytes.
