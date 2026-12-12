@@ -233,7 +233,7 @@ fn service_lifecycle_debug_config_and_models() {
     assert_eq!(common::text(&start.stdout), format!("http://127.0.0.1:{port}\n"), "{}", common::text(&start.stderr));
     let registration: Value = serde_json::from_str(&std::fs::read_to_string(env.path("state/opencode/service.json")).unwrap()).unwrap();
     assert_eq!(registration["url"], format!("http://127.0.0.1:{port}"));
-    assert_eq!(registration["version"], "2.4.5");
+    assert_eq!(registration["version"], "2.4.6");
     // the generated password was persisted in the service config
     let config: Value = serde_json::from_str(&std::fs::read_to_string(env.path("config/opencode/service.json")).unwrap()).unwrap();
     assert_eq!(config["password"], registration["password"]);
@@ -292,11 +292,11 @@ fn an_invalid_service_config_is_refused_and_kept_while_status_and_stop_work() {
         for mut stream in listener.incoming().flatten() {
             let mut buf = [0u8; 4096];
             let _ = stream.read(&mut buf);
-            let body = json!({"version": "2.4.5", "pid": 2_147_483_647u32, "urls": []}).to_string();
+            let body = json!({"version": "2.4.6", "pid": 2_147_483_647u32, "urls": []}).to_string();
             let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
         }
     });
-    std::fs::write(&registration, json!({"id": "running", "version": "2.4.5", "url": url, "pid": 2_147_483_647u32}).to_string()).unwrap();
+    std::fs::write(&registration, json!({"id": "running", "version": "2.4.6", "url": url, "pid": 2_147_483_647u32}).to_string()).unwrap();
 
     let status = env.run(&["service", "status"]);
     assert_eq!((status.status.code(), common::text(&status.stdout), common::text(&status.stderr)), (Some(0), format!("{url}\n"), String::new()));

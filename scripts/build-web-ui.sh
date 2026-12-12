@@ -3,9 +3,9 @@
 # (crates/ocd/web-ui/app-archive.bin, not committed).
 #
 # Usage: scripts/build-web-ui.sh <upstream-opencode-checkout> [output]
-#   (or set OPENCODE_UPSTREAM). The checkout must be the pinned upstream commit (tag v2.4.5, 891bb1b) with its
+#   (or set OPENCODE_UPSTREAM). The checkout must be the pinned upstream commit (tag v2.4.6, 9f37636) with its
 #   dependencies installed (`bun install` at its root). BUN selects the bun binary (default: `bun`
-#   on PATH; upstream v2.4.5 pins bun 1.4.4). OPENCODE_CHANNEL selects the channel the app is built for
+#   on PATH; upstream v2.4.6 pins bun 1.4.4). OPENCODE_CHANNEL selects the channel the app is built for
 #   (default `latest`, ocd's default channel, which the app reads as `prod`). OPENCODE_VERSION selects the
 #   version the app reports (default: the checkout's `packages/cli/package.json` version, as a release build).
 #
