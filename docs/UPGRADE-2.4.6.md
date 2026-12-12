@@ -462,3 +462,35 @@ Filled in as batches land.
   grandchild now starts its work after the child's first busy period, and the release files are written when the
   test unwinds (a forced failure now ends in 44 s instead of hanging; the fixed test passed 4 runs under load). Fenced suite: 4,342
   passed, 14 ignored, none failed.
+- **S12** (done): `full_codemode` handoff and restart as 2.4.6 has them, without interpreter snapshots (every
+  suspend is refused, as upstream refuses one for a run holding a live fetch body). While a handoff is in flight no
+  full script starts: `execute` (foreground or `background: true`) and a Code Mode tool the model called at the top
+  level fail on the call, before any job, with "The server is restarting, so this Code Mode script was not started.
+  Run it again after the restart.", and the execute tool's own start refuses too (#68168, #68400). The handoff route
+  runs Code Mode's prepare hook (`suspendAll`: whether there are live full runs) before the daemon's ticket and caps
+  the daemon at 1 s only when it reports some; a failure or the client's fallback (`shutdown`) clears the signal
+  first and then discards the saved runs (none yet). During a handoff a call that only ended interrupted no longer
+  stops its siblings (the step's handoff test stays the Code Mode signal with the flag on). Outside one, a call that
+  ended interrupted on its own (a cancelled job's call, a sibling the failure watch stopped) fails the step with
+  "Step interrupted" as upstream's does, so the execution fails and releases its claim; only the step's own
+  interruption (a stop or a shutdown while it waited) leaves the turn for the next server. At the next boot a script
+  job that was still running (or a running execute call with a saved run) in a non-worker session is reported with a
+  notice that wakes the idle owner (#68382, #68377, #68375); a worker keeps its notice admit-only, as does every
+  session with the flag off. The boot sweep's Code Mode notices, failed calls and "Continuing after restart" notice
+  are published outside any location, and the restart notice goes straight to the session rather than through its
+  inbox (where a Code Mode notice admitted first held it back). A blocked call whose job was cancelled ends
+  interrupted, a caller's cancel of a script job is reported (`state="cancelled"`, which wakes the session and
+  completes the outbox row) while a teardown cancel stays quiet (#68387, #68401, #68400), and a worker's script
+  notice no longer wakes the worker. Only `execute` saves durable data (#68371): the shell tool no longer emits
+  `session.tool.durable`. The seam for S16 is `oc_core::codemode_runs`: `suspend_all` (save the live runs and report
+  whether there were any), `saved_run`/`park_saved` (a saved job's call doesn't cancel it, and its interrupted run
+  waits for a failed handoff's release before settling) and `discard_saved` (the failed handoff's cancel), wired
+  into `oc_backend::pty_handoff::Hooks::default()`, `codemode_job::run` (`CancelOnDrop` and the interrupted run) and
+  the restart sweep. Tests: the persistent-pty-handoff cases in `pty_handoff.rs`, the session-step sibling cases in
+  `cooperative_stop.rs`, and the snapshot-free codemode-execute-options, execute-durable and durable-tool-restart
+  cases in `full_codemode.rs` (refusal during a handoff, caller and teardown cancels, a cancelled foreground job, the
+  restart wake rules). Side by side with the 2.4.6 binary (`fcm246`, 6 scenarios): 3 identical (a background script
+  interrupted by a service replacement, a caller's cancel of a background script, a direct shell call); the handoff
+  refusal and the foreground cancel differ only in where a foreground script's `experimental.job.updated` lands (as
+  under 2.4.5), and the foreground restart only in `seq` numbers one lower (2.4.6 writes one more durable event while
+  the old service shuts down). Fenced suite: 4,347 passed, 14 ignored, none failed.

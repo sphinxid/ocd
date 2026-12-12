@@ -25,7 +25,7 @@ export PATH=$HOME/.cargo/bin:$PATH
 cargo build -p ocd                          # debug build is enough
 python3 scripts/parity.py --list            # scenarios and groups
 python3 scripts/parity.py -q                # everything (about 25 minutes with a debug build)
-python3 scripts/parity.py --group session   # one group: loop session permission form readonly errors cli plugin websocket stop todo wire22 goal background tools22 hg browser shell225 api225 session225 claude automation image artifact media api227 wire227 tools227 mcp227 run227 acp local api230 freeform230 auth230 subagent tls230 codemode231 api231 providers231 daemon231 partrows mcpopt231 mcp241 warming231 console231 clientmcp231 fcm231 fcm245 claude241 api243 session243 cli243 providers243 mcp243 space243 push243 session245 providers245 mcp245 tools245 opt245 optmcp245 cma245 stream245 providers246 codemode246 automation246 opt246 artifact246 context246
+python3 scripts/parity.py --group session   # one group: loop session permission form readonly errors cli plugin websocket stop todo wire22 goal background tools22 hg browser shell225 api225 session225 claude automation image artifact media api227 wire227 tools227 mcp227 run227 acp local api230 freeform230 auth230 subagent tls230 codemode231 api231 providers231 daemon231 partrows mcpopt231 mcp241 warming231 console231 clientmcp231 fcm231 fcm245 claude241 api243 session243 cli243 providers243 mcp243 space243 push243 session245 providers245 mcp245 tools245 opt245 optmcp245 cma245 stream245 providers246 codemode246 automation246 opt246 artifact246 context246 fcm246
 python3 scripts/parity.py 'loop_*' cli_run  # by name or glob
 ```
 
@@ -208,6 +208,7 @@ to theirs, and the records whose result a later version changed are in the skip 
 | optmcp245 | 2.4.5's opt-in `mcp_skills` (`scripts/parity/optmcp245.py`, on `fake_mcp_modern.py --skills`, a stdio server speaking 2026-07-28 that offers MCP Skills): `optmcp245_skills`, the listing (`team:deploy`), the skill file route, the skill tool on a listed skill, on one the server confirms (`team:skill://billing/disputes/SKILL.md`) and on one it doesn't, `read` on a skill file and a missing one, activating the skill and an unknown one, and the skill lines of each model request; `optmcp245_skills_off`, the same server with the flag off (no skills listed and no `skills/*` or `resources/*` request); `optmcp245_skills_tampered`, files that no longer match their listed digests refused by the file route, `read` and the skill tool. Its `model_speeds` scenarios went with the flag in 2.4.6 (#68766) |
 | fcm231 | 2.3.1 opt-in `full_codemode` (`scripts/parity/fullcodemode231.py`), as 2.4.5 has it since S9: with `experimental.full_codemode` the tool definitions and Code Mode catalog the model sees (shell, read, edit, write, patch and websearch in Code Mode, all pinned; grep, glob and webfetch gone; `execute` with `timeout` and `background`), two parallel `tools.shell` calls, a read, a write and an edit through Code Mode, a Code Mode shell's `background` key (dropped), Node's `path` (both flavours, `node:path`, `require("path")`); `OPENCODE_FLAGS=full_codemode`; `experimental.all_flags` leaving the tools direct and programs without `path`; a script still running after its `timeout` (3 s) returning its receipt, listed as a running `codemode` job, and its `<background-result>` waking the session; a session-wide background request moving a script at once (only the parts are recorded: where the request's own notice lands relative to the receipt is a race) |
 | fcm245 | 2.4.5 full Code Mode (`scripts/parity/fullcodemode231.py`): `background: true` starting a script as a job at once (a Code Mode shell's `timeout` dropped, so the command runs until it exits), the `Bun` global and `bun` module (a write, a read, a glob scan, a missing file's error, `typeof Bun.spawn`), and the `cancel` tool cancelling a background script quietly and answering an unknown ID as missing |
+| fcm246 | 2.4.6 `full_codemode` handoff and restart (`scripts/parity/fullcodemode246.py`): during a handoff (`POST /api/experimental/persistent-pty/handoff`) a foreground `execute`, a `background: true` one and a Code Mode tool called at the top level fail on their calls with the restart message and start no job, and after the fallback (`persistentPty.shutdown`) a script runs again; a background or foreground script holding a live fetch body (which 2.4.6 refuses to snapshot) when the service is replaced through the handoff: the next service reports it interrupted, and the background one's notice wakes the idle session; a caller's cancel of a background script's job (`POST /api/experimental/job/{id}/cancel`) reported as a `cancelled` notice that wakes the session, and of a foreground script's job ending its call interrupted and its turn failed (`Step interrupted`), so a later service replacement resumes nothing; a direct shell call (Code Mode off for the agent) saving no `session.tool.durable` data |
 | cma245 | 2.4.5 opt-in `codemode_agents` (`scripts/parity/codemodeagents245.py`): the globals' shape and the argument errors a script catches; `agent()` with a schema, its first answer corrected and the second returned, the child marked closed and refusing a prompt with a 409; a worker's two asks answered in call order (one with a wrapped string schema), `jobs()`, `close()` and the closed handle's errors; `llm()` with a schema (forced `respond`, the system text and the identity, a retry naming what was wrong) and without; an `agent()` call the script never yields after starting nothing while an unawaited `llm()` is sent; and the script's end closing two workers and stopping an `agent()` child while their turns hang |
 
 ## Results
@@ -225,6 +226,24 @@ which ocd reported as `unknown` with a repair note where 2.4.6 reports `tool.exe
 reach the session as the cause of the failure that wraps them). `artifact` (4 of 6 identical; `artifact_tools_direct`
 and `artifact_plugin_provider` differ only in the automation tool's `model` field, batch S7) and `console231` (5 of 5)
 are unchanged.
+**2.4.6 `full_codemode` handoff and restart (batch S12; debug build, 2026-12-12):** against the official 2.4.6
+binary, the new `fcm246` group (6 scenarios) is **3 of 6 identical**: a background script holding a live fetch body
+when the service is replaced (the next service's `Interrupted by server restart.` notice, admitted without a
+location, wakes the idle session), a caller's cancel of a background script (the `cancelled` notice wakes the
+session), and a direct shell call saving no `session.tool.durable` data. `fcm246_cancel_foreground_script` (its call
+ends `Tool execution interrupted`, its turn fails with `Step interrupted`, and a later service replacement resumes
+nothing) and `fcm246_handoff_refuses_scripts` (all three calls refused, then a script runs after the fallback)
+differ only in where a foreground script's `experimental.job.updated` lands among the usage updates (as under 2.4.5).
+`fcm246_restart_foreground_script` matches in every message, notice and request and differs only in the recovery's
+`seq` numbers, one lower in ocd: 2.4.6 writes one more durable event while the old service shuts down, which neither
+event stream shows. The comparison found three differences that are fixed: a call that ended interrupted on its own
+(a cancelled job's call) left the turn interrupted, so the next service resumed it; the restart's "Continuing after
+restart" notice went through the inbox, behind a Code Mode notice admitted first; and the boot sweep's Code Mode
+notices, failed calls and restart notice carried a location. 2.4.5 against 2.4.6 on the same group shows what
+changed: 2.4.5 started scripts during a handoff, saved shell data on a direct call, and never settled a cancelled
+foreground script's call. `daemon231_restart_foreground_shell` and `daemon231_restart_background_shell` differ here
+because ocd's handoff answers `handoff: null` (no process daemon) in this environment; another batch's build shows
+the same, so it is not from S12.
 
 **2.4.6 Code Mode surface (batch S6; debug build, 2026-12-10):** against the official 2.4.6 binary, the new
 `codemode246` group (5 scenarios) is **3 of 5 identical**: `classify` from a script (the decision request on the wire,
