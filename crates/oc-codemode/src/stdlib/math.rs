@@ -731,7 +731,7 @@ pub fn math_global(rt: &Rt) -> Value {
         ],
     );
     let mut table = vec![
-        method("random", 0, |_, _, _, _| NResult::ok(rand::random::<f64>())),
+        method("random", 0, |_, _, _, _| NResult::ok(crate::replay::random(rand::random::<f64>))),
         variadic_method("max", max),
         variadic_method("min", min),
         variadic_method("hypot", hypot),

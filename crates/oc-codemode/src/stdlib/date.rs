@@ -1127,12 +1127,15 @@ pub fn parse(units: &[u16]) -> f64 {
 // ---------------------------------------------------------------------------------------------------------------
 // Construction and the built-in.
 
+/// The current time, as the run records it for resume by replay.
 pub(crate) fn now() -> f64 {
-    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    match since {
-        Ok(d) => d.as_millis() as f64,
-        Err(e) => -(e.duration().as_millis() as f64),
-    }
+    crate::replay::clock(|| {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        match since {
+            Ok(d) => d.as_millis() as f64,
+            Err(e) => -(e.duration().as_millis() as f64),
+        }
+    })
 }
 
 /// `new Date(y, m[, d[, h[, min[, s[, ms]]]]])` or `Date.UTC(...)` from already-converted numbers.

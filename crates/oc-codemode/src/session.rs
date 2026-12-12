@@ -60,6 +60,8 @@ pub struct CellOptions {
     pub bindings: Vec<(String, Json)>,
     /// Its host calls' keys are `<runId>:<seq>`.
     pub run_id: Option<String>,
+    /// What the cell records (and replays first) for resume by replay.
+    pub recorder: Option<Arc<crate::replay::Recorder>>,
 }
 
 /// One persistent binding as `session.bindings()` describes it.
@@ -631,8 +633,28 @@ impl Driver {
                 self.run_job(t, job);
                 continue;
             }
-            if let Some((t, job)) = self.rt.runner.next_settlement() {
+            if let Some((t, job)) = self.rt.runner.next_settlement(&self.rt) {
                 self.run_job(t, job);
+                continue;
+            }
+            // A cell replaying its recording that can't take the settlement it names next went another way than
+            // the run it replays.
+            let stuck = self.rt.runner.stuck_replays(&self.rt);
+            if !stuck.is_empty() {
+                for t in stuck {
+                    let recorder = self.rt.recorders.borrow_mut().remove(&t);
+                    if let (Some(recorder), Some(cell)) = (recorder, self.cells.get(&t)) {
+                        recorder.diverge("it stopped where the recorded run went on");
+                        if cell.exit.borrow().is_none() {
+                            let message = crate::replay::diverged_message(&recorder.diverged().unwrap_or_default());
+                            *cell.exit.borrow_mut() = Some(Err(crate::interp::errors::tool_runtime_error(
+                                DiagnosticKind::ExecutionFailure,
+                                message,
+                                Vec::new(),
+                            )));
+                        }
+                    }
+                }
                 continue;
             }
             if self.check_deadlines() {
@@ -866,6 +888,9 @@ impl Driver {
         let bindings =
             options.bindings.iter().map(|(name, json)| (Rc::from(name.as_str()), crate::data::from_json_value(&self.rt, json))).collect();
         let exit: CellExit = Rc::new(RefCell::new(None));
+        if let Some(recorder) = &options.recorder {
+            self.rt.recorders.borrow_mut().insert(n, recorder.clone());
+        }
         let ctx = Ctx {
             run_id: Some(run_id),
             deadline,
@@ -1013,6 +1038,7 @@ impl Driver {
         set_tag(0);
         let mut live = self.cells.remove(&t).unwrap();
         self.shared.live.borrow_mut().remove(&t);
+        rt.recorders.borrow_mut().remove(&t);
         rt.runner.cancel_hosts(Some(t));
         if self.cells.is_empty() {
             rt.runner.cancel_hosts(None);

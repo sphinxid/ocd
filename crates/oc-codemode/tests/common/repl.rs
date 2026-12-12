@@ -241,7 +241,7 @@ fn pairs(value: Option<&Json>) -> Vec<(String, Json)> {
 }
 
 fn cell_options(step: &Json, run_id: String) -> CellOptions {
-    CellOptions { bindings: pairs(step.get("bindings")), run_id: Some(step["runId"].as_str().map(String::from).unwrap_or(run_id)) }
+    CellOptions { bindings: pairs(step.get("bindings")), run_id: Some(step["runId"].as_str().map(String::from).unwrap_or(run_id)), recorder: None }
 }
 
 fn attempt<T: serde::Serialize>(result: Result<T, oc_codemode::session::SessionError>, show: bool) -> Json {

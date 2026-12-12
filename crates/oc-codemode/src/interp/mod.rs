@@ -394,6 +394,8 @@ pub struct Interp {
     pub session: Option<Rc<crate::session::Shared>>,
     /// What each bound function binds (target, `this`, arguments), by its address, so a session snapshot keeps it.
     pub bound: RefCell<HashMap<usize, BoundParts>>,
+    /// What each run (tag 0) or session cell (its tag) records for resume by replay, when it records.
+    pub recorders: RefCell<HashMap<u32, Arc<crate::replay::Recorder>>>,
 }
 
 /// A bound function's target, `this` and leading arguments.

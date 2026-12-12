@@ -152,6 +152,8 @@ pub struct CodeMode {
     globals: Option<GlobalsFactory>,
     /// Read-only JSON values bound in the program's outer global scope (upstream `execute(code, bindings)`).
     bindings: Arc<Vec<(String, Json)>>,
+    /// What a run records (and replays first) for resume by replay.
+    recorder: Option<Arc<crate::replay::Recorder>>,
 }
 
 /// Interpreter threads get a large stack: evaluation recursion is deep (call depth limit 10 000).
@@ -198,6 +200,7 @@ impl CodeMode {
             limits: resolved,
             globals: None,
             bindings: Arc::new(Vec::new()),
+            recorder: None,
         })
     }
 
@@ -248,6 +251,13 @@ impl CodeMode {
     /// (upstream `Runtime.execute(code, bindings)`).
     pub fn with_bindings(mut self, bindings: Vec<(String, Json)>) -> CodeMode {
         self.bindings = Arc::new(bindings);
+        self
+    }
+
+    /// Records the run's draws and settlement order in `recorder`, replaying what it already holds first (resume by
+    /// replay). A replay that diverges ends the run with an `ExecutionFailure`; the recorder says why.
+    pub fn with_recorder(mut self, recorder: Arc<crate::replay::Recorder>) -> CodeMode {
+        self.recorder = Some(recorder);
         self
     }
 
@@ -333,6 +343,7 @@ impl CodeMode {
         runner: crate::interp::runner::Runner,
         session: Option<Rc<crate::session::Shared>>,
     ) -> Rc<Interp> {
+        let in_session = session.is_some();
         Rc::new(Interp {
             builtins: Builtins::new(),
             runner,
@@ -358,6 +369,10 @@ impl CodeMode {
             array_text: RefCell::new(None),
             session,
             bound: RefCell::new(HashMap::new()),
+            recorders: RefCell::new(match &self.recorder {
+                Some(recorder) if !in_session => HashMap::from([(0, recorder.clone())]),
+                _ => HashMap::new(),
+            }),
         })
     }
 

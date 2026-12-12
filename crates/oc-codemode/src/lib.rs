@@ -15,6 +15,7 @@ pub mod object;
 pub mod openapi;
 pub mod parser;
 pub mod path;
+pub mod replay;
 pub mod scan;
 pub mod session;
 pub mod snapshot;

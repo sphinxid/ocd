@@ -222,8 +222,13 @@ pub fn structured_clone_global(rt: &Rt) -> Value {
 }
 
 fn random_uuid() -> String {
+    let drawn = crate::replay::bytes(|| {
+        let mut bytes = vec![0u8; 16];
+        rand::rng().fill_bytes(&mut bytes);
+        bytes
+    });
     let mut bytes = [0u8; 16];
-    rand::rng().fill_bytes(&mut bytes);
+    bytes.copy_from_slice(&drawn[..16]);
     bytes[6] = (bytes[6] & 0x0F) | 0x40;
     bytes[8] = (bytes[8] & 0x3F) | 0x80;
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -245,8 +250,11 @@ pub fn crypto_global(rt: &Rt) -> Value {
                         describe_value(&target)
                     )));
                 };
-                let mut bytes = vec![0u8; view.length];
-                rand::rng().fill_bytes(&mut bytes);
+                let bytes = crate::replay::bytes(|| {
+                    let mut bytes = vec![0u8; view.length];
+                    rand::rng().fill_bytes(&mut bytes);
+                    bytes
+                });
                 for (i, b) in bytes.into_iter().enumerate() {
                     view.set(i, b);
                 }

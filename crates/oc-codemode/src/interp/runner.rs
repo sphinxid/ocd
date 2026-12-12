@@ -239,10 +239,13 @@ pub struct Runner {
     /// The promise an async task's body settles (its AsyncBoundary result).
     task_results: RefCell<HashMap<TaskId, Obj>>,
     queue: RefCell<VecDeque<(u32, Job)>>,
-    inbox: RefCell<VecDeque<(u32, Job, Option<Cancel>)>>,
+    /// Settlements of finished host work, each with its cell, cancellation and its place among the cell's host work.
+    inbox: RefCell<VecDeque<(u32, Job, Option<Cancel>, u64)>>,
     hosts: RefCell<Vec<Option<LocalBoxFuture<'static, Job>>>>,
-    /// The cell and cancellation of each live host call, by host id.
-    host_cells: RefCell<HashMap<usize, (u32, Option<Cancel>)>>,
+    /// The cell, cancellation and place (among its cell's host work) of each live host call, by host id.
+    host_cells: RefCell<HashMap<usize, (u32, Option<Cancel>, u64)>>,
+    /// How much host work each cell started, which numbers its settlements for resume by replay.
+    host_counts: RefCell<HashMap<u32, u64>>,
     host_live: Cell<usize>,
     pub external: Arc<External>,
     pending: Cell<usize>,
@@ -268,6 +271,7 @@ impl Default for Runner {
             inbox: RefCell::new(VecDeque::new()),
             hosts: RefCell::new(Vec::new()),
             host_cells: RefCell::new(HashMap::new()),
+            host_counts: RefCell::new(HashMap::new()),
             host_live: Cell::new(0),
             external: Arc::new(External::default()),
             pending: Cell::new(0),
@@ -381,9 +385,34 @@ impl Runner {
         self.queue.borrow().iter().any(|(t, _)| *t == tag)
     }
 
-    /// The next host settlement and its cell.
-    pub fn next_settlement(&self) -> Option<(u32, Job)> {
-        self.inbox.borrow_mut().pop_front().map(|(tag, job, _)| (tag, job))
+    /// The next host settlement and its cell. A cell that replays its recording (resume by replay) takes its
+    /// settlements only in the recorded order; each settlement taken is recorded.
+    pub fn next_settlement(&self, rt: &super::Interp) -> Option<(u32, Job)> {
+        let recorders = rt.recorders.borrow();
+        let position = {
+            let inbox = self.inbox.borrow();
+            inbox.iter().position(|(tag, _, _, index)| recorders.get(tag).is_none_or(|r| r.may_settle(*index)))
+        }?;
+        let (tag, job, _, index) = self.inbox.borrow_mut().remove(position)?;
+        if let Some(recorder) = recorders.get(&tag) {
+            recorder.settled(index);
+        }
+        Some((tag, job))
+    }
+
+    /// The cells whose replay waits for a settlement nothing can deliver any more: no host work of theirs is running,
+    /// and the one their recording takes next is not among the finished ones. Their replay diverged.
+    pub fn stuck_replays(&self, rt: &super::Interp) -> Vec<u32> {
+        let recorders = rt.recorders.borrow();
+        recorders
+            .iter()
+            .filter(|(tag, recorder)| {
+                recorder.awaits_settlement()
+                    && !self.host_cells.borrow().values().any(|(t, _, _)| t == *tag)
+                    && !self.inbox.borrow().iter().any(|(t, _, _, index)| t == *tag && recorder.may_settle(*index))
+            })
+            .map(|(tag, _)| *tag)
+            .collect()
     }
 
     /// Whether host work is still running.
@@ -393,7 +422,7 @@ impl Runner {
 
     /// Whether host work of cell `tag` is still running or waiting to settle.
     pub fn host_busy_for(&self, tag: u32) -> bool {
-        self.host_cells.borrow().values().any(|(t, _)| *t == tag) || self.inbox.borrow().iter().any(|(t, _, _)| *t == tag)
+        self.host_cells.borrow().values().any(|(t, _, _)| *t == tag) || self.inbox.borrow().iter().any(|(t, _, _, _)| *t == tag)
     }
 
     /// Waits for host work (or a wake-up) until `limit`.
@@ -432,10 +461,10 @@ impl Runner {
     /// settles with its cancellation instead.
     pub fn cancel_hosts(&self, tag: Option<u32>) {
         let matches = |t: u32| tag.is_none_or(|tag| tag == t);
-        let ids: Vec<usize> = self.host_cells.borrow().iter().filter(|(_, (t, _))| matches(*t)).map(|(id, _)| *id).collect();
+        let ids: Vec<usize> = self.host_cells.borrow().iter().filter(|(_, (t, _, _))| matches(*t)).map(|(id, _)| *id).collect();
         let mut cancels = Vec::new();
         for id in ids {
-            let (_, cancel) = self.host_cells.borrow_mut().remove(&id).unwrap();
+            let (_, cancel, _) = self.host_cells.borrow_mut().remove(&id).unwrap();
             let future = self.hosts.borrow_mut().get_mut(id).and_then(|slot| slot.take());
             if future.is_some() {
                 self.host_live.set(self.host_live.get() - 1);
@@ -443,16 +472,16 @@ impl Runner {
             drop(future);
             cancels.extend(cancel);
         }
-        let kept: VecDeque<(u32, Job, Option<Cancel>)> = {
+        let kept: VecDeque<(u32, Job, Option<Cancel>, u64)> = {
             let mut inbox = self.inbox.borrow_mut();
             let mut kept = VecDeque::new();
-            for (t, job, cancel) in inbox.drain(..) {
+            for (t, job, cancel, index) in inbox.drain(..) {
                 match cancel {
                     Some(cancel) if matches(t) => {
                         drop(job);
                         cancels.push(cancel);
                     }
-                    cancel => kept.push_back((t, job, cancel)),
+                    cancel => kept.push_back((t, job, cancel, index)),
                 }
             }
             kept
@@ -485,7 +514,14 @@ impl Runner {
             hosts.push(Some(work));
             hosts.len() - 1
         };
-        self.host_cells.borrow_mut().insert(id, (tag(), cancel));
+        let tag = tag();
+        let index = {
+            let mut counts = self.host_counts.borrow_mut();
+            let count = counts.entry(tag).or_insert(0);
+            *count += 1;
+            *count - 1
+        };
+        self.host_cells.borrow_mut().insert(id, (tag, cancel, index));
         self.host_live.set(self.host_live.get() + 1);
         self.poll_host(id);
     }
@@ -498,10 +534,10 @@ impl Runner {
             Poll::Ready(settle) => {
                 self.host_live.set(self.host_live.get() - 1);
                 drop(future);
-                let (tag, cancel) = self.host_cells.borrow_mut().remove(&id).unwrap_or((0, None));
+                let (tag, cancel, index) = self.host_cells.borrow_mut().remove(&id).unwrap_or((0, None, 0));
                 // Interrupted by the program ending: nothing is left to settle.
                 if !self.stopping.get() {
-                    self.inbox.borrow_mut().push_back((tag, settle, cancel));
+                    self.inbox.borrow_mut().push_back((tag, settle, cancel, index));
                 }
             }
             Poll::Pending => {
@@ -695,7 +731,7 @@ impl Runner {
         loop {
             let settle = self.inbox.borrow_mut().pop_front();
             match settle {
-                Some((_, settle, _)) => settle(),
+                Some((_, settle, _, _)) => settle(),
                 None => break,
             }
         }
@@ -834,8 +870,7 @@ impl Runner {
                 job();
                 continue;
             }
-            let settle = self.inbox.borrow_mut().pop_front();
-            if let Some((_, settle, _)) = settle {
+            if let Some((_, settle)) = self.next_settlement(rt) {
                 settle();
                 continue;
             }
@@ -845,6 +880,16 @@ impl Runner {
                 }
                 self.wait_host(rt.interrupt.deadline.get());
                 continue;
+            }
+            // A replay that can't take the settlement its recording names next, or that stalls before its recording
+            // is used up, went another way than the run it replays.
+            if let Some(recorder) = rt.recorders.borrow().get(&0).filter(|r| r.replaying_now()) {
+                recorder.diverge("it stopped where the recorded run went on");
+                return Outcome::Done(Err(super::errors::tool_runtime_error(
+                    DiagnosticKind::ExecutionFailure,
+                    crate::replay::diverged_message(&recorder.diverged().unwrap_or_default()),
+                    Vec::new(),
+                )));
             }
             return Outcome::Done(Err(self.stalled(None)));
         }
