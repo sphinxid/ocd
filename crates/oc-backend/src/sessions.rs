@@ -794,10 +794,6 @@ impl Engine {
         }
         tracing::info!(session = id, message = message_id, ?files, "session.revert.stage");
         let snapshots = &loc.snapshots;
-        let original = match session.revert.as_ref().and_then(|r| r.snapshot.clone()) {
-            Some(s) => Some(oc_git::git::TreeId(s)),
-            None => snapshots.capture().await,
-        };
         // plan: files touched by assistant steps after the boundary, first start snapshot wins.
         let boundary = store::message_seq(&self.app.db, id, message_id).map_err(defect)?;
         let Some(boundary) = boundary else { return Err(ApiError::message_not_found(id, message_id)) };
@@ -814,6 +810,17 @@ impl Engine {
                 }
             }
         }
+        // `beforeRestore` (2.4.6): the session's background Code Mode REPL scripts are cancelled and its REPL forgotten
+        // before any file is captured or restored.
+        let repl = oc_core::codemode_repl::global();
+        for run in repl.background_runs(id) {
+            self.app.jobs.cancel(&run);
+        }
+        repl.forget(id);
+        let original = match session.revert.as_ref().and_then(|r| r.snapshot.clone()) {
+            Some(s) => Some(oc_git::git::TreeId(s)),
+            None => snapshots.capture().await,
+        };
         let mut restore: IndexMap<String, String> = IndexMap::new();
         if let Some(o) = &original {
             for f in session.revert.as_ref().and_then(|r| r.files.as_ref()).into_iter().flatten() {

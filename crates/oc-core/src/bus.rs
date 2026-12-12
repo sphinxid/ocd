@@ -203,6 +203,10 @@ impl Bus {
             .map(|(e, id)| Committing { id, created, metadata: e.metadata.as_ref(), event: &e.event, media, part_rows })
             .collect();
         let seqs = self.db.commit_session_events(&committing, hook)?;
+        // The REPL's saved state changed with the projection (removal, revert, fork); its warm interpreter goes too.
+        for e in &events {
+            crate::codemode_repl::global().committed(&e.event);
+        }
         let after = self.session_location(&session);
         let mut out = Vec::with_capacity(events.len());
         let mut usage = false;

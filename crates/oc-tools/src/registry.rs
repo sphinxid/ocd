@@ -197,6 +197,8 @@ impl Registry {
             registered: self.tools.clone(),
             full: false,
             agents: false,
+            repl: false,
+            subagent: false,
         }
     }
 }
@@ -234,6 +236,11 @@ pub struct Snapshot {
     /// Code Mode agents apply (`mode.agents`: the `codemode_agents` flag, and the built-in plugin that runs them):
     /// programs get `agent()`, `agent.start()` and `llm()` (2.4.5).
     pub agents: bool,
+    /// The Code Mode REPL applies (`mode.repl`: the opt-in `codemode_repl` flag with full Code Mode, 2.4.6): `execute`
+    /// calls run as cells of the session's persistent interpreter, and its description says so.
+    pub repl: bool,
+    /// `mode.subagent`: the REPL's session is a subagent's, whose idle interpreter is evicted sooner.
+    pub subagent: bool,
 }
 
 impl Snapshot {

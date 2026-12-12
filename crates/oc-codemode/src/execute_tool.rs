@@ -43,6 +43,18 @@ pub const FULL_DESCRIPTION: &str = concat!(
     "A multi-line command works the same way: `tools.shell({ command: inputs.cmd })`."
 );
 
+/// The line `codemode_repl` (2.4.6) puts in place of "Each call is a fresh program; ..." when the REPL applies.
+pub const REPL_LINE: &str = "This is a persistent JavaScript REPL: top-level variables, functions, and classes persist across calls (and can be redeclared), so keep data you'll reuse in variables instead of re-reading files or re-running commands.";
+
+const FRESH_LINE: &str = "Each call is a fresh program; nothing carries over from earlier calls.";
+
+/// `description(full, repl)` (2.4.6): [`description`], where the REPL (`codemode_repl`, which needs full Code Mode)
+/// says that top-level bindings persist instead of that each call is fresh.
+pub fn description_for(full: bool, repl: bool) -> String {
+    let text = description(full);
+    if full && repl { text.replacen(FRESH_LINE, REPL_LINE, 1) } else { text.to_string() }
+}
+
 /// The model-facing description: [`FULL_DESCRIPTION`] with `full_codemode`, else [`DESCRIPTION`].
 pub fn description(full: bool) -> &'static str {
     if full { FULL_DESCRIPTION } else { DESCRIPTION }

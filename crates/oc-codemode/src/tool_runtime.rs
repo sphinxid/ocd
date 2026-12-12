@@ -751,11 +751,12 @@ fn tool_work(rt: &Rt, target: ToolTarget, args: Vec<HostValue>) -> LocalBoxFutur
         let invocation =
             ToolInvocation { id: tools.next_call_id(), key: tools.next_key(), name: name.clone(), input: input.clone() };
         let host = tools.host.clone();
+        let key = invocation.key.clone();
         host.tool_before(&invocation).await.map_err(tool_error)?;
         let mut guard = AfterGuard { host: host.clone(), call: Some(invocation.clone()) };
         let outcome: Result<Option<Json>, Thrown> = match search_request {
             Some(request) => Ok(Some(tools.prepared.search(&request))),
-            None => match host.call(&name, input).await {
+            None => match host.call_keyed(key.as_deref(), &name, input).await {
                 Ok(value) => Ok(if def.as_ref().unwrap().output.is_none() { None } else { value }),
                 Err(ToolCallError::Failure(m)) => Err(Thrown::tool_failure(m)),
                 Err(ToolCallError::InvalidOutput(m)) => Err(tool_runtime_error(

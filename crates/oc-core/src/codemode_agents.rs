@@ -521,7 +521,8 @@ pub async fn close_agent(app: &Arc<App>, child_id: &str) {
         let _ = app.sessions.set_metadata(child_id, metadata);
     }
     stop_tree(app, child_id).await;
-    // TODO(REPL host): 2.4.6 also forgets the child's Code Mode REPL here (`repl.forget(childID)`).
+    // A closed child's REPL is forgotten too (2.4.6, #68385/#68401).
+    crate::codemode_repl::global().forget(child_id);
 }
 
 fn children(app: &App, session: &str) -> Vec<String> {

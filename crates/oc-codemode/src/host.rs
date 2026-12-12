@@ -84,6 +84,12 @@ pub trait Host: Send + Sync + 'static {
     /// output schema copy); `Ok(None)` is `undefined`.
     fn call(&self, path: &str, input: Option<Json>) -> BoxFuture<'static, Result<Option<Json>, ToolCallError>>;
 
+    /// [`Host::call`] with the call's key: in a session (`codemode_repl`), `<runId>:<seq>`, so a host serving several
+    /// cells at once can tell whose call it is. Default: [`Host::call`].
+    fn call_keyed(&self, _key: Option<&str>, path: &str, input: Option<Json>) -> BoxFuture<'static, Result<Option<Json>, ToolCallError>> {
+        self.call(path, input)
+    }
+
     /// Validates/decodes a tool input before the call is admitted. An `Err(message)` becomes
     /// `InvalidToolInput: Invalid input for tool '<path>': <message>`. Default: inputs pass through unchanged.
     fn decode_input(&self, _path: &str, input: Option<Json>) -> Result<Option<Json>, String> {

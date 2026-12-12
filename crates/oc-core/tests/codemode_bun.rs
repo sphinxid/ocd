@@ -62,7 +62,7 @@ async fn execute_with(dir: &Path, code: &str, host: Arc<Host>, full: bool, progr
     registry.add(Arc::new(Pause)).unwrap();
     let mut snapshot = registry.snapshot(&[]);
     snapshot.full = full;
-    let tool = ExecuteTool(snapshot, Arc::new(NoHooks), full, None, None);
+    let tool = ExecuteTool(snapshot, Arc::new(NoHooks), full, None, None, None);
     oc_tools::registry::execute_tool(&tool, "execute", json!({ "code": code }), context(dir, host, progress), &NoHooks).await.unwrap()
 }
 

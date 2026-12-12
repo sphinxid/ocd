@@ -511,6 +511,8 @@ impl Engine {
         self.app.forms.cancel_where(in_location);
         self.cancel_precomputed(in_location);
         self.app.model_transport.close_where(in_location);
+        // `CodeModeRepl.forgetLocation` (2.4.6): the idle REPL interpreters last used here; their state stays saved.
+        crate::codemode_repl::global().forget_location(directory);
         let mcp = self.mcps.lock().await.remove(&canonical);
         if let Some(mcp) = mcp {
             mcp.shutdown().await;
@@ -716,6 +718,9 @@ impl Engine {
         snapshot.full = full_codemode(&location.entries) && snapshot.execute_enabled;
         // `mode.agents`: the `codemode_agents` flag, and the plugin that runs agent() and llm().
         snapshot.agents = crate::codemode_agents::enabled(&self.app, &location.entries, &location.key);
+        // `mode.repl` (2.4.6): the opt-in `codemode_repl` flag, with full Code Mode; a subagent's REPL idles out sooner.
+        snapshot.repl = snapshot.full && oc_config::flag::enabled(&location.entries, "codemode_repl");
+        snapshot.subagent = snapshot.repl && session.parent_id.is_some();
         crate::codemode_agents::shape(&self.app, &mut snapshot, &session);
         // `modelTools` (`tool/model-policy.ts`): the tools the session's model doesn't get leave the snapshot before
         // the catalog is built, so they are neither offered, listed, counted nor run. The policy reads the model the
@@ -1129,6 +1134,29 @@ impl Engine {
             || websearch.providers().await.is_empty()
     }
 
+    /// `loadContext` (2.4.6): `load`, and with the Code Mode REPL, when the REPL is empty after an `execute` call or
+    /// a compaction, the empty-REPL notice first (once until the next such call or compaction), then `load` again.
+    async fn load_context(&self, sel: Selected) -> anyhow::Result<Loaded> {
+        let repl = sel.snapshot.repl.then(|| crate::codemode_repl::mode_key(sel.snapshot.agents));
+        let session_id = sel.session.id.clone();
+        let loaded = self.load(sel).await?;
+        let Some(mode_key) = repl else { return Ok(loaded) };
+        if !crate::codemode_repl::needs_empty_notice(&loaded.messages)
+            || !crate::codemode_repl::global().is_empty(&self.app.db, &session_id, &mode_key)
+        {
+            return Ok(loaded);
+        }
+        let mut metadata = Metadata::new();
+        metadata.insert("notice".into(), serde_json::Value::String(crate::codemode_repl::NOTICE_KIND.into()));
+        self.app.bus.commit_one(SessionEvent::Synthetic {
+            session_id,
+            text: crate::codemode_repl::EMPTY_NOTICE.into(),
+            description: Some(crate::codemode_repl::NOTICE_DESCRIPTION.into()),
+            metadata: Some(metadata),
+        })?;
+        self.load(loaded.sel).await
+    }
+
     async fn prepare_context(&self, session_id: &str) -> anyhow::Result<Selected> {
         let sel = self.select(session_id).await?;
         crate::instruction_state::prepare(&self.app.bus, &sel.sources, session_id)?;
@@ -1496,7 +1524,7 @@ impl Engine {
                 if promoted > 0 {
                     step = 1;
                 }
-                break self.load(selected).await?;
+                break self.load_context(selected).await?;
             };
             // Boxed: a step (its compaction, the provider stream, the tools) is the turn's largest future.
             continuing = Box::pin(self.run_step(ready, step, cancel.clone())).await?;
@@ -1558,12 +1586,14 @@ impl Engine {
         let mut recover_signature = true;
         // Trims after a media-count or payload-too-large rejection (`MAX_MEDIA_RECOVERIES`, 2.4.6 #68824).
         let mut media_recoveries = MAX_MEDIA_RECOVERIES;
+        let mut retrying = false;
         loop {
             let loaded = match initial.take() {
                 Some(l) => l,
                 None => {
                     let sel = self.prepare_context(&session_id).await?;
-                    self.load(sel).await?
+                    // A retry refreshes the context without the REPL notice (`retryAttempt`).
+                    if std::mem::take(&mut retrying) { self.load(sel).await? } else { self.load_context(sel).await? }
                 }
             };
             match self.compact(&loaded, crate::compaction::Trigger::Auto, cancel.clone()).await {
@@ -1727,6 +1757,7 @@ impl Engine {
                     return Ok(needs_continuation);
                 }
                 Ok(Outcome::Retry { error, decision, fresh_assistant }) => {
+                    retrying = true;
                     crate::retry::wait(&self.app.bus, &session_id, &assistant, decision, error, &cancel).await?;
                     // Stopped while waiting, an assistant the retry would have reused has no terminal yet; a shutdown
                     // leaves it for the resumed turn (#68113).
@@ -2000,6 +2031,9 @@ impl Engine {
             full: full_codemode(&env.location.entries),
             // Automation code gets no agent() or llm(): its checks run without a session turn.
             agents: false,
+            // Nor the REPL: each check is a program of its own.
+            repl: false,
+            subagent: false,
         };
         let host: Arc<dyn oc_tools::ToolHost> = Arc::new(crate::host::CoreHost {
             app: self.app.clone(),
@@ -2202,13 +2236,15 @@ impl ToolRunner for LocalTools {
                         let durable = |job: Option<String>| {
                             self.full_codemode.then(|| crate::codemode_runs::Durable { app: self.engine.app.clone(), job })
                         };
+                        // `mode.repl` (2.4.6): the call runs as a cell of the session's REPL, saved to this database.
+                        let repl = self.snapshot.repl.then(|| crate::codemode::ReplUse::new(Some(self.engine.app.db.clone())));
                         let agents = self.snapshot.agents.then(|| crate::codemode_agents::Setup {
                             app: self.engine.app.clone(),
                             engine: Arc::downgrade(&self.engine),
                             full_codemode: self.full_codemode,
                         });
                         let mut tool =
-                            crate::codemode::ExecuteTool(self.snapshot.clone(), hooks.clone(), self.full_codemode, durable(None), agents);
+                            crate::codemode::ExecuteTool(self.snapshot.clone(), hooks.clone(), self.full_codemode, durable(None), agents, repl);
                         // Decoded as the tool will and prepared before a job starts, so bad code or invalid input fails
                         // on this call and starts no job (2.4.5).
                         let prepared = || {
@@ -2428,7 +2464,7 @@ impl CoreHooks {
             return Some(crate::plugins::tool_json(name, tool.as_ref()));
         }
         if name == oc_codemode::execute_tool::NAME {
-            let tool = crate::codemode::ExecuteTool(self.snapshot.clone(), Arc::new(oc_tools::registry::NoHooks), false, None, None);
+            let tool = crate::codemode::ExecuteTool(self.snapshot.clone(), Arc::new(oc_tools::registry::NoHooks), false, None, None, None);
             return Some(crate::plugins::tool_json(name, &tool));
         }
         let tool = self.snapshot.direct_tool(name)?;

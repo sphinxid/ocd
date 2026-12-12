@@ -269,12 +269,24 @@ pub async fn run(app: Arc<App>, id: String, ctx: ToolContext, output: Output, op
     let job = app.jobs.background(&id);
     cancel_job.armed = false;
     let Some(notification_id) = job.and_then(|job| job.notification_id) else { return Err(ToolError::interrupted()) };
+    // A REPL script in the background is cancelled by a revert (`markBackground`, 2.4.6).
+    let repl = crate::codemode_repl::global();
+    if repl.knows(&session_id) {
+        repl.mark_background(&session_id, &id);
+    }
     // The last progress update is out before the tool row becomes terminal.
     *attached.detached.lock() = true;
     let delivery = Delivery::register(&session_id);
     let job = id.clone();
     tokio::spawn(async move {
         let _delivery = delivery;
+        struct Unmark(String);
+        impl Drop for Unmark {
+            fn drop(&mut self) {
+                crate::codemode_repl::global().unmark_background(&self.0);
+            }
+        }
+        let _unmark = Unmark(job.clone());
         report(app, job, session_id, notification_id, result_rx, output, worker).await;
     });
     Ok(receipt(&id, options))

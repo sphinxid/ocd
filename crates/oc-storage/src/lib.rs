@@ -2,6 +2,7 @@
 
 pub mod artifact;
 pub mod blob_migration;
+pub mod codemode_repl;
 pub mod db;
 pub mod failure;
 pub mod kv;

@@ -1,0 +1,1496 @@
+//! The Code Mode REPL host (`codemode_repl`, opt-in, with `full_codemode`; upstream 2.4.6 `codemode/repl.ts`). With
+//! the REPL, a session's `execute` calls run as cells of one persistent interpreter session (`oc_codemode::session`):
+//! top-level `let`/`const`/functions/classes persist across calls and can be redeclared, and each session gets an
+//! empty `globalThis` of its own.
+//!
+//! Up to [`MAX_WARM_SESSIONS`] interpreters stay warm in memory (within [`MAX_WARM_BYTES`]); one idle for
+//! [`IDLE_TTL_MS`] ([`SUBAGENT_IDLE_TTL_MS`] for a subagent) is evicted, as are the idle ones of a location that
+//! closes. After each cell, bindings untouched for [`UNLOAD_AFTER_CELLS`] cells or as large as
+//! [`UNLOAD_IMMEDIATE_SIZE_HINT`] are unloaded to the blob store, and the root snapshot is saved to
+//! `codemode_repl_session` (`oc_storage::codemode_repl`), so an evicted or restarted session restores from SQLite and
+//! loads unloaded bindings back as a cell reads them. A row whose mode or build differs reads as empty: ocd saves its
+//! own format, so a row upstream wrote starts the REPL afresh. A fork shares the parent's state, a revert past its
+//! latest cell drops it, and removing the session forgets it.
+//!
+//! A session's interpreter is built over a [`Router`]: each cell registers its own host and extensions (the execute
+//! call's permissions, progress rows and files) under its run ID, and the interpreter's tool calls, hooks and
+//! extension globals reach the cell that made them. Cells may overlap (a foreground call while a background script
+//! still runs).
+//!
+//! Not here: suspending a cell for a planned handoff and resuming it (S16's resume by replay).
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Weak};
+
+use futures::future::BoxFuture;
+use indexmap::IndexMap;
+use oc_codemode::codemode::{CodeMode, ExecResult, ExecutionLimits};
+use oc_codemode::host::{
+    CallResult, Extension, ExtensionInvocation, Host, HostCall, HostFunction, HostValue, Json, ToolCallError, ToolInvocation,
+};
+use oc_codemode::interp::errors::{Diagnostic, DiagnosticKind};
+use oc_codemode::session::{BindingInfo, CellOptions, Session, SessionOptions, SessionStore};
+use oc_codemode::tool_runtime::ToolEntry;
+use oc_schema::message::{AssistantContent, CompactionStatus, ToolState};
+use oc_schema::Message;
+use oc_storage::Database;
+use parking_lot::Mutex;
+use sha2::Digest;
+
+/// Unload top-level bindings untouched for more than this many cells so live RAM stays bounded.
+pub const UNLOAD_AFTER_CELLS: u32 = 5;
+/// Unload top-level bindings whose shallow `sizeHint` reaches this right after each cell.
+pub const UNLOAD_IMMEDIATE_SIZE_HINT: f64 = 512.0 * 1024.0;
+/// Live session interpreters kept warm in memory across the process.
+pub const MAX_WARM_SESSIONS: usize = 64;
+/// Soft byte budget (estimated interpreter baseline plus latest root snapshot size) for warm interpreters.
+pub const MAX_WARM_BYTES: u64 = 256 * 1024 * 1024;
+/// Idle time before a primary session's warm interpreter is evicted back to SQLite.
+pub const IDLE_TTL_MS: u64 = 30 * 60_000;
+/// Idle time before a subagent session's warm interpreter is evicted back to SQLite.
+pub const SUBAGENT_IDLE_TTL_MS: u64 = 5 * 60_000;
+/// Estimated memory of an idle interpreter, as upstream counts it.
+const WARM_SESSION_OVERHEAD_BYTES: u64 = 600 * 1024;
+/// `metadata.notice` of the empty-REPL notice.
+pub const NOTICE_KIND: &str = "repl-reset";
+/// The synthetic message shown before a step when the REPL is empty after an `execute` call or a compaction.
+pub const EMPTY_NOTICE: &str = "The Code Mode REPL is empty: variables, functions, and classes from earlier execute calls do not exist here (even if a compaction summary lists them). Redefine what you need before using it, and check before repeating side-effecting actions.";
+/// The notice's description.
+pub const NOTICE_DESCRIPTION: &str = "Code Mode REPL reset";
+
+const GLOBAL_THIS: &str = "globalThis";
+
+/// `modeKey(agents)`: the Code Mode REPL's extension profile; a row saved under another one reads as empty.
+pub fn mode_key(agents: bool) -> String {
+    format!("full:{}", if agents { "agents" } else { "plain" })
+}
+
+/// The build saved snapshots are tagged with.
+pub fn build_id() -> &'static str {
+    oc_codemode::snapshot::build_id()
+}
+
+/// `needsEmptyNotice`: whether history has a completed `execute` call or compaction since the last empty-REPL notice.
+pub fn needs_empty_notice(messages: &[Message]) -> bool {
+    for message in messages.iter().rev() {
+        match message {
+            Message::Synthetic { metadata: Some(metadata), .. }
+                if metadata.get("notice").and_then(|v| v.as_str()) == Some(NOTICE_KIND) =>
+            {
+                return false;
+            }
+            Message::Compaction(compaction) if matches!(compaction.status, CompactionStatus::Completed { .. }) => return true,
+            Message::Assistant(assistant)
+                if assistant.content.iter().any(|part| {
+                    matches!(part, AssistantContent::Tool { name, state: ToolState::Completed { .. }, .. } if name == "execute")
+                }) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// What the REPL reads the time from (milliseconds); tests set it by hand.
+pub trait Clock: Send + Sync + 'static {
+    fn now_ms(&self) -> u64;
+}
+
+struct SystemClock(std::time::Instant);
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> u64 {
+        self.0.elapsed().as_millis() as u64
+    }
+}
+
+/// A clock tests move by hand.
+#[derive(Clone, Default)]
+pub struct ManualClock(Arc<std::sync::atomic::AtomicU64>);
+
+impl ManualClock {
+    pub fn advance(&self, ms: u64) {
+        self.0.fetch_add(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+fn compress(bytes: &[u8]) -> Vec<u8> {
+    zstd::bulk::compress(bytes, 1).unwrap_or_default()
+}
+
+fn decompress(bytes: &[u8]) -> Option<Vec<u8>> {
+    zstd::stream::decode_all(bytes).ok()
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The blob store
+
+/// The session's `SessionStore`: blobs are staged in memory and written with the next saved row, so a cancelled cell
+/// never strands one; without a database they stay in memory.
+struct Store {
+    db: Option<Database>,
+    memory: Mutex<HashMap<String, Vec<u8>>>,
+    /// Staged blobs: hash → (uncompressed size, compressed bytes).
+    pending: Mutex<IndexMap<String, (i64, Vec<u8>)>>,
+    /// The refs the session's row has, when known.
+    committed: Mutex<Option<HashSet<String>>>,
+    /// A blob a cell needed could not be read from SQLite: the REPL's state is gone.
+    failed: Mutex<Option<String>>,
+}
+
+impl Store {
+    fn new(db: Option<Database>, committed: Option<HashSet<String>>) -> Arc<Store> {
+        Arc::new(Store {
+            db,
+            memory: Default::default(),
+            pending: Default::default(),
+            committed: Mutex::new(committed),
+            failed: Default::default(),
+        })
+    }
+
+    fn put_sync(&self, bytes: &[u8]) -> String {
+        let hash = sha256(bytes);
+        if self.db.is_none() {
+            self.memory.lock().entry(hash.clone()).or_insert_with(|| compress(bytes));
+            return hash;
+        }
+        let committed = self.committed.lock().as_ref().is_some_and(|refs| refs.contains(&hash));
+        let mut pending = self.pending.lock();
+        if !committed && !pending.contains_key(&hash) {
+            pending.insert(hash.clone(), (bytes.len() as i64, compress(bytes)));
+        }
+        hash
+    }
+
+    fn get_sync(&self, hash: &str) -> Result<Vec<u8>, String> {
+        if let Some((_, data)) = self.pending.lock().get(hash) {
+            return decompress(data).ok_or_else(|| format!("Unreadable REPL blob {hash}."));
+        }
+        let Some(db) = &self.db else {
+            return self
+                .memory
+                .lock()
+                .get(hash)
+                .and_then(|data| decompress(data))
+                .ok_or_else(|| format!("Missing REPL blob {hash}."));
+        };
+        let found = db.with(|c| oc_storage::codemode_repl::blob(c, hash)).ok().flatten();
+        let result = match found {
+            None => Err(format!("Missing REPL blob {hash}.")),
+            Some(data) => decompress(&data).ok_or_else(|| format!("Unreadable REPL blob {hash}.")),
+        };
+        if let Err(message) = &result {
+            self.failed.lock().get_or_insert_with(|| message.clone());
+        }
+        result
+    }
+}
+
+struct StoreHandle(Arc<Store>);
+
+impl SessionStore for StoreHandle {
+    fn put(&self, bytes: Vec<u8>) -> BoxFuture<'static, Result<String, String>> {
+        let hash = self.0.put_sync(&bytes);
+        Box::pin(async move { Ok(hash) })
+    }
+    fn get(&self, key: &str) -> BoxFuture<'static, Result<Vec<u8>, String>> {
+        let result = self.0.get_sync(key);
+        Box::pin(async move { result })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Routing a session's calls to the cell that made them
+
+/// What one cell runs with: the execute call's host and extensions.
+pub struct Target {
+    host: Arc<dyn Host>,
+    functions: HashMap<(String, String), Arc<dyn HostFunction>>,
+}
+
+fn collect_functions(extension: &str, prefix: &str, value: &HostValue, out: &mut HashMap<(String, String), Arc<dyn HostFunction>>) {
+    match value {
+        HostValue::Function(f) => {
+            out.insert((extension.to_string(), prefix.to_string()), f.clone());
+            for (name, property) in f.properties() {
+                collect_functions(extension, &format!("{prefix}.{name}"), &property, out);
+            }
+        }
+        HostValue::Object(fields) => {
+            for (name, field) in fields {
+                collect_functions(extension, &format!("{prefix}.{name}"), field, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl Target {
+    pub fn new(host: Arc<dyn Host>, extensions: &[Arc<dyn Extension>]) -> Target {
+        let mut functions = HashMap::new();
+        for extension in extensions {
+            for (name, value) in extension.values() {
+                collect_functions(extension.name(), &name, &value, &mut functions);
+            }
+        }
+        Target { host, functions }
+    }
+}
+
+/// The host and extension globals of a session's interpreter: each call goes to the cell that made it, by the run ID
+/// in its key (tool calls and hooks) or of the cell running on the interpreter thread (extension globals).
+#[derive(Default)]
+struct Router {
+    targets: Mutex<HashMap<String, Arc<Target>>>,
+}
+
+fn run_of(key: Option<&str>) -> Option<String> {
+    key.and_then(|key| key.rsplit_once(':')).map(|(run, _)| run.to_string())
+}
+
+const UNAVAILABLE: &str = "Execute context is unavailable";
+
+impl Router {
+    fn target(&self, run: Option<String>) -> Option<Arc<Target>> {
+        let run = run.or_else(oc_codemode::session::current_run_id)?;
+        self.targets.lock().get(&run).cloned()
+    }
+}
+
+impl Host for Router {
+    fn call(&self, path: &str, input: Option<Json>) -> BoxFuture<'static, Result<Option<Json>, ToolCallError>> {
+        self.call_keyed(None, path, input)
+    }
+    fn call_keyed(&self, key: Option<&str>, path: &str, input: Option<Json>) -> BoxFuture<'static, Result<Option<Json>, ToolCallError>> {
+        match self.target(run_of(key)) {
+            Some(target) => target.host.call_keyed(key, path, input),
+            None => Box::pin(async { Err(ToolCallError::failure(UNAVAILABLE)) }),
+        }
+    }
+    fn decode_input(&self, path: &str, input: Option<Json>) -> Result<Option<Json>, String> {
+        match self.target(None) {
+            Some(target) => target.host.decode_input(path, input),
+            None => Ok(input),
+        }
+    }
+    fn tool_before(&self, call: &ToolInvocation) -> BoxFuture<'static, Result<(), ToolCallError>> {
+        match self.target(run_of(call.key.as_deref())) {
+            Some(target) => target.host.tool_before(call),
+            None => Box::pin(async { Ok(()) }),
+        }
+    }
+    fn tool_after(&self, call: &ToolInvocation, result: &CallResult) {
+        if let Some(target) = self.target(run_of(call.key.as_deref())) {
+            target.host.tool_after(call, result);
+        }
+    }
+    fn extension_before(&self, call: &ExtensionInvocation) -> BoxFuture<'static, Result<(), HostValue>> {
+        match self.target(run_of(call.key.as_deref())) {
+            Some(target) => target.host.extension_before(call),
+            None => Box::pin(async { Ok(()) }),
+        }
+    }
+    fn extension_after(&self, call: &ExtensionInvocation, result: &CallResult) {
+        if let Some(target) = self.target(run_of(call.key.as_deref())) {
+            target.host.extension_after(call, result);
+        }
+    }
+}
+
+/// One extension global (or a function inside one) of the session's interpreter, calling the running cell's own.
+struct Routed {
+    router: Weak<Router>,
+    extension: String,
+    path: String,
+    template: Arc<dyn HostFunction>,
+}
+
+impl HostFunction for Routed {
+    fn name(&self) -> &str {
+        self.template.name()
+    }
+    fn length(&self) -> usize {
+        self.template.length()
+    }
+    fn asynchronous(&self) -> bool {
+        self.template.asynchronous()
+    }
+    fn constructible(&self) -> bool {
+        self.template.constructible()
+    }
+    fn properties(&self) -> Vec<(String, HostValue)> {
+        self.template
+            .properties()
+            .into_iter()
+            .map(|(name, value)| {
+                let routed = route(&self.router, &self.extension, &format!("{}.{name}", self.path), value);
+                (name, routed)
+            })
+            .collect()
+    }
+    fn call(&self, args: Vec<HostValue>) -> HostCall {
+        let found = self
+            .router
+            .upgrade()
+            .and_then(|router| router.target(None))
+            .and_then(|target| target.functions.get(&(self.extension.clone(), self.path.clone())).cloned());
+        match found {
+            Some(function) => function.call(args),
+            None => HostCall::Ready(Err(HostValue::error("Error", UNAVAILABLE))),
+        }
+    }
+}
+
+fn route(router: &Weak<Router>, extension: &str, path: &str, value: HostValue) -> HostValue {
+    match value {
+        HostValue::Function(template) => HostValue::Function(Arc::new(Routed {
+            router: router.clone(),
+            extension: extension.to_string(),
+            path: path.to_string(),
+            template,
+        })),
+        HostValue::Object(fields) => HostValue::Object(
+            fields.into_iter().map(|(name, field)| {
+                let routed = route(router, extension, &format!("{path}.{name}"), field);
+                (name, routed)
+            }).collect(),
+        ),
+        other => other,
+    }
+}
+
+/// An extension of the session's interpreter: a template extension's globals, each routed.
+struct RoutedExtension {
+    name: String,
+    values: Vec<(String, HostValue)>,
+    modules: Vec<(String, String)>,
+}
+
+impl Extension for RoutedExtension {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn values(&self) -> Vec<(String, HostValue)> {
+        self.values.clone()
+    }
+    fn modules(&self) -> Vec<(String, String)> {
+        self.modules.clone()
+    }
+}
+
+fn routed_extensions(router: &Arc<Router>, templates: &[Arc<dyn Extension>]) -> Vec<Arc<dyn Extension>> {
+    let weak = Arc::downgrade(router);
+    templates
+        .iter()
+        .map(|template| {
+            let name = template.name().to_string();
+            let values = template.values().into_iter().map(|(global, value)| {
+                let routed = route(&weak, &name, &global, value);
+                (global, routed)
+            }).collect();
+            Arc::new(RoutedExtension { name, values, modules: template.modules() }) as Arc<dyn Extension>
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Cells
+
+/// What a session's interpreter is made of: its tools (whose identity is `key`), limits and extensions, and this
+/// cell's own host and extensions.
+pub struct Runtime {
+    /// Identifies the tool inventory and extensions: another key moves the REPL's state onto a new interpreter.
+    pub key: String,
+    pub tools: Vec<ToolEntry>,
+    pub limits: ExecutionLimits,
+    pub host: Arc<dyn Host>,
+    pub extensions: Vec<Arc<dyn Extension>>,
+}
+
+impl Runtime {
+    /// A runtime whose key is derived from its tools and extension names.
+    pub fn new(tools: Vec<ToolEntry>, limits: ExecutionLimits, host: Arc<dyn Host>, extensions: Vec<Arc<dyn Extension>>) -> Runtime {
+        let names: Vec<&str> = extensions.iter().map(|e| e.name()).collect();
+        let key = sha256(format!("{tools:?}\0{names:?}").as_bytes());
+        Runtime { key, tools, limits, host, extensions }
+    }
+
+    fn interpreter(&self, router: &Arc<Router>) -> Result<CodeMode, String> {
+        CodeMode::new(self.tools.clone(), router.clone(), routed_extensions(router, &self.extensions), self.limits.clone())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// One `execute` call run as a REPL cell (upstream `ProgramInput`).
+pub struct Cell {
+    pub db: Option<Database>,
+    pub session_id: String,
+    pub message_id: Option<String>,
+    pub run_id: String,
+    pub runtime: Runtime,
+    pub mode_key: String,
+    /// The session's location (its canonical directory), so a closing location evicts its idle interpreters.
+    pub location: Option<String>,
+    pub subagent: Option<bool>,
+    pub code: String,
+    /// This cell's read-only globals (`inputs`); later cells don't see them.
+    pub bindings: Vec<(String, Json)>,
+    /// Rewrites a failure's diagnostic (`CodeModeInputBlocks.explain`).
+    pub on_parse_error: Option<Box<dyn Fn(Diagnostic) -> Diagnostic + Send + Sync>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Role {
+    Foreground,
+    Background,
+}
+
+struct EntryState {
+    location: Option<String>,
+    subagent: bool,
+    last_used: u64,
+    bytes: u64,
+    cell_counter: u32,
+    dirty: bool,
+    persisted: bool,
+    pending_cleanup: bool,
+    max_visible_seq: i64,
+    committing: usize,
+    runs: IndexMap<String, Role>,
+    pending_messages: HashSet<String>,
+}
+
+/// A warm interpreter.
+struct Entry {
+    session: Session,
+    router: Arc<Router>,
+    runtime_key: String,
+    mode_key: String,
+    store: Arc<Store>,
+    db: Option<Database>,
+    epoch: u64,
+    state: Mutex<EntryState>,
+}
+
+impl Entry {
+    fn busy(&self) -> bool {
+        let state = self.state.lock();
+        !state.runs.is_empty() || state.committing > 0
+    }
+
+    /// When the entry expires: its last use plus its TTL (shorter for a subagent's).
+    fn expires_at(&self) -> u64 {
+        let state = self.state.lock();
+        state.last_used + if state.subagent { SUBAGENT_IDLE_TTL_MS } else { IDLE_TTL_MS }
+    }
+}
+
+struct LockState {
+    live: Vec<Arc<Entry>>,
+    pending_runs: HashSet<String>,
+    acquiring: usize,
+    epoch: u64,
+}
+
+/// A session's lock: one cell prepares, or one idle point commits, at a time.
+struct SessionLock {
+    gate: tokio::sync::Mutex<()>,
+    state: Mutex<LockState>,
+}
+
+impl SessionLock {
+    fn epoch(&self) -> u64 {
+        self.state.lock().epoch
+    }
+
+    fn detach_if_idle(&self, entry: &Arc<Entry>) {
+        if !entry.busy() {
+            self.state.lock().live.retain(|live| !Arc::ptr_eq(live, entry));
+        }
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    warm: IndexMap<String, Arc<Entry>>,
+    locks: HashMap<String, Arc<SessionLock>>,
+    pending_background: HashSet<String>,
+}
+
+/// The process's Code Mode REPLs (upstream's `CodeModeRepl` service).
+pub struct Repl {
+    inner: Mutex<Inner>,
+    clock: Arc<dyn Clock>,
+    wake: Arc<tokio::sync::Notify>,
+    sweeper: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    sweep: bool,
+    me: Weak<Repl>,
+}
+
+static GLOBAL: LazyLock<Arc<Repl>> = LazyLock::new(Repl::new);
+
+/// The process's REPLs.
+pub fn global() -> &'static Arc<Repl> {
+    &GLOBAL
+}
+
+fn is_untouched_global_this(item: &BindingInfo) -> bool {
+    item.name == GLOBAL_THIS && item.cell_id == "cell-1" && item.last_cell == 1 && item.size_hint == 0.0
+}
+
+fn max_last_cell(bindings: &[BindingInfo]) -> u32 {
+    bindings.iter().map(|b| b.last_cell).max().unwrap_or(0)
+}
+
+/// Seeds an empty per-session `globalThis` as a real binding, so cell-1 writes persist and cold values unload.
+async fn seed_global_this(session: &Session) {
+    if !session.bindings().iter().any(|b| b.name == GLOBAL_THIS) {
+        let _ = session.eval(&format!("const {GLOBAL_THIS} = {{}}"), CellOptions::default()).await;
+    }
+}
+
+fn failure(message: impl Into<String>) -> ExecResult {
+    ExecResult::Failure {
+        error: Diagnostic::new(DiagnosticKind::ExecutionFailure, message),
+        logs: None,
+        truncated: false,
+        tool_calls: Vec::new(),
+    }
+}
+
+/// `deletePersisted`: the session's saved state, in a transaction of its own.
+fn delete_persisted(db: &Database, session: &str) {
+    if let Err(error) = db.immediate(|c| Ok(oc_storage::codemode_repl::release_session(c, session)?)) {
+        tracing::warn!(sessionID = session, error = %error, "failed to delete Code Mode REPL state");
+    }
+}
+
+/// Releases a cell's run when its future ends, however it ends.
+struct RunGuard {
+    repl: Arc<Repl>,
+    lock: Arc<SessionLock>,
+    entry: Arc<Entry>,
+    session_id: String,
+    run_id: String,
+    blob_failed: bool,
+    done: bool,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        let release = self.repl.clone().release(self.lock.clone(), self.entry.clone(), self.session_id.clone(), self.run_id.clone(), self.blob_failed);
+        // A cell interrupted by dropping its future still commits what its siblings left dirty.
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(release);
+            }
+            Err(_) => {
+                let _ = futures::executor::block_on(release);
+            }
+        }
+    }
+}
+
+/// While a cell waits for its session's lock.
+struct Acquiring {
+    repl: Arc<Repl>,
+    lock: Arc<SessionLock>,
+    session_id: String,
+    run_id: String,
+}
+
+impl Drop for Acquiring {
+    fn drop(&mut self) {
+        {
+            let mut state = self.lock.state.lock();
+            state.acquiring -= 1;
+            state.pending_runs.remove(&self.run_id);
+        }
+        self.repl.drop_lock_if_idle(&self.session_id, &self.lock);
+    }
+}
+
+impl Repl {
+    /// A REPL cache on the system clock, with its idle sweeper.
+    pub fn new() -> Arc<Repl> {
+        Repl::build(Arc::new(SystemClock(std::time::Instant::now())), true)
+    }
+
+    /// A REPL cache on `clock`; without a sweeper, idle entries go only through [`Repl::sweep_idle`] and new cells.
+    pub fn with_clock(clock: Arc<dyn Clock>, sweep: bool) -> Arc<Repl> {
+        Repl::build(clock, sweep)
+    }
+
+    fn build(clock: Arc<dyn Clock>, sweep: bool) -> Arc<Repl> {
+        Arc::new_cyclic(|me| Repl {
+            inner: Mutex::new(Inner::default()),
+            clock,
+            wake: Arc::new(tokio::sync::Notify::new()),
+            sweeper: Mutex::new(None),
+            sweep,
+            me: me.clone(),
+        })
+    }
+
+    fn now(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    fn notify_sweep(&self) {
+        self.wake.notify_one();
+    }
+
+    /// Starts the sweeper on the current runtime unless one runs (a test runtime that ended took its task along).
+    fn ensure_sweeper(&self) {
+        if !self.sweep {
+            return;
+        }
+        let mut sweeper = self.sweeper.lock();
+        if sweeper.as_ref().is_some_and(|handle| !handle.is_finished()) {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+        let me = self.me.clone();
+        *sweeper = Some(handle.spawn(async move {
+            loop {
+                let Some(repl) = me.upgrade() else { return };
+                let next = repl.next_expiry();
+                let now = repl.now();
+                match next {
+                    None => {
+                        let wake = repl.wake.clone();
+                        drop(repl);
+                        wake.notified().await;
+                    }
+                    Some(at) if at > now => {
+                        let wake = repl.wake.clone();
+                        drop(repl);
+                        tokio::select! {
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(at - now)) => {}
+                            _ = wake.notified() => {}
+                        }
+                    }
+                    Some(_) => {
+                        repl.evict_expired(now, None);
+                    }
+                }
+            }
+        }));
+    }
+
+    fn lock_for(&self, session: &str) -> Arc<SessionLock> {
+        self.inner
+            .lock()
+            .locks
+            .entry(session.to_string())
+            .or_insert_with(|| {
+                Arc::new(SessionLock {
+                    gate: tokio::sync::Mutex::new(()),
+                    state: Mutex::new(LockState { live: Vec::new(), pending_runs: HashSet::new(), acquiring: 0, epoch: 0 }),
+                })
+            })
+            .clone()
+    }
+
+    fn drop_lock_if_idle(&self, session: &str, lock: &Arc<SessionLock>) {
+        let mut inner = self.inner.lock();
+        let idle = {
+            let state = lock.state.lock();
+            state.acquiring == 0 && state.live.is_empty() && state.pending_runs.is_empty()
+        };
+        if idle && !inner.warm.contains_key(session) && inner.locks.get(session).is_some_and(|l| Arc::ptr_eq(l, lock)) {
+            inner.locks.remove(session);
+        }
+    }
+
+    fn is_current(&self, lock: &SessionLock, session: &str, entry: &Arc<Entry>) -> bool {
+        lock.epoch() == entry.epoch && self.inner.lock().warm.get(session).is_some_and(|warm| Arc::ptr_eq(warm, entry))
+    }
+
+    fn touch(&self, session: &str, entry: &Arc<Entry>) {
+        entry.state.lock().last_used = self.now();
+        let mut inner = self.inner.lock();
+        inner.warm.shift_remove(session);
+        inner.warm.insert(session.to_string(), entry.clone());
+    }
+
+    fn evictable(&self, inner: &Inner, id: &str, entry: &Arc<Entry>) -> bool {
+        !entry.busy() && inner.locks.get(id).is_none_or(|lock| lock.state.lock().acquiring == 0)
+    }
+
+    fn evict_where(&self, mut predicate: impl FnMut(&str, &Arc<Entry>) -> bool) -> usize {
+        let mut evicted = Vec::new();
+        {
+            let mut inner = self.inner.lock();
+            let candidates: Vec<(String, Arc<Entry>)> = inner.warm.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            for (id, entry) in candidates {
+                if !self.evictable(&inner, &id, &entry) || !predicate(&id, &entry) {
+                    continue;
+                }
+                inner.warm.shift_remove(&id);
+                evicted.push(id);
+            }
+        }
+        for id in &evicted {
+            let lock = self.inner.lock().locks.get(id).cloned();
+            if let Some(lock) = lock {
+                self.drop_lock_if_idle(id, &lock);
+            }
+        }
+        evicted.len()
+    }
+
+    fn evict_expired(&self, now: u64, keep: Option<&str>) -> usize {
+        self.evict_where(|id, entry| Some(id) != keep && now >= entry.expires_at())
+    }
+
+    fn next_expiry(&self) -> Option<u64> {
+        let inner = self.inner.lock();
+        inner
+            .warm
+            .iter()
+            .filter(|(id, entry)| self.evictable(&inner, id, entry))
+            .map(|(_, entry)| entry.expires_at())
+            .min()
+    }
+
+    fn evict_if_needed(&self, keep: &str) {
+        self.evict_expired(self.now(), Some(keep));
+        let (mut count, mut total) = {
+            let inner = self.inner.lock();
+            (inner.warm.len(), inner.warm.values().map(|e| e.state.lock().bytes).sum::<u64>())
+        };
+        self.evict_where(|id, entry| {
+            if count <= MAX_WARM_SESSIONS && total <= MAX_WARM_BYTES {
+                return false;
+            }
+            if id == keep {
+                return false;
+            }
+            count -= 1;
+            total = total.saturating_sub(entry.state.lock().bytes);
+            true
+        });
+        self.notify_sweep();
+    }
+
+    // --- The service's operations ---
+
+    /// `sweepIdle`: evicts the warm interpreters idle past their TTL; SQLite state stays.
+    pub fn sweep_idle(&self, now: Option<u64>) -> usize {
+        let evicted = self.evict_expired(now.unwrap_or_else(|| self.now()), None);
+        self.notify_sweep();
+        evicted
+    }
+
+    /// `forgetLocation`: drops the idle warm interpreters last used at `directory` when its location closes.
+    pub fn forget_location(&self, directory: &str) -> usize {
+        let target = crate::location::canonical_directory(directory);
+        let evicted = self.evict_where(|_, entry| entry.state.lock().location.as_deref() == Some(target.as_str()));
+        self.notify_sweep();
+        evicted
+    }
+
+    /// `forget`: drops the live interpreter of `session` without touching its saved state; a cell still running on it
+    /// finishes but saves nothing.
+    pub fn forget(&self, session: &str) {
+        let (current, lock) = {
+            let mut inner = self.inner.lock();
+            (inner.warm.shift_remove(session), inner.locks.get(session).cloned())
+        };
+        if let Some(lock) = lock {
+            lock.state.lock().epoch += 1;
+            if let Some(current) = &current {
+                lock.detach_if_idle(current);
+            }
+            self.drop_lock_if_idle(session, &lock);
+        }
+        self.notify_sweep();
+    }
+
+    /// `markBackground`: a REPL run (or one starting) moved to the background, so a revert cancels it.
+    pub fn mark_background(&self, session: &str, run: &str) {
+        let mut inner = self.inner.lock();
+        if let Some(lock) = inner.locks.get(session).cloned() {
+            for entry in &lock.state.lock().live {
+                let mut state = entry.state.lock();
+                if let Some(role) = state.runs.get_mut(run) {
+                    *role = Role::Background;
+                    inner.pending_background.remove(run);
+                    return;
+                }
+            }
+        }
+        inner.pending_background.insert(run.to_string());
+    }
+
+    /// `unmarkBackground`: a background job ended.
+    pub fn unmark_background(&self, run: &str) {
+        self.inner.lock().pending_background.remove(run);
+    }
+
+    /// `backgroundRuns`: the background REPL runs of `session` executing or starting now.
+    pub fn background_runs(&self, session: &str) -> Vec<String> {
+        let inner = self.inner.lock();
+        let Some(lock) = inner.locks.get(session) else { return Vec::new() };
+        let state = lock.state.lock();
+        let mut ids: IndexMap<String, ()> = IndexMap::new();
+        for id in &state.pending_runs {
+            if inner.pending_background.contains(id) {
+                ids.insert(id.clone(), ());
+            }
+        }
+        for entry in &state.live {
+            for (id, role) in &entry.state.lock().runs {
+                if *role == Role::Background {
+                    ids.insert(id.clone(), ());
+                }
+            }
+        }
+        ids.into_keys().collect()
+    }
+
+    /// `activeRuns`: the runs sharing `run`'s interpreter, or every active run of `session`.
+    pub fn active_runs(&self, session: &str, run: Option<&str>) -> Vec<String> {
+        let inner = self.inner.lock();
+        let Some(lock) = inner.locks.get(session) else { return Vec::new() };
+        let state = lock.state.lock();
+        match run {
+            Some(run) => state
+                .live
+                .iter()
+                .find(|entry| entry.state.lock().runs.contains_key(run))
+                .map(|entry| entry.state.lock().runs.keys().cloned().collect())
+                .unwrap_or_default(),
+            None => state.live.iter().flat_map(|entry| entry.state.lock().runs.keys().cloned().collect::<Vec<_>>()).collect(),
+        }
+    }
+
+    /// `isWarm`: whether `session` has a live interpreter in memory.
+    pub fn is_warm(&self, session: &str) -> bool {
+        self.inner.lock().warm.contains_key(session)
+    }
+
+    /// Whether this process has REPL state for `session` in memory (a warm interpreter or a cell under way).
+    pub fn knows(&self, session: &str) -> bool {
+        let inner = self.inner.lock();
+        inner.warm.contains_key(session) || inner.locks.contains_key(session)
+    }
+
+    /// `isEmpty`: read-only; whether `session` has no live or restorable REPL state for `mode_key`.
+    pub fn is_empty(&self, db: &Database, session: &str, mode_key: &str) -> bool {
+        {
+            let inner = self.inner.lock();
+            if let Some(lock) = inner.locks.get(session) {
+                let state = lock.state.lock();
+                if state.acquiring > 0 || !state.live.is_empty() {
+                    return false;
+                }
+            }
+            if let Some(cached) = inner.warm.get(session) {
+                if cached.busy() || cached.mode_key == mode_key {
+                    return false;
+                }
+            }
+        }
+        let metadata = db.with(|c| oc_storage::codemode_repl::metadata(c, session)).ok().flatten();
+        let Some(metadata) = metadata else { return true };
+        let (mode, build) = oc_storage::codemode_repl::metadata_fields(metadata.as_deref());
+        mode.as_deref() != Some(mode_key) || build.as_deref() != Some(build_id())
+    }
+
+    /// `releaseSession`: forgets the session and drops its saved state, in the caller's transaction.
+    pub fn release_session(&self, c: &rusqlite::Connection, session: &str) -> rusqlite::Result<()> {
+        self.forget(session);
+        oc_storage::codemode_repl::release_session(c, session)
+    }
+
+    /// `releaseFrom`: forgets the session and drops its saved state if its latest cell came at or after `seq`.
+    pub fn release_from(&self, c: &rusqlite::Connection, session: &str, seq: i64) -> rusqlite::Result<()> {
+        self.forget(session);
+        oc_storage::codemode_repl::release_from(c, session, seq)
+    }
+
+    /// `fork`: the fork shares the parent's saved state when forked at or after its latest cell.
+    pub fn fork(&self, c: &rusqlite::Connection, source: &str, target: &str, through: Option<i64>) -> rusqlite::Result<()> {
+        if through.is_none() {
+            return Ok(());
+        }
+        self.forget(target);
+        oc_storage::codemode_repl::fork(c, source, target, through)
+    }
+
+    /// Keeps the warm cache in step with a committed session event: removal, a revert staged, cleared or committed,
+    /// and a fork's target (the SQL ran in the projector).
+    pub fn committed(&self, event: &oc_schema::event::SessionEvent) {
+        use oc_schema::event::SessionEvent as E;
+        match event {
+            E::Deleted { session_id }
+            | E::RevertStaged { session_id, .. }
+            | E::RevertCleared { session_id }
+            | E::RevertCommitted { session_id, .. }
+            | E::Forked { session_id, .. } => {
+                if self.knows(session_id) {
+                    self.forget(session_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // --- Running a cell ---
+
+    /// `program(input).run()`: runs one cell on the session's interpreter, warm, restored from SQLite or new.
+    /// Dropping the future interrupts the cell.
+    pub async fn run(self: &Arc<Self>, cell: Cell) -> ExecResult {
+        self.ensure_sweeper();
+        let session_id = cell.session_id.clone();
+        let run_id = cell.run_id.clone();
+        let lock = self.lock_for(&session_id);
+        {
+            let mut state = lock.state.lock();
+            state.acquiring += 1;
+            state.pending_runs.insert(run_id.clone());
+        }
+        let acquiring = Acquiring { repl: self.clone(), lock: lock.clone(), session_id: session_id.clone(), run_id: run_id.clone() };
+        let entry = {
+            let _permit = lock.gate.lock().await;
+            let entry = match self.prepare(&lock, &cell).await {
+                Ok(entry) => entry,
+                Err(message) => return failure(message),
+            };
+            lock.state.lock().live.push(entry.clone());
+            lock.state.lock().pending_runs.remove(&run_id);
+            let role = if self.inner.lock().pending_background.remove(&run_id) { Role::Background } else { Role::Foreground };
+            entry.state.lock().runs.insert(run_id.clone(), role);
+            entry
+        };
+        drop(acquiring);
+        let mut guard = RunGuard {
+            repl: self.clone(),
+            lock: lock.clone(),
+            entry: entry.clone(),
+            session_id: session_id.clone(),
+            run_id: run_id.clone(),
+            blob_failed: false,
+            done: false,
+        };
+        entry.router.targets.lock().insert(run_id.clone(), Arc::new(Target::new(cell.runtime.host.clone(), &cell.runtime.extensions)));
+        struct Unroute(Arc<Router>, String);
+        impl Drop for Unroute {
+            fn drop(&mut self) {
+                self.0.targets.lock().remove(&self.1);
+            }
+        }
+        let _unroute = Unroute(entry.router.clone(), run_id.clone());
+        let options = CellOptions { bindings: cell.bindings.clone(), run_id: Some(run_id.clone()) };
+        let raw = entry.session.eval(&cell.code, options).await;
+        let blob_failed = entry.store.failed.lock().take();
+        let outcome = match blob_failed {
+            Some(message) => {
+                guard.blob_failed = true;
+                self.invalidate(&lock, &entry, &session_id, cell.db.as_ref()).await;
+                failure(message)
+            }
+            None => {
+                let outcome = match (raw, &cell.on_parse_error) {
+                    (ExecResult::Failure { error, logs, truncated, tool_calls }, Some(explain)) => {
+                        ExecResult::Failure { error: explain(error), logs, truncated, tool_calls }
+                    }
+                    (raw, _) => raw,
+                };
+                if lock.epoch() == entry.epoch {
+                    let mut state = entry.state.lock();
+                    state.dirty = true;
+                    if let Some(message) = &cell.message_id {
+                        state.pending_messages.insert(message.clone());
+                    }
+                }
+                outcome
+            }
+        };
+        guard.done = true;
+        self.clone().release(lock, entry, session_id, run_id, guard.blob_failed).await;
+        outcome
+    }
+
+    /// A blob the cell needed is gone: the REPL's state can't be trusted, so it starts afresh (its saved state too,
+    /// unless a sibling cell may still load from it).
+    async fn invalidate(&self, lock: &Arc<SessionLock>, entry: &Arc<Entry>, session: &str, db: Option<&Database>) {
+        let _permit = lock.gate.lock().await;
+        {
+            let mut state = lock.state.lock();
+            if state.epoch != entry.epoch {
+                return;
+            }
+            state.epoch += 1;
+        }
+        {
+            let mut inner = self.inner.lock();
+            if inner.warm.get(session).is_some_and(|warm| Arc::ptr_eq(warm, entry)) {
+                inner.warm.shift_remove(session);
+            }
+        }
+        if let Some(db) = db {
+            let alone = entry.state.lock().runs.len() <= 1 && lock.state.lock().live.len() <= 1;
+            if alone {
+                delete_persisted(db, session);
+            } else {
+                entry.state.lock().pending_cleanup = true;
+            }
+        }
+    }
+
+    /// The run lease's release: commits the state once no cell runs on it, and cleans up a deferred delete.
+    async fn release(self: Arc<Self>, lock: Arc<SessionLock>, entry: Arc<Entry>, session: String, run: String, blob_failed: bool) {
+        self.inner.lock().pending_background.remove(&run);
+        let idle = {
+            let mut state = entry.state.lock();
+            state.runs.shift_remove(&run);
+            state.runs.is_empty()
+        };
+        let invalidated = blob_failed || lock.epoch() != entry.epoch;
+        let is_warm = |repl: &Repl| repl.inner.lock().warm.get(&session).is_some_and(|warm| Arc::ptr_eq(warm, &entry));
+        if invalidated && idle {
+            if is_warm(&self) {
+                self.inner.lock().warm.shift_remove(&session);
+            }
+            entry.store.pending.lock().clear();
+        }
+        let dirty = entry.state.lock().dirty;
+        if !invalidated && dirty && idle && is_warm(&self) {
+            self.commit_if_idle(&lock, &session, &entry).await;
+        }
+        let cleanup = {
+            let state = entry.state.lock();
+            state.pending_cleanup && state.runs.is_empty() && entry.db.is_some()
+        } && !self.inner.lock().warm.contains_key(&session);
+        if cleanup {
+            let _permit = lock.gate.lock().await;
+            let go = {
+                let mut state = entry.state.lock();
+                let go = state.pending_cleanup && state.runs.is_empty() && lock.state.lock().live.len() <= 1;
+                if go {
+                    state.pending_cleanup = false;
+                }
+                go
+            };
+            if go && !self.inner.lock().warm.contains_key(&session) {
+                if let Some(db) = &entry.db {
+                    delete_persisted(db, &session);
+                }
+            }
+        }
+        if !entry.busy() {
+            entry.state.lock().last_used = self.now();
+        }
+        lock.detach_if_idle(&entry);
+        self.drop_lock_if_idle(&session, &lock);
+        self.evict_if_needed(&session);
+    }
+
+    /// `commitEntryIfIdle`.
+    async fn commit_if_idle(&self, lock: &Arc<SessionLock>, session: &str, entry: &Arc<Entry>) {
+        entry.state.lock().committing += 1;
+        {
+            let _permit = lock.gate.lock().await;
+            let skip = {
+                let state = entry.state.lock();
+                lock.epoch() != entry.epoch || !state.runs.is_empty() || !state.dirty
+            } || !self.inner.lock().warm.get(session).is_some_and(|warm| Arc::ptr_eq(warm, entry));
+            if !skip {
+                self.commit(lock, session, entry).await;
+            }
+        }
+        entry.state.lock().committing -= 1;
+        lock.detach_if_idle(entry);
+        self.drop_lock_if_idle(session, lock);
+    }
+
+    /// `commitEntry`: unloads cold bindings and saves the root snapshot (and the blobs it refers to).
+    async fn commit(&self, lock: &Arc<SessionLock>, session: &str, entry: &Arc<Entry>) {
+        if !self.is_current(lock, session, entry) {
+            return;
+        }
+        let bindings = entry.session.bindings();
+        let no_user_bindings = bindings.is_empty() || (bindings.len() == 1 && is_untouched_global_this(&bindings[0]));
+        let fresh = {
+            let state = entry.state.lock();
+            !state.persisted && state.cell_counter == 0
+        };
+        if fresh && no_user_bindings {
+            {
+                let mut state = entry.state.lock();
+                state.dirty = false;
+                state.pending_messages.clear();
+            }
+            if self.is_current(lock, session, entry) {
+                self.touch(session, entry);
+            }
+            self.evict_if_needed(session);
+            return;
+        }
+        self.unload_cold(entry).await;
+        if !self.is_current(lock, session, entry) {
+            return;
+        }
+        let saved = entry.session.save(None).await;
+        if !self.is_current(lock, session, entry) {
+            return;
+        }
+        match saved {
+            Err(error) => {
+                tracing::warn!(sessionID = session, cause = %error, "failed to capture Code Mode REPL snapshot");
+            }
+            Ok(raw) => match &entry.db {
+                None => entry.state.lock().bytes = WARM_SESSION_OVERHEAD_BYTES + raw.len() as u64,
+                Some(db) => {
+                    let (mut visible, ids) = {
+                        let state = entry.state.lock();
+                        (state.max_visible_seq, state.pending_messages.iter().cloned().collect::<Vec<_>>())
+                    };
+                    if !ids.is_empty() {
+                        let seqs = db
+                            .with(|c| {
+                                let mut statement = c.prepare("SELECT seq FROM session_message WHERE session_id = ? AND id = ?")?;
+                                let mut out = Vec::new();
+                                for id in &ids {
+                                    if let Some(seq) = statement.query_row(rusqlite::params![session, id], |r| r.get::<_, i64>(0)).ok() {
+                                        out.push(seq);
+                                    }
+                                }
+                                Ok(out)
+                            })
+                            .unwrap_or_default();
+                        for seq in seqs {
+                            visible = visible.max(seq);
+                        }
+                    }
+                    if !self.is_current(lock, session, entry) {
+                        return;
+                    }
+                    entry.state.lock().max_visible_seq = visible;
+                    match self.save_row(db, session, entry, visible, &raw) {
+                        Ok(()) => {
+                            let mut state = entry.state.lock();
+                            state.bytes = WARM_SESSION_OVERHEAD_BYTES + raw.len() as u64;
+                            state.persisted = true;
+                        }
+                        Err(error) => {
+                            tracing::warn!(sessionID = session, bytes = raw.len(), cause = %error, "failed to persist Code Mode REPL snapshot");
+                        }
+                    }
+                }
+            },
+        }
+        {
+            let mut state = entry.state.lock();
+            state.dirty = false;
+            state.pending_messages.clear();
+        }
+        if self.is_current(lock, session, entry) {
+            self.touch(session, entry);
+        }
+        self.evict_if_needed(session);
+    }
+
+    /// `unloadCold`: bindings untouched for [`UNLOAD_AFTER_CELLS`] cells, or as large as
+    /// [`UNLOAD_IMMEDIATE_SIZE_HINT`], go to the store.
+    async fn unload_cold(&self, entry: &Arc<Entry>) {
+        let items = entry.session.bindings();
+        let counter = {
+            let mut state = entry.state.lock();
+            state.cell_counter = (state.cell_counter + 1).max(max_last_cell(&items));
+            state.cell_counter
+        };
+        let cutoff = counter as i64 - UNLOAD_AFTER_CELLS as i64;
+        let stale: Vec<String> = items
+            .iter()
+            .filter(|item| {
+                item.loaded
+                    && !is_untouched_global_this(item)
+                    && (item.size_hint >= UNLOAD_IMMEDIATE_SIZE_HINT
+                        || (counter > UNLOAD_AFTER_CELLS && item.last_cell as i64 <= cutoff))
+            })
+            .map(|item| item.name.clone())
+            .collect();
+        if !stale.is_empty() {
+            let _ = entry.session.unload(Some(stale)).await;
+        }
+    }
+
+    /// `saveRow`.
+    fn save_row(&self, db: &Database, session: &str, entry: &Arc<Entry>, visible: i64, raw: &[u8]) -> anyhow::Result<()> {
+        let compressed = compress(raw);
+        let metadata = oc_storage::codemode_repl::metadata_json(&entry.mode_key, build_id());
+        let next: HashSet<String> = entry.session.bindings().into_iter().filter_map(|b| b.store_key).collect();
+        let staged: Vec<oc_storage::codemode_repl::Staged> = entry
+            .store
+            .pending
+            .lock()
+            .iter()
+            .filter(|(hash, _)| next.contains(*hash))
+            .map(|(hash, (bytes, data))| oc_storage::codemode_repl::Staged { hash: hash.clone(), bytes: *bytes, data: data.clone() })
+            .collect();
+        let previous = entry.store.committed.lock().clone();
+        let now = oc_storage::db::now_ms();
+        db.immediate(|c| {
+            oc_storage::codemode_repl::save(
+                c,
+                &oc_storage::codemode_repl::Save {
+                    session,
+                    visible_seq: visible,
+                    root_blob: &compressed,
+                    bytes: raw.len() as i64,
+                    metadata: &metadata,
+                    now,
+                    staged: &staged,
+                    next: &next,
+                    previous: previous.as_ref(),
+                },
+            )?;
+            Ok(())
+        })?;
+        entry.store.pending.lock().clear();
+        *entry.store.committed.lock() = Some(next);
+        Ok(())
+    }
+
+    fn make_entry(
+        &self,
+        init: EntryInit,
+    ) -> Arc<Entry> {
+        Arc::new(Entry {
+            session: init.session,
+            router: init.router,
+            runtime_key: init.runtime_key,
+            mode_key: init.mode_key,
+            store: init.store,
+            db: init.db,
+            epoch: init.epoch,
+            state: Mutex::new(EntryState {
+                location: init.location,
+                subagent: init.subagent,
+                last_used: self.now(),
+                bytes: init.bytes,
+                cell_counter: init.cell_counter,
+                dirty: init.dirty,
+                persisted: init.persisted,
+                pending_cleanup: false,
+                max_visible_seq: init.max_visible_seq,
+                committing: 0,
+                runs: IndexMap::new(),
+                pending_messages: init.pending_messages,
+            }),
+        })
+    }
+
+    /// `clearPersistedIfIdle`: drops the saved state unless an older cell can still load from it.
+    fn clear_persisted_if_idle(&self, db: Option<&Database>, lock: &SessionLock, session: &str) -> bool {
+        if !lock.state.lock().live.is_empty() {
+            return false;
+        }
+        if let Some(db) = db {
+            delete_persisted(db, session);
+        }
+        true
+    }
+
+    /// The `prepare` of `program`: the session's warm interpreter, moved onto a new tool inventory if it changed,
+    /// else one restored from SQLite, else a new one.
+    async fn prepare(&self, lock: &Arc<SessionLock>, cell: &Cell) -> Result<Arc<Entry>, String> {
+        let session_id = &cell.session_id;
+        let mut epoch = lock.epoch();
+        let location = cell.location.as_deref().map(crate::location::canonical_directory);
+        let cached = self.inner.lock().warm.get(session_id).cloned();
+        if let Some(cached) = cached.filter(|cached| cached.epoch == epoch) {
+            {
+                let mut state = cached.state.lock();
+                if location.is_some() {
+                    state.location = location.clone();
+                }
+                if let Some(subagent) = cell.subagent {
+                    state.subagent = subagent;
+                }
+            }
+            if cached.runtime_key == cell.runtime.key && cached.mode_key == cell.mode_key {
+                self.evict_if_needed(session_id);
+                return Ok(cached);
+            }
+            if cached.mode_key == cell.mode_key && cached.busy() {
+                // Another cell runs on this interpreter: the move onto the new inventory waits.
+                self.evict_if_needed(session_id);
+                return Ok(cached);
+            }
+            if cached.mode_key == cell.mode_key {
+                // The tool inventory changed (an MCP server came or went): the state moves onto a new interpreter.
+                let _ = cached.session.unload(None).await;
+                if let Ok(saved) = cached.session.save(None).await
+                    && let Ok(interpreter) = cell.runtime.interpreter(&cached.router)
+                {
+                    let options = SessionOptions { store: Some(Arc::new(StoreHandle(cached.store.clone()))), ..Default::default() };
+                    if let Ok(restored) = interpreter.restore_session(&saved, options) {
+                        let state = cached.state.lock();
+                        let next = self.make_entry(EntryInit {
+                            session: restored,
+                            router: cached.router.clone(),
+                            runtime_key: cell.runtime.key.clone(),
+                            mode_key: cell.mode_key.clone(),
+                            store: cached.store.clone(),
+                            db: cell.db.clone(),
+                            location: location.clone().or(state.location.clone()),
+                            subagent: cell.subagent.unwrap_or(state.subagent),
+                            bytes: state.bytes,
+                            cell_counter: state.cell_counter,
+                            epoch,
+                            dirty: state.dirty,
+                            persisted: state.persisted,
+                            max_visible_seq: state.max_visible_seq,
+                            pending_messages: state.pending_messages.clone(),
+                        });
+                        drop(state);
+                        self.touch(session_id, &next);
+                        self.evict_if_needed(session_id);
+                        return Ok(next);
+                    }
+                }
+            }
+            self.inner.lock().warm.shift_remove(session_id);
+            lock.detach_if_idle(&cached);
+            epoch = {
+                let mut state = lock.state.lock();
+                state.epoch += 1;
+                state.epoch
+            };
+            // An older cell may still load from the saved blobs: then the next save prunes them instead.
+            self.clear_persisted_if_idle(cell.db.as_ref(), lock, session_id);
+        }
+
+        let mut cleared = true;
+        if let Some(db) = &cell.db {
+            let row = db.with(|c| oc_storage::codemode_repl::row(c, session_id)).ok().flatten();
+            if let Some(row) = row {
+                let store = Store::new(Some(db.clone()), None);
+                let (mode, build) = row.mode_and_build();
+                let raw = decompress(&row.root_blob);
+                let router = Arc::new(Router::default());
+                let restored = match raw {
+                    Some(raw) if mode.as_deref() == Some(cell.mode_key.as_str()) && build.as_deref() == Some(build_id()) => cell
+                        .runtime
+                        .interpreter(&router)
+                        .ok()
+                        .and_then(|interpreter| {
+                            let options = SessionOptions { store: Some(Arc::new(StoreHandle(store.clone()))), ..Default::default() };
+                            interpreter.restore_session(&raw, options).ok()
+                        }),
+                    _ => None,
+                };
+                if let Some(session) = restored {
+                    seed_global_this(&session).await;
+                    let cell_counter = max_last_cell(&session.bindings());
+                    let entry = self.make_entry(EntryInit {
+                        session,
+                        router,
+                        runtime_key: cell.runtime.key.clone(),
+                        mode_key: cell.mode_key.clone(),
+                        store,
+                        db: Some(db.clone()),
+                        location: location.clone(),
+                        subagent: cell.subagent.unwrap_or(false),
+                        bytes: WARM_SESSION_OVERHEAD_BYTES + row.bytes.max(0) as u64,
+                        cell_counter,
+                        epoch,
+                        dirty: false,
+                        persisted: true,
+                        max_visible_seq: row.visible_seq,
+                        pending_messages: HashSet::new(),
+                    });
+                    self.touch(session_id, &entry);
+                    self.evict_if_needed(session_id);
+                    return Ok(entry);
+                }
+                cleared = self.clear_persisted_if_idle(Some(db), lock, session_id);
+            }
+        }
+
+        // With rows from an older interpreter possibly left, the next save reads and prunes the refs.
+        let store = Store::new(cell.db.clone(), cleared.then(HashSet::new));
+        let router = Arc::new(Router::default());
+        let interpreter = cell.runtime.interpreter(&router)?;
+        let session = interpreter.session(SessionOptions {
+            run_id: Some(cell.run_id.clone()),
+            store: Some(Arc::new(StoreHandle(store.clone()))),
+            ..Default::default()
+        });
+        seed_global_this(&session).await;
+        let entry = self.make_entry(EntryInit {
+            session,
+            router,
+            runtime_key: cell.runtime.key.clone(),
+            mode_key: cell.mode_key.clone(),
+            store,
+            db: cell.db.clone(),
+            location,
+            subagent: cell.subagent.unwrap_or(false),
+            bytes: WARM_SESSION_OVERHEAD_BYTES,
+            cell_counter: 0,
+            epoch,
+            dirty: false,
+            persisted: false,
+            max_visible_seq: 0,
+            pending_messages: HashSet::new(),
+        });
+        self.touch(session_id, &entry);
+        self.evict_if_needed(session_id);
+        Ok(entry)
+    }
+}
+
+struct EntryInit {
+    session: Session,
+    router: Arc<Router>,
+    runtime_key: String,
+    mode_key: String,
+    store: Arc<Store>,
+    db: Option<Database>,
+    location: Option<String>,
+    subagent: bool,
+    bytes: u64,
+    cell_counter: u32,
+    epoch: u64,
+    dirty: bool,
+    persisted: bool,
+    max_visible_seq: i64,
+    pending_messages: HashSet<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_keys_and_run_ids() {
+        assert_eq!(mode_key(false), "full:plain");
+        assert_eq!(mode_key(true), "full:agents");
+        assert_eq!(run_of(Some("cmr_1:0")), Some("cmr_1".into()));
+        assert_eq!(run_of(Some("a:b:3")), Some("a:b".into()));
+        assert_eq!(run_of(None), None);
+    }
+}

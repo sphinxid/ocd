@@ -31,7 +31,7 @@ pub fn execute_definition(snapshot: &Snapshot) -> Option<ToolDefinition> {
         // Full Code Mode (2.4.5) describes its file APIs and takes `timeout` and `background`.
         ToolDefinition::new(
             execute_tool::NAME,
-            execute_tool::description(snapshot.full),
+            execute_tool::description_for(snapshot.full, snapshot.repl),
             execute_tool::input_schema_for(snapshot.full),
         )
             .with_freeform(Some(oc_schema::Freeform::text().with_field("code")))
@@ -168,6 +168,18 @@ fn runtime(
     bun: Option<&Arc<crate::codemode_bun::BunHost>>,
     agents: Option<Arc<dyn oc_codemode::host::Extension>>,
 ) -> CodeMode {
+    CodeMode::new(entries(snapshot), host, extensions(checks, path, bun, agents), ExecutionLimits::default())
+        .expect("CodeMode tool names are validated at registration")
+}
+
+/// A run's extension globals: `fetch`, and with full Code Mode `path` and `Bun`, and with Code Mode agents `agent`
+/// and `llm`.
+fn extensions(
+    checks: Option<FetchChecks>,
+    path: Option<String>,
+    bun: Option<&Arc<crate::codemode_bun::BunHost>>,
+    agents: Option<Arc<dyn oc_codemode::host::Extension>>,
+) -> Vec<Arc<dyn oc_codemode::host::Extension>> {
     let (authorize, redirect, api) = match checks {
         Some((authorize, redirect, api)) => (Some(authorize), Some(redirect), Some(api)),
         None => (None, None, None),
@@ -183,8 +195,7 @@ fn runtime(
     extensions.extend(bun.map(crate::codemode_bun::extension));
     // `codemode/agents.ts` (2.4.5): with `codemode_agents`, `agent` (with `agent.start`) and `llm`.
     extensions.extend(agents);
-    CodeMode::new(entries(snapshot), host, extensions, ExecutionLimits::default())
-        .expect("CodeMode tool names are validated at registration")
+    extensions
 }
 
 /// `codemode/fetch.ts`: the same rules as the webfetch tool, so a URL denied there is denied here; "Allow always"
@@ -624,14 +635,35 @@ pub async fn execute_in(
     hooks: Arc<dyn ExecuteHooks>,
     path: Option<String>,
 ) -> Result<ToolResult, ToolError> {
-    execute_run(snapshot, input, ctx, hooks, path, None).await
+    execute_run(snapshot, input, ctx, hooks, path, None, None).await
 }
 
 /// What a run's `agent()`, `agent.start()` and `llm()` act through, with `codemode_agents`, and the durable run's ID
 /// their children are marked with.
 pub type Agents = (crate::codemode_agents::Setup, Option<String>);
 
-/// [`execute_in`], with Code Mode agents when `agents` is given and the snapshot has them.
+/// What an `execute` call needs to run as a REPL cell (`codemode_repl`, 2.4.6): where the REPL saves its state.
+#[derive(Clone)]
+pub struct ReplUse {
+    pub db: Option<oc_storage::Database>,
+    pub repl: Arc<crate::codemode_repl::Repl>,
+    /// The durable run's ID, which the cell runs under; a fresh `cmr_<id>` otherwise.
+    pub run_id: Option<String>,
+}
+
+impl ReplUse {
+    /// The process's REPLs, saving to `db`.
+    pub fn new(db: Option<oc_storage::Database>) -> ReplUse {
+        ReplUse { db, repl: crate::codemode_repl::global().clone(), run_id: None }
+    }
+
+    fn with_run(self, run_id: &str) -> ReplUse {
+        ReplUse { run_id: Some(run_id.to_string()), ..self }
+    }
+}
+
+/// [`execute_in`], with Code Mode agents when `agents` is given and the snapshot has them, and as a cell of the
+/// session's REPL when `repl` is given and the snapshot has the REPL.
 pub async fn execute_run(
     snapshot: &Snapshot,
     input: Value,
@@ -639,6 +671,7 @@ pub async fn execute_run(
     hooks: Arc<dyn ExecuteHooks>,
     path: Option<String>,
     agents: Option<Agents>,
+    repl: Option<ReplUse>,
 ) -> Result<ToolResult, ToolError> {
     let Some(code) = input.get("code").and_then(|c| c.as_str()).map(String::from) else {
         return Err(ToolError::new(
@@ -694,7 +727,6 @@ pub async fn execute_run(
         let decline = stop.clone();
         crate::codemode_agents::Run::new(setup, ctx.clone(), run_id, Arc::new(move |error| decline.stop(error)))
     });
-    let runtime = runtime(snapshot, host.clone(), Some(checks), path, bun.as_ref(), agents.as_ref().map(|run| run.extension()));
     let cancel = ctx.cancel.clone();
     // The program's calls stop showing on this call's row once it ends, however it ends.
     struct Unnest(Arc<ExecuteHost>);
@@ -704,8 +736,54 @@ pub async fn execute_run(
         }
     }
     let _unnest = Unnest(host.clone());
-    // Input blocks are taken out and bound as `inputs`, and the rest is checked to compile, in every mode (2.4.5).
-    let result = match oc_codemode::input_blocks::prepare(&code) {
+    let repl = repl.filter(|_| snapshot.full && snapshot.repl);
+    let result = if let Some(repl) = repl {
+        // The REPL (2.4.6): the input blocks are taken out, and the rest runs as a cell of the session's interpreter,
+        // whose parse failure is explained as a program's is.
+        match oc_codemode::input_blocks::parse(&code) {
+            Err(error) => oc_codemode::codemode::ExecResult::Failure { error, logs: None, truncated: false, tool_calls: Vec::new() },
+            Ok(parsed) => {
+                let extensions = extensions(Some(checks), path, bun.as_ref(), agents.as_ref().map(|run| run.extension()));
+                let runtime = crate::codemode_repl::Runtime::new(entries(snapshot), ExecutionLimits::default(), host.clone(), extensions);
+                let bindings = parsed.inputs.as_ref().map(|inputs| {
+                    vec![("inputs".to_string(), Value::Object(inputs.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect()))]
+                });
+                let explain = parsed.clone();
+                let cell = crate::codemode_repl::Cell {
+                    db: repl.db.clone(),
+                    session_id: ctx.session_id.clone(),
+                    message_id: Some(ctx.message_id.clone()).filter(|id| !id.is_empty()),
+                    run_id: repl.run_id.clone().unwrap_or_else(|| oc_schema::id::ascending("cmr")),
+                    runtime,
+                    mode_key: crate::codemode_repl::mode_key(snapshot.agents),
+                    location: Some(ctx.directory.to_string_lossy().into_owned()),
+                    subagent: Some(snapshot.subagent),
+                    code: parsed.code,
+                    bindings: bindings.unwrap_or_default(),
+                    on_parse_error: Some(Box::new(move |error| oc_codemode::input_blocks::explain(&explain, error))),
+                };
+                let result = tokio::select! {
+                    result = repl.repl.run(cell) => Ok(result),
+                    _ = cancel.cancelled() => {
+                        host.interrupt();
+                        Err(ToolError::interrupted())
+                    }
+                    _ = stop.token.cancelled() => {
+                        host.interrupt();
+                        let defect = stop.defect.lock().unwrap().take();
+                        Err(defect.unwrap_or_else(ToolError::declined))
+                    }
+                };
+                if let Some(run) = &agents {
+                    run.finish().await;
+                }
+                result?
+            }
+        }
+    } else {
+        let runtime = runtime(snapshot, host.clone(), Some(checks), path, bun.as_ref(), agents.as_ref().map(|run| run.extension()));
+        // Input blocks are taken out and bound as `inputs`, and the rest is checked to compile, in every mode (2.4.5).
+        match oc_codemode::input_blocks::prepare(&code) {
         Err(error) => oc_codemode::codemode::ExecResult::Failure { error, logs: None, truncated: false, tool_calls: Vec::new() },
         Ok(prepared) => {
             let runtime = match prepared.inputs_value() {
@@ -718,6 +796,7 @@ pub async fn execute_run(
                 run.finish().await;
             }
             result?
+        }
         }
     };
     if let Some(defect) = stop.defect.lock().unwrap().take() {
@@ -907,6 +986,8 @@ pub struct ExecuteTool(
     pub Option<crate::codemode_runs::Durable>,
     /// With `codemode_agents`, what the script's `agent()` and `llm()` act through.
     pub Option<crate::codemode_agents::Setup>,
+    /// With `codemode_repl`, where the session's REPL keeps its state.
+    pub Option<ReplUse>,
 );
 
 #[async_trait::async_trait]
@@ -916,7 +997,11 @@ impl Tool for ExecuteTool {
     }
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
         execute_definition(&self.0).unwrap_or_else(|| {
-            ToolDefinition::new(execute_tool::NAME, execute_tool::description(self.0.full), execute_tool::input_schema_for(self.0.full))
+            ToolDefinition::new(
+                execute_tool::NAME,
+                execute_tool::description_for(self.0.full, self.0.repl),
+                execute_tool::input_schema_for(self.0.full),
+            )
         })
     }
     async fn execute(&self, input: Value, mut ctx: ToolContext) -> Result<ToolResult, ToolError> {
@@ -928,7 +1013,7 @@ impl Tool for ExecuteTool {
         // A direct call runs durably (`runDurable`); nested and Code Mode calls run the execute itself.
         let Some(durable) = self.3.as_ref().filter(|_| !ctx.codemode && ctx.parent_call_id.is_none()) else {
             let agents = self.4.clone().map(|setup| (setup, None));
-            return execute_run(&self.0, input, ctx, self.1.clone(), path, agents).await;
+            return execute_run(&self.0, input, ctx, self.1.clone(), path, agents, self.5.clone()).await;
         };
         // start: the run is registered under its ID, which the running part saves.
         let run_id = crate::codemode_runs::run_id(durable.job.as_deref());
@@ -942,7 +1027,7 @@ impl Tool for ExecuteTool {
         // wait: the run settles here. One that ends without a result is cancelled (2.4.6: a handoff that could not
         // save the run no longer leaves it for the next server).
         let agents = self.4.clone().map(|setup| (setup, Some(run_id.clone())));
-        let result = execute_run(&self.0, input, ctx, self.1.clone(), path, agents).await;
+        let result = execute_run(&self.0, input, ctx, self.1.clone(), path, agents, self.5.clone().map(|repl| repl.with_run(&run_id))).await;
         if result.is_err() {
             crate::codemode_runs::cancel(&durable.app.global.cache, &run_id, &session_id);
         }

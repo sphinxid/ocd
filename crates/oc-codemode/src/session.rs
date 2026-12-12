@@ -189,6 +189,16 @@ impl Session {
     }
 }
 
+/// The run id of the cell running on this thread, when a session's host function or hook is called from a cell (the
+/// host side of a call made in a session runs synchronously on the interpreter thread, so a host serving several cells
+/// at once routes it by this). `None` outside a session's interpreter thread.
+pub fn current_run_id() -> Option<String> {
+    let rt = crate::interp::current_rt()?;
+    rt.session.as_ref()?;
+    let id = rt.tools.run_id.borrow().as_deref().map(str::to_string);
+    id
+}
+
 /// Interpreter threads get a large stack: evaluation recursion is deep.
 const STACK_SIZE: usize = 1 << 30;
 

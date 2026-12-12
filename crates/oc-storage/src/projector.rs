@@ -209,6 +209,8 @@ fn project(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<()> {
         }
         E::Deleted { session_id } => {
             crate::stored::release_session(c, session_id)?;
+            // `CodeModeRepl.releaseSession` (2.4.6): the REPL's saved state and the blobs only it referred to.
+            crate::codemode_repl::release_session(c, session_id)?;
             c.execute("DELETE FROM session_v2 WHERE id = ?", [session_id])?;
         }
         E::AgentSelected { session_id, agent, .. } => {
@@ -423,6 +425,8 @@ fn project(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<()> {
                 params![session_id, boundary],
             )?;
             crate::stored::release_from(c, session_id, boundary)?;
+            // `CodeModeRepl.releaseFrom` (2.4.6): a REPL state saved at or after the boundary goes too.
+            crate::codemode_repl::release_from(c, session_id, boundary)?;
         }
         // The start of the session's latest execution; `time_updated` is left alone.
         E::ExecutionStarted { session_id } => {
@@ -598,6 +602,8 @@ fn project_fork(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<
         fork_parts(c, session_id, parent_id, &prefix, copied, e.media)?;
         reserve_seq(c, session_id, copied)?;
     }
+    // `CodeModeRepl.fork` (2.4.6): the fork shares the parent's REPL state when its latest cell was copied.
+    crate::codemode_repl::fork(c, parent_id, session_id, copied)?;
     if let Some(values) = instructions {
         let json = Value::Object(values.clone()).to_string();
         c.execute(
