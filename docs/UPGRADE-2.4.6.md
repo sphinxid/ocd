@@ -519,3 +519,27 @@ Filled in as batches land.
   child also forgets its REPL in 2.4.6 (`repl.forget`), which comes with the REPL host (S15; a TODO marks the spot in
   `close_agent`). Fenced suite: 4,433 passed, 14 ignored, 1 failed under load (`oc-git`
   `captures_concurrently_from_independent_services`, which this batch does not touch; it passed when rerun alone).
+- **S15** (done): the Code Mode REPL host (`oc_core::codemode_repl`), on only when both `codemode_repl` and
+  `full_codemode` apply (`Snapshot::repl`; `subagent` marks a child session). Each session keeps one warm S14
+  interpreter (at most 64 and 256 MiB in all, idle for 30 minutes, 5 for a subagent; a sweeper evicts them, and a
+  location's close drops its idle ones), so top-level bindings persist across `execute` calls and can be redeclared,
+  and cells may overlap on it: a cell's tool calls and extension globals reach its own call through a router keyed by
+  its run ID (`Host::call_keyed`, `session::current_run_id`). After a cell, once no other runs, the root snapshot is
+  saved in `codemode_repl_session` (mode and S14's `build_id` in its metadata, `visible_seq` from the cell's message)
+  with cold bindings (untouched for 5 cells, or 512 KiB and up at once) unloaded to `codemode_repl_blob` (sha256 keys,
+  zstd, refs in `codemode_repl_blob_ref`, orphans pruned) and loaded back lazily. A first cell that declares nothing
+  saves nothing. A cold session restores from its row; a row from another build or mode reads as empty and is
+  replaced, a missing blob resets the REPL ("Missing REPL blob X."), and a new tool inventory moves the state onto a
+  new interpreter. `execute` parses input blocks and runs as a cell (parse errors explained by `InputBlocks.explain`),
+  and its description says the REPL persists. The step's context load adds the "Code Mode REPL reset" notice
+  (`metadata.notice: "repl-reset"`) once the REPL is empty after a completed `execute` call or a compaction, except on
+  a retry. The projector forks the row (if the cell is within the fork), deletes it on a committed revert at or before
+  its cell and on removal; a staged revert cancels the session's background REPL scripts (`markBackground`) and drops
+  the interpreter, and closing a subagent child forgets its REPL (#68385, #68401). Tests: `tests/codemode_repl.rs`
+  (upstream's `repl.test.ts` without its suspend and resume cases, plus another build's row, a missing blob and
+  overlapping cells) and `tests/codemode_repl_session.rs` (flags, description, fork, revert, notice, removal). Side by
+  side with the 2.4.6 binary (`repl246`, 3 scenarios): 3 identical; `fcm231`, `fcm245` and `fcm246` unchanged. For
+  S16 (resume by replay): a cell's run ID is the durable run's, `Repl::active_runs` lists a session's live runs, the
+  saved row is the state at the last finished cell, and `oc_core::codemode_runs` still refuses every suspend, so a
+  resumed run starts on that row; upstream's `suspendEntryOnce`, `resume` and `dropResumed` are the parts left.
+  Fenced suite: 4,446 passed, 14 ignored, none failed.
