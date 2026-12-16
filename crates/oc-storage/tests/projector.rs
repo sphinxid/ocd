@@ -147,37 +147,123 @@ fn full_turn_projects_messages() {
     assert_eq!(data, r#"{"time":{"created":1200},"text":"hi"}"#);
 }
 
-// a5bf17164: a committed revert keeps the instruction baseline unless it removed the update it was folded
-// through (or the epoch start), so the prompt cache survives.
+/// `InstructionState.rewind` (2.5.1, #69000): a committed revert never touches a state folded through updates
+/// before its boundary; otherwise it folds only the surviving updates (the deltas their notices recorded) onto the
+/// baseline, which survives and keeps the prompt cache. It clears the state when the revert removed the epoch start
+/// or a surviving notice predates recorded deltas.
 #[test]
 fn committed_revert_keeps_instruction_baseline() {
-    let through = |db: &Database, sid: &str| -> Option<i64> {
+    let hash = |c: char| c.to_string().repeat(64);
+    let state = |db: &Database, sid: &str| -> Option<(i64, i64, serde_json::Value, serde_json::Value)> {
         db.with(|c| {
             use rusqlite::OptionalExtension;
-            c.query_row("SELECT through_seq FROM instruction_state WHERE session_id = ?", [sid], |r| r.get(0)).optional()
+            c.query_row(
+                "SELECT epoch_start, through_seq, initial_values, current_values FROM instruction_state WHERE session_id = ?",
+                [sid],
+                |r| {
+                    let json = |s: String| serde_json::from_str::<serde_json::Value>(&s).unwrap();
+                    Ok((r.get(0)?, r.get(1)?, json(r.get(2)?), json(r.get(3)?)))
+                },
+            )
+            .optional()
         })
         .unwrap()
     };
-    for (fold_through, survives) in [(5, true), (10, false), (12, false)] {
+    let initial = json!({ "test/context": hash('a'), "test/other": hash('b') });
+    let notice = |delta: Option<serde_json::Value>| {
+        let mut metadata = json!({ "notice": "instructions", "instructionSources": ["test/context"] });
+        if let Some(delta) = delta {
+            metadata["instructionDelta"] = delta;
+        }
+        json!({ "time": { "created": 0 }, "text": "Changed", "metadata": metadata })
+    };
+    let user = json!({ "time": { "created": 0 }, "text": "x" });
+    let kept_delta = json!({ "test/context": hash('c'), "test/other": "removed" });
+    let removed_delta = json!({ "test/context": hash('d') });
+    #[allow(clippy::type_complexity)]
+    let cases: Vec<(&str, i64, i64, Option<serde_json::Value>, Option<(i64, i64, serde_json::Value)>)> = vec![
+        // Folded through an update before the boundary: nothing to rewind.
+        ("before", 2, 5, Some(kept_delta.clone()), Some((2, 5, json!({ "test/context": hash('a'), "test/other": hash('b') })))),
+        // The update at 11 goes; the one at 5 stands.
+        ("rebuilt", 2, 11, Some(kept_delta.clone()), Some((2, 5, json!({ "test/context": hash('c') })))),
+        // A notice from before 2.5.1 records no delta, so the state can't be rebuilt.
+        ("no delta", 2, 11, None, None),
+        // The revert removed the epoch start.
+        ("epoch removed", 10, 11, Some(kept_delta.clone()), None),
+        ("epoch after", 12, 12, Some(kept_delta.clone()), None),
+    ];
+    for (name, epoch, through, delta, expected) in cases {
         let (db, sid) = setup();
         db.with(|c| {
-            for (id, seq) in [("msg_a", 3), ("msg_b", 10), ("msg_c", 14)] {
+            let rows = [
+                ("msg_a", 3, "user", user.clone()),
+                ("msg_n1", 5, "system", notice(delta.clone())),
+                ("msg_b", 10, "user", user.clone()),
+                ("msg_n2", 11, "system", notice(Some(removed_delta.clone()))),
+                ("msg_c", 14, "user", user.clone()),
+            ];
+            for (id, seq, kind, data) in rows {
                 c.execute(
-                    "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, 'user', ?, 0, 0, '{\"time\":{\"created\":0},\"text\":\"x\"}')",
-                    rusqlite::params![id, sid, seq],
+                    "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, 0, 0, ?)",
+                    rusqlite::params![id, sid, kind, seq, data.to_string()],
                 )?;
             }
+            let current = if through == 5 { initial.clone() } else { json!({ "test/context": hash('d') }) };
             c.execute(
-                "INSERT INTO instruction_state (session_id, epoch_start, through_seq, initial_values, current_values) VALUES (?, 0, ?, '{}', '{}')",
-                rusqlite::params![sid, fold_through],
+                "INSERT INTO instruction_state (session_id, epoch_start, through_seq, initial_values, current_values) VALUES (?, ?, ?, ?, ?)",
+                rusqlite::params![sid, epoch, through, initial.to_string(), current.to_string()],
             )
         })
         .unwrap();
         commit(&db, SessionEvent::RevertCommitted { session_id: sid.clone(), to: "msg_b".into() }, 2000);
-        assert_eq!(through(&db, &sid), survives.then_some(fold_through), "folded through {fold_through}");
+        assert_eq!(state(&db, &sid), expected.map(|(e, t, c)| (e, t, initial.clone(), c)), "{name}");
         let left: i64 = db.with(|c| c.query_row("SELECT count(*) FROM session_message", [], |r| r.get(0))).unwrap();
-        assert_eq!(left, 1);
+        assert_eq!(left, 2, "{name}");
     }
+}
+
+/// `InstructionState.at` (2.5.1, #69000): the state at a message is the epoch baseline plus the deltas of the update
+/// notices up to it; before the epoch start, or past a notice that records no valid delta, there is none.
+#[test]
+fn instruction_state_at_folds_the_notices_up_to_a_message() {
+    let (db, sid) = setup();
+    let hash = |c: char| c.to_string().repeat(64);
+    let notice = |delta: serde_json::Value| {
+        json!({ "time": { "created": 0 }, "text": "Changed", "metadata": { "notice": "instructions", "instructionDelta": delta } })
+    };
+    db.with(|c| {
+        for (id, seq, kind, data) in [
+            ("msg_n1", 4, "system", notice(json!({ "k/a": hash('1') }))),
+            ("msg_o", 5, "system", json!({ "time": { "created": 0 }, "text": "Other", "metadata": { "notice": "other" } })),
+            ("msg_n2", 6, "system", notice(json!({ "k/b": hash('2'), "k/a": "removed" }))),
+            ("msg_n3", 8, "system", notice(json!({ "k/a": "not a hash" }))),
+        ] {
+            c.execute(
+                "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, 0, 0, ?)",
+                rusqlite::params![id, sid, kind, seq, data.to_string()],
+            )?;
+        }
+        c.execute(
+            "INSERT INTO instruction_state (session_id, epoch_start, through_seq, initial_values, current_values) VALUES (?, 2, 9, ?, '{\"k/z\":\"zz\"}')",
+            rusqlite::params![sid, json!({ "k/a": hash('0') }).to_string()],
+        )
+    })
+    .unwrap();
+    let at = |seq: i64| db.transaction(|c| oc_storage::instruction_state::at(c, &sid, seq)).unwrap();
+    let values = |v: serde_json::Value| v.as_object().cloned().unwrap();
+    assert_eq!(at(1), None);
+    let start = at(2).unwrap();
+    assert_eq!((start.epoch_start, start.through_seq, start.current.clone()), (2, 2, values(json!({ "k/a": hash('0') }))));
+    let fourth = at(5).unwrap();
+    assert_eq!((fourth.through_seq, fourth.current), (4, values(json!({ "k/a": hash('1') }))));
+    let sixth = at(7).unwrap();
+    assert_eq!((sixth.through_seq, sixth.current), (6, values(json!({ "k/b": hash('2') }))));
+    assert_eq!(sixth.initial, values(json!({ "k/a": hash('0') })));
+    // A delta that isn't `Instructions.Delta` can't be folded.
+    assert_eq!(at(8), None);
+    // At or past the fold the stored values stand.
+    let stored = at(9).unwrap();
+    assert_eq!((stored.through_seq, stored.current), (9, values(json!({ "k/z": "zz" }))));
 }
 
 /// 2.4.3 (#65633, `SessionCwdStore`): `machines` keeps a session's cwd in its metadata under

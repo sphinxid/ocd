@@ -418,12 +418,10 @@ fn project(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<()> {
             c.execute("UPDATE session_v2 SET revert = NULL, time_updated = ? WHERE id = ?", params![created as i64, session_id])?;
             // The boundary took the terminal messages with it, so the summary follows the newest one left (#68100).
             terminal_summary(c, session_id, false)?;
-            // `InstructionState.rewind`: the fold is cleared only when the revert removed an update or the
-            // epoch start; otherwise its baseline still matches the surviving history and keeps the prompt cache.
-            c.execute(
-                "DELETE FROM instruction_state WHERE session_id = ? AND through_seq >= ?",
-                params![session_id, boundary],
-            )?;
+            // `InstructionState.rewind` (2.5.1, #69000): a revert that removed updates folds only the surviving
+            // ones, keeping the baseline and the prompt cache; it clears the state only when it removed the epoch
+            // start or the surviving updates can't be rebuilt.
+            crate::instruction_state::rewind(c, session_id, boundary)?;
             crate::stored::release_from(c, session_id, boundary)?;
             // `CodeModeRepl.releaseFrom` (2.4.6): a REPL state saved at or after the boundary goes too.
             crate::codemode_repl::release_from(c, session_id, boundary)?;
@@ -605,11 +603,23 @@ fn project_fork(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<
     // `CodeModeRepl.fork` (2.4.6): the fork shares the parent's REPL state when its latest cell was copied.
     crate::codemode_repl::fork(c, parent_id, session_id, copied)?;
     if let Some(values) = instructions {
-        let json = Value::Object(values.clone()).to_string();
-        c.execute(
-            "INSERT INTO instruction_state (session_id, epoch_start, through_seq, initial_values, current_values) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-            params![session_id, seq, seq, json, json],
-        )?;
+        // The parent's state through the copied history keeps the fork's prompt identical to the parent's, so it
+        // reuses the parent's prompt cache (2.5.1, #69000). Before the parent's last compaction that state is gone;
+        // the newest values then supersede every copied notice instead.
+        let epoch = match copied {
+            Some(copied) => crate::instruction_state::at(c, parent_id, copied)?,
+            None => None,
+        };
+        match epoch {
+            Some(epoch) => crate::instruction_state::initialize(
+                c,
+                session_id,
+                epoch.epoch_start,
+                &epoch.initial,
+                Some((epoch.through_seq, &epoch.current)),
+            )?,
+            None => crate::instruction_state::initialize(c, session_id, seq.max(copied.unwrap_or(-1) + 1), values, None)?,
+        }
     }
     Ok(())
 }
@@ -1288,6 +1298,8 @@ fn run(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<()> {
                 let mut m = meta.clone().unwrap_or_default();
                 m.insert("notice".into(), Value::String("instructions".into()));
                 m.insert("instructionSources".into(), serde_json::json!(keys));
+                // What the notice changed, so the state at any message can be rebuilt for forks and reverts.
+                m.insert("instructionDelta".into(), Value::Object(delta.clone()));
                 append(Message::System {
                     id: from_event.clone(),
                     metadata: Some(m),

@@ -38,6 +38,13 @@ pub fn epoch_start(db: &oc_storage::Database, session: &str) -> anyhow::Result<O
     Ok(row.flatten())
 }
 
+/// `InstructionState.at` (2.5.1, #69000): the state the model was given through message `seq`, rebuilt from the
+/// epoch baseline and the deltas the update notices recorded. `None` before the epoch start or when a notice predates
+/// recorded deltas.
+pub fn at(db: &oc_storage::Database, session: &str, seq: i64) -> anyhow::Result<Option<oc_storage::instruction_state::At>> {
+    db.transaction(|c| oc_storage::instruction_state::at(c, session, seq))
+}
+
 fn load_blobs(bus: &Bus, hashes: &[String]) -> anyhow::Result<HashMap<String, Value>> {
     let mut out = HashMap::new();
     for h in hashes {

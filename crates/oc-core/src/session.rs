@@ -456,6 +456,8 @@ impl Sessions {
                 ForkBoundary { kind: ForkBoundaryType::Through, message_id: last.id().into() }
             }
         };
+        // The projector seeds the fork from the parent's instruction state at the boundary when it can; these newest
+        // values are its fallback (2.5.1, #69000).
         let instructions = crate::instruction_state::current(&self.bus, session_id)?;
         let entries: Vec<oc_schema::event::InstructionEntryValue> = self.bus.db().with(|c| {
             let mut s = c.prepare("SELECT key, value, removed FROM instruction_entry WHERE session_id = ? ORDER BY key")?;

@@ -5,6 +5,7 @@ pub mod blob_migration;
 pub mod codemode_repl;
 pub mod db;
 pub mod failure;
+pub mod instruction_state;
 pub mod kv;
 pub mod migrate;
 pub mod projector;
