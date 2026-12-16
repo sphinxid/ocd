@@ -5,8 +5,8 @@
 ocd targets opencode **2.4.6** (`anomalyco/opencode`, tag `v2.4.6`, commit `9f37636`). It was first ported from
 branch `v2` at commit `4617210` (2.0.26). It then caught up with 2.1.4, 2.2.2, 2.2.5, 2.2.7, 2.3.0, 2.3.1, 2.3.2, 2.4.1, 2.4.3, 2.4.5 and 2.4.6 in batches, listed with
 what each one checked in [UPGRADE-2.1.4.md](UPGRADE-2.1.4.md), [UPGRADE-2.2.2.md](UPGRADE-2.2.2.md),
-[UPGRADE-2.2.5.md](UPGRADE-2.2.5.md), [UPGRADE-2.2.7.md](UPGRADE-2.2.7.md), [UPGRADE-2.3.0.md](UPGRADE-2.3.0.md), [UPGRADE-2.3.1.md](UPGRADE-2.3.1.md), [UPGRADE-2.3.2.md](UPGRADE-2.3.2.md), [UPGRADE-2.4.1.md](UPGRADE-2.4.1.md), [UPGRADE-2.4.3.md](UPGRADE-2.4.3.md), [UPGRADE-2.4.5.md](UPGRADE-2.4.5.md) and [UPGRADE-2.4.6.md](UPGRADE-2.4.6.md). Wherever it
-has to look like opencode, ocd reports version 2.4.6.
+[UPGRADE-2.2.5.md](UPGRADE-2.2.5.md), [UPGRADE-2.2.7.md](UPGRADE-2.2.7.md), [UPGRADE-2.3.0.md](UPGRADE-2.3.0.md), [UPGRADE-2.3.1.md](UPGRADE-2.3.1.md), [UPGRADE-2.3.2.md](UPGRADE-2.3.2.md), [UPGRADE-2.4.1.md](UPGRADE-2.4.1.md), [UPGRADE-2.4.3.md](UPGRADE-2.4.3.md), [UPGRADE-2.4.5.md](UPGRADE-2.4.5.md) and [UPGRADE-2.4.6.md](UPGRADE-2.4.6.md). It is catching up with 2.5.1 in the
+batches of [UPGRADE-2.5.1.md](UPGRADE-2.5.1.md). Wherever it has to look like opencode, ocd reports version 2.4.6.
 
 - [How it is compared](#how-it-is-compared)
 - [Same as upstream](#same-as-upstream)

@@ -1,0 +1,107 @@
+# Catching up with opencode 2.5.1
+
+[← Compatibility](COMPATIBILITY.md)
+
+Status: planned (2026-12-16). ocd tracks opencode 2.4.6 ([UPGRADE-2.4.6.md](UPGRADE-2.4.6.md)) and was released as
+v0.5.6. Upstream released 2.5.0 (commit `e6b216f`) and 2.5.1 (commit `d98c6c1`) on Dec 9, 204 commits after 2.4.6;
+the target is 2.5.1.
+
+How it was planned: six read-only reviews of the tree diff `v2.4.6..v2.5.1`, one each for core, Code Mode, the Code
+Mode language (psychoscript 0.15.0 → 0.16.0, read from the npm packages), providers and MCP, the TUI and CLI, and the
+server, plugins and the rest. Items two reviews both found are counted once. As before, the opt-in features are
+ported in the same catch-up, each off unless its flag is on, as in a release build (decided 2026-12-16: all of them,
+`identities`, `env_secrets`, `litellm`, `mcp_apps`, `model_speeds` and `model_promotions` included). `rich_media`
+stays out (decided 2026-12-10). Upstream's own Rust client (`packages/cli-rs`, `opencode-native`) is still only a
+hand-started prerelease that bundles the TypeScript server, not the `opencode` of a release, so it stays out of
+scope. Anything that opens a non-HTTP path (iroh, QUIC, peer links), posts to a real push relay or publishes to a
+public cloud is excluded whatever the flag.
+
+## What changes upstream
+
+- **Database**: 1 migration (74 → 75), `add_env_secret` (the `env_secret` table, values in plain text, unique on
+  `(scope_key, name)`), applied whatever the flag. The blob hash migration keeps its ID but now fails and rolls back
+  on a transient read error (`EBUSY`, `EAGAIN`, `EMFILE`, `ENFILE`) and runs again at the next start.
+- **API**: 207 → 212 operations and 598 → 612 schemas. New: `experimental.secret.list/set/remove` (403 while
+  `env_secrets` is off) and `experimental.mcp.app.resource/.call`. `Model.Speed` and `Model.Info.experimental` come
+  back (`speed`, `promotion`); `identity` on providers, remote MCP servers and credentials; `Config.Patch.agents`
+  becomes a record of any agent. One new event, `env_secret.updated` (ephemeral).
+- **Flags**: added `mcp_apps`, `identities`, `litellm`, `model_promotions` (ordinary: on with `all`), `env_secrets`
+  and `model_speeds` (opt-in only: off even with `all`). `google_ai_plan` removed: **the Google AI Ultra sign-in is on
+  in a release build** (decided 2026-12-16: port it). `codemode_repl` is no longer opt-in only, so
+  `OPENCODE_FLAGS=all` now turns the REPL on (with `full_codemode`); its description drops "; opt in explicitly".
+  `ui` becomes `full_codemode, mcp_apps, env_secrets`.
+- **Session**: a fork or revert starts from the instruction state at its boundary (`metadata.instructionDelta` on
+  instruction notices), so a revert keeps its prompt cache.
+- **Config and policy**: managed config is read from the machine (Windows system drive `ProgramData`, the macOS
+  account from the OS, `/usr/bin/plutil`); `plugin.use` checks what npm actually installs (aliases, paths, Git and
+  URL sources, which no wildcard allow matches); `Config.Patch` sets any agent's model (legacy `mode`/`agent` blocks
+  edited in place, `model#variant` split). Paired sessions last until the server password changes (cookie 400 days).
+- **Providers**: the models.dev cache moves to `models-dev:v7` (2.5.1 frees `v5`, ocd's key, and `v6` at boot) with
+  speeds and promotions in one snapshot; Copilot Auto tiers (`/meta`, `tier` on `/auto`), no PDF on Copilot chat
+  completions, models for `COPILOT_GITHUB_TOKEN`, Copilot's 408 treated as payload too large; `temperature`/`top_p`/
+  `top_k` dropped for models that reject them; Workers AI sends `""` content; OpenAI structured refusals finish as
+  `content-filter`; the local agent CLI's plan limits become quota errors with a reset time; only a string `provider`
+  setting goes to OpenAI-compatible hosts; typed video job outcomes (an unknown status fails the job).
+- **MCP**: remote servers pool across directories unless `pool: false`; `ui://` resources stay out of the model's
+  list; resource parts keep `_meta`.
+- **Code Mode**: a shorter execute description (≤ 2048 characters: every Code Mode request changes); sub-calls can
+  end `interrupted` (the "Failed call:" line changes); rows carry the nested call's metadata and full input; tool
+  search splits non-ASCII words with ICU (CJK dictionaries, about 2.4 MB of binary); `fetch` honours
+  `redirect: "manual"` and `"error"`; top-level Code Mode tool calls are repaired against the Code Mode schema.
+  psychoscript 0.16.0: for a plain run only `import "std:<x>"`'s message changes; the rest is the REPL engine
+  (`session.trim()`, `lastUsedCell`, a bounded `sizeHint`, `storeKeys`, a build id without the package version).
+- **TUI and CLI**: pasted images in prompt history and the stash are saved under `<state>/prompt-media` (pruned
+  after 24 h, read back on recall and send); reverts cut at the reverted message's place; interrupted Code Mode rows
+  shown; `auth login` lists Google AI Ultra third. OpenTUI unchanged (0.9.13); `cli_help` unchanged.
+
+## Batches
+
+On by default:
+
+| # | Batch | Days |
+|---|---|---|
+| S0 | Foundation: flag registry (6 added, `google_ai_plan` removed, `codemode_repl` no longer opt-in only, the `ui`/opt-in/local lists), migration 75 and `schema.sql`, OpenAPI 212/612 and `env_secret.updated`, the blob migration retry; this plan committed as docs/UPGRADE-2.5.1.md | 1 |
+| S1 | Instruction state at fork and revert boundaries (#69000) | 1 |
+| S2 | Config, policy and pairing: managed config from the machine, `plugin.use` against npm installs, `Config.Patch` for any agent (`mcp_apps`/`env_secrets` keys), the `identities` config decoded, paired sessions without expiry | 2.5 |
+| S3 | AI wire and video jobs: temperature drop (needs catalog capabilities on the model), Workers AI content, refusals, Copilot 408, the `provider` setting, Bedrock region test, typed job outcomes (AI and core halves), the new built-in entry points | 1.9 |
+| S4 | Copilot Auto tiers, PDF on chat completions, `COPILOT_GITHUB_TOKEN` connections; the local agent CLI's quota errors | 1.25 |
+| S5 | Catalog: models.dev KV v7, the two-list snapshot and compiled format, `request.settings`, the bundled catalog regenerated from the 2.5.1 binary | 1 |
+| S6 | MCP: pooling by default, the `ui://` filter, resource `_meta` | 0.3 |
+| S7 | Google AI Ultra plan sign-in (OAuth with DPoP and nonce, refresh and revoke, allowance texts) and its `auth login` row | 3 |
+| S8 | Code Mode surface: execute description, interrupted rows, row metadata, ICU tool search, `fetch` redirects, Code Mode schema repair, psychoscript 0.16's `std:` message and corpus check; Code Mode corpus re-recorded | 3.5 |
+| S9 | TUI: prompt images on disk (save, prune, read back), revert cut by place (and the banner, last text and todos), interrupted rows | 2.2 |
+| S10 | Windows: bare command names resolved through PATH + PATHEXT for MCP stdio, formatters and `ocd upgrade` (an existing gap: `npx` MCP servers fail on Windows) | 0.6 |
+
+Opt-in (each off unless its flag is on, as in a release):
+
+| # | Batch | Days |
+|---|---|---|
+| S11 | `env_secrets`: store, routes, `request_secret` tool, shell injection, redaction of tool and shell output, the `core/secrets` instructions | 4.4 |
+| S12 | `model_speeds` (server side; the TUI's `/speed` and `/fast` stay gone, 2.5.1 has none) and `model_promotions` (after S5) | 2.25 |
+| S13 | `mcp_apps`: capability, hidden app-only tools, `mcpApp` result metadata (Code Mode rows too), the two routes (after S6 and S8) | 2.25 |
+| S14 | `identities`: OIDC and command identities for providers and remote MCP servers, `{identity:<id>}` headers, the account dialog (after S2) | 5.25 |
+| S15 | `litellm`: proxy sign-in or key, models from `/v1/models` and `/v1/model/info` (after S14) | 3 |
+| S16 | Code Mode REPL engine (psychoscript 0.16): `lastUsedCell`, bounded `sizeHint`, `trim()`, `storeKeys`, host-array element changes, a build id without the crate version; REPL corpus re-recorded as 0.16.0 | 5.25 |
+| S17 | Code Mode REPL host and follow-ups: `trim()` unloading, refs from `storeKeys` (fixes a pruned blob of a redeclared binding), parse errors not saved, persistence hardening, revert cancelling directly backgrounded REPL jobs, upstream's repl.test; journaled row metadata for resume, the `full_codemode`/`codemode_agents` test ports (after S8 and S16) | 3.7 |
+| S18 | `machines` HTTP parts (refused kill re-attaches, no upfront workdir stat on paired machines, pipelined copy reads); `artifacts` wording and the `artifact_publish` prompt title | 1.2 |
+
+Last: S19, the release batch: version 2.5.1, the web UI and plugin helper rebuilt from v2.5.1, side-by-side checks,
+docs. 2 days.
+
+About 18.25 days on by default, 27.3 opt-in, and 2 for the release: about 47.5 in all.
+
+Order: S0 first; then S1–S10 side by side (S3 before S4, S5 before S12); S11 after S0 and S2; S13 after S6 and S8;
+S14 after S2, then S15; S16 alongside from the start (it stays in the interpreter); S17 after S8 and S16; S18 any
+time after S0; then S19.
+
+Left out:
+- `rich_media`: the media viewer keys (#69107, #69212) and the video half of prompt media.
+- Excluded: iroh relay read gates (#69227), the Cloudflare and Vercel artifact provider retries (#69154).
+- Not applicable to ocd: psychoscript's snapshot FORMAT 5 and the REPL suspend changes (ocd has its own format and
+  resumes by replay, S16 of 2.4.6), `Host.getter` (opencode doesn't use it), process-daemon v0.6.1 (not pinned by
+  2.5.1), the desktop app's own changes (they reach ocd through the rebuilt web UI).
+
+Side-by-side notes: any scenario with `all` now gets the REPL; `env_secrets` and `model_speeds` have to be named; the
+harness still forces `machines` off.
+
+## Checks
