@@ -179,6 +179,7 @@ pub fn language_model(info: &ModelInfo, bridge: Arc<dyn AiSdkBridge>) -> Languag
         defaults: None,
         compatibility: info.compatibility.clone(),
         freeform: info.capabilities.freeform.clone().unwrap_or_default(),
+        sampling: crate::route::SamplingCapabilities { temperature: info.capabilities.temperature, ..Default::default() },
     }
 }
 

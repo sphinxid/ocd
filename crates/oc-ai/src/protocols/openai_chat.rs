@@ -353,7 +353,7 @@ fn lower_assistant(message: &Message, configured: Option<&str>, require_reasonin
     let content_value = if content.iter().any(|c| c.get("cache_control").is_some()) {
         Value::Array(content)
     } else if content.is_empty() && !tool_calls.is_empty() {
-        Value::Null
+        if l.request.compat().require_assistant_content == Some(true) { json!("") } else { Value::Null }
     } else {
         Value::String(content.iter().map(|c| c["text"].as_str().unwrap_or("").to_string()).collect())
     };
@@ -1069,6 +1069,7 @@ impl ChatParser {
         }
         if let Some(r) = dstr("refusal") {
             self.lifecycle.text_delta(&mut events, "text-0", r, None);
+            self.lifecycle.refused();
         }
         let count = tool_deltas.len();
         for (position, tool) in tool_deltas.iter().enumerate() {

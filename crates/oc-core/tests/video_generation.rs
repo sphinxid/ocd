@@ -48,6 +48,7 @@ async fn serve(provider: Shared) -> String {
                     let status = p.lock().status.get(&id).copied().unwrap_or("pending");
                     Json(match status {
                         "done" => json!({ "status": "done", "video": { "url": format!("{origin}/files/{id}.mp4"), "duration": 2 } }),
+                        "failed_detail" => json!({ "status": "failed", "error": { "code": "invalid_argument", "message": "Prompt cannot be empty." } }),
                         other => json!({ "status": other }),
                     })
                 }
@@ -196,12 +197,40 @@ async fn waits_for_a_job_to_finish_and_cancels_a_running_one() {
         videos.wait(&slow).await.unwrap(),
         VideoJob::Error { id: slow.clone(), reason: "cancelled".into(), error: "The video generation was cancelled".into() }
     );
-    // A provider failure ends the job with its reason.
+    // A provider failure ends the job with the provider's own message (2.5.1, #69276).
     let failed = videos.start(input("a dog"), None, Label::default()).await.unwrap();
     h.provider.lock().status.insert("remote_3".into(), "failed");
     assert_eq!(
         settled(&videos, &failed).await,
-        VideoJob::Error { id: failed.clone(), reason: "failed".into(), error: "The provider reported the job as failed".into() }
+        VideoJob::Error { id: failed.clone(), reason: "failed".into(), error: "xAI Video generation failed".into() }
+    );
+    let detailed = videos.start(input("a bird"), None, Label::default()).await.unwrap();
+    h.provider.lock().status.insert("remote_4".into(), "failed_detail");
+    assert_eq!(
+        settled(&videos, &detailed).await,
+        VideoJob::Error {
+            id: detailed.clone(),
+            reason: "failed".into(),
+            error: "xAI Video generation failed (invalid_argument): Prompt cannot be empty.".into()
+        }
+    );
+    // Cancelled and expired jobs end with the state.
+    let expired = videos.start(input("a fish"), None, Label::default()).await.unwrap();
+    h.provider.lock().status.insert("remote_5".into(), "expired");
+    assert_eq!(
+        settled(&videos, &expired).await,
+        VideoJob::Error { id: expired.clone(), reason: "expired".into(), error: "The provider reported the job as expired".into() }
+    );
+    // A status the provider package doesn't know fails the job at once: it won't become readable on the next poll.
+    let unknown = videos.start(input("a frog"), None, Label::default()).await.unwrap();
+    h.provider.lock().status.insert("remote_6".into(), "warming_up");
+    assert_eq!(
+        settled(&videos, &unknown).await,
+        VideoJob::Error {
+            id: unknown.clone(),
+            reason: "failed".into(),
+            error: "xAI Video reported an unknown job status: \"warming_up\"".into()
+        }
     );
     assert_eq!(videos.cancel("video_0123456789abABCDEFGHIJKLMN").await.unwrap_err().message, "Video not found: video_0123456789abABCDEFGHIJKLMN");
 }

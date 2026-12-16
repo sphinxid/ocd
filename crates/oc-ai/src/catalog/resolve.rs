@@ -372,7 +372,10 @@ pub fn from_catalog_model(
     })?;
     let provider = resolved.canonical.clone().unwrap_or_else(|| resolved.provider_id.clone());
     // The catalog's freeform formats decide whether the AI package sends a tool as raw text, and with which grammar.
-    let mut runtime = runtime.with_provider(&provider).with_freeform(resolved.capabilities.freeform.clone().unwrap_or_default());
+    let mut runtime = runtime
+        .with_provider(&provider)
+        .with_freeform(resolved.capabilities.freeform.clone().unwrap_or_default())
+        .with_temperature(resolved.capabilities.temperature);
     if let Some(compatibility) = &resolved.compatibility {
         runtime = runtime.with_compatibility(compatibility.clone());
     }

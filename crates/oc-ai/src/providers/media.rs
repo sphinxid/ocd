@@ -175,7 +175,7 @@ fn openai_compatible(model_id: &str, s: &mut Settings) -> Result<ImageModel> {
     let base = s.string("baseURL");
     let body = s.body();
     let headers = s.headers();
-    let provider = s.string("provider").unwrap_or_else(|| "openai-compatible".into());
+    let provider = s.provider_id("openai-compatible");
     if base.as_deref().is_none_or(str::is_empty) {
         return Err(super::compatible_needs_base_url(&provider));
     }
@@ -437,6 +437,7 @@ pub fn decision_model(package: &str, model_id: &str, settings: &Object) -> Optio
         "cloudflare-workers-ai/decisions" => cloudflare_workers_decision(model_id, &mut s),
         "cloudflare-ai-gateway/decisions" => cloudflare_gateway_decision(model_id, &mut s),
         "openai-compatible/decisions" => openai_compatible_decision(model_id, &mut s),
+        "openai/decisions" => openai_decision(model_id, &mut s),
         _ => return None,
     })
 }
@@ -452,6 +453,38 @@ fn vercel_decision(model_id: &str, s: &mut Settings) -> Result<DecisionModel> {
         .with_auth(bearer(api_key, &["AI_GATEWAY_API_KEY", "VERCEL_OIDC_TOKEN"]))
         .with_headers(headers)
         .with_http(http_body(body));
+    Ok(route.model(model_id, None, Some(take_rest(s))))
+}
+
+/// `OpenAI.decisionModel` (`providers/openai/decisions`, 2.5.1 #69211): OpenAI's `/decisions` with the provider's
+/// `organization` and `project` headers and its `queryParams` on every request.
+fn openai_decision(model_id: &str, s: &mut Settings) -> Result<DecisionModel> {
+    let keyless = key_disabled(s);
+    let api_key = s.string("apiKey");
+    let base = s.string("baseURL");
+    let given = s.headers();
+    let body = s.body();
+    let organization = s.string("organization");
+    let project = s.string("project");
+    let query = query_params(s.take("queryParams"));
+    let mut headers = IndexMap::new();
+    if let Some(o) = organization {
+        headers.insert("OpenAI-Organization".to_string(), o);
+    }
+    if let Some(p) = project {
+        headers.insert("OpenAI-Project".to_string(), p);
+    }
+    for (k, v) in given.unwrap_or_default() {
+        headers.insert(k, v);
+    }
+    let mut route = openai_decisions::route()
+        .with_base_url(base)
+        .with_auth(if keyless { auth::none() } else { bearer(api_key, &["OPENAI_API_KEY"]) })
+        .with_headers(if headers.is_empty() { None } else { Some(headers) })
+        .with_http(http_body(body));
+    if let Some(q) = query {
+        route.endpoint.query = q;
+    }
     Ok(route.model(model_id, None, Some(take_rest(s))))
 }
 
@@ -533,7 +566,7 @@ fn openai_compatible_decision(model_id: &str, s: &mut Settings) -> Result<Decisi
     let base = s.string("baseURL");
     let headers = s.headers();
     let body = s.body();
-    let provider = s.string("provider").unwrap_or_else(|| "openai-compatible".into());
+    let provider = s.provider_id("openai-compatible");
     if base.as_deref().is_none_or(str::is_empty) {
         return Err(super::compatible_needs_base_url(&provider));
     }

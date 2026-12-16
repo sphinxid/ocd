@@ -1,6 +1,6 @@
 //! `protocols/openrouter-video.ts`: OpenRouter's queued `/videos`.
 
-use super::{decode_doc, encode_component, ended, null_or, opt_str, pending, state, status_of, PollContext, Reason, State};
+use super::{decode_doc, encode_component, job_status, null_or, opt_str, unfinished, PollContext, State};
 use super::{VideoModel, VideoOutput, VideoProtocol, VideoRequest, VideoResponse, VideoStatus};
 use crate::error::AIError;
 use crate::json::{merge_records, num, Object};
@@ -21,10 +21,26 @@ const STATUS: &[(&str, State)] = &[
     ("pending", State::Running),
     ("in_progress", State::Running),
     ("completed", State::Completed),
-    ("failed", State::Ended(Reason::Failed)),
-    ("cancelled", State::Ended(Reason::Cancelled)),
-    ("expired", State::Ended(Reason::Expired)),
+    ("failed", State::Failed),
+    ("cancelled", State::Cancelled),
+    ("expired", State::Expired),
 ];
+
+/// A failed generation: moderation as a content-policy rejection, anything else provider-side.
+fn failed(response: &MediaResponse, error: Option<&str>) -> AIError {
+    let error = error.filter(|e| !e.is_empty());
+    let message = format!("{} generation failed{}", IDENTITY.name, error.map(|e| format!(": {e}")).unwrap_or_default());
+    static MODERATED: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)content policy|moderat").unwrap());
+    if error.is_some_and(|e| MODERATED.is_match(e)) {
+        return IDENTITY.content_policy(response, message);
+    }
+    IDENTITY.failed(response, message, Failure::ProviderInternal)
+}
+
+/// `jobStatus`.
+fn status(response: &MediaResponse, job: &Value) -> Result<VideoStatus, AIError> {
+    job_status(&IDENTITY, response, STATUS, job["status"].as_str().unwrap_or_default(), || failed(response, opt_str(job, "error").as_deref()))
+}
 
 fn image_part(asset: &MediaAsset) -> Result<Object, AIError> {
     let reference = media_reference(asset, None, &IDENTITY.name)?;
@@ -114,6 +130,8 @@ impl VideoProtocol for OpenRouterVideo {
 
     fn decode_start(&self, response: &MediaResponse) -> Result<String, AIError> {
         let value = decode_doc(&IDENTITY, response, |v| v.get("id").is_some_and(Value::is_string) && null_or(v, "status", Value::is_string))?;
+        // A status the table doesn't know fails the start (2.5.1, #69276).
+        job_status(&IDENTITY, response, STATUS, value["status"].as_str().unwrap_or("pending"), || failed(response, None))?;
         Ok(value["id"].as_str().unwrap_or_default().to_string())
     }
 
@@ -123,29 +141,16 @@ impl VideoProtocol for OpenRouterVideo {
 
     fn decode_status(&self, response: &MediaResponse, _token: &str) -> Result<VideoStatus, AIError> {
         let job = decode_job(response)?;
-        Ok(status_of(STATUS, job["status"].as_str().unwrap_or_default()))
+        status(response, &job)
     }
 
     async fn decode_result(&self, response: &MediaResponse, context: &PollContext<'_>) -> Result<VideoResponse, AIError> {
         let job = decode_job(response)?;
         let token = context.token;
-        let error = opt_str(&job, "error").filter(|e| !e.is_empty());
-        let raw = job["status"].as_str().unwrap_or_default();
-        match state(STATUS, raw) {
-            State::Running => return Err(pending(&IDENTITY, response, token)),
-            State::Ended(Reason::Failed) => {
-                let message = format!("{} generation failed{}", IDENTITY.name, error.as_ref().map(|e| format!(": {e}")).unwrap_or_default());
-                static MODERATED: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)content policy|moderat").unwrap());
-                if error.as_ref().is_some_and(|e| MODERATED.is_match(e)) {
-                    return Err(IDENTITY.content_policy(response, message));
-                }
-                return Err(ended(&IDENTITY, response, Reason::Failed, message, Failure::ProviderInternal));
-            }
-            State::Ended(reason) => {
-                let message = format!("{} job {token} {}{}", IDENTITY.name, reason.as_str(), error.as_ref().map(|e| format!(": {e}")).unwrap_or_default());
-                return Err(ended(&IDENTITY, response, reason, message, Failure::ProviderInternal));
-            }
-            State::Completed => {}
+        let status = status(response, &job)?;
+        if status != VideoStatus::Completed {
+            let error = opt_str(&job, "error").filter(|e| !e.is_empty());
+            return Err(unfinished(&IDENTITY, response, status, token, error.as_deref()));
         }
         let urls: Vec<String> = job.get("unsigned_urls").and_then(Value::as_array).into_iter().flatten().filter_map(|u| u.as_str().map(String::from)).collect();
         if urls.is_empty() {

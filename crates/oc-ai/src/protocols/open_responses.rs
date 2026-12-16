@@ -1209,6 +1209,7 @@ impl ResponsesParser {
                 let item_phase = message_phase(item.get("phase"));
                 let phase = if item_phase.is_none() && active { self.message.as_ref().unwrap().1.clone() } else { item_phase };
                 let mut content: Vec<String> = vec![];
+                let mut refused = false;
                 for part in item.get("content").and_then(Value::as_array).cloned().unwrap_or_default() {
                     match part.get("type").and_then(Value::as_str) {
                         Some("output_text") => {
@@ -1218,11 +1219,15 @@ impl ResponsesParser {
                         }
                         Some("refusal") => {
                             if let Some(t) = part.get("refusal").and_then(Value::as_str) {
+                                refused |= !t.is_empty();
                                 content.push(t.into());
                             }
                         }
                         _ => {}
                     }
+                }
+                if refused {
+                    self.lifecycle.refused();
                 }
                 let text = if content.is_empty() { None } else { Some(content.concat()) };
                 let meta = self.text_meta(&id, &phase);
@@ -1453,6 +1458,10 @@ impl ResponsesParser {
                 let (Some(id), Some(value)) = (item_id, value.and_then(Value::as_str)) else {
                     return Err(self.err(format!("{kind} is malformed")));
                 };
+                // Only the active message's refusal reaches its text, as with `output_text`.
+                if self.message.as_ref().is_some_and(|m| m.0 == id) && !value.is_empty() {
+                    self.lifecycle.refused();
+                }
                 if kind.ends_with("delta") {
                     self.on_output_text_delta(Some(value), &id, events);
                 } else {

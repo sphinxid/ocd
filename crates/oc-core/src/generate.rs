@@ -487,7 +487,13 @@ impl Engine {
     /// `Generate.video.status`.
     pub async fn generate_video_status(self: &Arc<Self>, directory: &str, model: &ModelRef, id: &str) -> Result<oc_ai::video::VideoStatus, GenerateError> {
         let video = self.video_model(directory, model).await?;
-        oc_ai::video::status(self.client.http(), &video, id).await.map_err(|e| provider_error(model, &e))
+        match oc_ai::video::status(self.client.http(), &video, id).await {
+            // An unreadable job state won't become readable on the next poll (2.5.1, #69276).
+            Err(error) if matches!(error.kind, ErrorKind::InvalidProviderOutput { .. }) && !error.is_retryable() => {
+                Ok(oc_ai::video::VideoStatus::Failed(error))
+            }
+            other => other.map_err(|e| provider_error(model, &e)),
+        }
     }
 
     /// `Generate.video.result`: every video the job made, at least one.

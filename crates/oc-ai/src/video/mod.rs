@@ -26,78 +26,87 @@ use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// `Generation.Status`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Status {
-    Running,
+/// `Generation.Status`: one status read of a submitted generation. `Failed` carries the provider's failure, the same
+/// error `result` fails with; `Cancelled` and `Expired` jobs will never have a result.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VideoStatus {
+    /// `progress`: 0..1, only when the provider reports it.
+    Running { progress: Option<f64> },
     Completed,
-    Error,
-}
-
-impl Status {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Running => "running",
-            Self::Completed => "completed",
-            Self::Error => "error",
-        }
-    }
-}
-
-/// `Generation.Reason`: why a generation ended in `error`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reason {
-    Failed,
+    Failed(AIError),
     Cancelled,
     Expired,
 }
 
-impl Reason {
+impl VideoStatus {
+    pub fn running() -> Self {
+        Self::Running { progress: None }
+    }
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Failed => "failed",
+            Self::Running { .. } => "running",
+            Self::Completed => "completed",
+            Self::Failed(_) => "failed",
             Self::Cancelled => "cancelled",
             Self::Expired => "expired",
         }
     }
 }
 
-/// `VideoStatus`: one status read.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct VideoStatus {
-    pub status: Status,
-    /// Set when `status` is `error`.
-    pub reason: Option<Reason>,
-    /// 0..1, only when the provider reports progress.
-    pub progress: Option<f64>,
-}
-
-impl VideoStatus {
-    pub fn running() -> Self {
-        Self { status: Status::Running, reason: None, progress: None }
-    }
-}
-
-/// `MediaProtocol.State`: a provider status in package terms.
+/// `MediaProtocol.State`: a provider job state in package terms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Running,
     Completed,
-    Ended(Reason),
+    Failed,
+    Cancelled,
+    Expired,
 }
 
-/// `MediaProtocol.state`: unknown values (inherited property names included) keep the generation running.
-pub fn state(table: &[(&str, State)], raw: &str) -> State {
-    table.iter().find(|(k, _)| *k == raw).map(|(_, s)| *s).unwrap_or(State::Running)
-}
-
-/// `MediaProtocol.status`: the snapshot status and reason for a provider status string.
-pub fn status_of(table: &[(&str, State)], raw: &str) -> VideoStatus {
-    match state(table, raw) {
+/// `output.status(table, raw, failed)`: the provider's job state through the protocol's table. An unknown state
+/// fails rather than reading as running, which would poll until the deadline (2.5.1, #69276); `failed` builds the
+/// provider's failure for a `failed` state.
+pub fn job_status(
+    identity: &Identity,
+    response: &MediaResponse,
+    table: &[(&str, State)],
+    raw: &str,
+    failed: impl FnOnce() -> AIError,
+) -> Result<VideoStatus, AIError> {
+    let Some((_, state)) = table.iter().find(|(k, _)| *k == raw) else {
+        return Err(identity.invalid(
+            response,
+            format!("{} reported an unknown job status: {}", identity.name, serde_json::to_string(raw).unwrap_or_default()),
+        ));
+    };
+    Ok(match state {
         State::Running => VideoStatus::running(),
-        State::Completed => VideoStatus { status: Status::Completed, reason: None, progress: None },
-        State::Ended(reason) => VideoStatus { status: Status::Error, reason: Some(reason), progress: None },
-    }
+        State::Completed => VideoStatus::Completed,
+        State::Failed => VideoStatus::Failed(failed()),
+        State::Cancelled => VideoStatus::Cancelled,
+        State::Expired => VideoStatus::Expired,
+    })
+}
+
+/// `output.unfinished(status, id, detail)`: what `result()` fails with for a job that has not completed. A failed job
+/// fails with the provider's failure; a running, cancelled or expired one with `JobIncomplete`.
+pub fn unfinished(identity: &Identity, response: &MediaResponse, status: VideoStatus, id: &str, detail: Option<&str>) -> AIError {
+    let state = match status {
+        VideoStatus::Failed(error) => return error,
+        VideoStatus::Running { .. } => "running",
+        VideoStatus::Cancelled => "cancelled",
+        VideoStatus::Expired => "expired",
+        VideoStatus::Completed => "completed",
+    };
+    let ended = match state {
+        "running" => "has not finished; await it before reading the result",
+        "cancelled" => "was cancelled",
+        _ => "expired",
+    };
+    let message = format!("{} generation {id} {ended}{}", identity.name, detail.map(|d| format!(": {d}")).unwrap_or_default());
+    AIError::new(ErrorKind::JobIncomplete { state: state.into(), job_id: id.into() }, message)
+        .with_body(response.text())
+        .with_http(Some(response.http.clone()))
 }
 
 /// `MediaProtocol.failure`: missing or unmapped codes are `ProviderInternal`.
@@ -535,25 +544,6 @@ pub async fn open(
     }
 }
 
-/// `output.pending(id)`: a result read before the generation finished, which is caller misuse.
-pub fn pending(identity: &Identity, response: &MediaResponse, id: &str) -> AIError {
-    AIError::new(
-        ErrorKind::InvalidRequest { parameter: None, classification: None },
-        format!("{} generation {id} has not finished; await it before reading the result", identity.name),
-    )
-    .with_body(response.text())
-    .with_http(Some(response.http.clone()))
-}
-
-/// `output.ended(reason, message, failure)`: a generation that ended in `error` without output. `failed` carries the
-/// provider's classification; `cancelled` and `expired` mean the result will never exist.
-pub fn ended(identity: &Identity, response: &MediaResponse, reason: Reason, message: impl Into<String>, failure: Failure) -> AIError {
-    match reason {
-        Reason::Failed => identity.failed(response, message, failure),
-        _ => AIError::invalid_request(message).with_body(response.text()).with_http(Some(response.http.clone())),
-    }
-}
-
 /// `optionalNull` string fields: absent and `null` are both unset.
 pub(crate) fn opt_str(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).map(String::from)
@@ -590,11 +580,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn states_keep_unknown_values_running() {
-        let table = [("done", State::Completed), ("failed", State::Ended(Reason::Failed))];
-        assert_eq!(state(&table, "toString"), State::Running);
-        assert_eq!(status_of(&table, "failed").reason, Some(Reason::Failed));
-        assert_eq!(status_of(&table, "pending").status, Status::Running);
+    fn unknown_states_fail() {
+        let table = [("done", State::Completed), ("failed", State::Failed)];
+        let identity = Identity::new("x-video", "X Video", "x");
+        let response = MediaResponse { body: Bytes::from_static(b"{}"), http: HttpContext { url: "http://x".into(), status: 200, headers: IndexMap::new() } };
+        let error = job_status(&identity, &response, &table, "toString", || unreachable!()).unwrap_err();
+        assert_eq!(error.message, "X Video reported an unknown job status: \"toString\"");
+        assert!(!error.is_retryable());
+        assert_eq!(job_status(&identity, &response, &table, "done", || unreachable!()).unwrap(), VideoStatus::Completed);
+        let failed = job_status(&identity, &response, &table, "failed", || AIError::provider_internal("boom")).unwrap();
+        assert_eq!(failed, VideoStatus::Failed(AIError::provider_internal("boom")));
     }
 
     #[test]

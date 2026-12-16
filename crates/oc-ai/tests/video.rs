@@ -12,7 +12,7 @@ use http_mock::{Mock, Req, Resp, mock};
 use indexmap::IndexMap;
 use oc_ai::json::Object;
 use oc_ai::media::{MediaInfo, MediaSource, parse_data_url};
-use oc_ai::video::{self, Reason, Status, VideoModel, VideoOutput, VideoRequest, VideoStatus, VideoUsage};
+use oc_ai::video::{self, VideoModel, VideoOutput, VideoRequest, VideoStatus, VideoUsage};
 use oc_ai::{AIError, ErrorKind, HttpOptions, MediaAsset};
 use serde_json::{Value, json};
 
@@ -42,11 +42,15 @@ fn running() -> VideoStatus {
 }
 
 fn completed() -> VideoStatus {
-    VideoStatus { status: Status::Completed, reason: None, progress: None }
+    VideoStatus::Completed
 }
 
-fn errored(reason: Reason) -> VideoStatus {
-    VideoStatus { status: Status::Error, reason: Some(reason), progress: None }
+/// A status read's outcome as upstream's tests compare it: the status, a failed one's error tag.
+fn outcome(status: &VideoStatus) -> String {
+    match status {
+        VideoStatus::Failed(error) => format!("failed {}", error.tag()),
+        other => other.as_str().to_string(),
+    }
 }
 
 fn line(request: &Req) -> String {
@@ -314,7 +318,7 @@ mod xai {
         let m = model(&server.base);
         let id = start(request(&m, "x")).await.unwrap();
         let statuses = [status(&m, &id).await.unwrap(), status(&m, &id).await.unwrap()];
-        assert_eq!(statuses, [VideoStatus { progress: Some(0.4), ..running() }, completed()]);
+        assert_eq!(statuses, [VideoStatus::Running { progress: Some(0.4) }, completed()]);
         assert_eq!(lines(&server), ["POST /v1/videos/generations", "GET /v1/videos/req_1", "GET /v1/videos/req_1"]);
     }
 
@@ -326,12 +330,16 @@ mod xai {
         assert_eq!(lines(&server), ["GET /v1/videos/..%2Ffiles%3Fx%3D1"]);
     }
 
-    // video.test.ts: "keeps unknown statuses running, including inherited property names"
+    // 2.5.1 (#69276) dropped "keeps unknown statuses running, including inherited property names": an unknown status,
+    // inherited property names included, fails the read as invalid provider output.
     #[tokio::test]
-    async fn keeps_unknown_statuses_running_including_inherited_property_names() {
+    async fn fails_unknown_statuses_including_inherited_property_names() {
         for raw in ["warming_up", "constructor"] {
             let server = reply(json!({ "status": raw })).await;
-            assert_eq!(status(&model(&server.base), "req_1").await.unwrap().status, Status::Running);
+            let error = status(&model(&server.base), "req_1").await.unwrap_err();
+            assert_eq!(error.tag(), "InvalidProviderOutput");
+            assert_eq!(error.message, format!("xAI Video reported an unknown job status: \"{raw}\""));
+            assert!(!error.is_retryable());
         }
     }
 
@@ -359,7 +367,7 @@ mod xai {
     async fn fails_a_result_read_before_the_job_finishes() {
         let body = json!({ "status": "pending", "progress": 40 });
         let error = result_error(model, "req_1", &body).await;
-        assert_eq!(error.tag(), "InvalidRequest");
+        assert_eq!(error.tag(), "JobIncomplete");
         assert_eq!(error.message, "xAI Video generation req_1 has not finished; await it before reading the result");
     }
 
@@ -382,7 +390,7 @@ mod xai {
             (failed("permission_denied", "Team lacks access."), "Authentication", "xAI Video generation failed (permission_denied): Team lacks access."),
             (failed("service_unavailable", "Overloaded."), "ProviderInternal", "xAI Video generation failed (service_unavailable): Overloaded."),
             (failed("constructor", "Future code."), "ProviderInternal", "xAI Video generation failed (constructor): Future code."),
-            (json!({ "status": "expired" }), "InvalidRequest", "xAI Video request req_1 expired"),
+            (json!({ "status": "expired" }), "JobIncomplete", "xAI Video generation req_1 expired"),
         ];
         for (body, tag, message) in cases {
             let error = result_error(model, "req_1", &body).await;
@@ -656,18 +664,18 @@ mod minimax {
         assert_eq!(requests.into_iter().map(|(line, _)| line).collect::<Vec<_>>(), ["POST /v2/video_generation"].repeat(6));
     }
 
-    // minimax-video.test.ts: "reads statuses from a JSON round-tripped token and keeps unknown ones running"
+    // minimax-video.test.ts: "reads statuses from a JSON round-tripped token"
     #[tokio::test]
-    async fn reads_statuses_from_a_json_round_tripped_token_and_keeps_unknown_ones_running() {
+    async fn reads_statuses_from_a_json_round_tripped_token() {
         let raw: String = serde_json::from_value(json!("task_1")).unwrap();
         let mut statuses = vec![];
         let mut paths = vec![];
-        for s in ["queued", "running", "succeeded", "failed", "cancelled", "warming_up", "constructor"] {
+        for s in ["queued", "running", "succeeded", "failed", "cancelled"] {
             let server = reply(task(json!({ "status": s }))).await;
-            statuses.push(status(&h3(&server.base), &raw).await.unwrap());
+            statuses.push(outcome(&status(&h3(&server.base), &raw).await.unwrap()));
             paths.extend(lines(&server));
         }
-        assert_eq!(statuses, [running(), running(), completed(), errored(Reason::Failed), errored(Reason::Cancelled), running(), running()]);
+        assert_eq!(statuses, ["running", "running", "completed", "failed ProviderInternal", "cancelled"]);
         assert_eq!(paths[0], "GET /v2/query/video_generation/task_1");
     }
 
@@ -707,7 +715,7 @@ mod minimax {
     #[tokio::test]
     async fn fails_a_result_read_before_the_task_finishes() {
         let error = result_error(h3, "task_1", &task(json!({ "status": "running" }))).await;
-        assert_eq!(error.tag(), "InvalidRequest");
+        assert_eq!(error.tag(), "JobIncomplete");
         assert!(error.message.contains("has not finished"), "{}", error.message);
     }
 
@@ -725,7 +733,7 @@ mod minimax {
             (failed("2013", "invalid params"), "InvalidRequest", "MiniMax Video generation failed (2013): invalid params"),
             (failed("1008", "insufficient balance"), "QuotaExceeded", "MiniMax Video generation failed (1008): insufficient balance"),
             (failed("constructor", "future"), "ProviderInternal", "MiniMax Video generation failed (constructor): future"),
-            (task(json!({ "status": "cancelled" })), "InvalidRequest", "MiniMax Video task task_1 was cancelled"),
+            (task(json!({ "status": "cancelled" })), "JobIncomplete", "MiniMax Video generation task_1 was cancelled"),
             (task(json!({ "status": "succeeded" })), "InvalidProviderOutput", "MiniMax Video completed without a video URL"),
         ];
         for (body, tag, message) in cases {
@@ -889,15 +897,21 @@ mod openrouter {
         assert!(server.requests().is_empty());
     }
 
-    // openrouter-video.test.ts: "maps OpenRouter statuses, keeping unknown ones running"
+    // openrouter-video.test.ts: "maps OpenRouter statuses"
     #[tokio::test]
-    async fn maps_openrouter_statuses_keeping_unknown_ones_running() {
+    async fn maps_openrouter_statuses() {
         let mut statuses = vec![];
-        for s in ["pending", "in_progress", "completed", "failed", "cancelled", "expired", "warming_up"] {
+        for s in ["pending", "in_progress", "completed", "failed", "cancelled", "expired"] {
             let server = reply(json!({ "id": ID, "status": s })).await;
-            statuses.push(status(&model(&server.base), ID).await.unwrap());
+            statuses.push(outcome(&status(&model(&server.base), ID).await.unwrap()));
         }
-        assert_eq!(statuses, [running(), running(), completed(), errored(Reason::Failed), errored(Reason::Cancelled), errored(Reason::Expired), running()]);
+        assert_eq!(statuses, ["running", "running", "completed", "failed ProviderInternal", "cancelled", "expired"]);
+        // An unknown status fails the read, and a start that reports one fails too.
+        let server = reply(json!({ "id": ID, "status": "warming_up" })).await;
+        assert_eq!(status(&model(&server.base), ID).await.unwrap_err().tag(), "InvalidProviderOutput");
+        let server = reply(json!({ "id": ID, "status": "warming_up" })).await;
+        let error = start(request(&model(&server.base), "x")).await.unwrap_err();
+        assert_eq!(error.message, "OpenRouter Video reported an unknown job status: \"warming_up\"");
     }
 
     // openrouter-video.test.ts: "returns the content URL with the API key to download it, its expiry and the cost"
@@ -944,7 +958,7 @@ mod openrouter {
     async fn fails_a_result_read_before_the_job_finishes() {
         let server = reply(json!({ "id": ID, "status": "in_progress" })).await;
         let error = result(&model(&server.base), ID).await.unwrap_err();
-        assert_eq!(error.tag(), "InvalidRequest");
+        assert_eq!(error.tag(), "JobIncomplete");
         assert!(error.message.contains("has not finished"), "{}", error.message);
     }
 
@@ -954,8 +968,8 @@ mod openrouter {
         let cases = [
             ("failed", "Upstream timed out", "ProviderInternal", "OpenRouter Video generation failed: Upstream timed out"),
             ("failed", "Content policy violation", "ContentPolicy", "OpenRouter Video generation failed: Content policy violation"),
-            ("expired", "Job exceeded maximum time to live", "InvalidRequest", "OpenRouter Video job gen-vid-1-abc expired: Job exceeded maximum time to live"),
-            ("cancelled", "Job was cancelled", "InvalidRequest", "OpenRouter Video job gen-vid-1-abc cancelled: Job was cancelled"),
+            ("expired", "Job exceeded maximum time to live", "JobIncomplete", "OpenRouter Video generation gen-vid-1-abc expired: Job exceeded maximum time to live"),
+            ("cancelled", "Job was cancelled", "JobIncomplete", "OpenRouter Video generation gen-vid-1-abc was cancelled: Job was cancelled"),
         ];
         for (s, e, tag, message) in cases {
             let server = reply(json!({ "id": ID, "status": s, "error": e })).await;
@@ -1197,18 +1211,15 @@ mod seedance {
         );
     }
 
-    // seedance-video.test.ts: "maps every documented status and keeps unknown ones running"
+    // seedance-video.test.ts: "maps every documented status"
     #[tokio::test]
-    async fn maps_every_documented_status_and_keeps_unknown_ones_running() {
+    async fn maps_every_documented_status() {
         let mut statuses = vec![];
-        for s in ["queued", "running", "succeeded", "failed", "cancelled", "expired", "paused", "constructor"] {
+        for s in ["queued", "running", "succeeded", "failed", "cancelled", "expired"] {
             let server = reply(json!({ "id": "cgt-1", "status": s })).await;
-            statuses.push(status(&model(&server.base), ID).await.unwrap());
+            statuses.push(outcome(&status(&model(&server.base), ID).await.unwrap()));
         }
-        assert_eq!(
-            statuses,
-            [running(), running(), completed(), errored(Reason::Failed), errored(Reason::Cancelled), errored(Reason::Expired), running(), running(),]
-        );
+        assert_eq!(statuses, ["running", "running", "completed", "failed ProviderInternal", "cancelled", "expired"]);
     }
 
     // seedance-video.test.ts: "returns the video as a URL that expires 24 hours after the task finished, with usage and metadata"
@@ -1273,7 +1284,7 @@ mod seedance {
             let server = reply(json!({ "id": "cgt-1", "status": s })).await;
             errors.push(result(&model(&server.base), ID).await.unwrap_err());
         }
-        assert_eq!(errors.iter().map(AIError::tag).collect::<Vec<_>>(), ["InvalidRequest", "InvalidRequest"]);
+        assert_eq!(errors.iter().map(AIError::tag).collect::<Vec<_>>(), ["JobIncomplete", "JobIncomplete"]);
         assert_eq!(errors[0].message, "Seedance Video generation cgt-1 has not finished; await it before reading the result");
     }
 
@@ -1301,8 +1312,8 @@ mod seedance {
                 "ContentPolicy",
                 "Seedance Video generation failed (InputImageSensitiveContentDetected.PrivacyInformation): Real person.",
             ),
-            (json!({ "status": "cancelled" }), "InvalidRequest", "Seedance Video task cgt-1 was cancelled"),
-            (json!({ "status": "expired" }), "InvalidRequest", "Seedance Video task cgt-1 expired"),
+            (json!({ "status": "cancelled" }), "JobIncomplete", "Seedance Video generation cgt-1 was cancelled"),
+            (json!({ "status": "expired" }), "JobIncomplete", "Seedance Video generation cgt-1 expired"),
             (json!({ "status": "succeeded", "content": {} }), "InvalidProviderOutput", "Seedance Video completed without a video URL"),
         ];
         for (body, tag, message) in cases {
@@ -1521,15 +1532,31 @@ mod google {
         assert_eq!(lines(&server), ["POST /v1beta/interactions", "GET /v1beta/interactions/v1_abc", "GET /v1beta/interactions/v1_abc"]);
     }
 
-    // google-interactions-video.test.ts: "maps documented statuses and keeps unknown ones running"
+    // google-interactions-video.test.ts: "maps documented statuses"
     #[tokio::test]
-    async fn maps_documented_statuses_and_keeps_unknown_ones_running() {
+    async fn maps_documented_statuses() {
         let mut statuses = vec![];
-        for s in ["in_progress", "completed", "incomplete", "failed", "cancelled", "requires_action", "constructor"] {
+        let raw = ["in_progress", "completed", "incomplete", "failed", "cancelled", "requires_action", "queued", "idle", "budget_exceeded"];
+        for s in raw {
             let server = reply(json!({ "id": "v1_abc", "status": s })).await;
-            statuses.push(status(&model(&server.base), ID).await.unwrap());
+            statuses.push(outcome(&status(&model(&server.base), ID).await.unwrap()));
         }
-        assert_eq!(statuses, [running(), completed(), completed(), errored(Reason::Failed), errored(Reason::Cancelled), running(), running()]);
+        assert_eq!(
+            statuses,
+            ["running", "completed", "completed", "failed ProviderInternal", "cancelled", "completed", "running", "completed", "completed"]
+        );
+    }
+
+    // google-interactions-video.test.ts: "returns the job for a queued or unknown start status" (2.5.1, #69300): a flex
+    // job can start queued for off-peak capacity; any status a start reports keeps the job Google already began.
+    #[tokio::test]
+    async fn returns_the_job_for_a_queued_or_unknown_start_status() {
+        for s in ["queued", "provisioning"] {
+            let mut body = started();
+            body["status"] = json!(s);
+            let server = reply(body).await;
+            assert_eq!(start(request(&model(&server.base), "x")).await.unwrap(), ID);
+        }
     }
 
     // google-interactions-video.test.ts: "decodes the inline video with token usage and interaction metadata"
@@ -1569,7 +1596,7 @@ mod google {
     async fn fails_a_result_read_before_the_interaction_finishes() {
         let server = reply(started()).await;
         let error = result(&model(&server.base), ID).await.unwrap_err();
-        assert_eq!(error.tag(), "InvalidRequest");
+        assert_eq!(error.tag(), "JobIncomplete");
         assert_eq!(error.message, "Google Interactions Video generation v1_abc has not finished; await it before reading the result");
     }
 
@@ -1593,7 +1620,7 @@ mod google {
                 "Google Interactions Video generation failed (SAFETY): Blocked.",
             ),
             (json!({ "id": "v1_abc", "status": "failed" }), "ProviderInternal", "Google Interactions Video generation failed"),
-            (json!({ "id": "v1_abc", "status": "cancelled" }), "InvalidRequest", "Google Interactions Video interaction v1_abc was cancelled"),
+            (json!({ "id": "v1_abc", "status": "cancelled" }), "JobIncomplete", "Google Interactions Video generation v1_abc was cancelled"),
             (
                 json!({ "id": "v1_abc", "status": "completed", "steps": [], "errors": [{ "code": "PROHIBITED_CONTENT", "message": "No." }] }),
                 "ContentPolicy",
@@ -1614,5 +1641,41 @@ mod google {
         video::cancel(&client(), &model(&server.base), ID).await.unwrap();
         assert_eq!(lines(&server), ["POST /v1beta/interactions/v1_abc/cancel"]);
         assert_eq!(server.requests()[0].header("x-goog-api-key"), Some("test"));
+    }
+}
+
+// =============================================================================================================
+// job-outcomes.test.ts (2.5.1, #69276): the video rows; ocd has no queued image or transcription jobs.
+// =============================================================================================================
+
+mod outcomes {
+    use super::*;
+
+    #[tokio::test]
+    async fn job_status_and_result_outcomes() {
+        // [job, provider body, status() outcome, result() failure]
+        let rows = [
+            ("video", json!({ "status": "pending" }), "running", "JobIncomplete"),
+            ("video", json!({ "status": "failed", "error": { "code": "invalid_argument" } }), "failed InvalidRequest", "InvalidRequest"),
+            ("video", json!({ "status": "expired" }), "expired", "JobIncomplete"),
+            ("video", json!({ "status": "warming_up" }), "InvalidProviderOutput", "InvalidProviderOutput"),
+            ("minimax", json!({ "task": { "id": "job_1" } }), "InvalidProviderOutput", "InvalidProviderOutput"),
+        ];
+        for (job, body, expected_status, expected_result) in rows {
+            let server = reply(body.clone()).await;
+            let m = if job == "video" { xai::model(&server.base) } else { minimax::model(&server.base, "MiniMax-H3-Lite") };
+            let read = match status(&m, "job_1").await {
+                Ok(status) => outcome(&status),
+                Err(error) => error.tag().to_string(),
+            };
+            let failure = result(&m, "job_1").await.unwrap_err();
+            assert_eq!((read.as_str(), failure.tag()), (expected_status, expected_result), "{job} {body}");
+        }
+        // A JobIncomplete failure names its state and job, and is never retried.
+        let server = reply(json!({ "status": "expired" })).await;
+        let error = result(&xai::model(&server.base), "job_1").await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::JobIncomplete { state: "expired".into(), job_id: "job_1".into() });
+        assert!(!error.is_retryable());
+        assert_eq!(oc_ai::retry::session_error_type(&error), "provider.invalid-request");
     }
 }

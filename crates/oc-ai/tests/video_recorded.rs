@@ -18,7 +18,7 @@ use indexmap::IndexMap;
 use oc_ai::json::Object;
 use oc_ai::media::{MediaSource, detect_media_type};
 use oc_ai::testing::{Recording, recording};
-use oc_ai::video::{self, Status, VideoModel, VideoOutput, VideoRequest, VideoStatus, VideoUsage};
+use oc_ai::video::{self, VideoModel, VideoOutput, VideoRequest, VideoStatus, VideoUsage};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -197,14 +197,23 @@ fn model(package: &str, id: &str, base_url: &str) -> VideoModel {
     oc_ai::providers::media::video_model(&format!("@opencode/ai/providers/{package}/videos"), id, &settings).unwrap().unwrap()
 }
 
+/// A running status's progress.
+fn progress(status: &VideoStatus) -> Option<f64> {
+    match status {
+        VideoStatus::Running { progress } => *progress,
+        _ => None,
+    }
+}
+
 /// Poll the status until the generation leaves `running`, like the recorded tests' `Effect.repeat` (without the
 /// interval: the replay answers at once).
 async fn settle(model: &VideoModel, id: &str) -> Vec<VideoStatus> {
     let mut observed = vec![];
     for _ in 0..100 {
         let status = video::status(&client(), model, id).await.unwrap_or_else(|e| panic!("status: {e:?}"));
+        let running = matches!(status, VideoStatus::Running { .. });
         observed.push(status);
-        if status.status != Status::Running {
+        if !running {
             return observed;
         }
     }
@@ -234,12 +243,12 @@ async fn xai_generates_a_video() {
     r.duration = video::parse_duration("2 seconds");
     let id = video::start(&client(), r).await.unwrap();
     let observed = settle(&m, &id).await;
-    let progress: Vec<f64> = observed.iter().filter_map(|s| s.progress).collect();
+    let progress: Vec<f64> = observed.iter().filter_map(progress).collect();
     // xAI reports progress as a percentage; the route normalizes it to a monotonic 0..1 fraction.
     assert!(!progress.is_empty());
     assert!(progress.iter().all(|p| (0.0..=1.0).contains(p)), "{progress:?}");
     assert!(progress.windows(2).all(|w| w[0] <= w[1]), "{progress:?}");
-    assert_eq!(observed.last().unwrap().status, Status::Completed);
+    assert_eq!(observed.last().unwrap(), &VideoStatus::Completed);
 
     let response = video::result(&client(), &m, &id).await.unwrap();
     assert_eq!(response.videos.len(), 1);
@@ -272,7 +281,7 @@ async fn minimax_generates_an_h3_video() {
     r.resolution = Some("480p".into());
     r.duration = video::parse_duration("4 seconds");
     let id = video::start(&client(), r).await.unwrap();
-    assert_eq!(settle(&m, &id).await.last().unwrap().status, Status::Completed);
+    assert_eq!(settle(&m, &id).await.last().unwrap(), &VideoStatus::Completed);
 
     let response = video::result(&client(), &m, &id).await.unwrap();
     assert_eq!(response.videos.len(), 1);
@@ -297,8 +306,8 @@ async fn openrouter_generates_a_video() {
     let id = video::start(&client(), r).await.unwrap();
     let observed = settle(&m, &id).await;
     // OpenRouter reports no progress, only queued, running and the terminal status.
-    assert!(observed.iter().all(|s| s.progress.is_none()));
-    assert_eq!(observed.last().unwrap().status, Status::Completed);
+    assert!(observed.iter().all(|s| progress(s).is_none()));
+    assert_eq!(observed.last().unwrap(), &VideoStatus::Completed);
 
     let response = video::result(&client(), &m, &id).await.unwrap();
     assert_eq!(response.videos.len(), 1);
@@ -325,7 +334,7 @@ async fn google_interactions_generates_a_video() {
     r.resolution = Some("360p".into());
     r.duration = video::parse_duration("3 seconds");
     let id = video::start(&client(), r).await.unwrap();
-    assert_eq!(settle(&m, &id).await.last().unwrap().status, Status::Completed);
+    assert_eq!(settle(&m, &id).await.last().unwrap(), &VideoStatus::Completed);
 
     let response = video::result(&client(), &m, &id).await.unwrap();
     assert_eq!(response.videos.len(), 1);

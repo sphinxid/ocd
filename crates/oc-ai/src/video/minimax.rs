@@ -1,7 +1,7 @@
 //! `protocols/minimax-video.ts`: MiniMax video on its `/v2` API. 2.4.5 (#67698) dropped the legacy Hailuo `/v1` API;
 //! every model, Hailuo and the `*-01` series included, goes to `/v2`.
 
-use super::{decode_doc, encode_component, ended, null_or, opt_num, opt_str, pending, state, status_of, PollContext, Reason, State};
+use super::{decode_doc, encode_component, job_status, null_or, opt_num, opt_str, unfinished, PollContext, State};
 use super::{VideoModel, VideoOutput, VideoProtocol, VideoRequest, VideoResponse, VideoStatus, VideoUsage};
 use crate::error::AIError;
 use crate::json::{merge_records, num, Object};
@@ -24,8 +24,8 @@ const STATUS: &[(&str, State)] = &[
     ("queued", State::Running),
     ("running", State::Running),
     ("succeeded", State::Completed),
-    ("failed", State::Ended(Reason::Failed)),
-    ("cancelled", State::Ended(Reason::Cancelled)),
+    ("failed", State::Failed),
+    ("cancelled", State::Cancelled),
 ];
 
 
@@ -64,7 +64,7 @@ fn failed(identity: &Identity, response: &MediaResponse, name: &str, code: Optio
             return identity.quota_exceeded(response, message);
         }
     }
-    ended(identity, response, Reason::Failed, message, super::failure(FAILURE, code.as_deref()))
+    identity.failed(response, message, super::failure(FAILURE, code.as_deref()))
 }
 
 /// H3 takes URLs, data URIs and `mm_file://{file_id}` references to MiniMax files.
@@ -126,6 +126,17 @@ fn decode_task(response: &MediaResponse) -> Result<Value, AIError> {
     })
 }
 
+/// `jobStatus`: a task without a status is invalid; a failed one carries the provider's failure.
+fn status(response: &MediaResponse, task: &Value) -> Result<VideoStatus, AIError> {
+    let Some(raw) = task.get("status").and_then(Value::as_str) else {
+        return Err(IDENTITY.invalid(response, format!("{} returned a task without a status", IDENTITY.name)));
+    };
+    job_status(&IDENTITY, response, STATUS, raw, || {
+        let error = task.get("error").cloned().unwrap_or(Value::Null);
+        failed(&IDENTITY, response, &IDENTITY.name, error.get("code").and_then(code_string), opt_str(&error, "message"))
+    })
+}
+
 pub struct MiniMaxVideo;
 
 #[async_trait]
@@ -180,22 +191,15 @@ impl VideoProtocol for MiniMaxVideo {
 
     fn decode_status(&self, response: &MediaResponse, _token: &str) -> Result<VideoStatus, AIError> {
         let task = decode_task(response)?;
-        Ok(status_of(STATUS, task.get("status").and_then(Value::as_str).unwrap_or("")))
+        status(response, &task)
     }
 
     async fn decode_result(&self, response: &MediaResponse, context: &PollContext<'_>) -> Result<VideoResponse, AIError> {
         let task = decode_task(response)?;
         let token = context.token;
-        match state(STATUS, task.get("status").and_then(Value::as_str).unwrap_or("")) {
-            State::Running => return Err(pending(&IDENTITY, response, token)),
-            State::Ended(Reason::Failed) => {
-                let error = task.get("error").cloned().unwrap_or(Value::Null);
-                return Err(failed(&IDENTITY, response, &IDENTITY.name, error.get("code").and_then(code_string), opt_str(&error, "message")));
-            }
-            State::Ended(_) => {
-                return Err(ended(&IDENTITY, response, Reason::Cancelled, format!("{} task {token} was cancelled", IDENTITY.name), Failure::ProviderInternal));
-            }
-            State::Completed => {}
+        let status = status(response, &task)?;
+        if status != VideoStatus::Completed {
+            return Err(unfinished(&IDENTITY, response, status, token, None));
         }
         let content = task.get("content").cloned().unwrap_or(Value::Null);
         let Some(url) = opt_str(&content, "url") else {

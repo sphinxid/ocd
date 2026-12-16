@@ -312,6 +312,9 @@ pub struct Compatibility {
     pub require_finish_reason: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_assistant_after_tool: Option<bool>,
+    /// Send `""` instead of `null` content on assistant messages that only carry tool calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_assistant_content: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_store: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -358,6 +361,7 @@ impl Compatibility {
             max_tokens_field,
             require_finish_reason,
             require_assistant_after_tool,
+            require_assistant_content,
             supports_store,
             supports_strict_mode,
             supports_prompt_cache_key,

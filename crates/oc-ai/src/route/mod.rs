@@ -296,7 +296,15 @@ impl Route {
         if self.endpoint.base_url.as_deref().map(|b| b.is_empty()).unwrap_or(true) {
             return Err(ProviderConfigurationError::new(provider.clone(), format!("{provider}/{} needs a baseURL", self.api_name())));
         }
-        Ok(LanguageModel { id: id.into(), provider, route: Arc::new(self), defaults: None, compatibility: None, freeform: vec![] })
+        Ok(LanguageModel {
+            id: id.into(),
+            provider,
+            route: Arc::new(self),
+            defaults: None,
+            compatibility: None,
+            freeform: vec![],
+            sampling: SamplingCapabilities::default(),
+        })
     }
 }
 
@@ -336,6 +344,17 @@ pub struct LanguageModel {
     /// `capabilities.tools.freeform`: the formats the model takes freeform tools in. Empty (the default): freeform
     /// tools go out as JSON tools.
     pub freeform: Vec<crate::types::FreeformFormat>,
+    /// `capabilities.temperature`/`topP`/`topK`: the sampling options the model rejects are dropped from every
+    /// request (2.5.1, #69016).
+    pub sampling: SamplingCapabilities,
+}
+
+/// The sampling options a model takes. `Some(false)` drops the option; unset leaves it as the request sets it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SamplingCapabilities {
+    pub temperature: Option<bool>,
+    pub top_p: Option<bool>,
+    pub top_k: Option<bool>,
 }
 
 impl LanguageModel {
@@ -349,6 +368,13 @@ impl LanguageModel {
     /// The model with these freeform formats (`capabilities.tools.freeform`).
     pub fn with_freeform(mut self, formats: Vec<crate::types::FreeformFormat>) -> Self {
         self.freeform = formats;
+        self
+    }
+    /// The model with the catalog's temperature support (`capabilities.temperature`); unset leaves it unknown.
+    pub fn with_temperature(mut self, supported: Option<bool>) -> Self {
+        if supported.is_some() {
+            self.sampling.temperature = supported;
+        }
         self
     }
     pub fn with_defaults(mut self, defaults: ModelDefaults) -> Self {

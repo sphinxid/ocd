@@ -1,7 +1,7 @@
 //! `protocols/seedance-video.ts`: one Ark API (`/contents/generations/tasks`) served by Volcengine Ark in China and
 //! BytePlus ModelArk elsewhere, one protocol per provider so assets and metadata carry the right provider ID.
 
-use super::{decode_doc, encode_component, ended, null_or, opt_num, opt_str, pending, state, status_of, PollContext, Reason, State};
+use super::{decode_doc, encode_component, job_status, null_or, opt_num, opt_str, unfinished, PollContext, State};
 use super::{TokenUsage, VideoModel, VideoOutput, VideoProtocol, VideoRequest, VideoResponse, VideoStatus, VideoUsage};
 use crate::error::AIError;
 use crate::json::{merge_records, num, Object};
@@ -22,9 +22,9 @@ const STATUS: &[(&str, State)] = &[
     ("queued", State::Running),
     ("running", State::Running),
     ("succeeded", State::Completed),
-    ("failed", State::Ended(Reason::Failed)),
-    ("cancelled", State::Ended(Reason::Cancelled)),
-    ("expired", State::Ended(Reason::Expired)),
+    ("failed", State::Failed),
+    ("cancelled", State::Cancelled),
+    ("expired", State::Expired),
 ];
 
 // Ark error codes are dotted (`InvalidParameter.TaskTypeConstraint`); the leading segment is the category.
@@ -91,6 +91,26 @@ impl SeedanceVideo {
             MediaKind::Audio => self.item(asset, "audio_url", "reference_audio"),
             _ => self.item(asset, "image_url", "reference_image"),
         }
+    }
+
+    /// `jobStatus`: a failed task carries the provider's failure, moderated ones as a content-policy rejection.
+    fn status(&self, response: &MediaResponse, task: &Value) -> Result<VideoStatus, AIError> {
+        job_status(&self.identity, response, STATUS, task["status"].as_str().unwrap_or_default(), || {
+            let name = &self.identity.name;
+            let error = task.get("error").cloned().unwrap_or(Value::Null);
+            let code = opt_str(&error, "code");
+            let detail = opt_str(&error, "message");
+            let message = format!(
+                "{name} generation failed{}{}",
+                code.as_ref().map(|c| format!(" ({c})")).unwrap_or_default(),
+                detail.as_ref().map(|d| format!(": {d}")).unwrap_or_default()
+            );
+            if moderated(code.as_deref()) {
+                return self.identity.content_policy(response, message);
+            }
+            let category = code.as_deref().map(|c| c.split('.').next().unwrap_or(c));
+            self.identity.failed(response, message, super::failure(FAILURE, category))
+        })
     }
 
     fn decode_task(&self, response: &MediaResponse) -> Result<Value, AIError> {
@@ -184,37 +204,16 @@ impl VideoProtocol for SeedanceVideo {
 
     fn decode_status(&self, response: &MediaResponse, _token: &str) -> Result<VideoStatus, AIError> {
         let task = self.decode_task(response)?;
-        Ok(status_of(STATUS, task["status"].as_str().unwrap_or_default()))
+        self.status(response, &task)
     }
 
     async fn decode_result(&self, response: &MediaResponse, context: &PollContext<'_>) -> Result<VideoResponse, AIError> {
         let task = self.decode_task(response)?;
         let token = context.token;
         let name = &self.identity.name;
-        match state(STATUS, task["status"].as_str().unwrap_or_default()) {
-            State::Running => return Err(pending(&self.identity, response, token)),
-            State::Ended(Reason::Failed) => {
-                let error = task.get("error").cloned().unwrap_or(Value::Null);
-                let code = opt_str(&error, "code");
-                let detail = opt_str(&error, "message");
-                let message = format!(
-                    "{name} generation failed{}{}",
-                    code.as_ref().map(|c| format!(" ({c})")).unwrap_or_default(),
-                    detail.as_ref().map(|d| format!(": {d}")).unwrap_or_default()
-                );
-                if moderated(code.as_deref()) {
-                    return Err(self.identity.content_policy(response, message));
-                }
-                let category = code.as_deref().map(|c| c.split('.').next().unwrap_or(c));
-                return Err(ended(&self.identity, response, Reason::Failed, message, super::failure(FAILURE, category)));
-            }
-            State::Ended(Reason::Cancelled) => {
-                return Err(ended(&self.identity, response, Reason::Cancelled, format!("{name} task {token} was cancelled"), Failure::ProviderInternal));
-            }
-            State::Ended(_) => {
-                return Err(ended(&self.identity, response, Reason::Expired, format!("{name} task {token} expired"), Failure::ProviderInternal));
-            }
-            State::Completed => {}
+        let status = self.status(response, &task)?;
+        if status != VideoStatus::Completed {
+            return Err(unfinished(&self.identity, response, status, token, None));
         }
         let content = task.get("content").cloned().unwrap_or(Value::Null);
         let Some(video_url) = opt_str(&content, "video_url") else {

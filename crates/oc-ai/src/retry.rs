@@ -179,6 +179,8 @@ pub fn session_error_type(error: &AIError) -> &'static str {
         ErrorKind::NoRoute { .. } => "provider.no-route",
         ErrorKind::UnknownProvider => "provider.unknown",
         ErrorKind::Timeout { .. } => "provider.timeout",
+        // Only media job results fail this way, and sessions don't read them.
+        ErrorKind::JobIncomplete { .. } => "provider.invalid-request",
     }
 }
 

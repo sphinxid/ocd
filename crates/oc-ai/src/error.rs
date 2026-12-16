@@ -131,6 +131,13 @@ pub enum ErrorKind {
         #[serde(rename = "timeoutMs", skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<f64>,
     },
+    /// `result()` read a queued job that is still `running`, or was `cancelled` or `expired`, so it has no output
+    /// (2.5.1, #69276).
+    JobIncomplete {
+        state: String,
+        #[serde(rename = "jobId")]
+        job_id: String,
+    },
 }
 
 impl ErrorKind {
@@ -148,6 +155,7 @@ impl ErrorKind {
             Self::InvalidProviderOutput { .. } => "InvalidProviderOutput",
             Self::UnknownProvider => "UnknownProvider",
             Self::Timeout { .. } => "Timeout",
+            Self::JobIncomplete { .. } => "JobIncomplete",
         }
     }
 }
@@ -400,6 +408,8 @@ static PAYLOAD_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
         r"(?i)\brequest size exceeds the limit of\b",
         r"(?i)\bexceeds the body size limit\b",
         r"(?i)\brequest exceeds the maximum (?:size|number of bytes)\b",
+        // GitHub Copilot answers a body it can't read in time with HTTP 408 user_request_timeout and this hint.
+        r"(?i)\buse a smaller request size\b",
     ]
     .iter()
     .map(|p| re(p))
@@ -661,7 +671,7 @@ pub fn classify_provider_failure(input: ProviderFailure) -> AIError {
     // context_length_exceeded (Console's 64 MiB 413) or request_too_large (Anthropic's 32 MB 413) trim inline media
     // before falling back to compaction. A bare 413 stays below so Workers AI token 413s still classify as
     // context-overflow.
-    if status != Some(429) && !throttling && (codes.iter().any(|c| c == "request_too_large") || is_payload_too_large(&text)) {
+    if status != Some(429) && !throttling && (codes.iter().any(|c| c == "request_too_large" || c == "user_request_timeout") || is_payload_too_large(&text)) {
         return make(ErrorKind::InvalidRequest {
             parameter: None,
             classification: Some(FailureClassification::PayloadTooLarge),

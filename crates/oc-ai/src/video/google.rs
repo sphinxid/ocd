@@ -1,6 +1,6 @@
 //! `protocols/google-interactions-video.ts`: Omni video as a background Google Interaction.
 
-use super::{decode_doc, encode_component, ended, null_or, opt_num, pending, state, status_of, PollContext, Reason, State};
+use super::{decode_doc, encode_component, job_status, null_or, opt_num, unfinished, PollContext, State};
 use super::{VideoModel, VideoOutput, VideoProtocol, VideoRequest, VideoResponse, VideoStatus, VideoUsage};
 use crate::error::AIError;
 use crate::image::input::decoded_asset;
@@ -19,14 +19,21 @@ pub const PATH: &str = "/interactions";
 
 static IDENTITY: Lazy<Identity> = Lazy::new(|| Identity::new("google-interactions-video", "Google Interactions Video", "google"));
 
-// `incomplete` is terminal ("completed, but contains incomplete results"); the result read decides whether a video
-// came back. `requires_action` and `requires_continuation` are not documented for video and stay running.
+// `incomplete` is terminal ("completed, but contains incomplete results"), as are `idle` (all processing done), the
+// deprecated `requires_action` it replaces, and the deprecated `budget_exceeded` (now sent as `incomplete`); the
+// result read decides whether a video came back. `queued` waits for off-peak capacity (the flex tier).
+// `requires_continuation` is not documented for video and stays running.
 const STATUS: &[(&str, State)] = &[
+    ("queued", State::Running),
     ("in_progress", State::Running),
+    ("requires_continuation", State::Running),
+    ("requires_action", State::Completed),
     ("completed", State::Completed),
     ("incomplete", State::Completed),
-    ("failed", State::Ended(Reason::Failed)),
-    ("cancelled", State::Ended(Reason::Cancelled)),
+    ("idle", State::Completed),
+    ("budget_exceeded", State::Completed),
+    ("failed", State::Failed),
+    ("cancelled", State::Cancelled),
 ];
 
 // Interaction error codes are documented only as "a URI that identifies the error type"; the last segment carries the
@@ -55,6 +62,36 @@ fn task(request: &VideoRequest) -> Option<&'static str> {
         (false, true) => Some("reference_to_video"),
         _ => None,
     }
+}
+
+/// The error codes and messages the interaction reports.
+fn reported(decoded: &Value) -> (Vec<String>, Vec<String>) {
+    let errors: Vec<Value> = decoded.get("errors").and_then(Value::as_array).cloned().unwrap_or_default();
+    let codes = errors.iter().filter_map(|e| error_code(e.get("code").and_then(Value::as_str))).collect();
+    let messages =
+        errors.iter().filter_map(|e| e.get("message").and_then(Value::as_str).map(str::trim).filter(|m| !m.is_empty()).map(String::from)).collect();
+    (codes, messages)
+}
+
+fn blocked(codes: &[String]) -> bool {
+    codes.iter().any(|c| c == "CONTENT_BLOCKED" || content_filtered(c))
+}
+
+/// `jobStatus`: a failed interaction carries its errors, blocked ones as a content-policy rejection.
+fn status(response: &MediaResponse, decoded: &Value) -> Result<VideoStatus, AIError> {
+    job_status(&IDENTITY, response, STATUS, decoded["status"].as_str().unwrap_or_default(), || {
+        let (codes, messages) = reported(decoded);
+        let message = format!(
+            "{} generation failed{}{}",
+            IDENTITY.name,
+            if codes.is_empty() { String::new() } else { format!(" ({})", codes.join(", ")) },
+            if messages.is_empty() { String::new() } else { format!(": {}", messages.join("\n")) }
+        );
+        if blocked(&codes) {
+            return IDENTITY.content_policy(response, message);
+        }
+        IDENTITY.failed(response, message, super::failure(FAILURE, codes.first().map(String::as_str)))
+    })
 }
 
 fn decode_interaction(response: &MediaResponse) -> Result<Value, AIError> {
@@ -129,6 +166,8 @@ impl VideoProtocol for GoogleInteractionsVideo {
 
     fn decode_start(&self, response: &MediaResponse) -> Result<String, AIError> {
         let value = decode_interaction(response)?;
+        // Google has already started (and charges for) a job it gave an ID, so a status this table doesn't know yet
+        // reads as running and never fails the start: the ID is kept, and the next status read decides.
         Ok(value["id"].as_str().unwrap_or_default().to_string())
     }
 
@@ -138,37 +177,18 @@ impl VideoProtocol for GoogleInteractionsVideo {
 
     fn decode_status(&self, response: &MediaResponse, _token: &str) -> Result<VideoStatus, AIError> {
         let value = decode_interaction(response)?;
-        Ok(status_of(STATUS, value["status"].as_str().unwrap_or_default()))
+        status(response, &value)
     }
 
     async fn decode_result(&self, response: &MediaResponse, context: &PollContext<'_>) -> Result<VideoResponse, AIError> {
         let decoded = decode_interaction(response)?;
-        let token = context.token;
         let raw = decoded["status"].as_str().unwrap_or_default();
-        let status = state(STATUS, raw);
-        if status == State::Running {
-            return Err(pending(&IDENTITY, response, token));
+        let status = status(response, &decoded)?;
+        if status != VideoStatus::Completed {
+            return Err(unfinished(&IDENTITY, response, status, context.token, None));
         }
-        let errors: Vec<Value> = decoded.get("errors").and_then(Value::as_array).cloned().unwrap_or_default();
-        let codes: Vec<String> = errors.iter().filter_map(|e| error_code(e.get("code").and_then(Value::as_str))).collect();
-        let messages: Vec<String> =
-            errors.iter().filter_map(|e| e.get("message").and_then(Value::as_str).map(str::trim).filter(|m| !m.is_empty()).map(String::from)).collect();
-        let blocked = codes.iter().any(|c| c == "CONTENT_BLOCKED" || content_filtered(c));
-        if status == State::Ended(Reason::Cancelled) {
-            return Err(ended(&IDENTITY, response, Reason::Cancelled, format!("{} interaction {token} was cancelled", IDENTITY.name), Failure::ProviderInternal));
-        }
-        if status == State::Ended(Reason::Failed) {
-            let message = format!(
-                "{} generation failed{}{}",
-                IDENTITY.name,
-                if codes.is_empty() { String::new() } else { format!(" ({})", codes.join(", ")) },
-                if messages.is_empty() { String::new() } else { format!(": {}", messages.join("\n")) }
-            );
-            if blocked {
-                return Err(IDENTITY.content_policy(response, message));
-            }
-            return Err(ended(&IDENTITY, response, Reason::Failed, message, super::failure(FAILURE, codes.first().map(String::as_str))));
-        }
+        let (codes, messages) = reported(&decoded);
+        let blocked = blocked(&codes);
         let contents: Vec<Value> = decoded
             .get("steps")
             .and_then(Value::as_array)

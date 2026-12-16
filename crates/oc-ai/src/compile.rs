@@ -752,10 +752,21 @@ pub fn resolve_request_options(request: &LLMRequest) -> LLMRequest {
     req.messages = normalize_tool_history(&request.messages);
     let route = &req.model.route.defaults;
     let model = req.model.defaults.clone().unwrap_or_default();
-    req.generation = Some(
+    let mut generation =
         GenerationOptions::merge(&[route.generation.as_ref(), model.generation.as_ref(), request.generation.as_ref()])
-            .unwrap_or_default(),
-    );
+            .unwrap_or_default();
+    // Models that reject a sampling knob fail the whole request, so drop the ones the catalog marks unsupported.
+    let sampling = req.model.sampling;
+    if sampling.temperature == Some(false) {
+        generation.temperature = None;
+    }
+    if sampling.top_p == Some(false) {
+        generation.top_p = None;
+    }
+    if sampling.top_k == Some(false) {
+        generation.top_k = None;
+    }
+    req.generation = Some(generation);
     req.provider_options = crate::json::merge_records(&[
         route.provider_options.as_ref(),
         model.provider_options.as_ref(),

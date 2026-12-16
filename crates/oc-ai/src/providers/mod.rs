@@ -31,11 +31,28 @@ type Result<T> = std::result::Result<T, ProviderConfigurationError>;
 /// Flat settings with connection keys taken out; the remainder are provider options.
 pub struct Settings {
     rest: Object,
+    /// A string `provider` setting (`Provider.make`'s `identify`, 2.5.1 #69248): never sent as a provider option,
+    /// and the provider's ID only for the compatible packages (`idFromSettings`). Any other value, such as
+    /// OpenRouter's routing object, stays a provider option like any other key.
+    named: Option<String>,
 }
 
 impl Settings {
     pub fn new(settings: &Object) -> Self {
-        Self { rest: settings.clone() }
+        let mut rest = settings.clone();
+        let named = match rest.get("provider") {
+            Some(Value::String(name)) => {
+                let name = name.clone();
+                rest.shift_remove("provider");
+                Some(name)
+            }
+            _ => None,
+        };
+        Self { rest, named }
+    }
+    /// The provider a compatible package reports and keys `native` by: a string `provider` setting, else `default`.
+    pub fn provider_id(&self, default: &str) -> String {
+        self.named.clone().unwrap_or_else(|| default.to_string())
     }
     pub fn peek(&self, key: &str) -> Option<&Value> {
         self.rest.get(key)
@@ -296,7 +313,7 @@ fn anthropic_compatible(model_id: &str, s: &mut Settings) -> Result<LanguageMode
     let api_key = s.string("apiKey");
     let auth_token = s.string("authToken");
     let base = s.string("baseURL");
-    let provider = s.string("provider").unwrap_or_else(|| "anthropic-compatible".into());
+    let provider = s.provider_id("anthropic-compatible");
     let auth = anthropic_auth(&provider, api_key, auth_token, &[], "Anthropic-compatible")?;
     let Some(base) = base.filter(|b| !b.is_empty()) else {
         return Err(ProviderConfigurationError::new(&provider, "Anthropic-compatible providers require a baseURL"));
@@ -342,7 +359,7 @@ fn openai(model_id: &str, s: &mut Settings, chat: bool) -> Result<LanguageModel>
 fn openai_compatible(model_id: &str, s: &mut Settings, responses: bool) -> Result<LanguageModel> {
     let api_key = s.string("apiKey");
     let base = s.string("baseURL");
-    let provider = s.string("provider").unwrap_or_else(|| "openai-compatible".into());
+    let provider = s.provider_id("openai-compatible");
     // 2.4.5 (#68174): every API needs the host's URL; falling back to a default host would send this host's key
     // elsewhere.
     if !responses && base.as_deref().is_none_or(str::is_empty) {
@@ -1047,8 +1064,11 @@ fn cloudflare_gateway(model_id: &str, s: &mut Settings) -> Result<LanguageModel>
         return model(route, &id);
     }
     let route = rest_defaults(oc::route().id("cloudflare-ai-gateway-chat").provider(provider), rest_headers.clone()).base_url(Some(rest_base)).auth(auth::bearer(credential));
+    // `gatewayCompatibility` gives a `workers-ai/` model Workers AI's compatibility, but it reads the model ID after
+    // this entrypoint strips the prefix, so a gateway model loaded by name never gets it (as in 2.5.1).
     let id = model_id.strip_prefix("workers-ai/").unwrap_or(model_id);
-    model(route, id)
+    let m = model(route, id)?;
+    Ok(if id.starts_with("workers-ai/") { with_compat(m, workers_ai_compatibility()) } else { m })
 }
 
 fn cloudflare_workers(model_id: &str, s: &mut Settings) -> Result<LanguageModel> {
@@ -1073,7 +1093,13 @@ fn cloudflare_workers(model_id: &str, s: &mut Settings) -> Result<LanguageModel>
         .apply(route)
         .base_url(Some(base))
         .auth(bearer(api_key, &["CLOUDFLARE_API_KEY", "CLOUDFLARE_WORKERS_AI_TOKEN", "CLOUDFLARE_API_TOKEN"]));
-    model(route, model_id)
+    Ok(with_compat(model(route, model_id)?, workers_ai_compatibility()))
+}
+
+/// `CloudflareShared.workersAICompatibility` (2.5.1, #69017): Workers AI validates assistant `content` as a string
+/// and rejects the `null` OpenAI Chat sends on a replayed tool-call-only message.
+fn workers_ai_compatibility() -> Compatibility {
+    Compatibility { require_assistant_content: Some(true), ..Default::default() }
 }
 
 #[cfg(test)]

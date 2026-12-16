@@ -13,6 +13,7 @@ use parking_lot::Mutex;
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 
+use oc_ai::video::VideoStatus;
 use oc_schema::types::{LocationRef, ModelRef};
 
 use crate::generate::{GenerateError, VideoInput};
@@ -355,14 +356,17 @@ impl VideoGeneration {
                 return;
             }
         };
-        match status.status {
-            oc_ai::video::Status::Running => {}
-            oc_ai::video::Status::Error => {
-                let reason = status.reason.map(|r| r.as_str()).unwrap_or("failed").to_string();
+        match status {
+            VideoStatus::Running { .. } => {}
+            VideoStatus::Failed(error) => {
+                self.finish(id, job, Outcome::Error { reason: "failed".into(), error: error.message }).await;
+            }
+            VideoStatus::Cancelled | VideoStatus::Expired => {
+                let reason = status.as_str().to_string();
                 let error = format!("The provider reported the job as {reason}");
                 self.finish(id, job, Outcome::Error { reason, error }).await;
             }
-            oc_ai::video::Status::Completed => {
+            VideoStatus::Completed => {
                 // Two retries, exponential from 1 second.
                 let mut attempt = 0;
                 let outcome = loop {

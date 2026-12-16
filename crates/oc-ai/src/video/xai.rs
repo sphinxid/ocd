@@ -1,7 +1,7 @@
 //! `protocols/xai-video.ts`: xAI's queued `/videos/generations` (Grok Imagine), with `/videos/edits` and
 //! `/videos/extensions` behind `providerOptions.mode`.
 
-use super::{decode_doc, encode_component, ended, null_or, opt_num, opt_str, pending, state, status_of, PollContext, Reason, State};
+use super::{decode_doc, encode_component, job_status, null_or, opt_num, opt_str, unfinished, PollContext, State};
 use super::{VideoModel, VideoOutput, VideoProtocol, VideoRequest, VideoResponse, VideoStatus};
 use crate::error::AIError;
 use crate::json::{merge_records, num, Object};
@@ -23,8 +23,8 @@ static IDENTITY: Lazy<Identity> = Lazy::new(|| Identity::new("xai-video", "xAI V
 const STATUS: &[(&str, State)] = &[
     ("pending", State::Running),
     ("done", State::Completed),
-    ("failed", State::Ended(Reason::Failed)),
-    ("expired", State::Ended(Reason::Expired)),
+    ("failed", State::Failed),
+    ("expired", State::Expired),
 ];
 
 // Documented video error codes; `service_unavailable`, `internal_error`, and unknown codes are provider-side.
@@ -49,6 +49,22 @@ fn native_options(options: Option<&Object>) -> Option<Object> {
 /// xAI's progress is undocumented but observed live as a 0..100 percentage.
 fn fraction(progress: Option<f64>) -> Option<f64> {
     progress.filter(|p| (0.0..=100.0).contains(p)).map(|p| p / 100.0)
+}
+
+/// `jobStatus`: the job's state, with the provider's failure for a failed job.
+fn status(response: &MediaResponse, value: &Value) -> Result<VideoStatus, AIError> {
+    job_status(&IDENTITY, response, STATUS, value["status"].as_str().unwrap_or_default(), || {
+        let error = value.get("error").cloned().unwrap_or(Value::Null);
+        let code = opt_str(&error, "code");
+        let message = opt_str(&error, "message");
+        let text = format!(
+            "{} generation failed{}{}",
+            IDENTITY.name,
+            code.as_ref().map(|c| format!(" ({c})")).unwrap_or_default(),
+            message.as_ref().map(|m| format!(": {m}")).unwrap_or_default()
+        );
+        IDENTITY.failed(response, text, super::failure(FAILURE, code.as_deref()))
+    })
 }
 
 fn decode_video_status(response: &MediaResponse) -> Result<Value, AIError> {
@@ -133,32 +149,18 @@ impl VideoProtocol for XAIVideo {
 
     fn decode_status(&self, response: &MediaResponse, _token: &str) -> Result<VideoStatus, AIError> {
         let value = decode_video_status(response)?;
-        let mut status = status_of(STATUS, value["status"].as_str().unwrap_or_default());
-        status.progress = fraction(opt_num(&value, "progress"));
-        Ok(status)
+        let status = status(response, &value)?;
+        if !matches!(status, VideoStatus::Running { .. }) {
+            return Ok(status);
+        }
+        Ok(VideoStatus::Running { progress: fraction(opt_num(&value, "progress")) })
     }
 
     async fn decode_result(&self, response: &MediaResponse, context: &PollContext<'_>) -> Result<VideoResponse, AIError> {
         let decoded = decode_video_status(response)?;
-        let token = context.token;
-        match state(STATUS, decoded["status"].as_str().unwrap_or_default()) {
-            State::Running => return Err(pending(&IDENTITY, response, token)),
-            State::Ended(Reason::Failed) => {
-                let error = decoded.get("error").cloned().unwrap_or(Value::Null);
-                let code = opt_str(&error, "code");
-                let message = opt_str(&error, "message");
-                let text = format!(
-                    "{} generation failed{}{}",
-                    IDENTITY.name,
-                    code.as_ref().map(|c| format!(" ({c})")).unwrap_or_default(),
-                    message.as_ref().map(|m| format!(": {m}")).unwrap_or_default()
-                );
-                return Err(ended(&IDENTITY, response, Reason::Failed, text, super::failure(FAILURE, code.as_deref())));
-            }
-            State::Ended(_) => {
-                return Err(ended(&IDENTITY, response, Reason::Expired, format!("{} request {token} expired", IDENTITY.name), Failure::ProviderInternal));
-            }
-            State::Completed => {}
+        let status = status(response, &decoded)?;
+        if status != VideoStatus::Completed {
+            return Err(unfinished(&IDENTITY, response, status, context.token, None));
         }
         let video = decoded.get("video").cloned().unwrap_or(Value::Null);
         // `respect_moderation: false` marks a filtered result; a URL may still be present, so only a missing one fails.
@@ -173,7 +175,7 @@ impl VideoProtocol for XAIVideo {
         let duration = opt_num(&video, "duration");
         let info = duration.map(|d| MediaInfo { duration_seconds: Some(d), ..Default::default() });
         let mut metadata = Object::new();
-        metadata.insert("requestId".into(), json!(token));
+        metadata.insert("requestId".into(), json!(context.token));
         if let Some(model) = opt_str(&decoded, "model") {
             metadata.insert("model".into(), json!(model));
         }
