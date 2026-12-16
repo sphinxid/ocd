@@ -4,7 +4,8 @@
 //   TZ=UTC bun run cases-2.4.6.ts <opencode>/packages/codemode crates/oc-codemode/tests/fixtures/psychoscript-0.15.0.json
 //
 // psychoscript-0.15.0-binary.json, psychoscript-0.15.0-limits.json and every file of language-2.4.6/ but
-// vm-2.3.0.json (vm-cases.ts) and modules-2.2.7.json (modules-cases.ts) are recorded the same way.
+// vm-2.3.0.json (vm-cases.ts) and modules-2.2.7.json (modules-cases.ts) are recorded the same way; they give the same
+// results against 2.5.1's package (psychoscript 0.16.0), which psychoscript-0.16.0.json is recorded from.
 //
 // Every program runs in one runtime, which tests/common/language.rs rebuilds (`runtime`): the tools `echo`
 // (returns its input), `shop.show` (returns nothing) and `fail` (refuses with a ToolError), and the extension `host`,

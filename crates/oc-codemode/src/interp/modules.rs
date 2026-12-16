@@ -114,12 +114,14 @@ const CORE_MODULES: &[&str] = &[
     "sys", "timers", "tls", "trace_events", "tty", "url", "util", "v8", "vm", "wasi", "worker_threads", "zlib",
 ];
 
-/// Whether a specifier names a module a runtime provides, as Node's and Bun's own modules are, rather than a package
-/// (psychoscript's `isRuntimeModule`, 2.4.1 #64587).
+/// Whether a specifier names a module a runtime provides, as Node's, Bun's and `std:*` modules are, rather than a
+/// package (psychoscript's `isRuntimeModule`, 2.4.1 #64587; `std:` since psychoscript 0.16.0, 2.5.1).
 pub fn is_runtime_module(specifier: &str) -> bool {
     specifier.starts_with("node:")
         || specifier == "bun"
         || specifier.starts_with("bun:")
+        // "std:" alone names no module, so it falls through as a package (a length in UTF-16 units, as upstream's).
+        || (specifier.starts_with("std:") && specifier.encode_utf16().count() > 4)
         || CORE_MODULES.contains(&specifier.split('/').next().unwrap_or(""))
 }
 
