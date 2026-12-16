@@ -550,7 +550,7 @@ impl Frame {
                 let value = self.create_function(env, f, None);
                 let cell = env.vars.borrow().get(&name).and_then(|b| b.cell.clone());
                 match cell {
-                    Some(cell) => crate::session::set_function(&cell, value),
+                    Some(cell) => crate::session::set_function(&self.rt, &cell, value),
                     None => env.set_binding(name, Binding { mutable: true, value, initialized: true, cell: None }),
                 }
             }

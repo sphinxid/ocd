@@ -1,4 +1,4 @@
-//! Persistent sessions (`codemode_repl`, upstream 2.4.6 `runtime.experimental.session`, psychoscript 0.15.0's
+//! Persistent sessions (`codemode_repl`, upstream 2.5.1 `runtime.experimental.session`, psychoscript 0.16.0's
 //! `CellSession`): programs run as cells of one session, and what a cell declares at its top level persists for the
 //! cells after it.
 //!
@@ -8,10 +8,11 @@
 //! session: they interleave at `await`, and the jobs, host calls, promises and logs of each are its own (a tag on each).
 //!
 //! The host calls [`CodeMode::session`] (or [`CodeMode::restore_session`]) and then [`Session::eval`] per cell,
-//! [`Session::bindings`], [`Session::save`] and [`Session::unload`].
+//! [`Session::bindings`], [`Session::save`] (or [`Session::save_snapshot`], which also lists the store keys the
+//! snapshot refers to), [`Session::trim`] and [`Session::unload`].
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -76,9 +77,56 @@ pub struct BindingInfo {
     pub preview: String,
     pub cell_id: String,
     pub last_cell: u32,
+    /// The latest cell that read or wrote it as it ran: `typeof` and writes through closures of earlier cells count,
+    /// code that never ran doesn't (psychoscript 0.16.0's `lastUsedCell`).
+    pub last_used_cell: u32,
     pub loaded: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub store_key: Option<String>,
+}
+
+/// What `session.trim(options)` unloads (psychoscript 0.16.0's `TrimOptions`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TrimOptions {
+    /// Unload a group only when none of its bindings was used in this many of the latest cells (default 1).
+    pub idle_cells: Option<i64>,
+    /// Keep groups estimated at fewer encoded bytes than this (default 16 KiB).
+    pub min_bytes: Option<f64>,
+    /// Unload every group that can be, used or not and whatever its size.
+    pub all: bool,
+}
+
+/// A group of bindings `trim` wrote to the store, with the size of what it wrote (ocd's own encoding).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TrimGroup {
+    pub names: Vec<String>,
+    pub bytes: usize,
+}
+
+/// A group `trim` kept because it shares state with bindings still in use (`sharedWith`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrimSkip {
+    pub names: Vec<String>,
+    pub shared_with: Vec<String>,
+}
+
+/// What `session.trim(options)` did (psychoscript 0.16.0's `TrimResult`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct TrimResult {
+    pub unloaded: Vec<TrimGroup>,
+    pub skipped: Vec<TrimSkip>,
+    /// How many unloaded groups were loaded back from the store since the last `trim`.
+    pub reloads: u32,
+}
+
+/// A saved session: the bytes `CodeMode::restore_session` takes, and every store key they refer to (upstream's
+/// `header.session.storeKeys`), islands only an orphaned or redeclared cell still holds included. A host keeping the
+/// store's blobs keeps these.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedSession {
+    pub bytes: Vec<u8>,
+    pub store_keys: Vec<String>,
 }
 
 /// What `session.unload(names?)` did.
@@ -99,8 +147,9 @@ pub struct SessionError(pub String);
 
 enum Command {
     Eval { code: String, options: CellOptions, cancelled: Arc<AtomicBool>, reply: tokio::sync::oneshot::Sender<ExecResult> },
-    Save { max_bytes: Option<usize>, reply: tokio::sync::oneshot::Sender<Result<Vec<u8>, SessionError>> },
+    Save { max_bytes: Option<usize>, reply: tokio::sync::oneshot::Sender<Result<SavedSession, SessionError>> },
     Unload { names: Option<Vec<String>>, reply: tokio::sync::oneshot::Sender<Result<UnloadResult, SessionError>> },
+    Trim { options: TrimOptions, reply: tokio::sync::oneshot::Sender<Result<TrimResult, SessionError>> },
     Shutdown,
 }
 
@@ -177,8 +226,22 @@ impl Session {
     /// The session's state as bytes `CodeMode::restore_session` takes back (`session.save({ maxBytes })`); only
     /// while no cell runs.
     pub async fn save(&self, max_bytes: Option<usize>) -> Result<Vec<u8>, SessionError> {
+        self.save_snapshot(max_bytes).await.map(|saved| saved.bytes)
+    }
+
+    /// [`Session::save`], with the store keys the snapshot refers to (`header.session.storeKeys`).
+    pub async fn save_snapshot(&self, max_bytes: Option<usize>) -> Result<SavedSession, SessionError> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.inner.commands.send(Command::Save { max_bytes, reply });
+        rx.await.unwrap_or_else(|_| Err(SessionError("The interpreter thread stopped unexpectedly.".into())))
+    }
+
+    /// Writes the idle groups of bindings to the session's store (`session.trim(options)`): those no cell used in the
+    /// latest `idle_cells` cells, estimated at `min_bytes` or more. It does nothing when no binding went idle since the
+    /// last call, and retries a group kept for sharing state with a used binding once that binding goes idle too.
+    pub async fn trim(&self, options: TrimOptions) -> Result<TrimResult, SessionError> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.inner.commands.send(Command::Trim { options, reply });
         rx.await.unwrap_or_else(|_| Err(SessionError("The interpreter thread stopped unexpectedly.".into())))
     }
 
@@ -302,6 +365,15 @@ pub struct Entry {
     pub cell_id: u32,
     /// The last cell that referred to it.
     pub last_cell: u32,
+    /// The last use a save recorded (or the declaring cell); its cell's `used` may be later.
+    pub last_used: u32,
+}
+
+impl Entry {
+    /// The latest cell that used it (psychoscript 0.16.0's `lastUsed`).
+    pub fn last_used(&self) -> u32 {
+        self.last_used.max(self.cell.used.get())
+    }
 }
 
 /// What `bindings()` shows of a value.
@@ -340,6 +412,8 @@ pub struct Shared {
     pub sources: RefCell<BTreeMap<u32, Rc<CellSource>>>,
     /// The function and class nodes of each source, parsed again when a snapshot or an island refers to them.
     pub nodes: RefCell<std::collections::HashMap<u32, Rc<crate::snapshot::Nodes>>>,
+    /// Islands loaded back since the last `trim`.
+    pub reloads: Cell<u32>,
 }
 
 /// The rejection of a host call whose cell ended.
@@ -365,12 +439,27 @@ fn tdz(rt: &Rt, name: &str, cell: &SessionCell, node: crate::ast::Loc) -> Thrown
     reference_error_at(message, node)
 }
 
+/// Marks a session binding used by the cell running now (psychoscript 0.16.0 stamps `Cell.used` on every read and
+/// write of a binding as it runs). A new stamp shows in `bindings()` once the session next publishes them.
+fn stamp(rt: &Rt, cell: &SessionCell) {
+    let current = tag();
+    if cell.used.get() < current {
+        cell.used.set(current);
+        if let Some(shared) = &rt.session {
+            shared.changed.set(true);
+        }
+    }
+}
+
 /// Reads a session binding: a hole is in its TDZ, an unloaded one is loaded back first.
 pub fn read(rt: &Rt, name: &str, cell: &Rc<SessionCell>, node: crate::ast::Loc) -> JsResult<Value> {
     loop {
         let current = cell.value.borrow().clone();
         match current {
-            CellValue::Value(v) => return Ok(v),
+            CellValue::Value(v) => {
+                stamp(rt, cell);
+                return Ok(v);
+            }
             CellValue::Hole => return Err(tdz(rt, name, cell, node)),
             CellValue::Unloaded(island) => crate::snapshot::fault(rt, &island)?,
         }
@@ -387,6 +476,7 @@ pub fn write(rt: &Rt, name: &str, cell: &Rc<SessionCell>, mutable: bool, value: 
             _ if !mutable => return Err(type_error_at(format!("Cannot assign to constant '{name}'."), node)),
             CellValue::Unloaded(island) if island.names.len() > 1 => crate::snapshot::fault(rt, &island)?,
             _ => {
+                stamp(rt, cell);
                 *cell.value.borrow_mut() = CellValue::Value(value.clone());
                 if let Some(shared) = &rt.session {
                     shared.changed.set(true);
@@ -399,17 +489,18 @@ pub fn write(rt: &Rt, name: &str, cell: &Rc<SessionCell>, mutable: bool, value: 
 
 /// A `let`, `const` or `class` declaration setting its cell.
 pub fn initialize(rt: &Rt, name: &str, cell: &Rc<SessionCell>, value: Value, node: crate::ast::Loc) -> JsResult<()> {
-    let _ = rt;
     if !cell.is_hole() {
         return Err(type_error_at(format!("Identifier '{name}' has not been reserved for initialization."), node));
     }
+    stamp(rt, cell);
     *cell.value.borrow_mut() = CellValue::Value(value);
     cell.owner.set(0);
     Ok(())
 }
 
 /// A hoisted function declaration setting its cell.
-pub fn set_function(cell: &Rc<SessionCell>, value: Value) {
+pub fn set_function(rt: &Rt, cell: &Rc<SessionCell>, value: Value) {
+    stamp(rt, cell);
     *cell.value.borrow_mut() = CellValue::Value(value);
     cell.owner.set(0);
 }
@@ -463,7 +554,7 @@ pub fn summarize(value: &Value) -> Summary {
         Value::Null => "null".to_string(),
         other => other.js_typeof().to_string(),
     };
-    let (size_hint, preview) = match value {
+    let preview = match value {
         Value::String(s) => {
             let units = s.units();
             let shown = crate::value::JsStr::from_units(units[..units.len().min(80)].to_vec());
@@ -472,28 +563,130 @@ pub fn summarize(value: &Value) -> Summary {
             if units.len() > 80 {
                 preview.push('…');
             }
-            (units.len() as f64, preview)
+            preview
         }
         Value::BigInt(b) => {
             let limit = num_bigint::BigInt::from(1u8) << 64;
-            let preview = if b.as_ref() < &limit && b.as_ref() > &-limit { format!("{b}n") } else { "[bigint]".into() };
-            (0.0, preview)
+            if b.as_ref() < &limit && b.as_ref() > &-limit { format!("{b}n") } else { "[bigint]".into() }
         }
-        Value::Object(o) => {
-            let size = match o.kind() {
-                ObjKind::Array(a) => a.borrow().items.len() as f64,
-                ObjKind::Map(m) | ObjKind::Set(m) => m.borrow().live as f64,
-                ObjKind::Bytes(b) => b.length as f64,
-                ObjKind::ArrayBuffer(m) => m.borrow().len() as f64,
-                ObjKind::DataView(d) => d.length as f64,
-                _ => o.0.props.borrow().len() as f64,
-            };
-            (size, format!("[{}]", object_tag(o)))
-        }
-        Value::Tool(_) => (0.0, "[Function]".into()),
-        other => (0.0, crate::interp::coerce::coerce_to_string(other).to_rust()),
+        Value::Object(o) => format!("[{}]", object_tag(o)),
+        Value::Tool(_) => "[Function]".into(),
+        other => crate::interp::coerce::coerce_to_string(other).to_rust(),
     };
-    Summary { type_, size_hint, preview }
+    Summary { type_, size_hint: measure(value, Cost::Size), preview }
+}
+
+/// About how many bytes `value` takes in an unloaded group's encoding (psychoscript 0.16.0's `bytesOf`, which `trim`
+/// compares with its `minBytes`).
+pub fn bytes_of(value: &Value) -> f64 {
+    measure(value, Cost::Bytes)
+}
+
+/// How many values `measure` counts, and how many entries of each object stand for all of them, so a huge graph costs
+/// no more than a small one.
+const SIZE_BUDGET: usize = 4096;
+const SIZE_SAMPLE: usize = 64;
+
+#[derive(Clone, Copy)]
+enum Cost {
+    /// `sizeHint`: a string's length and an object's own size.
+    Size,
+    /// `bytesOf`: what one value adds to its encoded record, not counting the values it refers to.
+    Bytes,
+}
+
+/// An object's own size: elements, entries, bytes or properties.
+fn own_size(o: &crate::object::Obj) -> usize {
+    match o.kind() {
+        ObjKind::Array(a) => a.borrow().items.len(),
+        ObjKind::Map(m) | ObjKind::Set(m) => m.borrow().live,
+        ObjKind::ArrayBuffer(m) => m.borrow().len(),
+        ObjKind::DataView(d) => d.length,
+        ObjKind::Bytes(b) => b.length,
+        _ => o.0.props.borrow().len(),
+    }
+}
+
+fn cost(item: &Value, size: usize, cost: Cost) -> f64 {
+    let size = size as f64;
+    match cost {
+        Cost::Size => match item {
+            Value::String(s) => s.units().len() as f64,
+            Value::Object(_) => size,
+            _ => 0.0,
+        },
+        Cost::Bytes => match item {
+            Value::String(s) => s.units().len() as f64 + 3.0,
+            Value::Number(n) => crate::number::to_string(*n).len() as f64 + 1.0,
+            Value::Object(o) => match o.kind() {
+                ObjKind::Array(_) => 120.0 + size,
+                ObjKind::Map(_) => 200.0 + 2.0 * size,
+                ObjKind::Set(_) => 200.0 + size,
+                ObjKind::ArrayBuffer(_) | ObjKind::DataView(_) | ObjKind::Bytes(_) => 100.0 + (size * 4.0) / 3.0,
+                _ => 70.0 + 4.0 * size,
+            },
+            _ => 5.0,
+        },
+    }
+}
+
+/// The first `limit` entries of an object, each as the values it holds: an element, a Map's key and value, a Set's
+/// key, a data property's value (accessors are not run; an error's `stack` reads as the data property it is).
+fn sample(o: &crate::object::Obj, limit: usize) -> Vec<Vec<Value>> {
+    if matches!(o.kind(), ObjKind::Error(..)) {
+        let _ = crate::object::own(o, &crate::value::PropKey::str("stack"));
+    }
+    match o.kind() {
+        ObjKind::Array(a) => a.borrow().items.iter().take(limit).map(|v| vec![v.clone().unwrap_or_default()]).collect(),
+        ObjKind::Map(m) => m.borrow().entries.iter().flatten().take(limit).map(|(k, v)| vec![k.clone(), v.clone()]).collect(),
+        ObjKind::Set(m) => m.borrow().entries.iter().flatten().take(limit).map(|(k, _)| vec![k.clone()]).collect(),
+        _ => o
+            .0
+            .props
+            .borrow()
+            .values()
+            .filter_map(|slot| match slot {
+                crate::object::Slot::Data { value, .. } => Some(vec![value.clone()]),
+                _ => None,
+            })
+            .take(limit)
+            .collect(),
+    }
+}
+
+/// Sums `cost` over the value and what its elements, entries and data properties reach, breadth first, without
+/// following prototypes or running getters (psychoscript 0.16.0's `measure`). An object's first 64 entries stand for
+/// all of them, and counting stops after 4,096 values, so for a big graph the result is an estimate.
+fn measure(value: &Value, kind: Cost) -> f64 {
+    let mut seen: HashSet<usize> = HashSet::new();
+    let mut queue: Vec<(Value, f64)> = vec![(value.clone(), 1.0)];
+    let mut total = 0.0;
+    let mut at = 0;
+    while at < queue.len() && at < SIZE_BUDGET {
+        let (item, weight) = queue[at].clone();
+        at += 1;
+        let Value::Object(o) = &item else {
+            total += cost(&item, 0, kind) * weight;
+            continue;
+        };
+        if !seen.insert(o.addr()) {
+            continue;
+        }
+        let size = own_size(o);
+        total += cost(&item, size, kind) * weight;
+        let entries = sample(o, SIZE_SAMPLE);
+        let scale = if entries.len() < SIZE_SAMPLE { weight } else { (weight * size as f64) / SIZE_SAMPLE as f64 };
+        for entry in entries {
+            for child in entry {
+                if queue.len() < SIZE_BUDGET {
+                    queue.push((child, scale));
+                }
+            }
+        }
+    }
+    // `Math.round`: halves go up.
+    let floor = total.floor();
+    if total - floor >= 0.5 { floor + 1.0 } else { floor }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -548,6 +741,10 @@ pub(crate) struct Driver {
     commands: Arc<Commands>,
     published: Arc<Mutex<Vec<BindingInfo>>>,
     shutdown: bool,
+    /// `trim`'s memory of each binding's last use when it last considered it.
+    pub(crate) trimmed: HashMap<Rc<str>, u32>,
+    /// The bindings that kept groups in at the last `trim` (it plans again once one of them goes idle).
+    pub(crate) trim_pinners: HashSet<Rc<str>>,
 }
 
 fn uuid() -> String {
@@ -575,6 +772,7 @@ impl Driver {
             counter: Cell::new(0),
             sources: RefCell::new(BTreeMap::new()),
             nodes: RefCell::new(Default::default()),
+            reloads: Cell::new(0),
         });
         let rt = codemode.session_runtime(external, shared.clone());
         crate::interp::set_rt(Some(rt.clone()));
@@ -595,6 +793,8 @@ impl Driver {
             commands,
             published,
             shutdown: false,
+            trimmed: HashMap::new(),
+            trim_pinners: HashSet::new(),
         };
         if let Some(snapshot) = snapshot {
             crate::snapshot::restore(&mut driver, snapshot)?;
@@ -705,19 +905,29 @@ impl Driver {
                     let _ = reply.send(result);
                 }
                 Command::Unload { names, reply } => {
-                    let result = if self.shared.store.is_none() {
-                        Err(SessionError("The session has no store configured for unloading bindings.".into()))
-                    } else if !self.cells.is_empty() {
-                        Err(SessionError("The session can't unload bindings while busy.".into()))
-                    } else {
-                        self.deactivate();
-                        crate::snapshot::unload(self, names)
-                    };
+                    let result = self.unloading().and_then(|()| crate::snapshot::unload(self, names));
+                    self.publish();
+                    let _ = reply.send(result);
+                }
+                Command::Trim { options, reply } => {
+                    let result = self.unloading().and_then(|()| crate::snapshot::trim(self, &options));
                     self.publish();
                     let _ = reply.send(result);
                 }
             }
         }
+    }
+
+    /// Whether bindings can be unloaded now (upstream's `whileUnloading`): a store, and no cell running.
+    fn unloading(&mut self) -> Result<(), SessionError> {
+        if self.shared.store.is_none() {
+            return Err(SessionError("The session has no store configured for unloading bindings.".into()));
+        }
+        if !self.cells.is_empty() {
+            return Err(SessionError("The session can't unload bindings while busy.".into()));
+        }
+        self.deactivate();
+        Ok(())
     }
 
     // --- Contexts ---
@@ -933,14 +1143,20 @@ impl Driver {
         }
         let mut decls = Vec::new();
         for (name, kind) in declared {
-            let prev = self.shared.bindings.borrow().get(name).cloned();
-            let unloaded = match prev.as_ref().map(|p| p.cell.value.borrow().clone()) {
-                Some(CellValue::Unloaded(island)) if kind.lexical() => Some(island),
+            // A binding unloaded is loaded back before a declaration replaces it, so live closures never hold an
+            // unloaded cell; a `var` or `function` sharing the live cell leaves it as it is.
+            let hoisted = |k: Kind| matches!(k, Kind::Var | Kind::Function);
+            let unloaded = match self.shared.bindings.borrow().get(name) {
+                Some(p) if !(hoisted(p.kind) && hoisted(*kind)) => match &*p.cell.value.borrow() {
+                    CellValue::Unloaded(island) => Some(island.clone()),
+                    _ => None,
+                },
                 _ => None,
             };
             if let Some(island) = unloaded {
-                let _ = crate::snapshot::fault(&self.rt, &island);
+                let _ = crate::snapshot::fault_at(&self.rt, &island, n);
             }
+            let prev = self.shared.bindings.borrow().get(name).cloned();
             let shares = !kind.lexical() && prev.as_ref().is_some_and(|p| matches!(p.kind, Kind::Var | Kind::Function));
             let (cell, shared_value) = if shares {
                 let prev = prev.as_ref().unwrap();
@@ -965,6 +1181,7 @@ impl Driver {
                 cell: cell.clone(),
                 cell_id: if shares { prev.as_ref().unwrap().cell_id } else { n },
                 last_cell: n,
+                last_used: if shares { prev.as_ref().unwrap().last_used } else { n },
             };
             self.shared.bindings.borrow_mut().insert(name.clone(), entry);
             env.set_binding(
@@ -1095,6 +1312,7 @@ impl Driver {
                 preview: summary.preview,
                 cell_id: format!("cell-{}", entry.cell_id),
                 last_cell: entry.last_cell,
+                last_used_cell: entry.last_used(),
                 loaded,
                 store_key: key,
             });

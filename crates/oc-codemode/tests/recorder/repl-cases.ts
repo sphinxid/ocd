@@ -1,8 +1,8 @@
-// Re-runs the REPL scripts of tests/fixtures/repl-0.15.0.json through upstream's Code Mode package (psychoscript 0.15.0's
-// persistent sessions, `runtime.experimental.session`) and rewrites each step's result. Run it with the dependencies of
-// the package installed:
+// Re-runs the REPL scripts of tests/fixtures/repl-0.16.0.json through upstream's Code Mode package (psychoscript 0.16.0's
+// persistent sessions, `runtime.experimental.session`, as opencode 2.5.1 has it) and rewrites each step's result. Run it
+// with the dependencies of the package installed:
 //
-//   TZ=UTC bun run repl-cases.ts <opencode>/packages/codemode crates/oc-codemode/tests/fixtures/repl-0.15.0.json
+//   TZ=UTC bun run repl-cases.ts <opencode>/packages/codemode crates/oc-codemode/tests/fixtures/repl-0.16.0.json
 //
 // Each script runs in a runtime of its own, made as tests/common/repl.rs rebuilds it: the language corpus's tools
 // (`echo`, `shop.show`, `fail`) and extension `host`, plus the extension `repl`: `wait(name)` resolves with the name once
@@ -18,8 +18,10 @@
 // - `abort`: interrupts the started cell `id`.
 // - `concurrent`: `cells` started together; the result is their Results in order.
 // - `bindings`: `session.bindings()`.
-// - `save` (`maxBytes?`), `restore` (`extensions?`: names), `unload` (`names?`): `{ ok: true, value? }` or
-//   `{ ok: false, error }` with the failure's message. `restore` replaces the session with the last saved one.
+// - `save` (`maxBytes?`), `restore` (`extensions?`: names), `unload` (`names?`), `trim` (`options?`: `idleCells`,
+//   `minBytes`, `all`): `{ ok: true, value? }` or `{ ok: false, error }` with the failure's message. `restore`
+//   replaces the session with the last saved one. A save's result also lists the store keys its snapshot refers to
+//   (`header.session.storeKeys`, sorted): `{ ok: true, storeKeys }`.
 // - `hooks`: the keys the hooks saw since the last `hooks` step. `store`: the keys put and read since the last `store`.
 const [pkg, file] = process.argv.slice(2)
 const { CodeMode, Extension, Tool, toolError } = await import(`${pkg}/src/index.ts`)
@@ -189,6 +191,7 @@ const runScript = async (script: Script) => {
             return undefined
           }),
         )
+        if ((step.result as any).ok) (step.result as any).storeKeys = [...(saved as any).header.session.storeKeys].sort()
         break
       case "restore": {
         const names = step.extensions as Array<keyof typeof all> | undefined
@@ -203,6 +206,9 @@ const runScript = async (script: Script) => {
       }
       case "unload":
         step.result = await attempt(session.unload(step.names as any), (value) => value)
+        break
+      case "trim":
+        step.result = await attempt(session.trim(step.options as any), (value) => value)
         break
       case "hooks":
         step.result = hookKeys

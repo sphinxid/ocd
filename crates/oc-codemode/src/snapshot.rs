@@ -1,12 +1,12 @@
 //! Saving a session (`codemode_repl`: `session.save()` and `restore_session`) and unloading its bindings to a store
 //! (`session.unload()`), in ocd's own format.
 //!
-//! A snapshot is a JSON document tagged with [`build_id`]: bytes another build saved are refused. It holds the
+//! A snapshot is a JSON document tagged with [`build_id`]: bytes another format saved are refused. It holds the
 //! session's bindings and the heap they reach: objects (their prototype, properties and internal slots), scopes, the
 //! session cells, shared memory, and the source of every cell whose functions are reachable. A function is saved as
 //! its cell's number and where it stands in that cell's source, with its scope; restoring parses the source again.
 //! Built-ins are saved by their path from the global scope (so `Math.max` stays `Math.max`), and a built-in the
-//! program changed is saved as the change.
+//! program changed is saved as the change (for a built-in or host global array, its elements too).
 //!
 //! What cannot be carried over is saved as lost (documented differences from upstream, which saves its VM's frames):
 //! a suspended generator or iterator keeps its properties but no longer works, a pending promise never settles, and
@@ -14,7 +14,8 @@
 //!
 //! Unloading groups the chosen bindings into islands that share no object with each other, writes each island with
 //! the same codec through the session's store, and loads an island back when a cell first reads one of its bindings.
-//! An island refers to what stays in memory (session cells, cell scopes, built-ins) instead of copying it.
+//! An island refers to what stays in memory (session cells, cell scopes, built-ins) instead of copying it. `trim`
+//! (psychoscript 0.16.0) picks the bindings itself: those no cell used lately, in islands estimated big enough.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -30,14 +31,22 @@ use crate::interp::iteration::{Mode, SavedCursor};
 use crate::interp::runner::PState;
 use crate::interp::{Binding, CellSource, CellValue, Env, Rt, SessionCell};
 use crate::object::{ArrayData, Attributes, Half, MapData, Obj, ObjKind, Slot, WeakData};
-use crate::session::{Driver, Entry, Island, Kind, SessionError, Summary, UnloadResult};
+use crate::session::{
+    Driver, Entry, Island, Kind, SavedSession, SessionError, Summary, TrimGroup, TrimOptions, TrimResult, TrimSkip,
+    UnloadResult,
+};
 use crate::value::{JsStr, PropKey, Sym, Value};
 
-const FORMAT: u32 = 1;
-const BUILD: &str = concat!("ocd-codemode ", env!("CARGO_PKG_VERSION"), "+session-", "1");
+/// The snapshot format. Bump it, with the `session-N` revision of [`BUILD`], whenever what a snapshot or an island
+/// holds changes: a record's fields, how a value is written, or what restoring one depends on (the interpreter's
+/// built-ins and how a cell's source is parsed). `tests/repl_snapshot.rs` pins the encoder's shape to this revision.
+const FORMAT: u32 = 2;
+/// Like psychoscript 0.16.0's build id it leaves out the crate version, so a release that changes none of the above
+/// reads the last one's snapshots.
+const BUILD: &str = concat!("ocd-codemode session-", "2");
 
 /// The build snapshots are tagged with: a snapshot or island another build wrote is refused, so a host keeping
-/// saved sessions can discard those whose build differs.
+/// saved sessions can discard those whose build differs. It names the snapshot format, not the ocd release.
 pub fn build_id() -> &'static str {
     BUILD
 }
@@ -127,6 +136,8 @@ struct BaseEntry {
     props: Vec<(PropKey, Slot)>,
     proto: Option<Obj>,
     extensible: bool,
+    /// An array's elements (a host global or session binding array), which a write inside it changes.
+    items: Option<Vec<Option<Value>>>,
 }
 
 /// Every built-in object the session started with, by path, and how it was then.
@@ -226,12 +237,22 @@ impl Baseline {
                     _ => {}
                 }
             }
+            // An array's elements are named too, so a write inside one marks what it changed.
+            let items = match obj.kind() {
+                ObjKind::Array(a) => Some(a.borrow().items.clone()),
+                _ => None,
+            };
+            for (at, item) in items.iter().flatten().enumerate() {
+                if let Some(Value::Object(o)) = item {
+                    queue.push_back((format!("{path}[{at}]"), o.clone()));
+                }
+            }
             let proto = obj.0.proto.borrow().clone();
             if let Some(p) = &proto {
                 queue.push_back((format!("{path}#proto"), p.clone()));
             }
             let extensible = obj.0.extensible.get();
-            baseline.entries.push(BaseEntry { path, obj, props, proto, extensible });
+            baseline.entries.push(BaseEntry { path, obj, props, proto, extensible, items });
         }
         BUILTINS.with(|b| *b.borrow_mut() = baseline.paths.keys().copied().collect());
         baseline
@@ -264,13 +285,23 @@ fn same_slot(a: &Slot, b: &Slot) -> bool {
     }
 }
 
-/// A built-in the program changed: the properties it added, replaced or deleted, and its prototype and
-/// extensibility when they changed.
+/// A built-in the program changed: the properties it added, replaced or deleted, its prototype and extensibility
+/// when they changed, and an array's elements when any changed.
 struct Change {
     entry: usize,
     props: Vec<(PropKey, Option<Slot>)>,
     proto: Option<Option<Obj>>,
     extensible: Option<bool>,
+    items: Option<Vec<Option<Value>>>,
+}
+
+fn same_item(a: &Option<Value>, b: &Option<Value>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(Value::Object(x)), Some(Value::Object(y))) => Obj::ptr_eq(x, y),
+        (Some(x), Some(y)) => !matches!(x, Value::Object(_)) && !matches!(y, Value::Object(_)) && x.same_value(y),
+        _ => false,
+    }
 }
 
 fn changes(baseline: &Baseline) -> Vec<Change> {
@@ -296,12 +327,21 @@ fn changes(baseline: &Baseline) -> Vec<Change> {
             _ => true,
         };
         let extensible = entry.obj.0.extensible.get();
-        if !changed.is_empty() || proto_changed || extensible != entry.extensible {
+        let items = match (entry.obj.kind(), &entry.items) {
+            (ObjKind::Array(a), Some(before)) => {
+                let now = a.borrow().items.clone();
+                let same = now.len() == before.len() && now.iter().zip(before).all(|(x, y)| same_item(x, y));
+                (!same).then_some(now)
+            }
+            _ => None,
+        };
+        if !changed.is_empty() || proto_changed || extensible != entry.extensible || items.is_some() {
             out.push(Change {
                 entry: index,
                 props: changed,
                 proto: proto_changed.then_some(proto),
                 extensible: (extensible != entry.extensible).then_some(extensible),
+                items,
             });
         }
     }
@@ -381,6 +421,12 @@ struct Enc<'a> {
     hint: Option<String>,
     /// What the encoding holds on to, so no address it recorded is reused meanwhile.
     keep: Vec<Box<dyn std::any::Any>>,
+    /// Planning an unload: objects, scopes and memory already claimed, where the walk stops.
+    claims: Option<&'a Claims>,
+    /// The claimed items the walk reached, in the order it reached them.
+    hits: Vec<usize>,
+    /// Whether the walk reached a function the host made (which can't be written to the store).
+    host_function: bool,
 }
 
 impl<'a> Enc<'a> {
@@ -403,6 +449,27 @@ impl<'a> Enc<'a> {
             sources: BTreeSet::new(),
             hint: None,
             keep: Vec::new(),
+            claims: None,
+            hits: Vec::new(),
+            host_function: false,
+        }
+    }
+
+    /// An island walk for planning an unload, stopping at what `claims` holds.
+    fn planning(rt: &'a Rt, claims: &'a Claims) -> Enc<'a> {
+        let mut enc = Enc::new(rt, None);
+        enc.claims = Some(claims);
+        enc
+    }
+
+    /// Whether a planning walk stops at `key` (recorded as a hit).
+    fn stop(&mut self, key: usize) -> bool {
+        match self.claims {
+            Some(claims) if claims.contains_key(&key) => {
+                self.hits.push(key);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -481,6 +548,16 @@ impl<'a> Enc<'a> {
         if let Some(i) = self.objs.get(&o.addr()) {
             return json!(["o", i]);
         }
+        if self.claims.is_some() {
+            if self.stop(o.addr()) {
+                return Json::Null;
+            }
+            // A function the host made stays resident: the store can't keep it.
+            if self.rt.hosted.borrow().contains_key(&o.addr()) {
+                self.host_function = true;
+                return Json::Null;
+            }
+        }
         let index = self.obj_json.len();
         self.objs.insert(o.addr(), index);
         self.obj_json.push(Json::Null);
@@ -494,6 +571,9 @@ impl<'a> Enc<'a> {
         let key = addr(m);
         if let Some(i) = self.mems.get(&key) {
             return json!(i);
+        }
+        if self.stop(key) {
+            return Json::Null;
         }
         let index = self.mem_json.len();
         self.mems.insert(key, index);
@@ -514,6 +594,9 @@ impl<'a> Enc<'a> {
         let key = addr(env);
         if let Some(i) = self.envs.get(&key) {
             return json!(["e", i]);
+        }
+        if self.stop(key) {
+            return Json::Null;
         }
         let index = self.env_json.len();
         self.envs.insert(key, index);
@@ -1318,13 +1401,22 @@ const ALL_KINDS: [DiagnosticKind; 11] = [
 // ---------------------------------------------------------------------------------------------------------------
 // Save and restore
 
-pub(crate) fn save(d: &mut Driver, max_bytes: Option<usize>) -> Result<Vec<u8>, SessionError> {
+/// A changed built-in array's elements as a snapshot writes them.
+fn encode_items(enc: &mut Enc, items: &[Option<Value>]) -> Json {
+    Json::Array(items.iter().map(|i| i.as_ref().map(|v| enc.value(v)).unwrap_or(json!(["h"]))).collect())
+}
+
+pub(crate) fn save(d: &mut Driver, max_bytes: Option<usize>) -> Result<SavedSession, SessionError> {
     let rt = d.rt.clone();
     let mut enc = Enc::new(&rt, Some(&d.baseline));
+    // A save keeps each binding's last use (a restored cell starts its own count again).
+    for entry in d.shared.bindings.borrow_mut().values_mut() {
+        entry.last_used = entry.last_used();
+    }
     let entries: Vec<(Rc<str>, Entry)> = d.shared.bindings.borrow().iter().map(|(k, e)| (k.clone(), e.clone())).collect();
     let bindings: Vec<Json> = entries
         .iter()
-        .map(|(name, e)| json!([name.to_string(), e.kind.name(), enc.cell(&e.cell), e.cell_id, e.last_cell]))
+        .map(|(name, e)| json!([name.to_string(), e.kind.name(), enc.cell(&e.cell), e.cell_id, e.last_cell, e.last_used]))
         .collect();
     let orphans: Vec<(Rc<str>, Kind, Rc<SessionCell>)> = d.shared.orphans.borrow().clone();
     let orphans: Vec<Json> = orphans.iter().map(|(n, k, c)| json!([n.to_string(), k.name(), enc.cell(c)])).collect();
@@ -1338,10 +1430,12 @@ pub(crate) fn save(d: &mut Driver, max_bytes: Option<usize>) -> Result<Vec<u8>, 
                 .map(|(k, s)| json!([enc.key(k), s.as_ref().map(|s| enc.slot(s)).unwrap_or(Json::Null)]))
                 .collect();
             let proto = change.proto.map(|p| json!([p.map(|p| enc.obj(&p)).unwrap_or(Json::Null)]));
-            json!({ "path": entry.path.to_string(), "props": props, "proto": proto, "x": change.extensible })
+            let items = change.items.as_ref().map(|items| encode_items(&mut enc, items));
+            json!({ "path": entry.path.to_string(), "props": props, "proto": proto, "x": change.extensible, "items": items })
         })
         .collect();
     let heap = enc.heap();
+    let store_keys: Vec<String> = enc.island_json.iter().map(|i| i["key"].as_str().unwrap_or_default().to_string()).collect();
     let sources: Vec<Json> =
         enc.sources.iter().filter_map(|id| d.shared.sources.borrow().get(id).map(|s| json!([id, s.code]))).collect();
     let doc = json!({
@@ -1366,7 +1460,7 @@ pub(crate) fn save(d: &mut Driver, max_bytes: Option<usize>) -> Result<Vec<u8>, 
             bytes.len()
         )));
     }
-    Ok(bytes)
+    Ok(SavedSession { bytes, store_keys })
 }
 
 pub(crate) fn restore(d: &mut Driver, snapshot: Snapshot) -> Result<(), SessionError> {
@@ -1432,11 +1526,13 @@ pub(crate) fn restore(d: &mut Driver, snapshot: Snapshot) -> Result<(), SessionE
     for b in array(&doc["bindings"], "bindings")? {
         let kind = Kind::from_name(b[1].as_str().unwrap_or_default()).ok_or_else(damaged)?;
         let cell = dec.cell_ref(&b[2]).ok_or_else(damaged)?;
+        let last_cell = b[4].as_u64().unwrap_or(0) as u32;
         let entry = Entry {
             kind,
             cell,
             cell_id: b[3].as_u64().unwrap_or(0) as u32,
-            last_cell: b[4].as_u64().unwrap_or(0) as u32,
+            last_cell,
+            last_used: b[5].as_u64().map(|n| n as u32).unwrap_or(last_cell),
         };
         shared.bindings.borrow_mut().insert(Rc::from(b[0].as_str().ok_or_else(damaged)?), entry);
     }
@@ -1466,6 +1562,13 @@ pub(crate) fn restore(d: &mut Driver, snapshot: Snapshot) -> Result<(), SessionE
         if let Some(x) = change["x"].as_bool() {
             target.0.extensible.set(x);
         }
+        if let (Some(items), ObjKind::Array(a)) = (change["items"].as_array(), target.kind()) {
+            let mut decoded = Vec::with_capacity(items.len());
+            for item in items {
+                decoded.push(if item == &json!(["h"]) { None } else { Some(dec.value(item).ok_or_else(damaged)?) });
+            }
+            a.borrow_mut().items = decoded;
+        }
     }
     *rt.console.borrow_mut() = crate::stdlib::console::ConsoleState::restore(&doc["console"]);
     Ok(())
@@ -1478,115 +1581,291 @@ fn failed_unload(reason: impl std::fmt::Display) -> SessionError {
     SessionError(format!("Failed to unload session bindings: {reason}"))
 }
 
-pub(crate) fn unload(d: &mut Driver, names: Option<Vec<String>>) -> Result<UnloadResult, SessionError> {
+/// Who holds an object, scope or memory when an unload is planned.
+#[derive(Clone)]
+enum Claim {
+    /// Something that stays: a changed built-in or a module (`None`), or the binding not being unloaded that reached
+    /// it first in binding order.
+    Pinned(Option<Rc<str>>),
+    /// The target binding (by index) whose island would copy it.
+    Target(usize),
+}
+
+type Claims = HashMap<usize, Claim>;
+
+/// A loaded binding: its name, cell and value.
+type Loaded = (Rc<str>, Rc<SessionCell>, Value);
+
+/// How an unload splits its targets (psychoscript's `planUnload`).
+struct Plan {
+    /// Groups to write to the store, each by index into the loaded bindings: primitives alone first, then the
+    /// objects that share state, in the order of their first binding.
+    islands: Vec<Vec<usize>>,
+    /// Object targets kept, sharing state with something that stays.
+    skipped: Vec<usize>,
+    /// The same, as groups with the bindings not being unloaded that keep each in.
+    pinned: Vec<(Vec<usize>, Vec<Rc<str>>)>,
+}
+
+fn loaded_bindings(d: &Driver) -> Vec<Loaded> {
+    d.shared.bindings.borrow().iter().filter_map(|(n, e)| e.cell.loaded().map(|v| (n.clone(), e.cell.clone(), v))).collect()
+}
+
+/// Splits `targets` (indices into `loaded`, in the order asked) into islands that share no object with each other,
+/// skipping those that share one with a binding not asked for, a changed built-in or a module. Top-level cells and
+/// cell scopes are cut points, so a closure does not tie the bindings it refers to into its island.
+fn plan(d: &Driver, loaded: &[Loaded], targets: &[usize]) -> Plan {
+    let rt = d.rt.clone();
+    let mut islands: Vec<Vec<usize>> = Vec::new();
+    let mut objects: Vec<usize> = Vec::new();
+    for &i in targets {
+        if matches!(loaded[i].2, Value::Object(_) | Value::Symbol(_)) {
+            objects.push(i);
+        } else {
+            islands.push(vec![i]);
+        }
+    }
+    if objects.is_empty() {
+        return Plan { islands, skipped: Vec::new(), pinned: Vec::new() };
+    }
+    // What stays whatever is unloaded: changed built-ins and modules.
+    let mut claims: Claims = HashMap::new();
+    {
+        let mut enc = Enc::new(&rt, None);
+        for change in changes(&d.baseline) {
+            for slot in change.props.iter().filter_map(|(_, s)| s.as_ref()) {
+                enc.slot(slot);
+            }
+            if let Some(Some(proto)) = &change.proto {
+                enc.obj(proto);
+            }
+            for item in change.items.iter().flatten().flatten() {
+                enc.value(item);
+            }
+        }
+        let namespaces: Vec<Obj> = rt.namespaces.borrow().values().cloned().collect();
+        for namespace in &namespaces {
+            enc.obj(namespace);
+        }
+        for key in enc.reached() {
+            claims.insert(key, Claim::Pinned(None));
+        }
+    }
+    // Then what each binding not asked for reaches first, in binding order.
+    for (j, (name, _, value)) in loaded.iter().enumerate() {
+        if targets.contains(&j) {
+            continue;
+        }
+        let reached = {
+            let mut enc = Enc::planning(&rt, &claims);
+            enc.value(value);
+            enc.reached()
+        };
+        for key in reached {
+            claims.insert(key, Claim::Pinned(Some(name.clone())));
+        }
+    }
+    // Object targets that share anything join one group; a group reaching what stays is kept.
+    let mut parent: HashMap<usize, usize> = objects.iter().map(|&i| (i, i)).collect();
+    fn find(parent: &mut HashMap<usize, usize>, x: usize) -> usize {
+        let mut root = x;
+        while parent[&root] != root {
+            root = parent[&root];
+        }
+        let mut walk = x;
+        while walk != root {
+            let next = parent[&walk];
+            parent.insert(walk, root);
+            walk = next;
+        }
+        root
+    }
+    let mut pinned_group: HashSet<usize> = HashSet::new();
+    let mut pinners: HashMap<usize, Vec<Rc<str>>> = HashMap::new();
+    for &i in &objects {
+        let (hits, reached, host_function) = {
+            let mut enc = Enc::planning(&rt, &claims);
+            enc.value(&loaded[i].2);
+            (std::mem::take(&mut enc.hits), enc.reached(), enc.host_function)
+        };
+        if host_function {
+            let root = find(&mut parent, i);
+            pinned_group.insert(root);
+        }
+        for key in hits {
+            match claims.get(&key).cloned() {
+                Some(Claim::Pinned(by)) => {
+                    let root = find(&mut parent, i);
+                    pinned_group.insert(root);
+                    if let Some(by) = by {
+                        let list = pinners.entry(i).or_default();
+                        if !list.contains(&by) {
+                            list.push(by);
+                        }
+                    }
+                }
+                Some(Claim::Target(prev)) => {
+                    let (ra, rb) = (find(&mut parent, prev), find(&mut parent, i));
+                    if ra != rb {
+                        parent.insert(rb, ra);
+                        if pinned_group.contains(&rb) {
+                            pinned_group.insert(ra);
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        for key in reached {
+            claims.insert(key, Claim::Target(i));
+        }
+    }
+    let mut skipped = Vec::new();
+    let mut kept: Vec<(usize, Vec<usize>, Vec<Rc<str>>)> = Vec::new();
+    let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+    for &i in &objects {
+        let root = find(&mut parent, i);
+        if pinned_group.contains(&root) {
+            skipped.push(i);
+            let at = match kept.iter().position(|(r, _, _)| *r == root) {
+                Some(at) => at,
+                None => {
+                    kept.push((root, Vec::new(), Vec::new()));
+                    kept.len() - 1
+                }
+            };
+            kept[at].1.push(i);
+            for by in pinners.get(&i).into_iter().flatten() {
+                if !kept[at].2.contains(by) {
+                    kept[at].2.push(by.clone());
+                }
+            }
+            continue;
+        }
+        match groups.iter_mut().find(|(r, _)| *r == root) {
+            Some((_, members)) => members.push(i),
+            None => groups.push((root, vec![i])),
+        }
+    }
+    islands.extend(groups.into_iter().map(|(_, members)| members));
+    Plan { islands, skipped, pinned: kept.into_iter().map(|(_, names, by)| (names, by)).collect() }
+}
+
+/// Writes one island to the store and leaves its bindings unloaded: the key and how many bytes it wrote.
+fn store_island(d: &Driver, loaded: &[Loaded], members: &[usize]) -> Result<(String, usize), SessionError> {
     let rt = d.rt.clone();
     let store = d
         .shared
         .store
         .clone()
         .ok_or_else(|| SessionError("The session has no store configured for unloading bindings.".into()))?;
-    let entries: Vec<(Rc<str>, Entry)> = d.shared.bindings.borrow().iter().map(|(k, e)| (k.clone(), e.clone())).collect();
-    let loaded: Vec<(Rc<str>, Rc<SessionCell>, Value)> =
-        entries.iter().filter_map(|(n, e)| e.cell.loaded().map(|v| (n.clone(), e.cell.clone(), v))).collect();
-    let wanted = |name: &str| names.as_ref().is_none_or(|n| n.iter().any(|w| w == name));
-    // What each loaded binding would copy into its island.
-    let reaches: Vec<HashSet<usize>> = loaded
-        .iter()
-        .map(|(_, _, v)| {
-            let mut enc = Enc::new(&rt, None);
-            enc.value(v);
-            enc.reached()
-        })
-        .collect();
-    let mut changed_reach: HashSet<usize> = HashSet::new();
-    for change in changes(&d.baseline) {
-        let mut enc = Enc::new(&rt, None);
-        for slot in change.props.iter().filter_map(|(_, s)| s.as_ref()) {
-            enc.slot(slot);
-        }
-        if let Some(Some(proto)) = &change.proto {
-            enc.obj(proto);
-        }
-        changed_reach.extend(enc.reached());
+    let mut enc = Enc::new(&rt, None);
+    let values: Vec<Json> = members.iter().map(|&i| enc.value(&loaded[i].2)).collect();
+    let heap = enc.heap();
+    let doc = json!({ "format": FORMAT, "build": BUILD, "values": values, "heap": heap });
+    let bytes = serde_json::to_vec(&doc).map_err(failed_unload)?;
+    let size = bytes.len();
+    let key = d
+        .block_on(store.put(bytes))
+        .ok_or_else(|| failed_unload("the session was stopped."))?
+        .map_err(failed_unload)?;
+    if key.is_empty() {
+        return Err(SessionError("SessionStore.put() must return a non-empty string key.".into()));
     }
-    let targets: Vec<usize> = (0..loaded.len()).filter(|i| wanted(&loaded[*i].0)).collect();
-    // Targets that share anything go to one island.
-    let mut group: Vec<usize> = (0..loaded.len()).collect();
-    fn root(group: &mut [usize], i: usize) -> usize {
-        let mut r = i;
-        while group[r] != r {
-            r = group[r];
-        }
-        group[i] = r;
-        r
+    let island = Rc::new(Island {
+        key: key.clone(),
+        names: members.iter().map(|&i| loaded[i].0.clone()).collect(),
+        cells: members.iter().map(|&i| loaded[i].1.clone()).collect(),
+        summaries: members.iter().map(|&i| crate::session::summarize(&loaded[i].2)).collect(),
+        externs: std::mem::take(&mut enc.externs),
+    });
+    for &i in members {
+        *loaded[i].1.value.borrow_mut() = CellValue::Unloaded(island.clone());
     }
-    for (a, &i) in targets.iter().enumerate() {
-        for &j in &targets[a + 1..] {
-            if !reaches[i].is_disjoint(&reaches[j]) {
-                let (ri, rj) = (root(&mut group, i), root(&mut group, j));
-                group[ri.max(rj)] = ri.min(rj);
-            }
+    Ok((key, size))
+}
+
+pub(crate) fn unload(d: &mut Driver, names: Option<Vec<String>>) -> Result<UnloadResult, SessionError> {
+    let loaded = loaded_bindings(d);
+    // The targets in the order asked (every binding by default).
+    let requested: Vec<String> = match names {
+        Some(names) => names,
+        None => d.shared.bindings.borrow().keys().map(|k| k.to_string()).collect(),
+    };
+    let mut targets: Vec<usize> = Vec::new();
+    for name in &requested {
+        if let Some(i) = loaded.iter().position(|(n, _, _)| **n == **name)
+            && !targets.contains(&i)
+        {
+            targets.push(i);
         }
     }
-    // A group sharing with a binding that stays loaded, or with a changed built-in, stays loaded.
-    let mut skipped: HashSet<usize> = HashSet::new();
-    for &i in &targets {
-        let with_loaded = (0..loaded.len()).any(|j| !wanted(&loaded[j].0) && !reaches[i].is_disjoint(&reaches[j]));
-        if with_loaded || !reaches[i].is_disjoint(&changed_reach) {
-            skipped.insert(root(&mut group, i));
-        }
-    }
-    let mut result = UnloadResult::default();
-    let mut islands: Vec<Vec<usize>> = Vec::new();
-    // Primitives first, each alone; then objects by group, in binding order.
-    for &i in &targets {
-        if !matches!(loaded[i].2, Value::Object(_)) && !skipped.contains(&root(&mut group, i)) {
-            islands.push(vec![i]);
-        }
-    }
-    let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
-    for &i in &targets {
-        let r = root(&mut group, i);
-        if skipped.contains(&r) {
-            result.skipped.push(loaded[i].0.to_string());
-            continue;
-        }
-        if !matches!(loaded[i].2, Value::Object(_)) {
-            continue;
-        }
-        match groups.iter_mut().find(|(g, _)| *g == r) {
-            Some((_, members)) => members.push(i),
-            None => groups.push((r, vec![i])),
-        }
-    }
-    islands.extend(groups.into_iter().map(|(_, m)| m));
-    for members in islands {
-        let mut enc = Enc::new(&rt, None);
-        let values: Vec<Json> = members.iter().map(|&i| enc.value(&loaded[i].2)).collect();
-        let heap = enc.heap();
-        let doc = json!({ "format": FORMAT, "build": BUILD, "values": values, "heap": heap });
-        let bytes = serde_json::to_vec(&doc).map_err(failed_unload)?;
-        let key = d
-            .block_on(store.put(bytes))
-            .ok_or_else(|| failed_unload("the session was stopped."))?
-            .map_err(failed_unload)?;
-        if key.is_empty() {
-            return Err(SessionError("SessionStore.put() must return a non-empty string key.".into()));
-        }
-        let island = Rc::new(Island {
-            key: key.clone(),
-            names: members.iter().map(|&i| loaded[i].0.clone()).collect(),
-            cells: members.iter().map(|&i| loaded[i].1.clone()).collect(),
-            summaries: members.iter().map(|&i| crate::session::summarize(&loaded[i].2)).collect(),
-            externs: std::mem::take(&mut enc.externs),
-        });
-        for &i in &members {
-            *loaded[i].1.value.borrow_mut() = CellValue::Unloaded(island.clone());
-            result.unloaded.push(loaded[i].0.to_string());
-        }
+    let plan = plan(d, &loaded, &targets);
+    let mut result = UnloadResult {
+        skipped: plan.skipped.iter().map(|&i| loaded[i].0.to_string()).collect(),
+        ..Default::default()
+    };
+    for members in plan.islands {
+        let (key, _) = store_island(d, &loaded, &members)?;
+        result.unloaded.extend(members.iter().map(|&i| loaded[i].0.to_string()));
         result.keys.push(key);
     }
     Ok(result)
+}
+
+/// `session.trim(options)` (psychoscript 0.16.0): unloads the idle groups of bindings worth a blob.
+pub(crate) fn trim(d: &mut Driver, options: &TrimOptions) -> Result<TrimResult, SessionError> {
+    let all = options.all;
+    let idle_cells = options.idle_cells.unwrap_or(1);
+    let min_bytes = options.min_bytes.unwrap_or(16.0 * 1024.0);
+    let counter = d.shared.counter.get() as i64;
+    let loaded = loaded_bindings(d);
+    let mut idle: Vec<usize> = Vec::new();
+    let mut fresh: Vec<usize> = Vec::new();
+    {
+        let bindings = d.shared.bindings.borrow();
+        for (i, (name, _, _)) in loaded.iter().enumerate() {
+            let used = bindings.get(name).map(Entry::last_used).unwrap_or(0);
+            if !all && used as i64 > counter - idle_cells {
+                continue;
+            }
+            idle.push(i);
+            if d.trimmed.get(name) != Some(&used) {
+                fresh.push(i);
+            }
+            d.trimmed.insert(name.clone(), used);
+        }
+    }
+    let mut sizes: HashMap<usize, f64> = HashMap::new();
+    let mut size_of = |members: &[usize]| -> f64 {
+        members.iter().map(|&i| *sizes.entry(i).or_insert_with(|| crate::session::bytes_of(&loaded[i].2))).sum()
+    };
+    let reloads = d.shared.reloads.replace(0);
+    let due = all
+        || fresh.iter().any(|&i| d.trim_pinners.contains(&loaded[i].0))
+        || (!fresh.is_empty() && size_of(&fresh) >= min_bytes);
+    if !due {
+        return Ok(TrimResult { unloaded: Vec::new(), skipped: Vec::new(), reloads });
+    }
+    let plan = plan(d, &loaded, &idle);
+    d.trim_pinners = plan.pinned.iter().flat_map(|(_, by)| by.iter().cloned()).collect();
+    let islands: Vec<Vec<usize>> =
+        if all { plan.islands } else { plan.islands.into_iter().filter(|island| size_of(island) >= min_bytes).collect() };
+    let mut unloaded = Vec::new();
+    for members in islands {
+        let (_, bytes) = store_island(d, &loaded, &members)?;
+        unloaded.push(TrimGroup { names: members.iter().map(|&i| loaded[i].0.to_string()).collect(), bytes });
+    }
+    let skipped = plan
+        .pinned
+        .into_iter()
+        .filter(|(_, by)| !by.is_empty())
+        .map(|(names, by)| TrimSkip {
+            names: names.iter().map(|&i| loaded[i].0.to_string()).collect(),
+            shared_with: by.iter().map(|n| n.to_string()).collect(),
+        })
+        .collect();
+    Ok(TrimResult { unloaded, skipped, reloads })
 }
 
 /// A cell scope an island refers to, as it is now: each top-level name resolves to the session's current binding
@@ -1618,6 +1897,11 @@ fn relink(shared: &crate::session::Shared, env: &Env) -> Env {
 
 /// Loads an unloaded island back: every binding of it still unloaded gets its value again.
 pub fn fault(rt: &Rt, island: &Rc<Island>) -> JsResult<()> {
+    fault_at(rt, island, crate::interp::runner::tag())
+}
+
+/// [`fault`] for cell `current` (0 outside a cell), which becomes the bindings' last cell when later.
+pub(crate) fn fault_at(rt: &Rt, island: &Rc<Island>, current: u32) -> JsResult<()> {
     let missing = || type_error("Unloaded session binding cannot be read without a store.");
     let shared = rt.session.clone().ok_or_else(missing)?;
     let store = shared.store.clone().ok_or_else(missing)?;
@@ -1653,7 +1937,7 @@ pub fn fault(rt: &Rt, island: &Rc<Island>) -> JsResult<()> {
     for v in doc["values"].as_array().into_iter().flatten() {
         values.push(dec.value(v).ok_or_else(|| type_error(damaged().0))?);
     }
-    let current = crate::interp::runner::tag();
+    shared.reloads.set(shared.reloads.get() + 1);
     let mut bindings = shared.bindings.borrow_mut();
     for (index, cell) in island.cells.iter().enumerate() {
         if unloaded(cell) {

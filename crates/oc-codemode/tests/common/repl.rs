@@ -13,7 +13,7 @@ use oc_codemode::codemode::{CodeMode, ExecutionLimits};
 use oc_codemode::host::{
     ExtensionInvocation, Host, HostCall, HostFunction, HostValue, SimpleExtension, ToolCallError, ToolInvocation,
 };
-use oc_codemode::session::{CellOptions, Session, SessionOptions, SessionStore};
+use oc_codemode::session::{CellOptions, Session, SessionOptions, SessionStore, TrimOptions};
 use oc_codemode::tool_runtime::{ToolDef, ToolEntry};
 use serde_json::{json, Value as Json};
 
@@ -319,11 +319,15 @@ pub async fn run_script(script: &Json) -> Vec<Json> {
             "bindings" => serde_json::to_value(session.bindings()).unwrap(),
             "save" => {
                 let max = step["maxBytes"].as_u64().map(|n| n as usize);
-                let result = session.save(max).await;
-                if let Ok(bytes) = &result {
-                    saved = Some(bytes.clone());
+                match session.save_snapshot(max).await {
+                    Ok(snapshot) => {
+                        saved = Some(snapshot.bytes);
+                        let mut keys = snapshot.store_keys;
+                        keys.sort();
+                        json!({ "ok": true, "storeKeys": keys })
+                    }
+                    Err(e) => json!({ "ok": false, "error": e.0 }),
                 }
-                attempt(result.map(|_| ()), false)
             }
             "restore" => {
                 let target = match step["extensions"].as_array() {
@@ -346,6 +350,15 @@ pub async fn run_script(script: &Json) -> Vec<Json> {
                 let names = step["names"].as_array().map(|n| n.iter().filter_map(|v| v.as_str().map(String::from)).collect());
                 attempt(session.unload(names).await, true)
             }
+            "trim" => {
+                let options = &step["options"];
+                let options = TrimOptions {
+                    idle_cells: options["idleCells"].as_f64().map(|n| n as i64),
+                    min_bytes: options["minBytes"].as_f64(),
+                    all: options["all"].as_bool() == Some(true),
+                };
+                attempt(session.trim(options).await, true)
+            }
             "hooks" => json!(std::mem::take(&mut *world.hooks.lock().unwrap())),
             "store" => json!({
                 "put": std::mem::take(&mut *world.puts.lock().unwrap()),
@@ -358,9 +371,14 @@ pub async fn run_script(script: &Json) -> Vec<Json> {
     results
 }
 
-/// A save's size is ocd's own format's, not psychoscript's.
+/// A save's size, and the size of a group `trim` wrote, are ocd's own format's, not psychoscript's.
 fn normalize(value: &Json) -> Json {
     match value {
+        Json::Object(map) if map.contains_key("names") && map.get("bytes").is_some_and(Json::is_number) => {
+            let mut map = map.clone();
+            map.insert("bytes".into(), json!("N"));
+            Json::Object(map.iter().map(|(k, v)| (k.clone(), normalize(v))).collect())
+        }
         Json::String(s) if s.starts_with("The session's state takes ") => {
             let re = regex::Regex::new(r"takes \d+ bytes").unwrap();
             Json::String(re.replace(s, "takes N bytes").into_owned())

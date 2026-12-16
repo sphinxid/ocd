@@ -320,6 +320,14 @@ execution is interrupted.
   built-in, extension or bound function as `function name() { [native code] }`, a tool reference still as
   `[object Object]`, an own `toString`, `valueOf` or `Symbol.toPrimitive` on a function ignored, and the binary
   operators still refusing a function.
+- `tests/psychoscript_0_16_0.rs` — 2.5.1's move to `psychoscript` 0.16.0, whose one change to a plain run is that an
+  import or `require` of `std:<name>` is a module this runtime doesn't provide (`psychoscript-0.16.0.json`, 19
+  programs). The corpora above give the same results under 0.16.0 (re-run through 2.5.1's package).
+- `tests/repl_0_16_0.rs` — persistent sessions (`codemode_repl`) as 2.5.1 runs them (`tests/fixtures/repl-0.16.0.json`,
+  182 multi-cell scripts recorded with `tests/recorder/repl-cases.ts`): cells, concurrent cells, `bindings()` with
+  `lastUsedCell` and the bounded `sizeHint`, saves with their store keys, restores, `unload` and `trim`. Only save
+  sizes and the bytes a trimmed group took differ (ocd's snapshot format is its own); `tests/repl_snapshot.rs` covers
+  what a restore can't carry over and pins the snapshot's shape to its build id.
 - `tests/upstream_2_2.rs` — the cases upstream added in 2.2: promise jobs in V8 order (29 cases), stalled awaits,
   tool results settling like I/O, located parse errors, the nesting-depth failure, timeouts inside built-in work,
   promise-like `search` results, `for...in` over inherited keys, generator receiver checks, and extension `before`

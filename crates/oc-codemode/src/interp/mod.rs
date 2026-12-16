@@ -221,11 +221,13 @@ pub struct SessionCell {
     pub value: RefCell<CellValue>,
     /// The cell run that declared it and has not set it yet (0 once set).
     pub owner: Cell<u32>,
+    /// The latest cell that read or wrote it as it ran (psychoscript 0.16.0's `Cell.used`); 0 again after a restore.
+    pub used: Cell<u32>,
 }
 
 impl SessionCell {
     pub fn new(value: CellValue, owner: u32) -> Rc<SessionCell> {
-        Rc::new(SessionCell { value: RefCell::new(value), owner: Cell::new(owner) })
+        Rc::new(SessionCell { value: RefCell::new(value), owner: Cell::new(owner), used: Cell::new(0) })
     }
     pub fn loaded(&self) -> Option<Value> {
         match &*self.value.borrow() {
