@@ -114,6 +114,7 @@ pub const PUBLIC_EVENT_TYPES: &[&str] = &[
     "websearch.updated",
     "experimental.push.updated",
     "artifact.updated",
+    "env_secret.updated",
     "session.status",
     "session.idle",
     "tui.prompt.append",

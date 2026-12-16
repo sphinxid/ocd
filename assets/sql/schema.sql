@@ -110,6 +110,17 @@ CREATE TABLE `credential` (
           `time_created` integer NOT NULL,
           `time_updated` integer NOT NULL
         );
+CREATE TABLE `env_secret` (
+          `id` text PRIMARY KEY,
+          `name` text NOT NULL,
+          `scope` text NOT NULL,
+          `scope_key` text NOT NULL,
+          `project_id` text,
+          `value` text NOT NULL,
+          `time_created` integer NOT NULL,
+          `time_updated` integer NOT NULL,
+          CONSTRAINT `fk_env_secret_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE
+        );
 CREATE TABLE `event_sequence` (
           `aggregate_id` text PRIMARY KEY,
           `seq` integer NOT NULL,
@@ -327,6 +338,7 @@ CREATE INDEX `automation_active_idx` ON `automation` (`next_due_at`) WHERE "auto
 CREATE INDEX `blob_v2_hash_idx` ON `blob_v2` (`hash`);
 CREATE INDEX `blob_v2_session_idx` ON `blob_v2` (`session_id`,`time_created`) WHERE "blob_v2"."session_id" is not null;
 CREATE INDEX `codemode_repl_blob_ref_hash_idx` ON `codemode_repl_blob_ref` (`hash`);
+CREATE UNIQUE INDEX `env_secret_scope_key_name_idx` ON `env_secret` (`scope_key`,`name`);
 CREATE UNIQUE INDEX `event_aggregate_seq_idx` ON `event` (`aggregate_id`,`seq`);
 CREATE INDEX `event_aggregate_type_seq_idx` ON `event` (`aggregate_id`,`type`,`seq`);
 CREATE INDEX `job_session_idx` ON `job` (`session_id`);

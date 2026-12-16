@@ -1256,20 +1256,46 @@ fn v2_4_3_experimental_flag_keys() {
     );
 }
 
-/// 2.4.5 drops `recommended_api` from the registry (an unknown key now, dropped without a diagnostic) and adds the
-/// local-only `google_ai_plan` after `sqlite_fts`.
+/// 2.4.5 drops `recommended_api` from the registry (an unknown key now, dropped without a diagnostic); 2.5.1 drops
+/// `google_ai_plan`, which 2.4.5 added, the same way.
 #[test]
 fn v2_4_5_experimental_flag_keys() {
     let (encoded, d) = normalized(json!({ "experimental": {
         "browser_stream_tunnel": false, "google_ai_plan": true, "sqlite_fts": true, "recommended_api": true,
     } }));
     assert!(d.is_empty(), "{d:?}");
-    let expected = r#"{"sqlite_fts":true,"google_ai_plan":true,"browser_stream_tunnel":false}"#;
+    let expected = r#"{"sqlite_fts":true,"browser_stream_tunnel":false}"#;
     assert_eq!(serde_json::to_string(&encoded["experimental"]).unwrap(), expected);
     let info = Info::decode(&encoded).unwrap();
     assert_eq!(serde_json::to_string(&info.experimental).unwrap(), expected);
     let experimental = info.experimental.unwrap();
-    assert_eq!(["google_ai_plan", "recommended_api"].map(|k| experimental.flag(k)), [Some(true), None]);
+    assert_eq!(["google_ai_plan", "recommended_api"].map(|k| experimental.flag(k)), [None, None]);
+}
+
+/// 2.5.1's six new flags are `experimental` booleans in registry order: `model_promotions` and `model_speeds` after
+/// `console_watches`, `litellm` after `sqlite_fts`, `identities` after `browser_stream_tunnel`, `mcp_apps` and
+/// `env_secrets` after `rich_media`; a non-boolean is dropped with a diagnostic.
+#[test]
+fn v2_5_1_experimental_flag_keys() {
+    let (encoded, d) = normalized(json!({ "experimental": {
+        "env_secrets": true, "mcp_apps": false, "identities": true, "litellm": false, "model_speeds": true,
+        "model_promotions": true, "rich_media": false, "browser_stream_tunnel": true, "sqlite_fts": true,
+        "console_watches": false, "full_codemode": true,
+    } }));
+    assert!(d.is_empty(), "{d:?}");
+    let expected = r#"{"console_watches":false,"model_promotions":true,"model_speeds":true,"full_codemode":true,"sqlite_fts":true,"litellm":false,"browser_stream_tunnel":true,"identities":true,"rich_media":false,"mcp_apps":false,"env_secrets":true}"#;
+    assert_eq!(serde_json::to_string(&encoded["experimental"]).unwrap(), expected);
+    let info = Info::decode(&encoded).unwrap();
+    assert_eq!(serde_json::to_string(&info.experimental).unwrap(), expected);
+    let experimental = info.experimental.unwrap();
+    assert_eq!(
+        ["model_promotions", "model_speeds", "litellm", "identities", "mcp_apps", "env_secrets"].map(|k| experimental.flag(k)),
+        [Some(true), Some(true), Some(false), Some(true), Some(false), Some(true)]
+    );
+
+    let (encoded, d) = normalized(json!({ "experimental": { "env_secrets": "yes", "mcp_apps": true } }));
+    assert_eq!(paths(&d, DiagnosticKind::Invalid), pv(&[&["experimental", "env_secrets"]]));
+    assert_eq!(encoded["experimental"], json!({ "mcp_apps": true }));
 }
 
 /// 2.4.6 `experimental` keys: the `codemode_repl` and `rich_media` flags, and `machine_relays` (`false` or a list of
@@ -1278,7 +1304,7 @@ fn v2_4_5_experimental_flag_keys() {
 fn v2_4_6_experimental_keys() {
     let (encoded, d) = normalized(json!({ "experimental": {
         "machine_relays": ["https://relay.example.com", "http://127.0.0.1:3340", "https://[::1]:8443/path"],
-        "rich_media": true, "codemode_repl": true, "model_speeds": true, "location_idle_timeout": false,
+        "rich_media": true, "codemode_repl": true, "location_idle_timeout": false,
     } }));
     assert!(d.is_empty(), "{d:?}");
     let expected = r#"{"codemode_repl":true,"rich_media":true,"location_idle_timeout":false,"machine_relays":["https://relay.example.com","http://127.0.0.1:3340","https://[::1]:8443/path"]}"#;
@@ -1286,7 +1312,7 @@ fn v2_4_6_experimental_keys() {
     let info = Info::decode(&encoded).unwrap();
     assert_eq!(serde_json::to_string(&info.experimental).unwrap(), expected);
     let experimental = info.experimental.unwrap();
-    assert_eq!(["codemode_repl", "rich_media", "model_speeds"].map(|k| experimental.flag(k)), [Some(true), Some(true), None]);
+    assert_eq!(["codemode_repl", "rich_media", "nope"].map(|k| experimental.flag(k)), [Some(true), Some(true), None]);
 
     let (encoded, d) = normalized(json!({ "experimental": { "machine_relays": false } }));
     assert!(d.is_empty(), "{d:?}");
@@ -1356,8 +1382,8 @@ fn relay_urls() {
 /// 2.4.1 `experimental` keys (`normalization.test.ts`): every registered flag as a boolean, `all_flags`,
 /// `video_generate` (a boolean or `{model}` like `image_generate`), `part_rows` and the deprecated `codemode_vm`
 /// (the retired `codemodeVm` alias is ignored), in the schema's key order. The retired `background_compaction` and
-/// `shell_timeout_background` are dropped without a diagnostic, like any unknown key, and so are `mcp_events` and
-/// 2.4.6's retired `model_speeds`.
+/// `shell_timeout_background` are dropped without a diagnostic, like any unknown key, and so is `mcp_events`.
+/// (`model_speeds`, retired in 2.4.6, is a flag again in 2.5.1.)
 #[test]
 fn v2_4_1_experimental_keys() {
     let (encoded, d) = normalized(json!({ "experimental": {
@@ -1369,7 +1395,7 @@ fn v2_4_1_experimental_keys() {
         "portable_shell_scanner": true,
     } }));
     assert!(d.is_empty(), "{d:?}");
-    let expected = r#"{"portable_shell_scanner":true,"codemode_vm":false,"all_flags":true,"todo":true,"media_blob":true,"artifacts":true,"console_watches":false,"full_codemode":true,"machines":true,"home_memory":false,"project_overlay":true,"opencode_api":false,"sqlite_fts":true,"video_generate":{"model":{"providerID":"xai","model":"grok-imagine-video"}},"part_rows":true,"image_generate":{"model":{"providerID":"openai","model":"gpt-image-2"}},"subagent_depth":0}"#;
+    let expected = r#"{"portable_shell_scanner":true,"codemode_vm":false,"all_flags":true,"todo":true,"media_blob":true,"artifacts":true,"console_watches":false,"model_speeds":false,"full_codemode":true,"machines":true,"home_memory":false,"project_overlay":true,"opencode_api":false,"sqlite_fts":true,"video_generate":{"model":{"providerID":"xai","model":"grok-imagine-video"}},"part_rows":true,"image_generate":{"model":{"providerID":"openai","model":"gpt-image-2"}},"subagent_depth":0}"#;
     assert_eq!(serde_json::to_string(&encoded["experimental"]).unwrap(), expected);
     let info = Info::decode(&encoded).unwrap();
     assert_eq!(serde_json::to_string(&info.experimental).unwrap(), expected);

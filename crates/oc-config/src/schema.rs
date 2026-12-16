@@ -1783,10 +1783,17 @@ pub struct Experimental {
     /// Flag: OpenCode Console watches (`oc_core::console_watches`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub console_watches: Option<bool>,
+    /// Flag: models.dev promotions sent with models (2.5.1; accepted, not ported yet).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_promotions: Option<bool>,
+    /// Opt-in-only flag: service tiers offered as speeds of a model (2.5.1; accepted, not ported yet).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_speeds: Option<bool>,
     /// Flag: the full Code Mode work in progress.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub full_codemode: Option<bool>,
-    /// Opt-in-only flag: Code Mode top-level declarations kept across execute calls (2.4.6; needs `full_codemode`).
+    /// Flag: Code Mode top-level declarations kept across execute calls (2.4.6; needs `full_codemode`; opt-in only until
+    /// 2.5.1).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codemode_repl: Option<bool>,
     /// Flag: `agent()` and `llm()` in Code Mode scripts (2.4.3; accepted, not ported yet).
@@ -1813,15 +1820,24 @@ pub struct Experimental {
     /// Flag: the SQLite full-text index of sessions (2.4.1; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sqlite_fts: Option<bool>,
-    /// Local-only flag: Sign in with Google (AI Ultra) (2.4.5; never on in an ocd build).
+    /// Flag: LiteLLM in /connect (2.5.1; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub google_ai_plan: Option<bool>,
+    pub litellm: Option<bool>,
     /// Flag: the browser stream tunnel (2.4.3; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub browser_stream_tunnel: Option<bool>,
+    /// Flag: identities named by providers and remote MCP servers (2.5.1; accepted, not ported yet).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identities: Option<bool>,
     /// Flag: videos in the TUI (2.4.6; accepted, not ported: nothing reads it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rich_media: Option<bool>,
+    /// Flag: MCP Apps (2.5.1; accepted, not ported yet).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_apps: Option<bool>,
+    /// Opt-in-only flag: write-only environment secrets (2.5.1; accepted, not ported yet).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env_secrets: Option<bool>,
     /// Settings for the generate_video tool: `false` turns the tool off, `{model}` sets its preferred model
     /// (accepted; video generation is not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1858,6 +1874,8 @@ impl Experimental {
             "media_blob" => self.media_blob,
             "artifacts" => self.artifacts,
             "console_watches" => self.console_watches,
+            "model_promotions" => self.model_promotions,
+            "model_speeds" => self.model_speeds,
             "full_codemode" => self.full_codemode,
             "codemode_repl" => self.codemode_repl,
             "codemode_agents" => self.codemode_agents,
@@ -1868,9 +1886,12 @@ impl Experimental {
             "mcp_skills" => self.mcp_skills,
             "compaction_jobs" => self.compaction_jobs,
             "sqlite_fts" => self.sqlite_fts,
-            "google_ai_plan" => self.google_ai_plan,
+            "litellm" => self.litellm,
             "browser_stream_tunnel" => self.browser_stream_tunnel,
+            "identities" => self.identities,
             "rich_media" => self.rich_media,
+            "mcp_apps" => self.mcp_apps,
+            "env_secrets" => self.env_secrets,
             _ => None,
         }
     }
@@ -1887,6 +1908,8 @@ impl Decode for Experimental {
             media_blob: opt(o, "media_blob")?,
             artifacts: opt(o, "artifacts")?,
             console_watches: opt(o, "console_watches")?,
+            model_promotions: opt(o, "model_promotions")?,
+            model_speeds: opt(o, "model_speeds")?,
             full_codemode: opt(o, "full_codemode")?,
             codemode_repl: opt(o, "codemode_repl")?,
             codemode_agents: opt(o, "codemode_agents")?,
@@ -1897,9 +1920,12 @@ impl Decode for Experimental {
             mcp_skills: opt(o, "mcp_skills")?,
             compaction_jobs: opt(o, "compaction_jobs")?,
             sqlite_fts: opt(o, "sqlite_fts")?,
-            google_ai_plan: opt(o, "google_ai_plan")?,
+            litellm: opt(o, "litellm")?,
             browser_stream_tunnel: opt(o, "browser_stream_tunnel")?,
+            identities: opt(o, "identities")?,
             rich_media: opt(o, "rich_media")?,
+            mcp_apps: opt(o, "mcp_apps")?,
+            env_secrets: opt(o, "env_secrets")?,
             video_generate: opt(o, "video_generate")?,
             part_rows: opt(o, "part_rows")?,
             image_generate: opt(o, "image_generate")?,

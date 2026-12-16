@@ -146,8 +146,13 @@ async fn repl_in_a_session() {
         dir
     };
     let on = project("on", json!({ "full_codemode": true, "codemode_repl": true }));
-    // The REPL needs full Code Mode; `all_flags` doesn't turn it on (opt-in only).
-    let full_only = project("full", json!({ "full_codemode": true, "all_flags": true }));
+    // The REPL needs full Code Mode. Since 2.5.1 it is no longer opt-in only, so `all_flags` turns it on (with
+    // full Code Mode) and a flag's own `false` still wins.
+    let full_only = project("full", json!({ "full_codemode": true, "all_flags": true, "codemode_repl": false, "machines": false }));
+    let all_flags = project(
+        "allflags",
+        json!({ "all_flags": true, "machines": false, "home_memory": false, "console_watches": false, "sqlite_fts": false, "project_overlay": false }),
+    );
     let repl_only = project("replonly", json!({ "codemode_repl": true }));
 
     let global = oc_util::Global::acquire().unwrap();
@@ -177,7 +182,7 @@ async fn repl_in_a_session() {
     };
 
     // The flag applies only with full Code Mode.
-    for (dir, repl) in [(&on, true), (&full_only, false), (&repl_only, false)] {
+    for (dir, repl) in [(&on, true), (&full_only, false), (&all_flags, true), (&repl_only, false)] {
         let s = session(dir).await;
         let selected = engine.select(&s.id).await.unwrap();
         assert_eq!(selected.snapshot.repl, repl, "{}", dir.display());

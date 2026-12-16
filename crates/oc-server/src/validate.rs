@@ -29,9 +29,28 @@ struct Doc {
     bodies: HashMap<String, Value>,
 }
 
+/// String patterns the server checks after the length checks that the document leaves out (`Schema.isPattern` with a
+/// full regular expression exports no `pattern`), by component and property: 2.5.1's `EnvSecret.Name` and the secret
+/// value of `EnvSecret.SetInput` (`schema/env-secret.ts`). The text is the JavaScript source Effect's message shows.
+const UNEXPORTED_PATTERNS: &[(&str, Option<&str>, &str)] =
+    &[("EnvSecret.Name", None, "^[A-Z_][A-Z0-9_]*$"), ("EnvSecret.SetInput", Some("value"), r"^[^\0]+$")];
+
+/// The key that carries an [`UNEXPORTED_PATTERNS`] entry in the loaded document.
+const LATE_PATTERN: &str = "x-ocd-pattern";
+
 static DOC: LazyLock<Doc> = LazyLock::new(|| {
     let doc: Value = serde_json::from_str(crate::OPENAPI_JSON).expect("embedded openapi.json parses");
-    let components = doc.pointer("/components/schemas").and_then(Value::as_object).cloned().unwrap_or_default();
+    let mut components = doc.pointer("/components/schemas").and_then(Value::as_object).cloned().unwrap_or_default();
+    for (component, property, pattern) in UNEXPORTED_PATTERNS {
+        let Some(schema) = components.get_mut(*component) else { continue };
+        let target = match property {
+            Some(property) => schema.pointer_mut(&format!("/properties/{property}")),
+            None => Some(schema),
+        };
+        if let Some(Value::Object(target)) = target {
+            target.insert(LATE_PATTERN.into(), Value::String((*pattern).into()));
+        }
+    }
     let mut bodies = HashMap::new();
     if let Some(paths) = doc.get("paths").and_then(Value::as_object) {
         for item in paths.values() {
@@ -129,6 +148,9 @@ fn deref(schema: &Value) -> (&Value, Option<&str>) {
     let mut current = schema;
     let mut name = None;
     for _ in 0..16 {
+        if let Some(annotated) = annotated_ref(current) {
+            current = annotated;
+        }
         let Some(r) = current.get("$ref").and_then(Value::as_str) else { break };
         let n = r.rsplit('/').next().unwrap_or(r);
         name.get_or_insert(n);
@@ -139,6 +161,22 @@ fn deref(schema: &Value) -> (&Value, Option<&str>) {
         }
     }
     (current, name)
+}
+
+/// `Schema.annotateKey` on a reference (2.5.1's `sessionID` of the MCP App routes): the document writes
+/// `allOf: [{$ref}, {description}]` with nothing else, which is the referenced schema.
+fn annotated_ref(schema: &Value) -> Option<&Value> {
+    let object = schema.as_object()?;
+    let all = object.get("allOf")?.as_array()?;
+    if object.keys().any(|k| k != "allOf" && k != "description") {
+        return None;
+    }
+    let mut refs = all.iter().filter(|m| m.get("$ref").is_some());
+    let target = refs.next()?;
+    let annotations_only = all.iter().all(|m| {
+        m.get("$ref").is_some() || m.as_object().is_some_and(|o| o.keys().all(|k| k == "description"))
+    });
+    (refs.next().is_none() && annotations_only).then_some(target)
 }
 
 fn literals(schema: &Value) -> Option<&Vec<Value>> {
@@ -284,6 +322,11 @@ fn check(schema: &Value, name: Option<&str>, v: &Value, path: &mut Vec<Seg>) -> 
                 && len > max
             {
                 return Err(issue(path, format!("Expected a value with a length of at most {max}")));
+            }
+            if let Some(p) = schema.get(LATE_PATTERN).and_then(Value::as_str)
+                && regex::Regex::new(&p.replace(r"\0", r"\x00")).is_ok_and(|re| !re.is_match(s))
+            {
+                return Err(issue(path, format!("Expected a string matching the RegExp {p}")));
             }
             Ok(())
         }
@@ -455,7 +498,14 @@ fn candidate_types(schema: &Value) -> Vec<&'static str> {
         Some("boolean") => vec!["boolean"],
         Some("null") => vec!["null"],
         Some("array") => vec!["array"],
-        Some("object") if is_empty_object(schema) => vec!["string", "number", "boolean", "object", "array"],
+        // An empty struct takes arrays too; a record (`{type: object}` alone, `Schema.Record(String, Unknown)`)
+        // only objects.
+        Some("object") if is_empty_object(schema) && schema.get("properties").is_some() => {
+            vec!["string", "number", "boolean", "object", "array"]
+        }
+        Some("object") if is_empty_object(schema) && schema.as_object().is_some_and(|o| o.len() > 1) => {
+            vec!["string", "number", "boolean", "object", "array"]
+        }
         Some("object") => vec!["object"],
         _ => ALL.to_vec(),
     }
@@ -738,5 +788,40 @@ mod tests {
         assert_eq!(starts_with_prefix("^ses").as_deref(), Some("ses"));
         assert_eq!(starts_with_prefix("^msg_").as_deref(), Some("msg_"));
         assert_eq!(starts_with_prefix("^[^#]+$"), None);
+    }
+
+    /// 2.5.1's new request bodies, as the 2.5.1 binary answers them: `EnvSecret.Name`'s lengths before its pattern,
+    /// the secret value's NUL check, a `sessionID` annotated with `allOf`, and a record that isn't an array.
+    #[test]
+    fn v2_5_1_bodies() {
+        let set = |body: Value| msg("experimental.secret.set", body);
+        let pattern = "Expected a string matching the RegExp ^[A-Z_][A-Z0-9_]*$\n  at [\"name\"]";
+        assert_eq!(set(json!({"name": "TOKEN", "value": "a\nb", "scope": "global", "x": 1})), None);
+        assert_eq!(set(json!({"name": "bad-name", "value": "v", "scope": "global"})).unwrap(), pattern);
+        assert_eq!(
+            set(json!({"name": "", "value": "v", "scope": "global"})).unwrap(),
+            "Expected a value with a length of at least 1\n  at [\"name\"]"
+        );
+        assert_eq!(
+            set(json!({"name": "a".repeat(129), "value": "v", "scope": "global"})).unwrap(),
+            "Expected a value with a length of at most 128\n  at [\"name\"]"
+        );
+        assert_eq!(
+            set(json!({"name": "TOKEN", "value": "a\u{0}", "scope": "global"})).unwrap(),
+            "Expected a string matching the RegExp ^[^\\0]+$\n  at [\"value\"]"
+        );
+        let resource = |body: Value| msg("experimental.mcp.app.resource", body);
+        assert_eq!(resource(json!({"sessionID": "ses_1", "uri": "ui://x"})), None);
+        assert_eq!(
+            resource(json!({"sessionID": "nope", "uri": "ui://x"})).unwrap(),
+            "Expected a string starting with \"ses\"\n  at [\"sessionID\"]"
+        );
+        let call = |body: Value| msg("experimental.mcp.app.call", body);
+        assert_eq!(call(json!({"sessionID": "ses_1", "name": "t", "arguments": null})), None);
+        assert_eq!(call(json!({"sessionID": "ses_1", "name": "t", "arguments": {"a": [1]}})), None);
+        assert_eq!(
+            call(json!({"sessionID": "ses_1", "name": "t", "arguments": [1]})).unwrap(),
+            "Expected object | null\n  at [\"arguments\"]"
+        );
     }
 }

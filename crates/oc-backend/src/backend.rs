@@ -51,6 +51,26 @@ impl Engine {
         }
         Ok(())
     }
+
+    /// `EnvSecretHandler.requireEnabled` (2.5.1): the request's location must turn on `env_secrets`. The routes take
+    /// no location of their own, so a request naming a directory that doesn't exist is a defect (500), as upstream's
+    /// handler dies on it.
+    async fn require_env_secrets(&self, ctx: &RequestContext) -> Result<(), ApiError> {
+        let loc = self.locations.get(&ctx.location.directory).await.map_err(|e| defect(format!("{e:?}")))?;
+        if oc_config::flag::enabled(&loc.location.entries, "env_secrets") {
+            return Ok(());
+        }
+        Err(ApiError::forbidden("Environment secrets are disabled; enable experimental.env_secrets."))
+    }
+
+    /// `McpTool`'s `enabled` (2.5.1): the location must turn on `mcp_apps` for a view's routes.
+    async fn require_mcp_apps(&self, ctx: &RequestContext) -> Result<(), ApiError> {
+        let loc = self.locations.get(&ctx.location.directory).await?;
+        if oc_config::flag::enabled(&loc.location.entries, "mcp_apps") {
+            return Ok(());
+        }
+        Err(ApiError::forbidden("MCP Apps are not enabled"))
+    }
 }
 
 /// Not available until oc-core grows the service (documented in README).
@@ -1187,6 +1207,45 @@ impl Backend for Engine {
         Ok(crate::client_mcp::attach(m, req.name, loc.key.clone(), self.app.bus.subscribe()))
     }
 
+    /// `experimental.mcp.app.resource` (2.5.1, `McpTool.appResource`): while `mcp_apps` is off, a 403 before the
+    /// session or server is looked up. MCP Apps come with S13 of the 2.5.1 catch-up; until then the route answers
+    /// as an operation not yet ported does when the flag is on.
+    async fn experimental_mcp_app_resource(
+        &self,
+        ctx: &RequestContext,
+        _req: ExperimentalMcpAppResourceRequest,
+    ) -> Result<McpResourceContent, ApiError> {
+        self.require_mcp_apps(ctx).await?;
+        Err(ApiError::not_implemented("experimental.mcp.app.resource"))
+    }
+
+    /// `experimental.mcp.app.call` (2.5.1, `McpTool.appCall`): as `experimental.mcp.app.resource`.
+    async fn experimental_mcp_app_call(&self, ctx: &RequestContext, _req: ExperimentalMcpAppCallRequest) -> Result<McpAppCallResult, ApiError> {
+        self.require_mcp_apps(ctx).await?;
+        Err(ApiError::not_implemented("experimental.mcp.app.call"))
+    }
+
+    // ---- environment secrets ------------------------------------------------------------------
+
+    /// `experimental.secret.list` (2.5.1 `handlers/env-secret.ts`): a 403 while `env_secrets` is off where the
+    /// request names its location. The store comes with S11 of the 2.5.1 catch-up.
+    async fn experimental_secret_list(&self, ctx: &RequestContext, _req: ExperimentalSecretListRequest) -> Result<Vec<EnvSecretSummary>, ApiError> {
+        self.require_env_secrets(ctx).await?;
+        Err(ApiError::not_implemented("experimental.secret.list"))
+    }
+
+    /// `experimental.secret.set`: as `experimental.secret.list`.
+    async fn experimental_secret_set(&self, ctx: &RequestContext, _req: ExperimentalSecretSetRequest) -> Result<EnvSecretSummary, ApiError> {
+        self.require_env_secrets(ctx).await?;
+        Err(ApiError::not_implemented("experimental.secret.set"))
+    }
+
+    /// `experimental.secret.remove`: as `experimental.secret.list`.
+    async fn experimental_secret_remove(&self, ctx: &RequestContext, _req: ExperimentalSecretRemoveRequest) -> Result<(), ApiError> {
+        self.require_env_secrets(ctx).await?;
+        Err(ApiError::not_implemented("experimental.secret.remove"))
+    }
+
     // ---- credential ---------------------------------------------------------------------------
 
     async fn credential_list(&self, _ctx: &RequestContext, _req: CredentialListRequest) -> Result<Vec<CredentialEntry>, ApiError> {
@@ -2219,7 +2278,9 @@ impl Backend for Engine {
         let dir = self.app.global.config.clone();
         let patch = oc_config::load::Patch {
             shell: req.body.shell,
-            title_model: req.body.agents.and_then(|a| a.title).and_then(|t| t.model),
+            // 2.5.1 takes any agent's model and the `mcp_apps`/`env_secrets` keys (batch S2 of the 2.5.1
+            // catch-up); until then only the title agent's model is written, as in 2.4.6.
+            title_model: req.body.agents.and_then(|mut a| a.shift_remove("title")).and_then(|t| t.model),
         };
         tokio::task::spawn_blocking(move || oc_config::load::update(&dir, &patch))
             .await

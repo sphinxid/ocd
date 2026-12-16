@@ -118,7 +118,7 @@ fn the_upgrade_gives_files_the_old_store_wrote_a_row_each_then_names_them_by_has
     assert_eq!(files(&blobs), left);
     assert_eq!(std::fs::read(blobs.join(sha256(&PNG))).unwrap(), PNG);
     let n: i64 = db.with(|c| c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0))).unwrap();
-    assert_eq!(n, 74);
+    assert_eq!(n, 75);
 }
 
 /// A database with no old blob folder migrates to an empty catalog.
@@ -156,4 +156,120 @@ fn blob_ids_are_strict() {
     assert!(!blob_migration::is_id("blob_0123456789AbAAAAAAAAAAAAAA"));
     assert!(!blob_migration::is_id("blob_0123456789ab../../../etc/"));
     assert!(!blob_migration::is_id("notes.txt"));
+}
+
+/// Old blob files after the catalog migration, as `Database::open` runs it: `before_blob_v2` plus the catalog, so a
+/// test can change a file before the hash migration reads it.
+fn after_catalog(dir: &std::path::Path, names: &[&str]) -> std::path::PathBuf {
+    let blobs = dir.join(blob_migration::DIRECTORY);
+    std::fs::create_dir_all(&blobs).unwrap();
+    for name in names {
+        std::fs::write(blobs.join(name), PNG).unwrap();
+    }
+    let c = before_blob_v2(&dir.join("opencode.db"));
+    for st in statements(BLOB_IDS[0]) {
+        c.execute_batch(st).unwrap();
+    }
+    blob_migration::adopt_legacy_blobs(&c, &blobs).unwrap();
+    c.execute("INSERT INTO migration (id, time_completed) VALUES (?, 0)", [BLOB_IDS[0]]).unwrap();
+    blobs
+}
+
+fn blob_rows(db: &Database) -> Vec<String> {
+    db.with(|c| {
+        let mut s = c.prepare("SELECT id FROM blob_v2 ORDER BY id")?;
+        let rows = s.query_map([], |r| r.get(0))?;
+        rows.collect()
+    })
+    .unwrap()
+}
+
+/// 2.5.1 `blob-store.test.ts` "the upgrade drops a blob whose file can't be read rather than holding up startup": a
+/// file no retry can read (a symlink to itself fails with `ELOOP`) loses its row, the others are kept.
+// Creating a file symlink can require elevated privileges on Windows.
+#[cfg(unix)]
+#[test]
+fn the_upgrade_drops_a_blob_whose_file_cant_be_read_rather_than_holding_up_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let kept = oc_schema::id::descending("blob");
+    let broken = oc_schema::id::descending("blob");
+    let blobs = after_catalog(dir.path(), &[&kept, &broken]);
+    std::fs::remove_file(blobs.join(&broken)).unwrap();
+    std::os::unix::fs::symlink(blobs.join(&broken), blobs.join(&broken)).unwrap();
+
+    let db = Database::open(&dir.path().join("opencode.db"), dir.path()).unwrap();
+    assert_eq!(blob_rows(&db), [kept.clone()]);
+    let hash: String = db.with(|c| c.query_row("SELECT hash FROM blob_v2 WHERE id = ?", [&kept], |r| r.get(0))).unwrap();
+    assert_eq!(std::fs::read(blobs.join(hash)).unwrap(), PNG);
+}
+
+/// 2.5.1 (#69195): a lock or a full file table (`EBUSY`, `EAGAIN`, `EMFILE`, `ENFILE`) fails the hash migration,
+/// which rolls back (no row, no migration record, the old files where they were) and runs again at the next start;
+/// any other read error still drops the row.
+#[test]
+fn a_transient_read_error_fails_the_upgrade_which_runs_again_at_the_next_start() {
+    let mut transient = vec![std::io::Error::from(std::io::ErrorKind::ResourceBusy)];
+    #[cfg(unix)]
+    transient.extend([libc::EBUSY, libc::EAGAIN, libc::EMFILE, libc::ENFILE].map(std::io::Error::from_raw_os_error));
+    #[cfg(windows)]
+    transient.extend([4, 32, 33].map(std::io::Error::from_raw_os_error));
+    for error in transient {
+        assert!(blob_migration::is_transient(&error), "{error:?}");
+        let label = format!("{error:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let first = oc_schema::id::descending("blob");
+        let busy = oc_schema::id::descending("blob");
+        let blobs = after_catalog(dir.path(), &[&first, &busy]);
+        let path = dir.path().join("opencode.db");
+
+        let failing = busy.clone();
+        let error = std::cell::Cell::new(Some(error));
+        let opened = blob_migration::with_hash_override(
+            move |file| match file.file_name().and_then(|n| n.to_str()) == Some(failing.as_str()) {
+                true => Err(error.take().unwrap_or_else(|| std::io::Error::other("asked twice"))),
+                false => blob_migration::hash_file(file),
+            },
+            || Database::open(&path, dir.path()),
+        );
+        assert!(opened.is_err(), "{label}");
+        {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            let done: Vec<String> =
+                c.prepare("SELECT id FROM migration ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+            assert!(done.contains(&BLOB_IDS[0].to_string()), "{label}");
+            assert!(!done.contains(&BLOB_IDS[1].to_string()), "{label}");
+            let columns: Vec<String> =
+                c.prepare("PRAGMA table_info(blob_v2)").unwrap().query_map([], |r| r.get(1)).unwrap().collect::<Result<_, _>>().unwrap();
+            assert!(!columns.contains(&"hash".to_string()), "{label}");
+            let exists: Option<i64> =
+                c.query_row("SELECT 1 FROM sqlite_master WHERE name = '__new_blob_v2'", [], |r| r.get(0)).ok();
+            assert_eq!(exists, None, "{label}");
+        }
+        let mut names = vec![first.clone(), busy.clone()];
+        names.sort();
+        assert_eq!(files(&blobs), names, "{label}");
+
+        // The next start reads the file and finishes the upgrade.
+        let db = Database::open(&path, dir.path()).unwrap();
+        assert_eq!(blob_rows(&db), names, "{label}");
+        assert_eq!(files(&blobs), [sha256(&PNG)], "{label}");
+    }
+
+    // Any other error still drops the row, without failing the upgrade.
+    let dir = tempfile::tempdir().unwrap();
+    let kept = oc_schema::id::descending("blob");
+    let denied = oc_schema::id::descending("blob");
+    after_catalog(dir.path(), &[&kept, &denied]);
+    let path = dir.path().join("opencode.db");
+    let failing = denied.clone();
+    let db = blob_migration::with_hash_override(
+        move |file| match file.file_name().and_then(|n| n.to_str()) == Some(failing.as_str()) {
+            true => Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            false => blob_migration::hash_file(file),
+        },
+        || Database::open(&path, dir.path()),
+    )
+    .unwrap();
+    assert_eq!(blob_rows(&db), [kept]);
+    assert!(!blob_migration::is_transient(&std::io::Error::from(std::io::ErrorKind::NotFound)));
 }

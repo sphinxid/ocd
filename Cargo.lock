@@ -2907,6 +2907,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "hex",
+ "libc",
  "oc-schema",
  "oc-util",
  "parking_lot",

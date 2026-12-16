@@ -93,6 +93,30 @@ impl Call {
         Ok(Some(v.to_string()))
     }
 
+    /// [`Self::query_str`] for a string with length checks, which come before its pattern (2.5.1 `EnvSecret.Name`);
+    /// lengths count UTF-16 units, as JavaScript does.
+    pub fn query_str_len(
+        &self,
+        name: &str,
+        min: Option<usize>,
+        max: Option<usize>,
+        pattern: Option<&'static str>,
+    ) -> Result<Option<String>, ApiError> {
+        let Some(v) = self.query_raw(name) else { return Ok(None) };
+        let len = v.encode_utf16().count();
+        if let Some(min) = min
+            && len < min
+        {
+            return Err(query_issue(name, format!("Expected a value with a length of at least {min}")));
+        }
+        if let Some(max) = max
+            && len > max
+        {
+            return Err(query_issue(name, format!("Expected a value with a length of at most {max}")));
+        }
+        self.query_str(name, pattern)
+    }
+
     /// A literal union (`Schema.Literals`): unknown values fail with `Expected <expected>`, where
     /// `expected` is the schema identifier (`Vcs.Mode`) or the literals (`"asc" | "desc"`).
     pub fn query_enum<T: DeserializeOwned>(&self, name: &str, expected: &str) -> Result<Option<T>, ApiError> {

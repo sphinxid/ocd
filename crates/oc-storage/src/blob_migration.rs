@@ -77,20 +77,74 @@ pub fn hash_file(file: &Path) -> std::io::Result<String> {
     Ok(hex::encode(hash.finalize()))
 }
 
+/// Whether a read error clears up on its own (2.5.1, #69195): a lock (`EBUSY`, `EAGAIN`) or a full file table
+/// (`EMFILE`, `ENFILE`), as Node names them. On Windows those are the codes libuv turns into `EBUSY` and `EMFILE`.
+pub fn is_transient(error: &std::io::Error) -> bool {
+    if matches!(error.kind(), std::io::ErrorKind::ResourceBusy | std::io::ErrorKind::WouldBlock) {
+        return true;
+    }
+    let Some(code) = error.raw_os_error() else { return false };
+    #[cfg(unix)]
+    {
+        [libc::EBUSY, libc::EAGAIN, libc::EMFILE, libc::ENFILE].contains(&code)
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_TOO_MANY_OPEN_FILES (EMFILE), ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION (EBUSY).
+        [4, 32, 33].contains(&code)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = code;
+        false
+    }
+}
+
+thread_local! {
+    static HASH_OVERRIDE: std::cell::RefCell<Option<Box<dyn Fn(&Path) -> std::io::Result<String>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `body` with `hash` standing in for [`hash_file`] in [`hash_rows`] on this thread, for tests that need a read
+/// error no file system gives on demand.
+#[doc(hidden)]
+pub fn with_hash_override<R>(hash: impl Fn(&Path) -> std::io::Result<String> + 'static, body: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            HASH_OVERRIDE.with(|o| *o.borrow_mut() = None);
+        }
+    }
+    HASH_OVERRIDE.with(|o| *o.borrow_mut() = Some(Box::new(hash)));
+    let _reset = Reset;
+    body()
+}
+
+fn hash_for_migration(file: &Path) -> std::io::Result<String> {
+    HASH_OVERRIDE.with(|o| match o.borrow().as_ref() {
+        Some(hash) => hash(file),
+        None => hash_file(file),
+    })
+}
+
 /// The middle of `20261202041631_blob_hash`: every `blob_v2` row whose file can be read is copied into
-/// `__new_blob_v2` with its file's hash. A row whose file is gone or unreadable could never be read, so it isn't
-/// carried over.
+/// `__new_blob_v2` with its file's hash. A lock or a full file table clears up on its own, so those fail the
+/// migration, which rolls back and runs again at the next start (2.5.1). Retrying can't fix any other error (a missing
+/// or permanently unreadable file), so that row isn't carried over rather than keeping the server from starting.
 pub fn hash_rows(c: &Connection, directory: Option<&Path>) -> anyhow::Result<Vec<Hashed>> {
     let ids: Vec<String> = c.prepare("SELECT id FROM blob_v2")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
     let mut hashed = Vec::new();
     for id in ids {
         let result = match directory {
-            Some(dir) => hash_file(&dir.join(&id)),
+            Some(dir) => hash_for_migration(&dir.join(&id)),
             None => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no data folder")),
         };
         match result {
             Ok(hash) => hashed.push(Hashed { id, hash }),
-            Err(cause) => tracing::warn!(id, %cause, "dropped a blob whose file could not be read"),
+            Err(error) if is_transient(&error) => {
+                return Err(anyhow::Error::new(error).context(format!("could not read blob {id}; the upgrade runs again at the next start")));
+            }
+            Err(error) => tracing::warn!(id, %error, "dropped a blob whose file could not be read"),
         }
     }
     for row in &hashed {

@@ -163,8 +163,10 @@ async fn full_codemode_end_to_end() {
                 "models": {"m1": {"name": "Mock One", "limit": {"context": 100000, "output": 4096}}}
             }}
         });
+        // `all_flags` turns the Code Mode REPL on too since 2.5.1; these programs are about tools and background
+        // scripts, so the REPL stays off.
         if let Some(flag) = flag {
-            config["experimental"] = json!({ "full_codemode": flag, "all_flags": true });
+            config["experimental"] = json!({ "full_codemode": flag, "all_flags": true, "codemode_repl": false });
         }
         std::fs::write(dir.join("opencode.json"), config.to_string()).unwrap();
         dir

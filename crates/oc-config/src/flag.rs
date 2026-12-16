@@ -9,6 +9,10 @@
 //! features are on by default there: MCP Events are on for every connection, automations read the top-level
 //! `automations` setting (`oc_core::automation::settings_of`), and video generation is on while a connected provider
 //! has a video model (`experimental.video_generate: false` turns the tool off).
+//!
+//! 2.5.1 adds `model_promotions`, `model_speeds` (back, opt-in only), `litellm`, `identities`, `mcp_apps` and
+//! `env_secrets` (opt-in only), removes `google_ai_plan` (its sign-in is on in every build) and makes `codemode_repl`
+//! an ordinary flag, so `all` and `all_flags` turn it on too.
 
 use indexmap::IndexMap;
 
@@ -30,10 +34,18 @@ pub const REGISTRY: &[(&str, &str)] = &[
         "console_watches",
         "Watch Slack threads, GitHub pull requests, issues, commits and Actions runs, and the workspace's MCP servers' events through OpenCode Console, and wake sessions when they change.",
     ),
+    (
+        "model_promotions",
+        "Send a model's promotion from models.dev with it (free, or a share off its price until a day), for the model picker to show what's on offer.",
+    ),
+    (
+        "model_speeds",
+        "Offer a model's faster and slower service tiers (fast, flex…) as speeds of that model: one entry in the model picker with a speed selector, instead of a separate entry per tier such as gpt-5.5-fast.",
+    ),
     ("full_codemode", "Enable the full Code Mode work in progress."),
     (
         "codemode_repl",
-        "Keep Code Mode top-level declarations alive across execute calls within a session, persisted to SQLite with lazy unloading of cold bindings. Requires full_codemode; opt in explicitly.",
+        "Keep Code Mode top-level declarations alive across execute calls within a session, persisted to SQLite with lazy unloading of cold bindings. Requires full_codemode.",
     ),
     (
         "codemode_agents",
@@ -68,27 +80,39 @@ pub const REGISTRY: &[(&str, &str)] = &[
         "Build an SQLite full-text index of session titles and message text in the background, and enable the opencode.session.search and opencode.session.read tools. The index covers every session in the database and starts while any loaded location enables it; SQLite keeps it current from then on, also after this is turned off.",
     ),
     (
-        "google_ai_plan",
-        "Offer Sign in with Google (AI Ultra), which runs Gemini models on the user's Google AI plan instead of an API key.",
+        "litellm",
+        "Offer LiteLLM in /connect, by signing in through the proxy or with a key, and load the models it allows with their limits, tool and image support.",
     ),
     (
         "browser_stream_tunnel",
         "Stream remote desktop browser TCP traffic over one prewarmed, ticket-authenticated binary WebSocket per live browser attachment instead of per-chunk RPC.",
     ),
     (
+        "identities",
+        "Let providers and remote MCP servers name an identity from `identities`, a company sign-in (OpenID Connect) or a token command, and send its token as a bearer token.",
+    ),
+    (
         "rich_media",
         "In the TUI, show videos inline, in a fullscreen viewer and in picture-in-picture, and attach videos to prompts.",
+    ),
+    (
+        "mcp_apps",
+        "Show MCP Apps (the io.modelcontextprotocol/ui extension) in the desktop app: the interactive view an MCP server attaches to a tool draws in a sandboxed frame under the call, and can call that server's tools with the session's permissions. Tools the server shows only to its app are hidden from the model.",
+    ),
+    (
+        "env_secrets",
+        "Store write-only environment secrets, inject them into shell commands and scrub them from tool output. Off by default in every build, including local and dev; opt in with OPENCODE_FLAGS=env_secrets or experimental.env_secrets: true.",
     ),
 ];
 
 /// `ConfigFlag.ui`: flags the server reports to clients at `GET /api/experimental/flag`, so they can adapt their UI.
-pub const UI: &[&str] = &["full_codemode"];
+pub const UI: &[&str] = &["full_codemode", "mcp_apps", "env_secrets"];
 
 /// `ConfigFlag.optInOnly`: flags that `all` and `all_flags` skip, off by default on every channel.
-pub const OPT_IN_ONLY: &[&str] = &["todo", "codemode_repl"];
+pub const OPT_IN_ONLY: &[&str] = &["todo", "env_secrets", "model_speeds"];
 
 /// `ConfigFlag.localOnly`: flags that stay off outside local and dev builds, whatever `OPENCODE_FLAGS` or config say.
-pub const LOCAL_ONLY: &[&str] = &["opencode_api", "google_ai_plan"];
+pub const LOCAL_ONLY: &[&str] = &["opencode_api"];
 
 /// The description of `experimental.<key>` in the config schema (`ConfigExperimental.Info`): the registry's, with
 /// the build-default note on flags that are neither opt-in-only nor local-only.
@@ -202,9 +226,9 @@ mod tests {
         (s.enabled, s.source.as_str())
     }
 
-    /// `every(state, local)`: every flag in `state`, except `todo` and `codemode_repl`, which are opt-in only, so the
-    /// build defaults and both wildcards leave them off, and the local-only `opencode_api` and `google_ai_plan`, given separately (off by
-    /// default).
+    /// `every(state, local)`: every flag in `state`, except `todo`, `env_secrets` and `model_speeds`, which are opt-in
+    /// only, so the build defaults and both wildcards leave them off, and the local-only `opencode_api`, given
+    /// separately (off by default).
     fn every_with(enabled: bool, source: Source, api: State) -> IndexMap<&'static str, State> {
         REGISTRY
             .iter()
@@ -239,6 +263,8 @@ mod tests {
                 "media_blob",
                 "artifacts",
                 "console_watches",
+                "model_promotions",
+                "model_speeds",
                 "full_codemode",
                 "codemode_repl",
                 "codemode_agents",
@@ -249,18 +275,21 @@ mod tests {
                 "mcp_skills",
                 "compaction_jobs",
                 "sqlite_fts",
-                "google_ai_plan",
+                "litellm",
                 "browser_stream_tunnel",
-                "rich_media"
+                "identities",
+                "rich_media",
+                "mcp_apps",
+                "env_secrets"
             ]
         );
         assert_eq!(resolve(&[], "latest", None).keys().copied().collect::<Vec<_>>(), REGISTRY.iter().map(|(k, _)| *k).collect::<Vec<_>>());
-        // 2.4.6 retires `model_speeds`; 2.4.5 retires `recommended_api` (its behaviour is the default); 2.4.1 retires `automations`, `video_generate`, `mcp_events` and the `schedules` alias; 2.3.1 retired
+        // 2.5.1 retires `google_ai_plan` (2.4.6 retired `model_speeds`, which 2.5.1 brings back); 2.4.5 retires `recommended_api` (its behaviour is the default); 2.4.1 retires `automations`, `video_generate`, `mcp_events` and the `schedules` alias; 2.3.1 retired
         // `background_compaction` and `shell_timeout_background`, 2.3.0 `codemode_vm`.
-        for gone in ["model_speeds", "recommended_api", "automations", "video_generate", "mcp_events", "schedules", "background_compaction", "shell_timeout_background", "codemode_vm"] {
+        for gone in ["google_ai_plan", "recommended_api", "automations", "video_generate", "mcp_events", "schedules", "background_compaction", "shell_timeout_background", "codemode_vm"] {
             assert!(!resolve(&[], "dev", Some(gone)).contains_key(gone), "{gone}");
         }
-        for gone in ["model_speeds", "recommended_api", "automations", "video_generate", "mcp_events", "schedules", "nope"] {
+        for gone in ["google_ai_plan", "recommended_api", "automations", "video_generate", "mcp_events", "schedules", "nope"] {
             assert_eq!(resolve_key(&[], "dev", Some(gone), gone), None, "{gone}");
         }
     }
@@ -277,23 +306,32 @@ mod tests {
             "Enable the full Code Mode work in progress. Defaults to on in local and dev builds and off in releases."
         );
         assert_eq!(schema_description("todo").unwrap(), REGISTRY[0].1);
-        // 2.4.6: `codemode_repl` is opt-in only, so it keeps the registry's text; `rich_media` gets the note.
+        // 2.5.1: `codemode_repl` is no longer opt-in only, so it gets the note; `env_secrets` and `model_speeds` are,
+        // so they keep the registry's text; `rich_media` gets the note.
         assert_eq!(
             schema_description("codemode_repl").unwrap(),
-            "Keep Code Mode top-level declarations alive across execute calls within a session, persisted to SQLite with lazy unloading of cold bindings. Requires full_codemode; opt in explicitly."
+            "Keep Code Mode top-level declarations alive across execute calls within a session, persisted to SQLite with lazy unloading of cold bindings. Requires full_codemode. Defaults to on in local and dev builds and off in releases."
+        );
+        assert_eq!(
+            schema_description("env_secrets").unwrap(),
+            "Store write-only environment secrets, inject them into shell commands and scrub them from tool output. Off by default in every build, including local and dev; opt in with OPENCODE_FLAGS=env_secrets or experimental.env_secrets: true."
+        );
+        assert_eq!(
+            schema_description("model_speeds").unwrap(),
+            "Offer a model's faster and slower service tiers (fast, flex…) as speeds of that model: one entry in the model picker with a speed selector, instead of a separate entry per tier such as gpt-5.5-fast."
+        );
+        assert_eq!(
+            schema_description("mcp_apps").unwrap(),
+            "Show MCP Apps (the io.modelcontextprotocol/ui extension) in the desktop app: the interactive view an MCP server attaches to a tool draws in a sandboxed frame under the call, and can call that server's tools with the session's permissions. Tools the server shows only to its app are hidden from the model. Defaults to on in local and dev builds and off in releases."
         );
         assert_eq!(
             schema_description("rich_media").unwrap(),
             "In the TUI, show videos inline, in a fullscreen viewer and in picture-in-picture, and attach videos to prompts. Defaults to on in local and dev builds and off in releases."
         );
-        assert_eq!(schema_description("model_speeds"), None);
         assert!(schema_description("opencode_api").unwrap().ends_with("unavailable in releases."));
         assert!(!schema_description("opencode_api").unwrap().contains("Defaults to"));
-        assert_eq!(
-            schema_description("google_ai_plan").unwrap(),
-            "Offer Sign in with Google (AI Ultra), which runs Gemini models on the user's Google AI plan instead of an API key."
-        );
-        for key in ["codemode_agents", "mcp_skills", "compaction_jobs", "browser_stream_tunnel"] {
+        assert_eq!(schema_description("google_ai_plan"), None);
+        for key in ["codemode_agents", "mcp_skills", "compaction_jobs", "browser_stream_tunnel", "model_promotions", "litellm", "identities"] {
             assert!(schema_description(key).unwrap().ends_with(" Defaults to on in local and dev builds and off in releases."), "{key}");
         }
         assert_eq!(schema_description("mcp_events"), None);
@@ -302,7 +340,7 @@ mod tests {
     /// `ConfigFlag.ui`: what `GET /api/experimental/flag` reports.
     #[test]
     fn ui_flags() {
-        assert_eq!(UI, ["full_codemode"]);
+        assert_eq!(UI, ["full_codemode", "mcp_apps", "env_secrets"]);
         assert!(UI.iter().all(|k| REGISTRY.iter().any(|(r, _)| r == k)));
     }
 
@@ -315,12 +353,12 @@ mod tests {
         }
     }
 
-    /// `flag.test.ts` "%s is opt-in only: on only when named in OPENCODE_FLAGS or experimental.%s" (2.4.6: `todo`
-    /// and `codemode_repl`).
+    /// `flag.test.ts` "%s is opt-in only: on only when named in OPENCODE_FLAGS or experimental.%s" (2.5.1: `todo`,
+    /// `env_secrets` and `model_speeds`).
     #[test]
     fn opt_in_only_flags_are_on_only_when_named() {
-        assert_eq!(OPT_IN_ONLY, ["todo", "codemode_repl"]);
-        for key in ["todo", "codemode_repl"] {
+        assert_eq!(OPT_IN_ONLY, ["todo", "env_secrets", "model_speeds"]);
+        for key in ["todo", "env_secrets", "model_speeds"] {
             assert_eq!(get(&[], "dev", Some("all"), key), (false, "default"), "{key}");
             assert_eq!(get(&[doc(json!({"all_flags": true}))], "dev", None, key), (false, "default"), "{key}");
             assert_eq!(get(&[], "latest", Some(key), key), (true, "env"), "{key}");
@@ -352,26 +390,21 @@ mod tests {
         }
     }
 
-    /// 2.4.5's `google_ai_plan` is local-only, like `opencode_api`: on by default in local and dev builds, never on in
-    /// a release build, whatever the environment or config say.
+    /// 2.5.1: `opencode_api` is the only local-only flag; `google_ai_plan` is gone, whatever the environment or
+    /// config say (its sign-in no longer has a gate).
     #[test]
-    fn google_ai_plan_is_local_only() {
+    fn opencode_api_is_the_only_local_only_flag() {
+        assert_eq!(LOCAL_ONLY, ["opencode_api"]);
         let key = "google_ai_plan";
-        assert_eq!(LOCAL_ONLY, ["opencode_api", "google_ai_plan"]);
-        assert_eq!(get(&[], "local", None, key), (true, "default"));
-        assert_eq!(get(&[], "dev", Some(&format!("-{key}")), key), (false, "env"));
-        for channel in ["beta", "latest", "my-branch"] {
-            assert_eq!(get(&[], channel, Some(key), key), (false, "default"), "{channel}");
-            assert_eq!(get(&[], channel, Some("all"), key), (false, "default"), "{channel}");
-            assert_eq!(get(&[doc(json!({ key: true }))], channel, None, key), (false, "default"), "{channel}");
-            assert_eq!(get(&[doc(json!({ "all_flags": true }))], channel, None, key), (false, "default"), "{channel}");
-        }
+        assert_eq!(resolve_key(&[], "local", Some(key), key), None);
+        assert_eq!(resolve_key(&[doc(json!({ key: true }))], "latest", Some("all"), key), None);
     }
 
-    /// The flags 2.4.3 adds are ordinary: off in a release build unless named or turned on by a wildcard.
+    /// The flags 2.4.3 adds, and 2.5.1's `model_promotions`, `litellm`, `identities` and `mcp_apps`, are ordinary: off
+    /// in a release build unless named or turned on by a wildcard.
     #[test]
-    fn the_2_4_3_flags_are_off_in_releases() {
-        for key in ["codemode_agents", "mcp_skills", "compaction_jobs", "browser_stream_tunnel"] {
+    fn the_2_4_3_and_2_5_1_ordinary_flags_are_off_in_releases() {
+        for key in ["codemode_agents", "mcp_skills", "compaction_jobs", "browser_stream_tunnel", "model_promotions", "litellm", "identities", "mcp_apps", "codemode_repl"] {
             assert_eq!(get(&[], "latest", None, key), (false, "default"), "{key}");
             assert_eq!(get(&[], "dev", None, key), (true, "default"), "{key}");
             assert_eq!(get(&[], "latest", Some(key), key), (true, "env"), "{key}");
@@ -379,9 +412,11 @@ mod tests {
         }
     }
 
+    /// `flag.test.ts` "%s defaults to on in local and dev builds, off in releases, and follows overrides and
+    /// wildcards" (2.5.1 adds `codemode_repl` and `mcp_apps`).
     #[test]
-    fn full_codemode_and_sqlite_fts_follow_build_defaults_overrides_and_wildcards() {
-        for key in ["full_codemode", "sqlite_fts"] {
+    fn full_codemode_codemode_repl_sqlite_fts_and_mcp_apps_follow_build_defaults_overrides_and_wildcards() {
+        for key in ["full_codemode", "codemode_repl", "sqlite_fts", "mcp_apps"] {
             assert_eq!(get(&[], "local", None, key), (true, "default"));
             assert_eq!(get(&[], "dev", None, key), (true, "default"));
             assert_eq!(get(&[], "latest", None, key), (false, "default"));

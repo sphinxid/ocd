@@ -1,4 +1,4 @@
-migrations 74: last=20261206082423_codemode_repl_metadata
+migrations 75: last=20261209143635_add_env_secret
   mig 20260127222353_familiar_lady_ursula
   mig 20260211171708_add_project_commands
   mig 20260213144116_wakeful_the_professor
@@ -73,6 +73,7 @@ migrations 74: last=20261206082423_codemode_repl_metadata
   mig 20261203211648_session_parent_time_updated
   mig 20261206024613_codemode_repl
   mig 20261206082423_codemode_repl_metadata
+  mig 20261209143635_add_env_secret
 table account
   col ('access_token', 'TEXT', 1, None, 0)
   col ('email', 'TEXT', 1, None, 0)
@@ -188,6 +189,16 @@ table credential
   col ('time_created', 'INTEGER', 1, None, 0)
   col ('time_updated', 'INTEGER', 1, None, 0)
   col ('value', 'TEXT', 1, None, 0)
+table env_secret
+  col ('id', 'TEXT', 0, None, 1)
+  col ('name', 'TEXT', 1, None, 0)
+  col ('project_id', 'TEXT', 0, None, 0)
+  col ('scope', 'TEXT', 1, None, 0)
+  col ('scope_key', 'TEXT', 1, None, 0)
+  col ('time_created', 'INTEGER', 1, None, 0)
+  col ('time_updated', 'INTEGER', 1, None, 0)
+  col ('value', 'TEXT', 1, None, 0)
+  fk ('project', 'project_id', 'id', 'NO ACTION', 'CASCADE', 'NONE')
 table event
   col ('aggregate_id', 'TEXT', 1, None, 0)
   col ('created', 'INTEGER', 1, '0', 0)
@@ -369,6 +380,7 @@ index blob_ref_session_seq_idx: CREATE INDEX `blob_ref_session_seq_idx` ON `blob
 index blob_v2_hash_idx: CREATE INDEX `blob_v2_hash_idx` ON `blob_v2` (`hash`)
 index blob_v2_session_idx: CREATE INDEX `blob_v2_session_idx` ON `blob_v2` (`session_id`,`time_created`) WHERE "blob_v2"."session_id" is not null
 index codemode_repl_blob_ref_hash_idx: CREATE INDEX `codemode_repl_blob_ref_hash_idx` ON `codemode_repl_blob_ref` (`hash`)
+index env_secret_scope_key_name_idx: CREATE UNIQUE INDEX `env_secret_scope_key_name_idx` ON `env_secret` (`scope_key`,`name`)
 index event_aggregate_seq_idx: CREATE UNIQUE INDEX `event_aggregate_seq_idx` ON `event` (`aggregate_id`,`seq`)
 index event_aggregate_type_seq_idx: CREATE INDEX `event_aggregate_type_seq_idx` ON `event` (`aggregate_id`,`type`,`seq`)
 index job_child_session_idx: CREATE INDEX `job_child_session_idx` ON `job` (`child_session_id`)

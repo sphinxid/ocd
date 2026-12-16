@@ -105,3 +105,41 @@ Side-by-side notes: any scenario with `all` now gets the REPL; `env_secrets` and
 harness still forces `machines` off.
 
 ## Checks
+
+- **S0** (done): the flag registry follows 2.5.1 in its order and words: `model_promotions`, `model_speeds`,
+  `litellm`, `identities`, `mcp_apps` and `env_secrets` added (`env_secrets` and `model_speeds` opt-in only like
+  `todo`), `google_ai_plan` gone (the config drops it like any unknown key), and `codemode_repl` no longer opt-in only
+  ("…Requires full_codemode."), so `all` and `all_flags` turn the REPL on with `full_codemode`. The flag route's `ui`
+  list is `full_codemode`, `mcp_apps`, `env_secrets`; `opencode_api` stays the only local-only flag. The config
+  accepts the six keys (a non-boolean is reported and dropped) and nothing acts on them yet. Migration 75
+  (`20261209143635_add_env_secret`: the `env_secret` table, cascading with its project, and its unique `(scope_key,
+  name)` index) runs whatever `env_secrets` says; `schema.sql` matches 2.5.1's, and the schema matches a database the
+  2.5.1 binary made, one it migrated from 2.1.4 and one it migrated from a database 2.4.6 made (the fixture is now
+  2.5.1's). The OpenAPI document is 2.5.1's (212 operations, 612 schemas) and `generated.rs` is regenerated from it:
+  `gen.py` learnt query strings with a length range (the secret's `name`: lengths before the pattern, as Effect checks
+  them) and the double options of `Config.Patch`'s agent `model` and the two new experimental keys; the body checker
+  learnt the two patterns the document doesn't export (`EnvSecret.Name` and a secret value without NUL) and a
+  `sessionID` annotated through `allOf`; `env_secret.updated` is a public event type. `Config.Patch.agents` is now a
+  record, of which `experimental.config.update` still reads only `title` until S2.
+  `experimental.secret.list/set/remove` answer 2.5.1's 403 ("Environment secrets are disabled; enable
+  experimental.env_secrets.") after their query or body is checked, and a 500 for a directory that doesn't exist;
+  `experimental.mcp.app.resource/call` answer "MCP Apps are not enabled" (403) the same way. With a flag on they
+  answer as any operation not yet ported (500). The blob hash migration (#69195) fails on EBUSY, EAGAIN, EMFILE and
+  ENFILE (Windows: sharing and lock violations, too many open files), which rolls it back so it runs again at the next
+  start; any other read error still drops the row with the warning. Tests: the flag registry, descriptions and
+  resolution cases; the config keys; the migration count, the 2.5.1 fixture and a 2.4.6 database getting the table
+  (columns, the unique index, the cascade); upstream's unreadable-blob test (a symlink loop, POSIX only) and the
+  transient errors (no migration row, no hash column, no half-built table, the files kept, and the next start
+  finishing); the routes' 403s and checks (`server/test/flag.test.ts`, `env-secret.test.ts`'s gate); the bodies'
+  messages; `OPENCODE_FLAGS=all` turning the REPL on (the full Code Mode test, which `all_flags` drives, names the
+  REPL off). The workspace suite passes (4,472, 14 ignored). Side by side with the 2.5.1 binary: the new
+  `foundation251` group is 7 of 7 identical (openapi operations, event types and key descriptions; the flag route
+  under nine settings; the config keys; 27 secret and 11 MCP App requests with the flags off; fresh and re-migrated
+  schemas; the REPL under `all`), and so are `api243_openapi`, `api243_flag_route`, the three `api2xx_config_keys` and
+  `console_watches_off`. Expected differences: `fcm231_env_flag` (a nested call's own `metadata` on its row, #69288,
+  S8) and `fcm231_all_flags` (with the REPL now on under `all_flags`, 2.5.1 counts a warm interpreter with no cells
+  and no bindings as empty and sends the empty-REPL notice; S17), and a secret list with `env_secrets` on (`{data:
+  []}` in 2.5.1, 500 until S11). Left: S2 `Config.Patch` for any agent and its `mcp_apps`/`env_secrets` keys; S7 the
+  Google AI plan sign-in that replaces `google_ai_plan`; S8 the execute description and row metadata; S11 the secret
+  store, routes and `env_secret.updated`; S12 `model_speeds` and `model_promotions`; S13 the MCP App routes; S14
+  `identities`; S15 `litellm`; S17 the warm-empty REPL.
