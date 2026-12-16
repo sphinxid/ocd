@@ -1,11 +1,11 @@
 # Differential parity: upstream opencode v2 vs ocd
 
-Upstream reference: since the 2.4.6 catch-up (2026-12-10), the official opencode 2.4.6 release binary for Linux x64
-(tag `v2.4.6`, commit `9f37636`, checksum-verified; reports `2.4.6`, channel `latest`, and serves its web UI). Port:
-`target/debug/ocd`, or for the release batch's run `target/release/ocd` (workspace version 2.4.6, channel `latest`,
-with the 2.4.6 release's web UI embedded). From 2026-12-06 to 2026-12-09 the reference was the official 2.4.5 release
-binary (tag `v2.4.5`, commit `891bb1b`); from 2026-12-01 to 2026-12-05 the official 2.4.3 release binary (tag
-`v2.4.3`, commit `4e517ca`).
+Upstream reference: since the 2.5.1 catch-up (2026-12-16), the official opencode 2.5.1 release binary for Linux x64
+(tag `v2.5.1`, commit `d98c6c1`, checksum-verified; reports `2.5.1`). Port: `target/debug/ocd`, or for the release
+batch's run `target/release/ocd` (workspace version 2.4.6 until the 2.5.1 catch-up's release batch). From 2026-12-10
+to 2026-12-15 the reference was the official 2.4.6 release binary (tag `v2.4.6`, commit `9f37636`). From 2026-12-06
+to 2026-12-09 the reference was the official 2.4.5 release binary (tag `v2.4.5`, commit `891bb1b`); from 2026-12-01
+to 2026-12-05 the official 2.4.3 release binary (tag `v2.4.3`, commit `4e517ca`).
 From 2026-11-26 to 2026-11-30 the reference was a local
 build of `anomalyco/opencode` at tag `v2.4.1` (commit `6f05140`, built in `packages/cli` with
 `OPENCODE_CHANNEL=detached bun run script/build.ts --single`; reports `0.0.0-detached-<timestamp>`, channel
@@ -27,7 +27,7 @@ export PATH=$HOME/.cargo/bin:$PATH
 cargo build -p ocd                          # debug build is enough
 python3 scripts/parity.py --list            # scenarios and groups
 python3 scripts/parity.py -q                # everything (about 2.5 hours; split it with --group to run shards side by side)
-python3 scripts/parity.py --group session   # one group: loop session permission form readonly errors cli plugin websocket stop todo wire22 goal compaction tools22 tools227 hg browser shell225 api225 api227 claude session225 automation image artifact media wire227 run227 mcp227 acp session243 local api230 freeform230 auth230 subagent codemode230 codemode231 tls230 api231 providers231 daemon231 partrows mcpopt231 mcp241 warming231 console231 clientmcp231 fcm231 fcm245 wire241 session241 video claude241 api243 cli243 providers243 mcp243 space243 push243 session245 providers245 mcp245 tools245 opt245 optmcp245 cma245 stream245 automation246 codemode246 providers246 media246 fcm246 context246 artifact246 opt246 cma246 repl246 resume246
+python3 scripts/parity.py --group session   # one group: loop session permission form readonly errors cli plugin websocket stop todo wire22 goal compaction tools22 tools227 hg browser shell225 api225 api227 claude session225 automation image artifact media wire227 run227 mcp227 acp session243 local api230 freeform230 auth230 subagent codemode230 codemode231 tls230 api231 providers231 daemon231 partrows mcpopt231 mcp241 warming231 console231 clientmcp231 fcm231 fcm245 wire241 session241 video claude241 api243 cli243 providers243 mcp243 space243 push243 session245 providers245 mcp245 tools245 opt245 optmcp245 cma245 stream245 automation246 codemode246 providers246 media246 fcm246 context246 artifact246 opt246 cma246 repl246 resume246 foundation251
 python3 scripts/parity.py 'loop_*' cli_run  # by name or glob
 ```
 
@@ -216,6 +216,7 @@ to theirs, and the records whose result a later version changed are in the skip 
 | resume246 | 2.4.6 `full_codemode` resume after a restart (`scripts/parity/resume246.py`, with `full_codemode`, and `codemode_repl` for the cell): a service replaced through the handoff while a script that made a side effect (`POST /effect`) waits on a GET: `resume246_foreground_script` and `resume246_background_script` (the next service resumes the script, the call settles as "still running", the GET is sent again and the POST is not, and the result's notice wakes the session), `resume246_repl_cell` (a REPL cell resumed on the saved state, reading an earlier cell's binding), and `resume246_refused_live_body` (a script holding a live fetch body is not saved: reported interrupted, its call failed, its POST sent once). 2.4.6 restores an interpreter snapshot and ocd re-runs the script from its journal; the requests the mock saw are compared |
 | cma245 | 2.4.5 opt-in `codemode_agents` (`scripts/parity/codemodeagents245.py`): the globals' shape and the argument errors a script catches; `agent()` with a schema, its first answer corrected and the second returned, the child marked closed and refusing a prompt with a 409; a worker's two asks answered in call order (one with a wrapped string schema), `jobs()`, `close()` and the closed handle's errors; `llm()` with a schema (forced `respond`, the system text and the identity, a retry naming what was wrong) and without; an `agent()` call the script never yields after starting nothing while an unawaited `llm()` is sent; and the script's end closing two workers and stopping an `agent()` child while their turns hang |
 | cma246 | 2.4.6 opt-in `codemode_agents` (`scripts/parity/codemodeagents246.py`): with `full_codemode` too, an `agent()` child that starts a background script and ends its turn while the script still runs; the wait takes the script's notice as the child's next turn and returns that turn's text, not the interim one, without cancelling the script; without `full_codemode`, a child that runs a script and answers; and the guide following the session's agent: the full guide, then (switched to a primary agent denying `subagent`) the notice that agent() and agent.start() went before the `llm()`-only guide, the full guide again, and (an agent denying `execute`) the removal notice |
+| foundation251 | 2.5.1's foundation (`scripts/parity/foundation251.py`): `foundation251_openapi`, `/openapi.json`'s operations (212), the `types` of `GET /api/event` (with `env_secret.updated`) and the description of every `experimental` config key; `foundation251_flags`, `GET /api/experimental/flag` (`full_codemode`, `mcp_apps`, `env_secrets`) by default, where a directory's config turns them on, and under six `OPENCODE_FLAGS` values (`all` turning `mcp_apps` on and not the opt-in-only `env_secrets`, `-mcp_apps` after `all`, `env_secrets` named, `google_ai_plan` no longer a flag); `foundation251_config`, the six new keys in schema order with `google_ai_plan` dropped, and a key that isn't a boolean; `foundation251_secret_routes`, `experimental.secret.list/set/remove` with `env_secrets` off (the 403, and the query and body checks before it); `foundation251_mcp_app_routes`, `experimental.mcp.app.resource/.call` with `mcp_apps` off; `foundation251_schema`, a fresh database's schema and the same database taken back to 2.4.6 (no `env_secret`, 74 migrations) and started again; `foundation251_all_turns_on_the_repl`, `OPENCODE_FLAGS=all` (every other flag named off, `machines` first) keeping a binding from one `execute` call for the next |
 
 ## Results
 
@@ -246,6 +247,20 @@ Left, 24:
 - `readonly_fs` (two directories with the same fuzzy score);
 - `cli_help` (the renames, `upgrade`'s own help and `--version`);
 - `push243_devices` (each server's push key is random).
+
+**2.5.1 foundation (batch S0; debug build, 2026-12-16):** against the official 2.5.1 binary, the new
+`foundation251` group is **7 of 7 identical**: the operation list (212), the event types (with `env_secret.updated`)
+and the `experimental` key descriptions of `/openapi.json`; the flag route by default, where a directory turns the
+flags on, and under six `OPENCODE_FLAGS` values (each `all` naming `machines` off); the six new config keys with
+`google_ai_plan` dropped and `env_secrets: "yes"` rejected; 27 `experimental.secret.*` requests and 11
+`experimental.mcp.app.*` ones with the flags off (the 403s, and every query and body check that comes first); a fresh
+database's schema and one taken back to 2.4.6 and migrated again; and `OPENCODE_FLAGS=all` keeping a REPL binding
+between two `execute` calls. `api243_openapi`, `api243_flag_route`, `api227_config_keys`, `api230_config_keys`,
+`api231_config_keys` and `console_watches_off` are identical against 2.5.1 too. `fcm231_env_flag` and
+`fcm231_all_flags` differ only in what later batches port: 2.5.1 gives a Code Mode script's nested `read` call its
+own `metadata` (#69288, S8), and with `all_flags` the REPL is now on and 2.5.1 counts a warm interpreter with no cells
+and no bindings as empty, so the empty-REPL notice comes before the next step (S17). Outside the harness, the same
+requests with `env_secrets` turned on list `{"data": []}` in 2.5.1 and fail (500) in ocd until S11.
 
 **2.4.6 `home_memory` and `sqlite_fts` fixes (batch S10; debug build, 2026-12-10):** against the official 2.4.6
 binary, the new `opt246` group is **2 of 2 identical**: two home memory maintenance runs (the state with `pending`
