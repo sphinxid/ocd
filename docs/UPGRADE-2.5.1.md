@@ -143,3 +143,27 @@ harness still forces `machines` off.
   Google AI plan sign-in that replaces `google_ai_plan`; S8 the execute description and row metadata; S11 the secret
   store, routes and `env_secret.updated`; S12 `model_speeds` and `model_promotions`; S13 the MCP App routes; S14
   `identities`; S15 `litellm`; S17 the warm-empty REPL.
+- **S16** (done): the Code Mode REPL engine as psychoscript 0.16.0 has it, in `oc-codemode`, and its one default-on
+  change. On by default: `import`/`require` of `std:<name>` fails with "this runtime doesn't provide it." (a bare
+  `std:` keeps the package text); `tests/fixtures/psychoscript-0.16.0.json` holds 19 cases recorded from 2.5.1's
+  package, and the language recorders re-run against 2.5.1 give byte-identical results for all 43 recorded files
+  (5,583 cases), so the 2.4.6 corpora keep their names. Opt-in (`codemode_repl`): every `bindings()` entry has
+  `lastUsedCell` (the latest cell that read or wrote the binding as it ran: `typeof` and writes through closures of
+  earlier cells count, code that never ran doesn't; a save keeps it); `sizeHint` is psychoscript's bounded
+  breadth-first measure (elements, Map entries, Set keys and data properties, the first 64 entries of each object
+  scaled, at most 4,096 values); `Session::trim(TrimOptions { idle_cells, min_bytes, all })` unloads idle groups
+  estimated at `min_bytes` (16 KiB) or more with psychoscript's `bytesOf`, returns `{ unloaded: [{ names, bytes }],
+  skipped: [{ names, sharedWith }], reloads }` and remembers what it saw so a session with nothing newly idle does no
+  work; `unload` and `trim` share one plan, which keeps a host-made function resident and writes islands in the order
+  asked; `Session::save_snapshot` returns the store keys the snapshot refers to; a write to an element of a host
+  global or session binding array is a change a save keeps and an unload respects; a declaration other than a
+  `var`/`function` pair loads an unloaded binding back before replacing it. `build_id()` is `ocd-codemode session-2`,
+  a format revision without the crate version, and `tests/repl_snapshot.rs` pins the encoder's shape to it. The REPL
+  corpus is re-recorded from 2.5.1 as `tests/fixtures/repl-0.16.0.json` (`tests/recorder/repl-cases.ts` gains a `trim`
+  op and the store keys after each save): 182 scripts, 27 of them new (idle against used through an old closure,
+  `typeof` and code that never ran, `minBytes`, `idleCells` and `all`, a pinned group with its `sharedWith` and the
+  retry once it goes idle, `reloads` after a fault-in, a nothing-new trim, a redeclared unloaded binding and
+  `storeKeys`, host array element writes surviving a restore, the sibling-cell cancellation that timed out under
+  0.15), all identical apart from save sizes and a trimmed group's `bytes` (`tests/repl_0_16_0.rs`, no skips). The
+  host in oc-core is unchanged (S17 switches it to `trim` and `store_keys`). Fenced suite: 4,466 passed, 14 ignored,
+  none failed.
