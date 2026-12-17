@@ -381,7 +381,7 @@ async fn pairing_flow() {
     assert_eq!(r.header("location"), Some("/"));
     let cookie = r.header("set-cookie").unwrap().to_string();
     assert!(cookie.starts_with("opencode_session_4096="));
-    assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax") && cookie.contains("Max-Age=2592000"));
+    assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax") && cookie.contains("Max-Age=34560000"));
     let pair = cookie.split(';').next().unwrap().to_string();
     let r = h
         .send(Request::get("/api/project").header("host", "127.0.0.1:4096").header("cookie", &pair).body(Body::empty()).unwrap())

@@ -314,7 +314,7 @@ fn server_connect(app: &App, call: &Call) -> Result<Response, ApiError> {
         "{}={}; Max-Age={}; Path=/; HttpOnly; SameSite=Lax",
         session_cookie_name(host),
         token,
-        crate::auth::SESSION_TTL_SECONDS
+        crate::auth::SESSION_COOKIE_SECONDS
     );
     let mut res = StatusCode::FOUND.into_response();
     res.headers_mut().insert(header::LOCATION, HeaderValue::from_static("/"));

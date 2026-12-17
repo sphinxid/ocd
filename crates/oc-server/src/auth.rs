@@ -16,8 +16,9 @@ use crate::error::json_response;
 
 /// Fixed username.
 pub const USERNAME: &str = "opencode";
-/// Session token lifetime (30 days).
-pub const SESSION_TTL_SECONDS: u64 = 30 * 24 * 60 * 60;
+/// The session cookie's `Max-Age` and the stamp of a session token: 400 days, the cap RFC 6265bis puts on a browser
+/// cookie (2.5.1 #69039). A paired session itself no longer expires.
+pub const SESSION_COOKIE_SECONDS: u64 = 400 * 24 * 60 * 60;
 /// `www-authenticate` challenge.
 pub const WWW_AUTHENTICATE: &str = "Basic realm=\"Secure Area\"";
 const UNAUTHORIZED_MESSAGE: &str = "Authentication required";
@@ -122,26 +123,25 @@ impl Auth {
         equal_secret(&c.password, pw) || self.verify_session(&c.password)
     }
 
-    /// Issue a pairing session token `<expires>.<sig>` (valid 30 days).
+    /// Issue a pairing session token `<stamp>.<sig>`, valid until the password changes (2.5.1 #69039). It keeps the
+    /// `<seconds>.<mac>` format with a stamp 400 days ahead, so tokens already paired stay valid and new ones are still
+    /// accepted by an older server that checks expiry.
     pub fn issue_session(&self) -> Option<String> {
         self.issue_session_at(now_ms())
     }
 
     pub(crate) fn issue_session_at(&self, now: u64) -> Option<String> {
         let pw = self.password_of()?;
-        let expires = (now / 1000 + SESSION_TTL_SECONDS).to_string();
-        let sig = sign(pw, &expires);
-        Some(format!("{expires}.{sig}"))
+        let stamp = (now / 1000 + SESSION_COOKIE_SECONDS).to_string();
+        let sig = sign(pw, &stamp);
+        Some(format!("{stamp}.{sig}"))
     }
 
-    /// Verify a session token against the current password.
+    /// Verify a session token against the current password: only its signature counts, never its stamp, so a token
+    /// an older version issued with a near expiry stays valid until the password rotates.
     pub fn verify_session(&self, token: &str) -> bool {
-        self.verify_session_at(token, now_ms())
-    }
-
-    pub(crate) fn verify_session_at(&self, token: &str, now: u64) -> bool {
         let Some(pw) = self.password_of() else { return false };
-        verify(token, now, |expires| sign(pw, expires))
+        verify_signature(token, |stamp| sign(pw, stamp)).is_some()
     }
 
     /// `issueFileTicket` (2.4.5): file tickets stand in for credentials on machine file URLs, which media elements
@@ -166,7 +166,9 @@ impl Auth {
 
     pub(crate) fn verify_file_ticket_at(&self, ticket: &str, path: &str, now: u64) -> bool {
         let Some(pw) = self.password_of() else { return false };
-        verify(ticket, now, |expires| sign_with(pw, &format!("{expires}\n{path}"), FILE_TICKET_KEY))
+        // File tickets still expire.
+        verify_signature(ticket, |expires| sign_with(pw, &format!("{expires}\n{path}"), FILE_TICKET_KEY))
+            .is_some_and(|expires| expires * 1000.0 > now as f64)
     }
 
     /// Full request check: credentials or same-origin session cookie. Always true when no
@@ -208,17 +210,18 @@ impl Auth {
 
 /// `verify` (2.4.5): `<expires>.<mac>` with a digits-only expiry, in seconds, that is a safe integer still in the
 /// future, and a MAC that matches in constant time.
-fn verify(token: &str, now: u64, mac: impl Fn(&str) -> String) -> bool {
+/// `verifySignature`: the token's timestamp when it is `<digits>.<mac>` with a safe integer and a matching mac.
+fn verify_signature(token: &str, mac: impl Fn(&str) -> String) -> Option<f64> {
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 2 || parts[0].is_empty() || !parts[0].bytes().all(|b| b.is_ascii_digit()) {
-        return false;
+        return None;
     }
-    let Ok(expires) = parts[0].parse::<f64>() else { return false };
-    if expires > 9_007_199_254_740_991.0 || expires * 1000.0 <= now as f64 {
-        return false;
+    let timestamp = parts[0].parse::<f64>().ok()?;
+    if timestamp > 9_007_199_254_740_991.0 {
+        return None;
     }
     let expected = mac(parts[0]);
-    expected.len() == parts[1].len() && bool::from(expected.as_bytes().ct_eq(parts[1].as_bytes()))
+    (expected.len() == parts[1].len() && bool::from(expected.as_bytes().ct_eq(parts[1].as_bytes()))).then_some(timestamp)
 }
 
 /// `equalSecret` (2.4.5): both sides hashed first, so the comparison takes the same time whatever their lengths.
@@ -435,17 +438,27 @@ mod tests {
         assert!(Auth::new(None).authorized_request(&[], &HeaderMap::new()));
     }
 
+    /// auth.test.ts (2.5.1 #69039): "session tokens do not expire, resist tampering, and are revoked by changing
+    /// the password".
     #[test]
     fn session_tokens() {
         let a = auth();
-        let now = 1_760_000_000_000;
+        let now = now_ms();
         let t = a.issue_session_at(now).unwrap();
-        assert!(t.starts_with(&format!("{}.", now / 1000 + SESSION_TTL_SECONDS)));
-        assert!(a.verify_session_at(&t, now));
-        assert!(!a.verify_session_at(&t, (now / 1000 + SESSION_TTL_SECONDS) * 1000));
-        assert!(!Auth::new(Some("rotated".into())).verify_session_at(&t, now));
-        assert!(!a.verify_session_at("abc", now));
-        assert!(!a.verify_session_at("1.2.3", now));
+        assert_eq!(t.split_once('.').unwrap().0, (now / 1000 + SESSION_COOKIE_SECONDS).to_string());
+        assert!(a.verify_session(&t));
+        // A token whose stamp is long past (one an older version issued) is still valid.
+        let past = a.issue_session_at(now - (SESSION_COOKIE_SECONDS + 60) * 1000).unwrap();
+        assert!(past.split_once('.').unwrap().0.parse::<u64>().unwrap() * 1000 < now);
+        assert!(a.verify_session(&past));
+        assert!(a.authorized(&Credentials { username: USERNAME.into(), password: past.clone() }));
+        assert!(!Auth::new(Some("rotated".into())).verify_session(&past));
+        assert!(!a.verify_session(&format!("{t}x")));
+        let (stamp, mac) = t.split_once('.').unwrap();
+        assert!(!a.verify_session(&format!("{}.{mac}", stamp.parse::<u64>().unwrap() + 1)));
+        assert!(!Auth::new(Some("rotated".into())).verify_session(&t));
+        assert!(!a.verify_session("abc"));
+        assert!(!a.verify_session("1.2.3"));
         // a token works as the Basic password
         assert!(a.authorized(&Credentials { username: USERNAME.into(), password: a.issue_session().unwrap() }));
     }
@@ -458,15 +471,15 @@ mod tests {
         let t = a.issue_session_at(now).unwrap();
         let (expires, mac) = t.split_once('.').unwrap();
         let resign = |e: &str| format!("{e}.{}", sign("secret", e));
-        assert!(a.verify_session_at(&resign(expires), now));
-        for bad in [format!("+{expires}"), format!(" {expires}"), format!("{expires}.0"), "0x7fffffff".into(), "1e10".into(), String::new()] {
-            assert!(!a.verify_session_at(&resign(&bad), now), "{bad:?}");
+        assert!(a.verify_session(&resign(expires)));
+        for bad in [format!("+{expires}"), format!(" {expires}"), format!("{expires}.0"), "0x7fffffff".into(), "1e10".into(), String::new(), "9007199254740992".into()] {
+            assert!(!a.verify_session(&resign(&bad)), "{bad:?}");
         }
-        assert!(!a.verify_session_at(&format!("{expires}.{mac}x"), now));
+        assert!(!a.verify_session(&format!("{expires}.{mac}x")));
         // An empty password is no password: nothing is issued and nothing verifies.
         let empty = Auth::new(Some(String::new()));
         assert_eq!(empty.issue_session_at(now), None);
-        assert!(!empty.verify_session_at(&t, now));
+        assert!(!empty.verify_session(&t));
         assert!(!empty.authorized(&Credentials { username: USERNAME.into(), password: String::new() }));
     }
 
@@ -482,7 +495,7 @@ mod tests {
         assert!(!a.verify_file_ticket_at(&ticket, "gpu:/work/b.png", now));
         assert!(!a.verify_file_ticket_at(&ticket, "gpu:/work/a.png", expires));
         assert!(!Auth::new(Some("rotated".into())).verify_file_ticket_at(&ticket, "gpu:/work/a.png", now));
-        assert!(!a.verify_session_at(&ticket, now));
+        assert!(!a.verify_session(&ticket));
         assert!(!a.verify_file_ticket_at(&a.issue_session_at(now).unwrap(), "gpu:/work/a.png", now));
         assert_eq!(Auth::new(None).issue_file_ticket_at("gpu:/a", now), None);
     }
