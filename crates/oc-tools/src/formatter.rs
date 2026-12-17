@@ -234,9 +234,8 @@ fn read_json(path: &Path) -> Option<serde_json::Value> {
 }
 
 async fn command_output(command: &[String], directory: &Path) -> Option<(i32, String)> {
-    let output = tokio::process::Command::new(&command[0])
-        .args(&command[1..])
-        .current_dir(directory)
+    let no_env: [(&str, &str); 0] = [];
+    let output = tokio::process::Command::from(oc_util::command::command(&command[0], &command[1..], Some(directory), no_env).ok()?)
         .stdin(std::process::Stdio::null())
         .output()
         .await
@@ -372,17 +371,20 @@ impl Formatter {
             }
             let command: Vec<String> = enabled.iter().map(|arg| arg.replacen("$FILE", &filepath, 1)).collect();
             tracing::info!(file = %filepath, command = ?command, "formatting file");
-            let mut process = tokio::process::Command::new(&command[0]);
-            process
-                .args(&command[1..])
-                .current_dir(env.directory)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            for (k, v) in &info.environment {
-                process.env(k, v);
-            }
-            match process.status().await {
+            // On Windows a bare name such as `npx` is found through PATH and PATHEXT, as cross-spawn does.
+            let environment = info.environment.iter().map(|(k, v)| (k, v));
+            let status = match oc_util::command::command(&command[0], &command[1..], Some(env.directory), environment) {
+                Ok(process) => {
+                    let mut process = tokio::process::Command::from(process);
+                    process
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null());
+                    process.status().await
+                }
+                Err(error) => Err(error),
+            };
+            match status {
                 Ok(status) if status.success() => return true,
                 Ok(status) => {
                     tracing::error!(file = %filepath, command = ?command, exit_code = ?status.code(), "formatter exited unsuccessfully")

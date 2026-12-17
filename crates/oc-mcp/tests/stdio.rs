@@ -750,3 +750,32 @@ async fn stdio_framing_without_the_read_buffer() {
     assert!(messages.is_empty(), "{messages:?}");
     assert_eq!(errors, vec!["MCP server framing wrote more than 16 MiB to stdout without a message boundary".to_string()]);
 }
+
+/// A server configured by a bare name that is a `.cmd` shim on PATH, as `npx` is on Windows: cross-spawn finds it
+/// through PATHEXT and runs it through cmd.exe.
+#[cfg(windows)]
+#[tokio::test]
+async fn stdio_bare_command_runs_its_cmd_shim() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    std::fs::write(
+        bin.join("fake-npx.cmd"),
+        format!("@\"{}\" %*\r\n", exe.display()),
+    )
+    .unwrap();
+    let path = format!("{};{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let ServerConfig::Local(mut config) = server_config(&[("PATH", &path)], None) else {
+        unreachable!()
+    };
+    // The arguments go through the shim's `%*`.
+    config.command[0] = "fake-npx".into();
+    let manager = manager(dir.path().to_path_buf());
+    let mut servers = IndexMap::new();
+    servers.insert("shim".to_string(), ServerConfig::Local(config));
+    manager.set_servers(servers).await;
+    connected(&manager, "shim").await;
+    assert!(manager.tools().iter().any(|t| t.name == "env"), "{:?}", manager.tools());
+    manager.shutdown().await;
+}

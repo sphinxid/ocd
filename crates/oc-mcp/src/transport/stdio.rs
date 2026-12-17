@@ -110,11 +110,16 @@ impl StdioTransport {
     }
 
     async fn spawn(&self) -> Result<(), McpError> {
-        let mut command = Command::new(&self.options.command);
+        // On Windows a bare name such as `npx` is found through PATH and PATHEXT, as cross-spawn does.
+        let command = oc_util::command::command(
+            &self.options.command,
+            &self.options.args,
+            Some(&self.options.cwd),
+            &self.options.environment,
+        )
+        .map_err(|error| spawn_error(&self.options.command, &error))?;
+        let mut command = Command::from(command);
         command
-            .args(&self.options.args)
-            .current_dir(&self.options.cwd)
-            .envs(&self.options.environment)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

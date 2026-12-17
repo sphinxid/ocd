@@ -78,6 +78,13 @@ fn brew_formula() -> Option<String> {
     ["opencode", "opencode-beta", "opencode-v2"].iter().find(|f| real.contains(&format!("/Cellar/{f}/"))).map(|f| f.to_string())
 }
 
+/// A package manager command: on Windows `npm`, `pnpm` or `yarn` is a `.cmd` found through PATH and PATHEXT, as
+/// cross-spawn finds it.
+fn package_manager<S: AsRef<str>>(program: &str, args: &[S]) -> std::io::Result<std::process::Command> {
+    let no_env: [(&str, &str); 0] = [];
+    oc_util::command::command(program, args, None, no_env)
+}
+
 /// `updater.method()`
 pub fn detect_method() -> Option<String> {
     let executable = executable();
@@ -94,7 +101,7 @@ pub fn detect_method() -> Option<String> {
     }
     let pkg = installed_package()?;
     let check = |cmd: &str, args: &[&str]| -> Option<String> {
-        let out = std::process::Command::new(cmd).args(args).stderr(std::process::Stdio::null()).output().ok()?;
+        let out = package_manager(cmd, args).ok()?.stderr(std::process::Stdio::null()).output().ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     };
     for method in probe_order(&executable) {
@@ -378,7 +385,11 @@ pub async fn uninstall(global: &Global, input: &Input) -> anyhow::Result<i32> {
             if let Some(c) = &remove_cmd {
                 let display = c.join(" ");
                 let sp = ui::Spinner::start(&format!("Running {display}..."));
-                match tokio::process::Command::new(&c[0]).args(&c[1..]).output().await {
+                let removed = match package_manager(&c[0], &c[1..]) {
+                    Ok(command) => tokio::process::Command::from(command).output().await,
+                    Err(e) => Err(e),
+                };
+                match removed {
                     Ok(o) if o.status.success() => sp.stop("Package removed", 0),
                     other => {
                         sp.stop("Package manager uninstall failed", 1);

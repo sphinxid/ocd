@@ -1293,3 +1293,41 @@ async fn automation_shell_has_no_job_and_fails_at_its_timeout() {
     assert!(host.started_jobs.lock().is_empty());
     assert!(host.durable.lock().is_empty());
 }
+
+/// A configured formatter given by a bare name runs what PATH holds under it: on Windows a `.cmd` shim, found through
+/// PATHEXT as cross-spawn finds it (`npx`, `prettier` and the like are shims there).
+#[tokio::test]
+async fn configured_formatter_by_bare_name_on_path() {
+    use crate::formatter::{FormatEnv, FormatterConfig, FormatterEntry};
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    if cfg!(windows) {
+        std::fs::write(bin.join("fmt-shim.cmd"), "@echo off\r\necho formatted> %1\r\n").unwrap();
+    } else {
+        let shim = bin.join("fmt-shim");
+        std::fs::write(&shim, "#!/bin/sh\necho formatted > \"$1\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let separator = if cfg!(windows) { ";" } else { ":" };
+    let path = format!("{}{separator}{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let config = FormatterConfig::Enabled(vec![(
+        "shim".into(),
+        FormatterEntry {
+            command: Some(vec!["fmt-shim".into(), "$FILE".into()]),
+            environment: vec![("PATH".into(), path)],
+            extensions: Some(vec![".txt".into()]),
+            ..Default::default()
+        },
+    )]);
+    let file = dir.path().join("a b.txt");
+    std::fs::write(&file, "before\n").unwrap();
+    let host: Arc<dyn ToolHost> = Arc::new(MockHost::default());
+    let env = FormatEnv { directory: dir.path(), worktree: dir.path(), bin: &bin, config: &config, host: &host };
+    assert!(Formatter::new().file(&file, &env).await);
+    assert_eq!(std::fs::read_to_string(&file).unwrap().trim_end(), "formatted");
+}
