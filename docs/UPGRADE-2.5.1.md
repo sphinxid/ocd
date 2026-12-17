@@ -245,3 +245,24 @@ harness still forces `machines` off.
   the same binary fetches nothing, both free the seeded rows, and every model list is identical. Left: S12 reads the
   views by the flags, re-applies the catalog when they change and disables a speed with its base; until then
   `OPENCODE_FLAGS=all` shows promotions in 2.5.1 and not in ocd.
+- **S2** (done): managed config is read from the machine and not the launch environment (#69132/#69173). On Windows
+  the directory is `<GetSystemWindowsDirectoryW root>\ProgramData\opencode` (falling back to `C:\Windows`). On macOS
+  the preference paths take the user from `getpwuid(geteuid())`, not `USER`: an empty, `.`, `..`, `/` or NUL-bearing
+  name gives the machine-wide domain only, and the paths are posix-joined; `plutil` is called as `/usr/bin/plutil`.
+  Tests use temporary directories and a child process with a forged `USER`. `plugin.use` is checked against what npm
+  installs (#69172), through a port of npm-package-arg 13 (`oc_config::npa`, checked against 215 recorded upstream
+  results): an alias is checked as its package; a Git shortcut is checked as npm records it, and no wildcard allow
+  (other than a bare `*`) matches a non-absolute target that contains `:`; a deny matches the target or the spec as
+  written; a spec npm can't parse is blocked by any deny; an absolute path is resolved before both the check and the
+  load. `Config.Patch` sets any agent's model (#69420/#69209/#68325): native blocks get `model#variant`; V1
+  `mode`/`agent` blocks (mode first) are edited in place with the variant split out, and pruned when empty; a cleared
+  model keeps `{}` while a legacy key still supplies one. The patch also writes `experimental.mcp_apps` and
+  `experimental.env_secrets`. An empty agent ID is dropped unchecked: the body checker skips keys that fail
+  `propertyNames`, and `gen.py` drops empty keys of such records. Paired sessions last until the password changes
+  (#69039): the cookie and token stamp are 400 days, a session is checked by signature only, and file tickets still
+  expire. The `identities` config decodes whatever the flag says (#68709): `Config.Identity` is an OIDC or command
+  union, and `identity` is accepted on providers and remote MCP servers; nothing uses it yet (S14). The workspace
+  suite passes. Against the official 2.5.1 binary the new `config251` group is 5 of 5 identical (patching agents,
+  patching the flags, identities, pairing, plugin policy); `foundation251` and the config-key scenarios stay
+  identical. Managed config can't be compared side by side on Linux; the Windows directory and macOS preference paths
+  are covered by tests (`oc-config` checks clean for `x86_64-pc-windows-gnu`).
