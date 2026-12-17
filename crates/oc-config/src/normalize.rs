@@ -393,6 +393,14 @@ pub fn normalize(input: &Value) -> NormalizeResult {
     let present = is_record(input.get("provider")) || is_record(input.get("providers"));
     merge_map(&mut encoded, "providers", legacy_providers, to_obj(native_providers), present, &mut d);
 
+    // identities (2.5.1 #68709): decoded whatever the `identities` flag says.
+    let identities = decode_map(input.get("identities"), &p(&["identities"]), &mut d, |v, path, d| {
+        decode_encoded::<crate::schema::Identity>(v, path, d)
+    });
+    if !identities.is_empty() || is_record(input.get("identities")) {
+        encoded.insert("identities".into(), Value::Object(to_obj(identities)));
+    }
+
     // permissions
     let tool_rules = migrate_tools(input.get("tools"), &mut d);
     let permission_rules = migrate_permissions(input.get("permission"), &mut d);

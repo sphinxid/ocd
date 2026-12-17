@@ -1512,3 +1512,52 @@ fn v2_2_config_keys() {
         r#"{"local":{"type":"local","command":["x"],"disabled":true,"codemode":false,"timeout":{"startup":10,"catalog":10,"execution":10}},"remote":{"type":"remote","url":"https://x","codemode":true}}"#
     );
 }
+
+/// 2.5.1 (#68709): `identities` decodes whatever the flag says, an OpenID Connect or command identity each; a
+/// malformed entry is dropped with its own diagnostic, and providers and remote MCP servers keep their `identity`.
+#[test]
+fn decodes_identities_and_identity_references() {
+    let (encoded, d) = normalized(json!({
+        "identities": {
+            "acme": {
+                "type": "oidc", "name": "Acme SSO", "issuer": "https://sso.acme.example", "client_id": "ocd",
+                "client_secret": "s", "scope": "openid offline_access", "token": "id", "callback_port": 8765,
+                "redirect_uri": "http://127.0.0.1:8765/callback", "extra": true,
+            },
+            "vault": { "type": "command", "name": "Vault", "command": ["vault", "token", "lookup"] },
+            "port": { "type": "oidc", "name": "x", "issuer": "https://i", "client_id": "c", "callback_port": 0 },
+            "token": { "type": "oidc", "name": "x", "issuer": "https://i", "client_id": "c", "token": "refresh" },
+            "missing": { "type": "oidc", "name": "x", "issuer": "https://i" },
+            "string": { "type": "command", "name": "x", "command": "vault token" },
+            "kind": { "type": "saml", "name": "x" },
+        },
+        "providers": { "acme": { "identity": "acme" } },
+        "mcp": { "servers": { "docs": { "type": "remote", "url": "https://mcp.acme.example", "identity": "acme" } } },
+    }));
+    assert_eq!(
+        paths(&d, DiagnosticKind::Invalid),
+        pv(&[&["identities", "port"], &["identities", "token"], &["identities", "missing"], &["identities", "string"], &["identities", "kind"]])
+    );
+    let info = Info::decode(&encoded).unwrap();
+    let info = serde_json::to_value(&info).unwrap();
+    assert_eq!(
+        info["identities"],
+        json!({
+            "acme": {
+                "type": "oidc", "name": "Acme SSO", "issuer": "https://sso.acme.example", "client_id": "ocd",
+                "client_secret": "s", "scope": "openid offline_access", "token": "id", "callback_port": 8765,
+                "redirect_uri": "http://127.0.0.1:8765/callback",
+            },
+            "vault": { "type": "command", "name": "Vault", "command": ["vault", "token", "lookup"] },
+        })
+    );
+    assert_eq!(info["providers"]["acme"]["identity"], "acme");
+    assert_eq!(info["mcp"]["servers"]["docs"]["identity"], "acme");
+    // An empty record stays; anything but a record is invalid.
+    let (encoded, d) = normalized(json!({ "identities": {} }));
+    assert!(d.is_empty());
+    assert_eq!(encoded["identities"], json!({}));
+    let (encoded, d) = normalized(json!({ "identities": [] }));
+    assert_eq!(paths(&d, DiagnosticKind::Invalid), pv(&[&["identities"]]));
+    assert!(encoded.get("identities").is_none());
+}

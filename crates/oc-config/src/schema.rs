@@ -822,6 +822,10 @@ pub struct McpRemote {
     pub headers: Option<StringRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oauth: Option<McpOAuthSetting>,
+    /// "ID of an entry in `identities` whose token is sent as `Authorization: Bearer <token>`, instead of the server's
+    /// own OAuth. Requires the identities flag." (2.5.1 #68709; decoded only until the identities batch.)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -883,6 +887,7 @@ impl Decode for McpServer {
                 url: req(o, "url")?,
                 headers: opt(o, "headers")?,
                 oauth: opt(o, "oauth")?,
+                identity: opt(o, "identity")?,
                 disabled: opt(o, "disabled")?,
                 codemode: opt(o, "codemode")?,
                 timeout: opt(o, "timeout")?,
@@ -1702,6 +1707,10 @@ pub struct Provider {
     pub headers: Option<StringRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<JsonRecord>,
+    /// "ID of an entry in `identities` whose token is sent as `Authorization: Bearer <token>`. Requires the
+    /// identities flag." (2.5.1 #68709; decoded only until the identities batch.)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub models: Option<IndexMap<String, ProviderModel>>,
 }
@@ -1718,8 +1727,93 @@ impl Decode for Provider {
             settings: opt(o, "settings")?,
             headers: opt(o, "headers")?,
             body: opt(o, "body")?,
+            identity: opt(o, "identity")?,
             models: opt(o, "models")?,
         })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Identities (2.5.1 #68709)
+// ---------------------------------------------------------------------------------------------
+
+literal_enum!(
+    /// `Config.Identity.Token`: "Which token to send: "access" (default), the access token, or "id", the OpenID
+    /// Connect ID token, for gateways that validate ID tokens."
+    IdentityToken { Access = "access", Id = "id" }
+);
+
+/// `Config.Identity.Oidc`: a company sign-in with OpenID Connect.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct IdentityOidc {
+    /// "Name of the sign-in, such as Acme SSO. Providers offer it as "Sign in with <name>" in /connect."
+    pub name: String,
+    /// "OpenID Connect issuer URL. Its endpoints are discovered from /.well-known/openid-configuration."
+    pub issuer: String,
+    /// "Client ID registered with the identity provider."
+    pub client_id: String,
+    /// "Client secret, for identity providers that require one. A public client with PKCE is preferred."
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    /// "Scope to request. Defaults to "openid". Include offline_access (or the provider's equivalent) to renew tokens
+    /// without signing in again."
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<IdentityToken>,
+    /// "Port for the sign-in callback on 127.0.0.1, for identity providers that register a fixed redirect." (1–65535)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callback_port: Option<u16>,
+    /// "Redirect URI registered with the identity provider. Defaults to http://127.0.0.1:<port>/callback."
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redirect_uri: Option<String>,
+}
+
+/// `Config.Identity.Command`: a program that prints a token.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct IdentityCommand {
+    /// "Name shown in messages, such as Acme SSO."
+    pub name: String,
+    /// "Program and arguments that print a token: either the bare token, or JSON with "token" and an optional
+    /// "expires_at" (ISO 8601 or Unix seconds). Runs on the machine running the opencode server."
+    pub command: Vec<String>,
+}
+
+/// `Config.Identity.Info`, discriminated by `type`: one of `identities`, which providers and remote MCP servers name
+/// in `identity`. Decoded whatever the `identities` flag says; only the flag puts it to use.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum Identity {
+    Oidc(IdentityOidc),
+    Command(IdentityCommand),
+}
+
+impl Identity {
+    pub fn name(&self) -> &str {
+        match self {
+            Identity::Oidc(o) => &o.name,
+            Identity::Command(c) => &c.name,
+        }
+    }
+}
+
+impl Decode for Identity {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        match o.get("type")?.as_str()? {
+            "oidc" => Some(Identity::Oidc(IdentityOidc {
+                name: req(o, "name")?,
+                issuer: req(o, "issuer")?,
+                client_id: req(o, "client_id")?,
+                client_secret: opt(o, "client_secret")?,
+                scope: opt(o, "scope")?,
+                token: opt(o, "token")?,
+                callback_port: opt_with(o, "callback_port", port)?,
+                redirect_uri: opt(o, "redirect_uri")?,
+            })),
+            "command" => Some(Identity::Command(IdentityCommand { name: req(o, "name")?, command: req(o, "command")? })),
+            _ => None,
+        }
     }
 }
 
@@ -2149,6 +2243,10 @@ pub struct Info {
     pub warming: Option<Warming>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub providers: Option<IndexMap<String, Provider>>,
+    /// "Named ways to get a token from a company identity provider, which providers and remote MCP servers name in
+    /// `identity`. Requires the identities flag." (2.5.1 #68709)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identities: Option<IndexMap<String, Identity>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub experimental: Option<Experimental>,
 }
@@ -2187,6 +2285,7 @@ impl Decode for Info {
             worktree: opt(o, "worktree")?,
             warming: opt(o, "warming")?,
             providers: opt(o, "providers")?,
+            identities: opt(o, "identities")?,
             experimental: opt(o, "experimental")?,
         })
     }
