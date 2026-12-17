@@ -384,7 +384,7 @@ pub async fn switch(global: &Global, input: &Input) -> anyhow::Result<i32> {
 // ---------------------------------------------------------------------------------------------
 // login
 
-const PRIORITY: &[&str] = &["opencode-go", "opencode", "openai", "anthropic", "claude-agent", "github-copilot", "google"];
+const PRIORITY: &[&str] = &["opencode-go", "opencode", "google-ai-plan", "openai", "anthropic", "claude-agent", "github-copilot", "google"];
 
 fn priority(id: &str) -> usize {
     PRIORITY.iter().position(|p| *p == id).unwrap_or(PRIORITY.len())
@@ -1026,7 +1026,11 @@ mod tests {
     fn groups_the_cli_choices_like_connect_while_keeping_stable_login_ids() {
         let choices = login_choices(&[
             integration("mistral", "Mistral", json!({})),
+            integration("github-copilot", "GitHub Copilot", json!({})),
+            integration("claude-agent", "Claude Agent", json!({})),
+            integration("anthropic", "Anthropic", json!({})),
             integration("openai", "OpenAI", json!({})),
+            integration("google-ai-plan", "Google AI Ultra plan", json!({})),
             integration("linear", "Linear", json!({"metadata": {"source": "mcp"}})),
             integration("github", "GitHub", json!({"metadata": {"source": "mcp"}})),
             integration("opencode", "OpenCode Console", json!({})),
@@ -1046,7 +1050,11 @@ mod tests {
                 ("linear", "Linear", "MCP", false),
                 ("opencode-go", "OpenCode Go", "Popular", true),
                 ("opencode", "OpenCode Console", "Popular", false),
+                ("google-ai-plan", "Google AI Ultra plan", "Popular", false),
                 ("openai", "OpenAI", "Popular", false),
+                ("anthropic", "Anthropic", "Popular", false),
+                ("claude-agent", "Claude Agent", "Popular", false),
+                ("github-copilot", "GitHub Copilot", "Popular", false),
                 ("mistral", "Mistral", "Services", false),
             ]
         );

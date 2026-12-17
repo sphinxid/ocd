@@ -15,9 +15,10 @@ use crate::ui::text::{SLine, Seg, Wrap, fg, seg, wrap};
 use crate::util::locale;
 use serde_json::{Map, Value, json};
 
-/// `INTEGRATION_PRIORITY`: the "Popular" integrations, in this order. `google-ai-plan` (2.4.5) comes from a local-only
-/// flag, so a release build never lists it.
+/// `INTEGRATION_PRIORITY`: the "Popular" integrations, in this order.
 const PRIORITY: [&str; 8] = ["opencode", "opencode-go", "google-ai-plan", "openai", "anthropic", "claude-agent", "github-copilot", "google"];
+/// `signInDefaults`: the model (and variant) a sign-in selects right away instead of listing the models.
+const SIGN_IN_DEFAULTS: [(&str, &str, &str); 1] = [("google-ai-plan", "gemini-4-hydrogen", "high")];
 /// Device-flow codes such as "R283-GOUEO"; when present they are copied instead of the URL.
 const OAUTH_CODE: &str = r"[A-Z0-9]{4}-[A-Z0-9]{4,5}";
 const PURPOSE: &str = "integration";
@@ -1238,7 +1239,9 @@ impl App {
                     let serves = app.store.locations.get(&ctx.dir).and_then(|l| l.providers.as_ref()).is_some_and(|list| {
                         list.iter().any(|p| p.integration_id.as_deref() == Some(id) || p.id == id)
                     });
-                    app.open_model_dialog(serves.then(|| id.to_string()));
+                    if !app.select_sign_in_default(id) {
+                        app.open_model_dialog(serves.then(|| id.to_string()));
+                    }
                 } else if let Some(server) = &ctx.mcp_server {
                     app.dialogs.clear();
                     app.open_mcp_dialog_at(Some(server));
@@ -1249,6 +1252,26 @@ impl App {
                 app.dirty = true;
             },
         );
+    }
+
+    /// `openAfterSignIn`: a sign-in with a recommended model (`signInDefaults`) selects it, with its variant when the
+    /// model has it, and closes the dialogs. False: no recommendation, or the model isn't available.
+    pub fn select_sign_in_default(&mut self, integration_id: &str) -> bool {
+        let Some((model_id, variant)) = SIGN_IN_DEFAULTS.iter().find(|(id, _, _)| *id == integration_id).map(|(_, m, v)| (*m, *v)) else {
+            return false;
+        };
+        let Some(info) = self.model_list().into_iter().find(|m| m.provider_id == integration_id && m.id == model_id) else {
+            return false;
+        };
+        let mut model = super::ModelRef { provider_id: integration_id.into(), id: model_id.into(), variant: None };
+        self.set_model(model.clone(), true);
+        if info.variants.iter().any(|v| v.id == variant) {
+            self.models.set_variant(&format!("{integration_id}/{model_id}"), Some(variant));
+            model.variant = Some(variant.into());
+            self.set_model(model, false);
+        }
+        self.dialogs.clear();
+        true
     }
 
     // ---- dialog outcomes ---------------------------------------------------------------------
