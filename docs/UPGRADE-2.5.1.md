@@ -308,3 +308,26 @@ harness still forces `machines` off.
   `copilot251` and `claude251` groups are 5 of 5 identical but for the Code Mode `execute` description (S8); against
   2.4.6 all five differ. Left: a `COPILOT_GITHUB_TOKEN` connection isn't compared side by side, because its account
   lookup needs api.github.com, which the harness's dead proxy keeps out of reach.
+- **S7** (done): the Google AI Ultra plan sign-in is on in every build, as 2.5.1 has it with the `google_ai_plan` flag
+  gone. The `google-ai-plan` integration ("Google AI Ultra plan", one method "Sign in with Google (AI Ultra)") signs
+  in through Google's authorize URL with PKCE, a nonce, `access_type=offline` and the per-user quota scope
+  (`prompt=consent` once a reconsent is due), on a loopback `/oauth2callback` that answers a stray state with a plain
+  400 and takes pasted redirects. The code exchange carries a DPoP proof (ES256 over a P-256 key kept in the sign-in's
+  metadata as `kty, crv, x, y, d`; the jti is the code's SHA-256), then checks the refresh token, the ID token, the
+  granted scope and the token's issuer, audience, nonce and expiry, and refreshes at once. Refresh retries once for
+  `use_dpop_nonce` (keeping the nonce) and once for `invalid_dpop_proof` (the iat from Google's Date header), and
+  `invalid_grant`/`unauthorized_client` ask to sign in again with /connect. Disconnecting revokes the refresh token
+  (no proof, 5 s timeout), and the connection's label is the account's email. The `google-ai-plan` provider lists
+  Google's five plan models (Hydrogen first, renamed, on Interactions with `thinkingSummaries: "auto"`, no cost,
+  hour-long header and chunk timeouts) and makes Hydrogen the default unless one is configured. Google's API-key
+  integration is "Gemini API key". Requests go to `interactions:createPerUserQuota` with a bearer and an
+  `opencode/<version>` User-Agent; Google's 400/402/403/429 get its copy (402 final, a burst 429 keeping its
+  Retry-After, 15 s by default), 503/504 get two retries (2 s, then 4 s), and a 401 on the second attempt refreshes
+  once and replays. `auth login` lists the plan third among Popular, and the TUI picks Hydrogen at `high` right after
+  the sign-in. Upstream's sign-in, refresh, revoke, response and catalog tests run against a mock Google (the token
+  and revoke URLs can be overridden for tests only). The workspace suite passes. Side by side with the 2.5.1 binary,
+  the new `google251` group is 4 of 5 identical: the integrations, the sign-in attempt with every callback and paste
+  that ends or keeps it before a token request, a stored sign-in's provider and models, and `auth login`'s picker in a
+  terminal. `google251_plan_requests` matches in every request and in Google's copy, and differs only in the Code Mode
+  `execute` description (S8). No side-by-side step sends a code, refreshes or revokes, because 2.5.1's token and
+  revoke URLs are fixed.
