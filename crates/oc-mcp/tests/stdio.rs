@@ -132,8 +132,9 @@ fn run_fake_server() {
             ]})),
             "resources/templates/list" => Err((-32601, "Method not found".to_string())),
             "resources/read" => Ok(json!({"contents": [
-                {"uri": params["uri"], "text": "hello", "mimeType": "text/plain"},
-                {"uri": params["uri"], "blob": "QUJD", "mimeType": "image/png"}
+                {"uri": params["uri"], "text": "hello", "mimeType": "text/plain",
+                 "_meta": {"ui": {"csp": {"connectDomains": ["https://api.example.com"]}, "prefersBorder": false}}},
+                {"uri": params["uri"], "blob": "QUJD", "mimeType": "image/png", "_meta": null}
             ]})),
             "ping" => Ok(json!({})),
             _ => Err((-32601, "Method not found".to_string())),
@@ -353,11 +354,13 @@ async fn stdio_lifecycle_tools_and_calls() {
         serde_json::to_value(&catalog.resources[0]).unwrap(),
         json!({"server": "my.fake", "name": "a", "uri": "mem://a", "description": "first"})
     );
+    // A part keeps its `_meta` (#68890: an MCP App view's CSP); one that isn't an object is left out.
     let content = manager.read_resource("my.fake", "mem://a").await.unwrap().unwrap();
     assert_eq!(
         serde_json::to_value(&content).unwrap(),
         json!({"server": "my.fake", "uri": "mem://a", "contents": [
-            {"type": "text", "uri": "mem://a", "text": "hello", "mimeType": "text/plain"},
+            {"type": "text", "uri": "mem://a", "text": "hello", "mimeType": "text/plain",
+             "_meta": {"ui": {"csp": {"connectDomains": ["https://api.example.com"]}, "prefersBorder": false}}},
             {"type": "blob", "uri": "mem://a", "blob": "QUJD", "mimeType": "image/png"}
         ]})
     );

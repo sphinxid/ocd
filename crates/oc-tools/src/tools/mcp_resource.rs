@@ -64,7 +64,7 @@ impl Tool for ListMcpResources {
             Some(server) => ctx.host.mcp_resources(server).await,
         }
         .map_err(fail)?;
-        Ok(ToolResult { output: Some(output), content: Vec::new(), metadata: None })
+        Ok(ToolResult { output: Some(without_app_views(output)), content: Vec::new(), metadata: None })
     }
 }
 
@@ -122,6 +122,146 @@ impl Tool for ReadMcpResource {
                     .collect()
             })
             .unwrap_or_default();
-        Ok(ToolResult { output: Some(output), content, metadata: None })
+        Ok(ToolResult { output: Some(without_part_meta(output)), content, metadata: None })
+    }
+}
+
+/// MCP App views (`ui://`) are UI for the client to render, not content for the model (#69443, whatever the flag).
+fn without_app_views(mut catalog: Value) -> Value {
+    for (list, key) in [("resources", "uri"), ("templates", "uriTemplate")] {
+        if let Some(entries) = catalog.get_mut(list).and_then(Value::as_array_mut) {
+            entries.retain(|entry| !entry.get(key).and_then(Value::as_str).is_some_and(|uri| uri.starts_with("ui://")));
+        }
+    }
+    catalog
+}
+
+/// A part's `_meta` is for MCP App hosts, such as a view's CSP, not for the model (#68890).
+fn without_part_meta(mut resource: Value) -> Value {
+    if let Some(parts) = resource.get_mut("contents").and_then(Value::as_array_mut) {
+        for part in parts {
+            if let Some(part) = part.as_object_mut() {
+                part.remove("_meta");
+            }
+        }
+    }
+    resource
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::host::{PermissionError, PermissionRequest, ToolHost};
+    use crate::tool::ToolConfig;
+
+    /// The fixture of upstream's `mcp/tool.test.ts` with `apps: true`: a readme, a logo, the `docs://{path}`
+    /// template and the `ui://fixture/chart` view, whose part carries the view's CSP in `_meta`.
+    #[derive(Default)]
+    struct Host;
+
+    fn catalog() -> Value {
+        json!({
+            "resources": [
+                {"server": "fixture", "name": "Readme", "uri": "docs://readme"},
+                {"server": "fixture", "name": "Chart", "uri": "ui://fixture/chart"}
+            ],
+            "templates": [
+                {"server": "fixture", "name": "File", "uriTemplate": "docs://{path}"},
+                {"server": "fixture", "name": "View", "uriTemplate": "ui://fixture/{view}"}
+            ]
+        })
+    }
+
+    #[async_trait]
+    impl ToolHost for Host {
+        async fn ask_permission(&self, _request: PermissionRequest) -> Result<(), PermissionError> {
+            Ok(())
+        }
+
+        async fn mcp_servers(&self) -> Result<Vec<String>, String> {
+            Ok(vec!["fixture".into()])
+        }
+
+        async fn mcp_resource_catalog(&self) -> Result<Value, String> {
+            Ok(catalog())
+        }
+
+        async fn mcp_resources(&self, _server: &str) -> Result<Value, String> {
+            Ok(catalog())
+        }
+
+        async fn mcp_read_resource(&self, server: &str, uri: &str) -> Result<Option<Value>, String> {
+            let meta = json!({"ui": {"csp": {"connectDomains": ["https://api.example.com"]}, "prefersBorder": false}});
+            Ok(Some(json!({"server": server, "uri": uri, "contents": [
+                {"type": "text", "uri": uri, "text": "hello", "mimeType": "text/plain", "_meta": meta},
+                {"type": "blob", "uri": uri, "blob": "aGVsbG8=", "mimeType": "image/png", "_meta": meta}
+            ]})))
+        }
+    }
+
+    fn context(dir: &Path) -> ToolContext {
+        let mut global = oc_util::Global::resolve();
+        global.data = dir.join(".data");
+        global.bin = dir.join(".bin");
+        global.home = dir.join(".home");
+        ToolContext {
+            codemode: false,
+            parent_call_id: None,
+            calls: None,
+            session_id: "ses_mcp_tool".into(),
+            message_id: "msg_mcp".into(),
+            call_id: "call_mcp".into(),
+            agent: "build".into(),
+            directory: dir.to_path_buf(),
+            worktree: dir.to_path_buf(),
+            project_id: "prj".into(),
+            workspace_id: None,
+            global: Arc::new(global),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            stop: Default::default(),
+            progress: Arc::new(|_| {}),
+            config: Arc::new(ToolConfig::default()),
+            host: Arc::new(Host),
+        }
+    }
+
+    /// `mcp/tool.test.ts`: the fixture's MCP App view (`ui://`) is left out of the list (#69443), with or without a
+    /// server named, and so is a `ui://` template.
+    #[tokio::test]
+    async fn leaves_mcp_app_views_out_of_the_resource_list() {
+        let dir = tempfile::tempdir().unwrap();
+        for input in [json!({"server": "fixture"}), json!({})] {
+            let listed = ListMcpResources.execute(input, context(dir.path())).await.unwrap().output.unwrap();
+            assert_eq!(
+                listed,
+                json!({
+                    "resources": [{"server": "fixture", "name": "Readme", "uri": "docs://readme"}],
+                    "templates": [{"server": "fixture", "name": "File", "uriTemplate": "docs://{path}"}]
+                })
+            );
+        }
+    }
+
+    /// The model never sees a part's `_meta` (#68890); the media part is still attached.
+    #[tokio::test]
+    async fn strips_part_meta_from_what_the_model_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = ReadMcpResource
+            .execute(json!({"server": "fixture", "uri": "docs://readme"}), context(dir.path()))
+            .await
+            .unwrap();
+        assert_eq!(
+            result.output.unwrap(),
+            json!({"server": "fixture", "uri": "docs://readme", "contents": [
+                {"type": "text", "uri": "docs://readme", "text": "hello", "mimeType": "text/plain"},
+                {"type": "blob", "uri": "docs://readme", "blob": "aGVsbG8=", "mimeType": "image/png"}
+            ]})
+        );
+        assert_eq!(
+            result.content,
+            vec![ToolContent::File { uri: "data:image/png;base64,aGVsbG8=".into(), mime: "image/png".into(), name: None }]
+        );
     }
 }

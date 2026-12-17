@@ -743,10 +743,15 @@ impl ElicitationHandler for Cancel {
     async fn complete(&self, _server: &str, _elicitation_id: &str) {}
 }
 
-/// `pooled` in `makeEntry`: whether a Location shares this server. Local servers run on the Location's execution
-/// plane, so only Locations on the host share them (ocd Locations always are).
+/// `pooled` in `makeEntry`: whether a Location shares this server. Remote servers share unless they opt out
+/// (`pool: false`, #68977). Local servers run on the Location's execution plane, so only Locations on the host share
+/// them (ocd Locations always are), and only when they opt in. `legacy` never shares.
 pub fn pooled(config: &ServerConfig) -> bool {
-    config.pool() && config.protocol() != Some(Protocol::Legacy)
+    config.protocol() != Some(Protocol::Legacy)
+        && match config {
+            ServerConfig::Remote(c) => c.pool != Some(false),
+            ServerConfig::Local(c) => c.pool == Some(true),
+        }
 }
 
 #[cfg(test)]
@@ -756,6 +761,42 @@ mod tests {
 
     fn remote(value: Value) -> ServerConfig {
         serde_json::from_value(value).unwrap()
+    }
+
+    /// Which paths share a connection: the `pool` column of upstream's capability contract (capability.test.ts).
+    /// Remote servers share unless `pool: false` (#68977); local ones only with `pool: true`; legacy never.
+    #[test]
+    fn pools_remote_servers_by_default_and_local_ones_only_when_asked() {
+        let config = |transport: &str, protocol: Option<&str>, pool: Option<bool>| {
+            let mut config = match transport {
+                "remote" => json!({"type": "remote", "url": "https://mcp.example.com"}),
+                _ => json!({"type": "local", "command": ["server"]}),
+            };
+            if let Some(protocol) = protocol {
+                config["protocol"] = json!(protocol);
+            }
+            if let Some(pool) = pool {
+                config["pool"] = json!(pool);
+            }
+            remote(config)
+        };
+        let rows: [(&str, Option<&str>, Option<bool>, bool); 12] = [
+            ("remote", None, Some(false), false),
+            ("remote", None, Some(true), true),
+            ("remote", None, None, true),
+            ("remote", Some("2026-07-28"), None, true),
+            ("remote", Some("legacy"), Some(false), false),
+            ("remote", Some("legacy"), Some(true), false),
+            ("remote", Some("legacy"), None, false),
+            ("local", None, Some(false), false),
+            ("local", None, Some(true), true),
+            ("local", None, None, false),
+            ("local", Some("legacy"), Some(true), false),
+            ("local", Some("legacy"), None, false),
+        ];
+        for (transport, protocol, pool, shared) in rows {
+            assert_eq!(pooled(&config(transport, protocol, pool)), shared, "{transport} {protocol:?} {pool:?}");
+        }
     }
 
     /// `keys connections on everything that changes them, and on no secret or name` (mcp.test.ts).
@@ -832,7 +873,10 @@ mod tests {
         let key_of = |config: &ServerConfig| key(&KeyInput { config, cwd: None, credential: None, client_info: None, skills: false });
         // An unset protocol is `auto`, so both share a connection (#66914).
         assert_eq!(key_of(&auto), key_of(&unset));
+        // A remote server shares by default since 2.5.1 (#68977); it opts out with `pool: false`.
         let plain = remote(json!({"type": "remote", "url": "https://x"}));
-        assert!(!pooled(&plain));
+        assert!(pooled(&plain));
+        let direct = remote(json!({"type": "remote", "url": "https://x", "pool": false}));
+        assert!(!pooled(&direct));
     }
 }

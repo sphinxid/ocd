@@ -395,13 +395,49 @@ async fn connects_each_location_on_its_own_without_pool() {
     let pool = McpPool::new();
     let (_root, d0, _) = directories();
     let config: ServerConfig =
-        serde_json::from_value(json!({"type": "remote", "url": server.url, "oauth": false, "protocol": "2026-07-28"})).unwrap();
+        serde_json::from_value(json!({"type": "remote", "url": server.url, "oauth": false, "protocol": "2026-07-28", "pool": false}))
+            .unwrap();
     let a = open("resources", config.clone(), &pool, &d0).await;
     let b = open("resources", config, &pool, &d0).await;
     assert_eq!(a.status("resources"), Some(Status::Connected));
     assert_eq!(b.status("resources"), Some(Status::Connected));
     assert_eq!(server.fake.state.lock().tool_lists, 2);
     assert_eq!(pool.open_slots(), 0);
+}
+
+/// The capability contract's default rows (#68977): a remote server with no `pool` shares one connection, and a
+/// local one with no `pool` runs a process per Location.
+#[tokio::test]
+async fn shares_a_remote_server_by_default_and_runs_a_local_one_per_location() {
+    let server = modern::serve_http(Options::default()).await;
+    let pool = McpPool::new();
+    let (root, d0, d1) = directories();
+    let config: ServerConfig = serde_json::from_value(json!({"type": "remote", "url": server.url, "oauth": false})).unwrap();
+    let a = open("resources", config.clone(), &pool, &d0).await;
+    let b = open("resources", config, &pool, &d1).await;
+    assert_eq!(a.status("resources"), Some(Status::Connected));
+    assert_eq!(b.status("resources"), Some(Status::Connected));
+    assert_eq!(server.fake.state.lock().tool_lists, 1);
+    assert_eq!(pool.open_slots(), 1);
+    a.manager.shutdown().await;
+    b.manager.shutdown().await;
+
+    let fixed = root.path().join("fixed");
+    std::fs::create_dir_all(&fixed).unwrap();
+    let pids = root.path().join("pids");
+    let mut config = local(&[("FAKE_PID_FILE", &pids.display().to_string())], Some(&fixed));
+    if let ServerConfig::Local(c) = &mut config {
+        c.pool = None;
+    }
+    let pool = McpPool::new();
+    let a = open("stdio", config.clone(), &pool, &d0).await;
+    let b = open("stdio", config, &pool, &d1).await;
+    assert_eq!(a.status("stdio"), Some(Status::Connected));
+    assert_eq!(b.status("stdio"), Some(Status::Connected));
+    assert_eq!(lines(&pids).len(), 2);
+    assert_eq!(pool.open_slots(), 0);
+    a.manager.shutdown().await;
+    b.manager.shutdown().await;
 }
 
 #[tokio::test]
@@ -434,7 +470,8 @@ async fn a_shared_reconnect_joins_the_open_connection_and_announces_its_lists() 
         let config = if shared {
             remote(&server.url, json!({}))
         } else {
-            serde_json::from_value(json!({"type": "remote", "url": server.url, "oauth": false, "protocol": "2026-07-28"})).unwrap()
+            serde_json::from_value(json!({"type": "remote", "url": server.url, "oauth": false, "protocol": "2026-07-28", "pool": false}))
+                .unwrap()
         };
         let pool = McpPool::new();
         let (_root, d0, d1) = directories();
@@ -591,7 +628,8 @@ async fn answers_no_roots_on_a_shared_connection() {
     let pool = McpPool::new();
     let (_root, d0, _) = directories();
     let own_config: ServerConfig =
-        serde_json::from_value(json!({"type": "remote", "url": server.url, "oauth": false, "protocol": "2026-07-28"})).unwrap();
+        serde_json::from_value(json!({"type": "remote", "url": server.url, "oauth": false, "protocol": "2026-07-28", "pool": false}))
+            .unwrap();
     let own = open("resources", own_config, &pool, &d0).await;
     let roots = own.manager.call_tool("resources", "roots", None, None).await.unwrap();
     assert_eq!(roots.structured, Some(json!({"kind": "roots", "roots": [{"uri": oc_mcp::connection::file_url(&d0)}]})));

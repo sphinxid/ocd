@@ -1587,17 +1587,21 @@ impl McpManager {
             .unwrap_or_default()
             .iter()
             .map(|part| {
+                // MCP Apps keep a view's CSP and permissions in its `_meta`.
+                let meta = part.get("_meta").and_then(Value::as_object).cloned();
                 if part.get("text").is_some() {
                     ResourceContentPart::Text {
                         uri: s(part, "uri").unwrap_or_default(),
                         text: s(part, "text").unwrap_or_default(),
                         mime_type: s(part, "mimeType"),
+                        meta,
                     }
                 } else {
                     ResourceContentPart::Blob {
                         uri: s(part, "uri").unwrap_or_default(),
                         blob: s(part, "blob").unwrap_or_default(),
                         mime_type: s(part, "mimeType"),
+                        meta,
                     }
                 }
             })

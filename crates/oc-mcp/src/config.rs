@@ -230,7 +230,7 @@ pub struct RemoteConfig {
     pub protocol: Option<Protocol>,
     /// Share one connection to this server across every directory that configures it identically, instead of one
     /// per directory. Only connections that negotiate the 2026-07-28 revision are shared; an unset "protocol"
-    /// becomes "auto", and "legacy" never shares. Defaults to false.
+    /// becomes "auto", and "legacy" never shares. Defaults to true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<bool>,
 }
@@ -304,14 +304,6 @@ impl ServerConfig {
         match self {
             Self::Local(c) => c.protocol = protocol,
             Self::Remote(c) => c.protocol = protocol,
-        }
-    }
-
-    /// `pool === true`.
-    pub fn pool(&self) -> bool {
-        match self {
-            Self::Local(c) => c.pool == Some(true),
-            Self::Remote(c) => c.pool == Some(true),
         }
     }
 

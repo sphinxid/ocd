@@ -85,7 +85,8 @@ pub struct ResourceCatalog {
     pub templates: Vec<ResourceTemplate>,
 }
 
-/// `Mcp.ResourceContentPart` — tagged union on `type`.
+/// `Mcp.ResourceContentPart` — tagged union on `type`. `meta` is the part's `_meta` as the server sent it (2.5.1,
+/// #68890): MCP Apps keep a view's CSP and permissions there. It is for MCP App hosts, not for the model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ResourceContentPart {
@@ -95,6 +96,8 @@ pub enum ResourceContentPart {
         text: String,
         #[serde(rename = "mimeType", default, skip_serializing_if = "Option::is_none")]
         mime_type: Option<String>,
+        #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+        meta: Option<serde_json::Map<String, serde_json::Value>>,
     },
     #[serde(rename = "blob")]
     Blob {
@@ -102,6 +105,8 @@ pub enum ResourceContentPart {
         blob: String,
         #[serde(rename = "mimeType", default, skip_serializing_if = "Option::is_none")]
         mime_type: Option<String>,
+        #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+        meta: Option<serde_json::Map<String, serde_json::Value>>,
     },
 }
 
