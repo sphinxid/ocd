@@ -284,3 +284,27 @@ harness still forces `machines` off.
   `optmcp245` and `clientmcp231` are unchanged by it (20 of 22 identical; `clientmcp231_model_calls_client_tool`
   differs in the execute description, S8, and `mcp227_slow_server_misses_the_first_step` reads the slow local server
   `connected` before 2.5.1 does, without S6 too). S13 builds on the part `_meta` and the pooled key (it adds `apps`).
+- **S4** (done): Copilot and the local agent CLI follow 2.5.1. Copilot Auto tiers (#63093): next to the model list,
+  the plugin reads `<base>/meta` (5 s, cached as `<models key>:tiers`). Its enabled `auto` tiers become the Auto
+  model's variants; unreadable entries are skipped. A 404 or 405 gives the standard `efficiency`, `balance` and
+  `intelligence`. When the read fails, the standard tiers are offered and any tier is left to the router. A model
+  marked `auto: true` joins the Auto pool. The session's variant goes to `/auto` as `tier` (`default` is no tier), and
+  a pick is kept per tier. A tier the account lacks fails with "Copilot Auto tier 'x' is not enabled for this
+  account". A compaction marks the pick for rerouting, and if that route fails the last pick stays while its token is
+  valid. With nothing to keep, a tiered route fails ("could not select tier" or "selected an unavailable model"). Auto
+  with no chat fallback and no discounted pool model fails with "Copilot Auto could not select a model". These hook
+  failures are session errors of type `unknown`, as 2.5.1's defects are; other model resolution failures stay
+  `provider.no-route`. Copilot's `/meta` and `/models` reads each get their own trace. Models served on
+  `/chat/completions` lose PDF input (#69148), both in the synced list and for models.dev models routed there without
+  one. A `COPILOT_GITHUB_TOKEN` key connection loads the account's endpoint, models and tiers like an OAuth login,
+  with the key as bearer (#69152). The local agent CLI's plan-limit refusal is a `QuotaExceeded` error (#69369, a new
+  `quota` error shape on the AI SDK route), so the session error is `provider.quota` and the turn is never retried. It
+  carries `retryAfterMs` as the time until `resetsAt`: none when the CLI names no window, 0 when the window has
+  already reset. Tests: models.test's tier decoding, the standard tiers on 404/405 and the PDF-by-API cases;
+  provider-github-copilot.test's tier test (variants, `tier` in the router body, a pick per tier, the not-enabled
+  tier, compaction keeping the last pick, the failures, standard tiers after a failed read), the models.dev PDF filter
+  and the `COPILOT_GITHUB_TOKEN` test (its own binary, a fake token, a local GitHub API); error.test's spent-plan
+  quota test and its non-quota 429. The workspace suite passes. Side by side with the 2.5.1 binary, the new
+  `copilot251` and `claude251` groups are 5 of 5 identical but for the Code Mode `execute` description (S8); against
+  2.4.6 all five differ. Left: a `COPILOT_GITHUB_TOKEN` connection isn't compared side by side, because its account
+  lookup needs api.github.com, which the harness's dead proxy keeps out of reach.
