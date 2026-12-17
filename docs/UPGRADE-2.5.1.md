@@ -218,3 +218,30 @@ harness still forces `machines` off.
   folding. The `DecisionErrorReason` change has no visible effect because the decision protocols only produce
   `refusal`. Left: a chat model whose package is a speech or transcription entry point still fails as "not installed"
   (upstream core never calls those, so only the package list was ported).
+- **S5** (done): the models.dev cache is `models-dev:v7:catalog[:<hash>]` (#69456), and the `v5` rows (what ocd wrote
+  before) and `v6` rows are freed at startup with the older keys, as 2.5.1 does, so ocd and 2.5.1 sharing a database
+  share one key again, each writing its own version and evicting the other's row. One normalized catalog holds two
+  lists per provider: the models as a release lists them and, for a provider with service tiers, the list where each
+  tier (`capabilities.service_tier`, read again, so a malformed one fails its model) is a model of its own marked as a
+  speed of its base (slowest first, `priority` named fast, a mode listed for the tier keeping its ID, the tier asked
+  for through `request.settings`, Messages' `speed` or Converse's request fields; `Route` carries `protocol`). A price
+  for a while below the price on the day it ends is a promotion (`{factor, until}`) on base models with date-only
+  multipliers and on dated modes and tiers, kept as dated cases with their promotion and applied to both lists for the
+  day the catalog is read; `view` picks the list and drops promotions. `ModelsDev::get` reads the first list without
+  promotions (a release with `model_speeds` and `model_promotions` off); `get_view(speeds, promotions)` is there for
+  S12, and `Model.Info.experimental` (`speed`, `promotion`) is back. A date bound that isn't a day makes no promotion
+  (upstream's `toISOString` throws and fails the catalog). The bundled catalog is the compiled snapshot the 2.5.1
+  release binary embeds (332 providers, 10,639 models, 30 speeds lists, 39 dated prices); `snapshot.txt` is unchanged
+  in 2.5.1. Tests: upstream's models.dev tests of #69456 (speed pricing from a tier's own prices and not per token,
+  the promotion marks, a mode's ID kept for its tier, every tier as a speed, date-scoped compiled prices in both views
+  with promotions, the v7 cache and eviction, the in-memory refresh in both views), one cached catalog serving every
+  view, the bundled catalog's two lists, and the Bun cross-checks on the 2.5.1 source comparing both lists and the
+  promotions (a new promotion edge-case catalog; the bundled catalog decoded on three days). The workspace suite
+  passes. Side by side with the 2.5.1 binary: the new `catalog251` group is 2 of 2 identical (the bundled lists with
+  keys for six providers and no `experimental` with the flags off; a catalog from a mock models.dev: the lists, one
+  fetch without `If-None-Match`, the v7 row decoded and its check row, the `v5`/`v6` rows of the source freed at the
+  next start without a fetch). One database used by each in turn (2.5.1, ocd, 2.5.1, ocd, ocd, 2.5.1, 2.5.1, `v5`/`v6`
+  rows seeded twice): each start after the other's evicts its row and refetches without an `ETag`, the second start of
+  the same binary fetches nothing, both free the seeded rows, and every model list is identical. Left: S12 reads the
+  views by the flags, re-applies the catalog when they change and disables a speed with its base; until then
+  `OPENCODE_FLAGS=all` shows promotions in 2.5.1 and not in ocd.
