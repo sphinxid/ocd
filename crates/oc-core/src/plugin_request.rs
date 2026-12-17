@@ -321,7 +321,10 @@ fn claude_agent_applies(plugins: &Arc<Plugins>, key: &str, provider_id: &str) ->
 /// Whether a `session.retry` hook runs for the model: a plugin registered one, or the ChatGPT or
 /// Claude Agent plugin's built-in hook applies.
 pub fn has_retry_hook(plugins: &Arc<Plugins>, key: &str, provider_id: &str) -> bool {
-    plugins.has_hook(key, "session.retry", Some(provider_id)) || chatgpt_retry_applies(plugins, key, provider_id) || claude_agent_applies(plugins, key, provider_id)
+    plugins.has_hook(key, "session.retry", Some(provider_id))
+        || chatgpt_retry_applies(plugins, key, provider_id)
+        || claude_agent_applies(plugins, key, provider_id)
+        || plugins.google_ai_plan_hooks(key, provider_id)
 }
 
 fn chatgpt_retry_applies(plugins: &Arc<Plugins>, key: &str, provider_id: &str) -> bool {
@@ -340,7 +343,9 @@ pub fn http_hooks(plugins: &Arc<Plugins>, key: &str, kind: Kind, session_id: &st
     let copilot = (model.provider_id == oc_ai::catalog::copilot::PROVIDER_ID && plugins.copilot_enabled(key))
         .then(|| crate::copilot::user_agent(plugins.version()));
     let azure = plugins.azure_hooks(key, &model.provider_id).then(|| crate::copilot::user_agent(plugins.version()));
-    if !request && !response && copilot.is_none() && azure.is_none() {
+    // The Google AI plan plugin's `http.request` and `http.response` for its provider.
+    let google_ai_plan = plugins.google_ai_plan_hooks(key, &model.provider_id).then(|| plugins.version().to_string());
+    if !request && !response && copilot.is_none() && azure.is_none() && google_ai_plan.is_none() {
         return None;
     }
     let mut scope = Map::new();
@@ -348,7 +353,7 @@ pub fn http_hooks(plugins: &Arc<Plugins>, key: &str, kind: Kind, session_id: &st
     scope.insert("agent".into(), json!(agent));
     scope.insert("model".into(), model_json(model));
     scope.insert("kind".into(), json!(kind.as_str()));
-    Some(Arc::new(PluginHttp { plugins: plugins.clone(), key: key.to_string(), scope, request, response, copilot, azure }))
+    Some(Arc::new(PluginHttp { plugins: plugins.clone(), key: key.to_string(), scope, request, response, copilot, azure, google_ai_plan }))
 }
 
 struct PluginHttp {
@@ -361,6 +366,8 @@ struct PluginHttp {
     copilot: Option<String>,
     /// The Azure Entra hook's user agent, when the built-in hook applies.
     azure: Option<String>,
+    /// The server version, when the Google AI plan hooks apply.
+    google_ai_plan: Option<String>,
 }
 
 fn headers_json(headers: &indexmap::IndexMap<String, String>) -> Value {
@@ -393,6 +400,9 @@ impl HttpHook for PluginHttp {
         {
             crate::azure::apply(&mut request.headers, &authorization, user_agent);
         }
+        if let Some(version) = &self.google_ai_plan {
+            oc_ai::credentials::flows::google_ai_plan::rewrite_request(&mut request, version);
+        }
         if !self.request {
             return Ok((request, None));
         }
@@ -417,6 +427,10 @@ impl HttpHook for PluginHttp {
     }
 
     async fn response(&self, request: &WireRequest, response: WireResponse) -> Result<WireResponse, String> {
+        let response = match self.google_ai_plan.is_some().then(|| oc_ai::credentials::flows::google_ai_plan::rewrite_response(&response)) {
+            Some(Some(rewritten)) => rewritten,
+            _ => response,
+        };
         if !self.response {
             return Ok(response);
         }
@@ -443,6 +457,10 @@ impl HttpHook for PluginHttp {
 
     fn wants_response(&self) -> bool {
         self.response
+    }
+
+    fn wants_response_for(&self, status: u16) -> bool {
+        self.response || (self.google_ai_plan.is_some() && oc_ai::credentials::flows::google_ai_plan::rewrites(status))
     }
 }
 
@@ -642,6 +660,9 @@ pub async fn retry(
     // retries permanent billing errors.
     if claude_agent_applies(plugins, key, &model.provider_id) {
         decision = json!({ "retry": false });
+    }
+    if plugins.google_ai_plan_hooks(key, &model.provider_id) {
+        decision = plugins.google_ai_plan.retry(key, error.status, attempt, decision).await;
     }
     if !plugins.has_hook(key, "session.retry", Some(&model.provider_id)) {
         return decision;

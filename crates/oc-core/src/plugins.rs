@@ -64,7 +64,7 @@ pub const BUILTIN_PLUGINS: [&str; 105] = [
     "opencode.provider.digitalocean",
     "opencode.provider.github.copilot",
     "opencode.provider.gitlab",
-    // 2.4.5: Sign in with Google (AI Ultra), local builds only (`google_ai_plan`); nothing in a release build.
+    // Sign in with Google (AI Ultra): 2.4.5 behind `google_ai_plan` (local builds only), on in every build since 2.5.1.
     "opencode.provider.google-ai-plan",
     "opencode.provider.google.vertex",
     "opencode.provider.kilo",
@@ -405,6 +405,8 @@ pub struct Plugins {
     pub openai: Arc<crate::openai::OpenAi>,
     /// The built-in Azure provider plugin's Entra ID token hooks.
     pub azure: Arc<crate::azure::Azure>,
+    /// The built-in Google AI plan plugin's session hooks.
+    pub google_ai_plan: Arc<crate::google_ai_plan::GoogleAiPlan>,
     /// The built-in browser plugin's desktop attachments (`opencode.browser`).
     pub browsers: Arc<crate::browser::Browsers>,
     /// The built-in session warming plugin (`opencode.warming`).
@@ -478,6 +480,7 @@ impl Plugins {
             account_models: crate::account_models::AccountModels::new(bus.clone(), version),
             openai: Arc::new(crate::openai::OpenAi::new()),
             azure: Arc::default(),
+            google_ai_plan: Arc::default(),
             browsers: crate::browser::Browsers::new(bus.clone(), version, cache),
             warming: crate::warming::Warming::new(),
             catalogs: Mutex::new(HashMap::new()),
@@ -1325,6 +1328,11 @@ impl Plugins {
     /// Whether the built-in Azure plugin's Entra hooks apply to `provider_id`'s requests at the location.
     pub fn azure_hooks(&self, key: &str, provider_id: &str) -> bool {
         provider_id == crate::azure::PROVIDER_ID && self.builtin_enabled(key, crate::azure::PLUGIN_ID)
+    }
+
+    /// Whether the built-in Google AI plan plugin's session hooks apply to `provider_id`'s requests at the location.
+    pub fn google_ai_plan_hooks(&self, key: &str, provider_id: &str) -> bool {
+        provider_id == crate::google_ai_plan::PROVIDER_ID && self.builtin_enabled(key, crate::google_ai_plan::PLUGIN_ID)
     }
 
     pub fn has_hook(&self, key: &str, hook: &str, provider_id: Option<&str>) -> bool {

@@ -39,6 +39,7 @@ pub mod fork_notice;
 pub mod form;
 pub mod generate;
 pub mod goal;
+pub mod google_ai_plan;
 pub mod handoff;
 pub mod history;
 pub mod home_memory;

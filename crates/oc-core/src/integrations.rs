@@ -16,8 +16,9 @@ use serde_json::{json, Map, Value};
 use oc_ai::credentials::flows::chatgpt::SavedClientId;
 use oc_ai::credentials::flows::{
     ChatGptTokenSharing, CodexBrowser, CodexDevice, ConsoleDevice, CopilotDevice, DigitalOceanImplicit, GitLabPkce,
-    PoeBrowser, SnowflakeBrowser, XaiDevice,
+    GoogleAiPlan, PoeBrowser, SnowflakeBrowser, XaiDevice,
 };
+use oc_ai::credentials::flows::google_ai_plan;
 use oc_ai::credentials::http::FlowContext;
 use oc_ai::credentials::{EnvSource, Integrations, KvStore, Method};
 
@@ -190,6 +191,16 @@ pub fn register(integrations: &Integrations, environment: &Environment) {
     integrations.remove_method("github-copilot", &key(None, None));
     integrations.register_method("github-copilot", env(&["COPILOT_GITHUB_TOKEN"]));
 
+    // opencode.provider.google-ai-plan (google-ai-plan.ts:111-133): the plan sign-in's integration; Google's naming
+    // calls the API-key option "Gemini API key", kept apart from the plan sign-in.
+    integrations.update(google_ai_plan::INTEGRATION_ID, |r| r.name = google_ai_plan::NAME.into());
+    if integrations.refs().iter().any(|r| r.id == "google") {
+        integrations.update("google", |r| r.name = google_ai_plan::GEMINI_API_KEY.into());
+        if let Some(Method::Key { form, .. }) = integrations.methods("google").into_iter().find(|m| matches!(m, Method::Key { .. })) {
+            integrations.register_method("google", Method::Key { label: Some(google_ai_plan::GEMINI_API_KEY.into()), form });
+        }
+    }
+
     // opencode.provider.google.vertex (google-vertex.ts:116-160)
     let (projects, locations) = vertex_choices(environment);
     let mut project = json!({
@@ -314,6 +325,8 @@ pub struct OAuthDeps {
     pub chatgpt_storage: Arc<dyn KvStore>,
     /// The metadata (client and account email) of the active ChatGPT token-sharing credential.
     pub chatgpt_client_id: SavedClientId,
+    /// Plugin storage of `opencode.provider.google-ai-plan` (whether the next sign-in asks for consent again).
+    pub google_ai_plan_storage: Arc<dyn KvStore>,
 }
 
 /// OAuth method implementations of the provider plugins, in plugin order (internal.ts `ProviderPlugins`). Run once,
@@ -328,6 +341,8 @@ pub fn register_oauth(integrations: &Integrations, deps: OAuthDeps) {
     integrations.register_oauth(Arc::new(CopilotDevice::new(ctx.clone())));
     // opencode.provider.gitlab (gitlab.ts:125-140)
     integrations.register_oauth(Arc::new(GitLabPkce::new(ctx.clone(), deps.env.clone())));
+    // opencode.provider.google-ai-plan (google-ai-plan.ts:113-121)
+    integrations.register_oauth(Arc::new(GoogleAiPlan::new(ctx.clone(), deps.google_ai_plan_storage)));
     // opencode.provider.opencode (opencode.ts:252)
     integrations.register_oauth(Arc::new(ConsoleDevice::new(ctx.clone())));
     // opencode.provider.snowflake.cortex (snowflake-cortex.ts:92-100)
@@ -460,6 +475,7 @@ mod tests {
         for (id, names) in [
             ("amazon-bedrock", vec!["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION", "AWS_BEARER_TOKEN_BEDROCK"]),
             ("github-copilot", vec!["GITHUB_TOKEN"]),
+            ("google", vec!["GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY"]),
             ("openai", vec!["OPENAI_API_KEY"]),
         ] {
             integrations.register_method(id, Method::Key { label: None, form: None });
@@ -480,6 +496,7 @@ mod tests {
                 env: Arc::new(|_: &str| None),
                 chatgpt_storage: Arc::new(MemoryKv::default()),
                 chatgpt_client_id: oc_ai::credentials::flows::chatgpt::no_saved_client_id(),
+                google_ai_plan_storage: Arc::new(MemoryKv::default()),
             },
         );
         // A second catalog build replays the data registrations after the models.dev ones.
@@ -522,6 +539,21 @@ mod tests {
                      "minLength": 1, "options": [], "pattern": "\\S", "placeholder": "Profile name", "required": true,
                      "title": "AWS profile", "type": "string"}
                 ]}
+            ])
+        );
+        // The plan sign-in, and Google's naming of the API-key option beside it.
+        let name = |id: &str| integrations.refs().into_iter().find(|r| r.id == id).map(|r| r.name);
+        assert_eq!(name("google-ai-plan").as_deref(), Some("Google AI Ultra plan"));
+        assert_eq!(
+            methods(&integrations, "google-ai-plan"),
+            json!([{"id": "google", "type": "oauth", "label": "Sign in with Google (AI Ultra)"}])
+        );
+        assert_eq!(name("google").as_deref(), Some("Gemini API key"));
+        assert_eq!(
+            methods(&integrations, "google"),
+            json!([
+                {"type": "key", "label": "Gemini API key"},
+                {"type": "env", "names": ["GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY"]}
             ])
         );
         assert_eq!(

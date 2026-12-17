@@ -518,6 +518,7 @@ impl Models {
             .clone();
         if created && let Some(plugins) = self.plugins.read().as_ref() {
             plugins.azure.register(key, state.integrations.clone());
+            plugins.google_ai_plan.register(key, state.integrations.clone());
             plugins.local.register(key, state.integrations.clone());
         }
         state
@@ -537,6 +538,7 @@ impl Models {
         if let Some(plugins) = self.plugins.read().as_ref() {
             plugins.openai.remove(key);
             plugins.azure.remove(key);
+            plugins.google_ai_plan.remove(key);
             plugins.local.unregister(key);
             plugins.warming.close(key);
             plugins.set_catalog(key, None);
@@ -559,6 +561,7 @@ impl Models {
         plugins.local.set_models_dev(self.models_dev.clone());
         for (key, state) in self.by_location.lock().iter() {
             plugins.azure.register(key, state.integrations.clone());
+            plugins.google_ai_plan.register(key, state.integrations.clone());
             plugins.local.register(key, state.integrations.clone());
         }
     }
@@ -603,6 +606,10 @@ impl Models {
                     env: oc_ai::credentials::process_env(),
                     chatgpt_storage: Arc::new(PluginKv::new(self.db.clone(), "opencode.provider.chatgpt")),
                     chatgpt_client_id,
+                    google_ai_plan_storage: Arc::new(PluginKv::new(
+                        self.db.clone(),
+                        oc_ai::credentials::flows::google_ai_plan::PLUGIN_ID,
+                    )),
                 },
             );
         });
@@ -833,6 +840,7 @@ impl Models {
         // opencode.provider.chatgpt's account list and opencode.provider.openrouter's user models (2.4.5): each
         // starts loading with the location's first build; a changed list reloads the catalog.
         let openrouter_on = builtin(OPENROUTER_PLUGIN_ID);
+        let google_ai_plan_on = builtin(oc_ai::credentials::flows::google_ai_plan::PLUGIN_ID);
         let (account, openrouter_models) = match (&host, key) {
             (Some(plugins), Some(key)) => (
                 chatgpt_on.then(|| plugins.account_models.chatgpt(key, integrations)).flatten(),
@@ -858,7 +866,7 @@ impl Models {
             openrouter_models.as_deref().hash(&mut fingerprint);
             plugin_state.hash(&mut fingerprint);
             serde_json::to_string(&claude.as_ref().map(|c| &c.catalog)).unwrap_or_default().hash(&mut fingerprint);
-            (&sign_in, chatgpt_on, openai_on, caps_on).hash(&mut fingerprint);
+            (&sign_in, chatgpt_on, openai_on, caps_on, google_ai_plan_on).hash(&mut fingerprint);
             serde_json::to_string(&policies).unwrap_or_default().hash(&mut fingerprint);
             accounts.hash(&mut fingerprint);
             format!("{local:?}").hash(&mut fingerprint);
@@ -916,6 +924,10 @@ impl Models {
             // opencode.provider.github.copilot (github-copilot.ts:216-244) with the location's loaded state.
             if let Some(state) = copilot {
                 plugins.push(Box::new(catalog::copilot::GithubCopilot { state, login: copilot_login.clone() }));
+            }
+            // opencode.provider.google-ai-plan: the plan's provider over Google's models.
+            if google_ai_plan_on {
+                plugins.push(Box::new(catalog::google_ai_plan::GoogleAiPlan));
             }
             // opencode.provider.lmstudio and opencode.provider.ollama (before the OpenCode plugin).
             let (early, late): (Vec<_>, Vec<_>) = local.iter().cloned().partition(|d| d.kind != catalog::local::Kind::Vllm);
