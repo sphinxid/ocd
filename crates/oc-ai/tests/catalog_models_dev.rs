@@ -1611,7 +1611,7 @@ fn marks_a_model_priced_below_its_regular_price_for_a_while_as_a_promotion_at_it
     .unwrap();
     let model = |id: &str| serde_json::to_value(data[0].models.iter().find(|m| m.id == id).unwrap()).unwrap();
     assert_eq!(model("half")["experimental"]["promotion"], json!({"factor": 0.5, "until": "2999-01-01"}));
-    assert_eq!(model("free")["experimental"]["promotion"], json!({"factor": 0.0, "until": "2999-01-01"}));
+    assert_eq!(model("free")["experimental"]["promotion"], json!({"factor": 0, "until": "2999-01-01"}));
     assert!(model("rising").get("experimental").is_none());
     // The price stays the base price: the promotion only says what models.dev charges against it.
     assert_eq!(model("half")["cost"][0]["input"].as_f64(), Some(2.0));
