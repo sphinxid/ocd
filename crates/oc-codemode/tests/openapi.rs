@@ -804,3 +804,25 @@ fn deep_documents_fail_like_a_stack_overflow() {
     let err = from_spec(Options::new(spec).base_url("http://localhost")).unwrap_err();
     assert_eq!((err.name.as_str(), err.message.as_str()), ("RangeError", "Maximum call stack size exceeded."));
 }
+
+// openapi.test.ts (2.5.1, #68619) "matches media types by their essence, ignoring case and parameters".
+#[tokio::test]
+async fn media_types_match_by_their_essence() {
+    let media = "Application/JSON; charset=utf-8";
+    let spec = json!({"openapi": "3.1.0", "paths": {"/test": {"get": {"operationId": "test", "responses": {"200": {
+        "description": "JSON",
+        "content": {media: {"schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}}}
+    }}}}}});
+    let api = from_spec(Options::new(spec).base_url("http://localhost")).unwrap();
+    let tool = api
+        .tools
+        .iter()
+        .find_map(|e| match e {
+            ToolEntry::Tool(d) if d.path == "test" => Some(d.clone()),
+            _ => None,
+        })
+        .expect("test was generated");
+    assert_eq!(output_typescript(tool.output.as_ref(), false), "{ ok?: boolean }");
+    let client = MockClient::new(move |_| Ok(response(200, vec![("content-type".into(), media.into())], br#"{"ok":true}"#.to_vec())));
+    assert_eq!(api.call(client, "test", Some(json!({}))).await, Ok(Some(json!({ "ok": true }))));
+}

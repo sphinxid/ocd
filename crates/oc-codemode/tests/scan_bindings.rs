@@ -76,3 +76,15 @@ fn scan_program_matches_upstream() {
         assert_eq!(got, case["result"], "{code}");
     }
 }
+
+// scan.test.ts (2.5.1, #68619) "ignores tools shadowed by a block-scoped loop variable".
+#[test]
+fn ignores_tools_shadowed_by_a_loop_variable() {
+    for code in [
+        "for (const tools of [[]]) tools[dynamicKey]()\nreturn []",
+        "for (const tools in {}) tools[dynamicKey]()\nreturn []",
+        "for (let tools = 0; tools < 1; tools += 1) { tools[dynamicKey]() }\nreturn []",
+    ] {
+        assert_eq!(oc_codemode::scan::scan_tools(code).map_err(|d| d.message), Ok(Vec::<String>::new()), "{code}");
+    }
+}
