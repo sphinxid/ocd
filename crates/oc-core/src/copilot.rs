@@ -660,7 +660,8 @@ async fn fetch_tiers(http: reqwest::Client, base_url: String, provider_headers: 
         let body: Value = response.json().await.map_err(|e| LoadError::new(e.to_string(), false))?;
         decode_tiers(&body).map_err(|e| LoadError::new(e, false))
     };
-    tokio::time::timeout(Duration::from_secs(5), exchange).await.map_err(|_| LoadError::new("TimeoutError", true))?
+    // The shared cache runs its loads outside any span, so each request is a trace of its own.
+    oc_util::trace::root(tokio::time::timeout(Duration::from_secs(5), exchange)).await.map_err(|_| LoadError::new("TimeoutError", true))?
 }
 
 /// `CopilotModels.load`: `GET <base>/models` (5 s timeout).
@@ -682,7 +683,9 @@ async fn fetch_models(http: reqwest::Client, base_url: String, provider_headers:
         let body: Value = response.json().await.map_err(|e| LoadError::new(e.to_string(), false))?;
         decode_snapshot(&body).map(Arc::new).map_err(|e| LoadError::new(e, false))
     };
-    tokio::time::timeout(Duration::from_secs(5), exchange).await.map_err(|_| LoadError::new("TimeoutError", true))?
+    // The shared cache runs its loads outside any span, so each request is a trace of its own (2.5.1 sends `/meta`
+    // and `/models` side by side, each on its own trace).
+    oc_util::trace::root(tokio::time::timeout(Duration::from_secs(5), exchange)).await.map_err(|_| LoadError::new("TimeoutError", true))?
 }
 
 impl Copilot {

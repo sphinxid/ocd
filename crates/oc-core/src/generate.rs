@@ -214,7 +214,10 @@ impl Engine {
             .models
             .resolve_for_session(Some(&location.key), &catalog, &session.id, session_model.as_ref(), config_model.as_ref(), kind, &agent_id)
             .await
-            .map_err(|e| crate::errors::StepFailed(oc_schema::types::SessionError::new("provider.no-route", e.to_string())))?;
+            .map_err(|e| {
+                let kind = crate::models::ModelError::session_error_type(&e);
+                crate::errors::StepFailed(oc_schema::types::SessionError::new(kind, e.to_string()))
+            })?;
         crate::thinking_signature::apply(&mut resolved);
         let system = agents.select(Some(&agent_id)).and_then(|agent| agent.system.clone());
         let mut req = LLMRequest::new(resolved.language_model.clone());

@@ -1106,7 +1106,7 @@ impl Engine {
             .models
             .resolve_for_session(Some(&sel.location.key), &catalog, &sel.session.id, session_model.as_ref(), config_model.as_ref(), kind, &sel.agent.id)
             .await
-            .map_err(|e| crate::errors::StepFailed(SessionError::new("provider.no-route", e.to_string())))?;
+            .map_err(|e| crate::errors::StepFailed(SessionError::new(crate::models::ModelError::session_error_type(&e), e.to_string())))?;
         crate::thinking_signature::apply(&mut resolved);
         let messages = history_for_runner(&self.app.bus, &sel.session.id, &resolved.model_ref())?;
         let rendered = crate::instruction_state::initial_keyed(&self.app.bus, &sel.session.id, &sel.sources)?;

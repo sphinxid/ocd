@@ -261,6 +261,20 @@ pub enum ModelError {
     Unavailable(String, String),
     #[error("{0}")]
     Resolve(String),
+    /// An `experimental.model.resolve` hook failed (upstream: a defect, so the session error is `unknown`), such as
+    /// Copilot Auto with a tier the account lacks (2.5.1).
+    #[error("{0}")]
+    Hook(String),
+}
+
+impl ModelError {
+    /// The session error type of a failed model resolution: `unknown` for a failed hook, else `provider.no-route`.
+    pub fn session_error_type(error: &anyhow::Error) -> &'static str {
+        match error.downcast_ref::<ModelError>() {
+            Some(ModelError::Hook(_)) => "unknown",
+            _ => "provider.no-route",
+        }
+    }
 }
 
 /// One location's integration registry (upstream `Integration` is a location node): methods and
@@ -1052,7 +1066,7 @@ impl Models {
         let r = match (plugins, key) {
             (Some(plugins), Some(key)) => crate::plugin_request::resolve_model(&plugins, key, session_id, agent, kind, selected)
                 .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?,
+                .map_err(|e| ModelError::Hook(e.to_string()))?,
             _ => selected.clone(),
         };
         let r = &r;

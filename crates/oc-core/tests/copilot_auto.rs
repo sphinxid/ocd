@@ -309,6 +309,14 @@ async fn copilot_auto_offers_the_account_tiers_and_routes_again_when_the_tier_ch
     assert_eq!(autos(&api).len(), 3);
     let rejected = resolve_tier(&env, Some("balance"), "ses_1").await.unwrap_err();
     assert_eq!(rejected, "Copilot Auto tier 'balance' is not enabled for this account");
+    // A failed hook is a defect upstream: the session error is `unknown`, not `provider.no-route`.
+    let catalog = env.models.catalog_at(&[], Some(KEY)).await.unwrap();
+    let balance = ModelRef { variant: Some("balance".into()), ..auto() };
+    let Err(error) = env.models.resolve_for_session(Some(KEY), &catalog, "ses_1", Some(&balance), None, Kind::Primary, "build").await else {
+        panic!("the tier should fail")
+    };
+    assert_eq!(error.to_string(), rejected);
+    assert_eq!(oc_core::models::ModelError::session_error_type(&error), "unknown");
     assert_eq!(autos(&api).len(), 3);
     resolve_tier(&env, Some("intelligence"), "ses_1").await.unwrap();
     assert_eq!(autos(&api).len(), 4);
