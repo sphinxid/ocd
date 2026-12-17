@@ -2276,11 +2276,12 @@ impl Backend for Engine {
     async fn experimental_config_update(&self, ctx: &RequestContext, req: ExperimentalConfigUpdateRequest) -> Result<(), ApiError> {
         self.locations.get(&ctx.location.directory).await?;
         let dir = self.app.global.config.clone();
+        let experimental = req.body.experimental.unwrap_or_default();
         let patch = oc_config::load::Patch {
             shell: req.body.shell,
-            // 2.5.1 takes any agent's model and the `mcp_apps`/`env_secrets` keys (batch S2 of the 2.5.1
-            // catch-up); until then only the title agent's model is written, as in 2.4.6.
-            title_model: req.body.agents.and_then(|mut a| a.shift_remove("title")).and_then(|t| t.model),
+            agents: req.body.agents.unwrap_or_default().into_iter().map(|(id, agent)| (id, agent.model)).collect(),
+            mcp_apps: experimental.mcp_apps,
+            env_secrets: experimental.env_secrets,
         };
         tokio::task::spawn_blocking(move || oc_config::load::update(&dir, &patch))
             .await

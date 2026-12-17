@@ -489,8 +489,13 @@ pub fn changed(previous: (&Sources, &[Entry]), next: (&Sources, &[Entry])) -> bo
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Patch {
     pub shell: Option<Option<String>>,
-    /// `agents.title.model` (2.4.5, #67747), a short model reference.
-    pub title_model: Option<Option<String>>,
+    /// `agents.<id>.model` for any agent (2.5.1 #69420, a record in place of 2.4.5's `title` only), in the order the
+    /// request named them; each a short model reference, `model#variant` allowed.
+    pub agents: Vec<(String, Option<Option<String>>)>,
+    /// `experimental.mcp_apps` (2.5.1 #69209).
+    pub mcp_apps: Option<Option<bool>>,
+    /// `experimental.env_secrets` (2.5.1 #68325).
+    pub env_secrets: Option<Option<bool>>,
 }
 
 /// `PATCH /api/experimental/config` (`Config.update`): applies the patch to the last existing of
@@ -521,19 +526,34 @@ pub fn update(directory: &Path, patch: &Patch) -> std::io::Result<PathBuf> {
 
 /// [`update`] with only `shell`.
 pub fn update_shell(directory: &Path, shell: Option<&str>) -> std::io::Result<PathBuf> {
-    update(directory, &Patch { shell: Some(shell.map(str::to_string)), title_model: None })
+    update(directory, &Patch { shell: Some(shell.map(str::to_string)), ..Default::default() })
+}
+
+/// Whether `key` is an array index, which a JavaScript object lists before its other keys, in numeric order.
+fn array_index(key: &str) -> Option<u32> {
+    key.parse::<u32>().ok().filter(|n| *n != u32::MAX && n.to_string() == key)
 }
 
 /// `applyPatch(text, patch)`
 fn apply_patch(text: &str, patch: &Patch) -> Result<String, String> {
-    let text = match &patch.shell {
+    let mut text = match &patch.shell {
         Some(shell) => edit_config_json(text, &["shell"], shell.clone().map(Value::String).as_ref())?,
         None => text.to_string(),
     };
-    match &patch.title_model {
-        None => Ok(text),
-        Some(model) => apply_title_model_patch(&text, model.as_deref()),
+    // `Object.entries` of the decoded record: array indices first, then the rest in order.
+    let mut agents: Vec<&(String, Option<Option<String>>)> = patch.agents.iter().collect();
+    agents.sort_by_key(|(id, _)| array_index(id).map_or((1, 0), |n| (0, n)));
+    for (id, model) in agents {
+        if let Some(model) = model {
+            text = apply_agent_model_patch(&text, id, model.as_deref())?;
+        }
     }
+    for (key, value) in [("mcp_apps", patch.mcp_apps), ("env_secrets", patch.env_secrets)] {
+        if let Some(value) = value {
+            text = edit_config_json(&text, &["experimental", key], value.map(Value::Bool).as_ref())?;
+        }
+    }
+    Ok(text)
 }
 
 fn parse_loose(text: &str) -> Option<serde_json::Map<String, Value>> {
@@ -544,41 +564,91 @@ fn parse_loose(text: &str) -> Option<serde_json::Map<String, Value>> {
     }
 }
 
-/// `applyTitleModelPatch(text, model)`: a cleared model keeps an explicit empty native `agents.title` while legacy
-/// V1 keys exist, so normalizing clears the title model without deleting `small_model` or `agent.title.model`.
-fn apply_title_model_patch(text: &str, model: Option<&str>) -> Result<String, String> {
-    const PATH: [&str; 3] = ["agents", "title", "model"];
-    if let Some(model) = model {
-        return edit_config_json(text, &PATH, Some(&Value::String(model.to_string())));
+/// `ownRecord(parent, key)`: `parent[key]` when both are objects.
+fn own_record<'a>(parent: Option<&'a Value>, key: &str) -> Option<&'a serde_json::Map<String, Value>> {
+    parent?.as_object()?.get(key)?.as_object()
+}
+
+/// `legacyAgentRoots`: the V1 blocks holding `<id>`, `mode` first since it outranks `agent` in normalizing.
+fn legacy_agent_roots(parsed: &serde_json::Map<String, Value>, id: &str) -> Vec<&'static str> {
+    ["mode", "agent"].into_iter().filter(|root| own_record(parsed.get(*root), id).is_some()).collect()
+}
+
+/// `hasLegacyAgentModel`: `small_model` for `title`, or a model in a V1 block.
+fn has_legacy_agent_model(parsed: &serde_json::Map<String, Value>, id: &str) -> bool {
+    if id == "title" && parsed.get("small_model").is_some_and(Value::is_string) {
+        return true;
     }
-    let Some(parsed) = parse_loose(text) else { return Ok(text.to_string()) };
-    let native_title = parsed.get("agents").and_then(Value::as_object).and_then(|a| a.get("title")).and_then(Value::as_object);
-    let without_model = match native_title {
-        Some(title) if title.contains_key("model") => edit_config_json(text, &PATH, None)?,
-        _ => text.to_string(),
-    };
-    if has_legacy_title_model(&parsed) {
-        return match native_title {
-            Some(_) => Ok(without_model),
-            None => edit_config_json(&without_model, &["agents", "title"], Some(&Value::Object(Default::default()))),
-        };
-    }
-    match native_title {
-        Some(_) => prune_empty_object_path(&without_model, "agents", "title"),
-        None => Ok(without_model),
+    legacy_agent_roots(parsed, id).into_iter().any(|root| own_record(parsed.get(root), id).is_some_and(|e| e.contains_key("model")))
+}
+
+/// `splitModelVariant`: `provider/model#variant` → the model and a non-empty variant.
+fn split_model_variant(model: &str) -> (&str, Option<&str>) {
+    match model.split_once('#') {
+        None => (model, None),
+        Some((base, variant)) => (base, Some(variant).filter(|v| !v.is_empty())),
     }
 }
 
-fn has_legacy_title_model(parsed: &serde_json::Map<String, Value>) -> bool {
-    if parsed.get("small_model").is_some_and(Value::is_string) {
-        return true;
+/// `applyAgentModelPatch(text, id, model)` (2.5.1 #69420). A V1 `mode.<id>` or `agent.<id>` block is edited in place
+/// when there is no native `agents.<id>` (a duplicate native block would shadow later edits to it), with a
+/// `model#variant` split into `model` and `variant`. A cleared model keeps an explicit empty native `agents.<id>`
+/// while legacy keys still supply one (`small_model` for `title`, or a V1 block beside a native one), so normalizing
+/// clears it without deleting them.
+fn apply_agent_model_patch(text: &str, id: &str, model: Option<&str>) -> Result<String, String> {
+    let Some(parsed) = parse_loose(text) else {
+        return match model {
+            Some(model) => edit_config_json(text, &["agents", id, "model"], Some(&Value::String(model.into()))),
+            None => Ok(text.to_string()),
+        };
+    };
+    let native = own_record(parsed.get("agents"), id);
+    let roots = legacy_agent_roots(&parsed, id);
+    if native.is_none() && !roots.is_empty() {
+        if let Some(model) = model {
+            let target = roots[0];
+            let entry = own_record(parsed.get(target), id);
+            let (base, variant) = split_model_variant(model);
+            let with_model = edit_config_json(text, &[target, id, "model"], Some(&Value::String(base.into())))?;
+            return match variant {
+                Some(variant) => edit_config_json(&with_model, &[target, id, "variant"], Some(&Value::String(variant.into()))),
+                None if entry.is_some_and(|e| e.contains_key("variant")) => edit_config_json(&with_model, &[target, id, "variant"], None),
+                None => Ok(with_model),
+            };
+        }
+        let mut cleared = text.to_string();
+        for root in roots {
+            let entry = own_record(parsed.get(root), id);
+            if entry.is_some_and(|e| e.contains_key("model")) {
+                cleared = edit_config_json(&cleared, &[root, id, "model"], None)?;
+            }
+            if entry.is_some_and(|e| e.contains_key("variant")) {
+                cleared = edit_config_json(&cleared, &[root, id, "variant"], None)?;
+            }
+            cleared = prune_empty_object_path(&cleared, root, id)?;
+        }
+        if id == "title" && parsed.get("small_model").is_some_and(Value::is_string) {
+            return edit_config_json(&cleared, &["agents", "title"], Some(&Value::Object(Default::default())));
+        }
+        return Ok(cleared);
     }
-    parsed
-        .get("agent")
-        .and_then(Value::as_object)
-        .and_then(|a| a.get("title"))
-        .and_then(Value::as_object)
-        .is_some_and(|t| t.get("model").is_some())
+    if let Some(model) = model {
+        return edit_config_json(text, &["agents", id, "model"], Some(&Value::String(model.into())));
+    }
+    let without_model = match native {
+        Some(agent) if agent.contains_key("model") => edit_config_json(text, &["agents", id, "model"], None)?,
+        _ => text.to_string(),
+    };
+    if has_legacy_agent_model(&parsed, id) {
+        return match native {
+            Some(_) => Ok(without_model),
+            None => edit_config_json(&without_model, &["agents", id], Some(&Value::Object(Default::default()))),
+        };
+    }
+    match native {
+        Some(_) => prune_empty_object_path(&without_model, "agents", id),
+        None => Ok(without_model),
+    }
 }
 
 /// `pruneEmptyObjectPath(text, [root, child])`: removes `root.child` when it is `{}`, then `root` when nothing is
