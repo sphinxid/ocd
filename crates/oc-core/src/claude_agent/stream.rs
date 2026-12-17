@@ -117,11 +117,13 @@ fn iso(seconds: f64) -> String {
     chrono::DateTime::from_timestamp_millis(ms).map(|d| d.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()).unwrap_or_default()
 }
 
-/// A failed request (`ClaudeAgentError.Failure`): its message, and whether a plan or rate limit refused it.
+/// A failed request (`ClaudeAgentError.Failure`): its message, whether a plan or rate limit refused it, and how long
+/// until the refused usage window resets, when the local agent CLI reported one (2.5.1, #69369).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Failed {
     pub message: String,
     pub limited: bool,
+    pub retry_after_ms: Option<f64>,
 }
 
 impl Failure {
@@ -187,19 +189,35 @@ impl Failure {
             _ => String::new(),
         };
         let text = format!("{limit}{reset}");
-        let message = if !text.is_empty() {
-            text
-        } else if let Some(status) = status.filter(|s| *s != 0.0) {
+        let retry_after_ms = match (limited, resets) {
+            (true, Some(at)) => Some((at * 1000.0 - oc_schema::id::now_ms() as f64).ceil().max(0.0)),
+            _ => None,
+        };
+        if !text.is_empty() {
+            return Some(Failed { message: text, limited, retry_after_ms });
+        }
+        let message = if let Some(status) = status.filter(|s| *s != 0.0) {
             format!("Claude Code could not finish its reply (HTTP {})", js::number(status))
         } else {
             "Claude Code could not finish its reply".into()
         };
-        Some(Failed { message, limited })
+        Some(Failed { message, limited, retry_after_ms: None })
     }
 }
 
 fn js_truthy(value: &Value) -> bool {
     oc_ai::json::truthy(value)
+}
+
+/// A spent plan as an `AIError` with a `QuotaExceeded` reason (2.5.1, #69369), the shape the AI SDK route passes
+/// through as it is: clients read the failure's kind and its reset from the error instead of its text, and quota
+/// failures are never retried, which matters because the wait can be days.
+pub fn quota_shape(message: &str, retry_after_ms: Option<f64>) -> Value {
+    let mut shape = json!({ "kind": "quota", "message": message });
+    if let Some(ms) = retry_after_ms {
+        shape["retryAfterMs"] = num(ms);
+    }
+    shape
 }
 
 /// The sidecar's `errorShape` of a plain `Error(message)` (`kind: "unknown"`), as the AI SDK route
@@ -269,8 +287,11 @@ impl Converter {
 
     pub fn convert(&mut self, message: &Value) -> Vec<Value> {
         let mut parts = vec![];
-        if let Some(error) = self.failure.check(message) {
-            return vec![json!({ "type": "error", "error": error_shape(&error) })];
+        if let Some(error) = self.failure.failed(message) {
+            if error.limited {
+                return vec![json!({ "type": "error", "error": quota_shape(&error.message, error.retry_after_ms) })];
+            }
+            return vec![json!({ "type": "error", "error": error_shape(&error.message) })];
         }
         let kind = s(message, "type").unwrap_or_default();
         if kind == "rate_limit_event" {
@@ -460,6 +481,66 @@ mod tests {
         );
         let mut f = Failure::default();
         assert!(f.check(&result(json!({ "result": "ok" }))).is_none());
+    }
+
+    // error.test.ts "a rejected weekly window gives its reset date, while allowed windows do not fail": a later
+    // allowed window clears the rejection, so a 429 is not known to be the plan's limit.
+    #[test]
+    fn a_429_without_a_rejected_window_is_not_a_quota_error() {
+        let window = json!({ "type": "rate_limit_event", "rate_limit_info": { "status": "rejected", "rateLimitType": "seven_day_sonnet", "resetsAt": 1792800000 } });
+        let mut convert = Converter::new(vec![]);
+        convert.convert(&window);
+        convert.convert(&json!({ "type": "rate_limit_event", "rate_limit_info": { "status": "allowed", "overageStatus": "rejected" } }));
+        let parts = convert.convert(&result(json!({ "is_error": true, "result": "Weekly limit reached.", "api_error_status": 429 })));
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0]["error"]["kind"], "unknown");
+        assert!(!parts[0]["error"]["message"].as_str().unwrap().contains("Resets at"));
+    }
+
+    // error.test.ts "a spent plan is a quota error that carries the wait until its window resets" (2.5.1, #69369).
+    #[test]
+    fn a_spent_plan_is_a_quota_error_that_carries_the_wait_until_its_window_resets() {
+        let spent = |resets_at: Option<f64>, assistant_error: bool, text: &str| {
+            let mut convert = Converter::new(vec![]);
+            if let Some(at) = resets_at {
+                convert.convert(&json!({ "type": "rate_limit_event", "rate_limit_info": { "status": "rejected", "rateLimitType": "five_hour", "resetsAt": at } }));
+            }
+            if assistant_error {
+                convert.convert(&json!({ "type": "assistant", "parent_tool_use_id": null, "error": "rate_limit", "message": {} }));
+            }
+            let status = if assistant_error { Value::Null } else { json!(429) };
+            let parts = convert.convert(&result(json!({ "is_error": true, "result": text, "api_error_status": status })));
+            assert_eq!(parts.len(), 1);
+            assert_eq!(parts[0]["type"], "error");
+            let error = oc_ai::aisdk::error_from_shape(&parts[0]["error"], oc_ai::error::TransportOperation::Read);
+            assert_eq!(error.kind.tag(), "QuotaExceeded");
+            error
+        };
+        let retry_after = |error: &oc_ai::AIError| match error.kind {
+            oc_ai::ErrorKind::QuotaExceeded { retry_after_ms } => retry_after_ms,
+            _ => unreachable!(),
+        };
+        let hour = 3_600.0;
+        let now = (oc_schema::id::now_ms() / 1000) as f64;
+
+        // The reset is an hour away; the bounds only allow for the time this test takes to run.
+        let waiting = spent(Some(now + hour), false, "");
+        assert!(waiting.message.starts_with("Claude Code subscription limit reached (five hour). Resets at "), "{}", waiting.message);
+        let ms = retry_after(&waiting).unwrap();
+        assert!(ms > (hour - 60.0) * 1000.0 && ms <= hour * 1000.0, "{ms}");
+
+        // A window that has already reset leaves nothing to wait for.
+        assert_eq!(retry_after(&spent(Some(now - hour), true, "Weekly limit reached.")), Some(0.0));
+
+        // The local agent CLI names the limit without reporting its window, so there is no reset to carry.
+        let unknown = spent(None, true, "Weekly limit reached.");
+        assert_eq!(unknown.message, "Weekly limit reached.");
+        assert_eq!(retry_after(&unknown), None);
+
+        // The session error is `provider.quota` with the wait.
+        let session = crate::errors::from_ai(&waiting);
+        assert_eq!(session.kind, "provider.quota");
+        assert!(session.retry_after_ms.is_some_and(|ms| ms > 0));
     }
 
     #[test]

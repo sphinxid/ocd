@@ -875,6 +875,8 @@ fn http_failure(message: String, url: Option<&str>, status: Option<u16>, data: O
 /// - `{kind: "api", message, url?, statusCode?, data?, responseHeaders?, responseBody?, isRetryable, code?, cause?}`:
 ///   an `APICallError` (message already resolved by `providerErrorMessage`; `code`: its cause's network code);
 /// - `{kind: "network", message, code?, cause?}`: a runtime network failure;
+/// - `{kind: "quota", message, retryAfterMs?}`: an `AIError` whose reason is `QuotaExceeded`, which passes through
+///   as it is (the local agent CLI's spent plan, 2.5.1, #69369);
 /// - `{kind: "unknown", message, data?, responseBody?, cause?}`: anything else (`unknownErrorMessage`).
 pub fn error_from_shape(shape: &Value, operation: TransportOperation) -> AIError {
     let kind = shape.get("kind").and_then(Value::as_str).unwrap_or("unknown");
@@ -908,6 +910,7 @@ pub fn error_from_shape(shape: &Value, operation: TransportOperation) -> AIError
             error.cause = failure.cause.clone();
             error
         }
+        "quota" => AIError::new(ErrorKind::QuotaExceeded { retry_after_ms: shape.get("retryAfterMs").and_then(Value::as_f64) }, message),
         "network" => {
             let code = shape.get("code").and_then(Value::as_str);
             let mut error = AIError::transport(operation, message, code, None);
@@ -1106,6 +1109,9 @@ mod tests {
         );
         assert_eq!(api.tag(), "RateLimit");
         assert_eq!(api.retry_after_ms(), Some(2000.0));
+        let quota = error_from_shape(&json!({ "kind": "quota", "message": "Weekly limit reached.", "retryAfterMs": 5000 }), TransportOperation::Read);
+        assert!(matches!(quota.kind, ErrorKind::QuotaExceeded { retry_after_ms: Some(ms) } if ms == 5000.0));
+        assert_eq!(quota.message, "Weekly limit reached.");
         let net = error_from_shape(&json!({ "kind": "network", "message": "fetch failed", "code": "ECONNREFUSED" }), TransportOperation::Request);
         assert_eq!(net.tag(), "Transport");
         let retryable = error_from_shape(&json!({ "kind": "api", "message": "conn", "url": "http://x", "isRetryable": true }), TransportOperation::Read);
