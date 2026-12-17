@@ -649,7 +649,7 @@
   {
    "code": "const res = await fetch(BASE + \"/json\"); const it = res.body[Symbol.asyncIterator](); const a = await it.next(); const b = await it.next(); return [Object.keys(it), it.next.name, it.return.name, Object.keys(a), a.done, b, res.body.locked]",
    "output": {
-    "output": "[[\"next\",\"return\"],\"next\",\"return\",[\"value\",\"done\"],false,{\"done\":true},false]",
+    "output": "[[\"next\",\"return\"],\"\",\"\",[\"value\",\"done\"],false,{\"done\":true},false]",
     "toolCalls": [
      {
       "tool": "fetch",
@@ -763,6 +763,262 @@
      }
     ],
     "files": []
+   }
+  },
+  {
+   "code": "const res = await fetch(BASE + \"/moved\", { redirect: \"manual\" }); return [res.status, res.ok, res.statusText, res.redirected, res.url === BASE + \"/moved\", res.headers.get(\"location\"), res.type, await res.text()]",
+   "output": {
+    "output": "[301,false,\"Moved Permanently\",false,true,\"/text\",\"default\",\"moved\"]",
+    "toolCalls": [
+     {
+      "tool": "fetch",
+      "status": "completed",
+      "input": {
+       "method": "GET",
+       "url": "http://BASE/moved"
+      }
+     }
+    ],
+    "files": []
+   }
+  },
+  {
+   "code": "try { await fetch(BASE + \"/moved\", { redirect: \"error\" }); return \"followed\" } catch (e) { return [e.name, e.message] }",
+   "output": {
+    "output": "[\"TypeError\",\"fetch got a redirect from http://BASE/moved with redirect: \\\"error\\\".\"]",
+    "toolCalls": [
+     {
+      "tool": "fetch",
+      "status": "error",
+      "input": {
+       "method": "GET",
+       "url": "http://BASE/moved"
+      }
+     }
+    ],
+    "files": []
+   }
+  },
+  {
+   "code": "const res = await fetch(BASE + \"/moved\", { redirect: \"follow\" }); return [res.status, res.redirected, res.url === BASE + \"/text\", await res.text()]",
+   "output": {
+    "output": "[200,true,true,\"hello world\"]",
+    "toolCalls": [
+     {
+      "tool": "fetch",
+      "status": "completed",
+      "input": {
+       "method": "GET",
+       "url": "http://BASE/moved"
+      }
+     }
+    ],
+    "files": []
+   }
+  },
+  {
+   "code": "const res = await fetch(BASE + \"/moved\", { redirect: \"MANUAL\" }); return [res.status, res.redirected]",
+   "output": {
+    "output": "[200,true]",
+    "toolCalls": [
+     {
+      "tool": "fetch",
+      "status": "completed",
+      "input": {
+       "method": "GET",
+       "url": "http://BASE/moved"
+      }
+     }
+    ],
+    "files": []
+   }
+  },
+  {
+   "code": "const res = await fetch(BASE + \"/moved\", { redirect: 1 }); return [res.status, res.redirected]",
+   "output": {
+    "output": "[200,true]",
+    "toolCalls": [
+     {
+      "tool": "fetch",
+      "status": "completed",
+      "input": {
+       "method": "GET",
+       "url": "http://BASE/moved"
+      }
+     }
+    ],
+    "files": []
+   }
+  },
+  {
+   "code": "const res = await fetch(BASE + \"/moved\", { redirect: Promise.resolve(\"manual\") }); return [res.status, res.redirected]",
+   "output": {
+    "output": "[301,false]",
+    "toolCalls": [
+     {
+      "tool": "fetch",
+      "status": "completed",
+      "input": {
+       "method": "GET",
+       "url": "http://BASE/moved"
+      }
+     }
+    ],
+    "files": []
+   }
+  },
+  {
+   "code": "const res = await fetch(BASE + \"/moved\", { method: \"POST\", body: \"x\", redirect: \"manual\" }); return [res.status, await res.text()]",
+   "output": {
+    "output": "[301,\"moved\"]",
+    "toolCalls": [
+     {
+      "tool": "fetch",
+      "status": "completed",
+      "input": {
+       "method": "POST",
+       "url": "http://BASE/moved"
+      }
+     }
+    ],
+    "files": []
+   }
+  },
+  {
+   "code": "const res = await fetch(BASE + \"/hop\", { redirect: \"manual\" }); return [res.status, res.headers.get(\"location\"), res.redirected]",
+   "output": {
+    "output": "[307,\"/moved\",false]",
+    "toolCalls": [
+     {
+      "tool": "fetch",
+      "status": "completed",
+      "input": {
+       "method": "GET",
+       "url": "http://BASE/hop"
+      }
+     }
+    ],
+    "files": []
+   }
+  },
+  {
+   "code": "try { await fetch(BASE + \"/hop\", { redirect: \"error\" }); return \"followed\" } catch (e) { return [e.name, e.message] }",
+   "output": {
+    "output": "[\"TypeError\",\"fetch got a redirect from http://BASE/hop with redirect: \\\"error\\\".\"]",
+    "toolCalls": [
+     {
+      "tool": "fetch",
+      "status": "error",
+      "input": {
+       "method": "GET",
+       "url": "http://BASE/hop"
+      }
+     }
+    ],
+    "files": []
+   }
+  },
+  {
+   "code": "const res = await fetch(BASE + \"/hop\"); return [res.status, res.redirected, res.url === BASE + \"/text\", await res.text()]",
+   "output": {
+    "output": "[200,true,true,\"hello world\"]",
+    "toolCalls": [
+     {
+      "tool": "fetch",
+      "status": "completed",
+      "input": {
+       "method": "GET",
+       "url": "http://BASE/hop"
+      }
+     }
+    ],
+    "files": []
+   }
+  },
+  {
+   "code": "const res = await fetch(BASE + \"/noloc\", { redirect: \"error\" }); return [res.status, res.redirected, await res.text()]",
+   "output": {
+    "output": "[302,false,\"nowhere\"]",
+    "toolCalls": [
+     {
+      "tool": "fetch",
+      "status": "completed",
+      "input": {
+       "method": "GET",
+       "url": "http://BASE/noloc"
+      }
+     }
+    ],
+    "files": []
+   }
+  },
+  {
+   "code": "const res = await fetch(BASE + \"/noloc\", { redirect: \"manual\" }); return [res.status, res.headers.get(\"location\"), await res.text()]",
+   "output": {
+    "output": "[302,null,\"nowhere\"]",
+    "toolCalls": [
+     {
+      "tool": "fetch",
+      "status": "completed",
+      "input": {
+       "method": "GET",
+       "url": "http://BASE/noloc"
+      }
+     }
+    ],
+    "files": []
+   }
+  },
+  {
+   "code": "const res = await fetch(BASE + \"/redirect\", { redirect: \"manual\" }); const r = res.body.getReader(); return [res.status, new TextDecoder().decode((await r.read()).value)]",
+   "output": {
+    "output": "[302,\"moved\"]",
+    "toolCalls": [
+     {
+      "tool": "fetch",
+      "status": "completed",
+      "input": {
+       "method": "GET",
+       "url": "http://BASE/redirect"
+      }
+     }
+    ],
+    "files": []
+   }
+  },
+  {
+   "code": "try { await fetch(BASE + \"/redirect\", { redirect: \"error\" }); return \"followed\" } catch (e) { return e.name }",
+   "output": {
+    "output": "TypeError",
+    "toolCalls": [
+     {
+      "tool": "fetch",
+      "status": "error",
+      "input": {
+       "method": "GET",
+       "url": "http://BASE/redirect"
+      }
+     }
+    ],
+    "files": []
+   }
+  },
+  {
+   "code": "const res = await fetch(BASE + \"/moved\", { redirect: \"manual\" }); console.log(res.status); throw new Error(\"after \" + res.status)",
+   "output": {
+    "output": "Error: after 301\n    at <program>:1:137\n\nLogs:\n301",
+    "toolCalls": [
+     {
+      "tool": "fetch",
+      "status": "completed",
+      "input": {
+       "method": "GET",
+       "url": "http://BASE/moved"
+      }
+     }
+    ],
+    "files": [],
+    "error": true
    }
   },
   {
@@ -1771,6 +2027,8 @@
   "open",
   "open",
   "open",
+  "redirect",
+  "redirect",
   "redirect",
   "redirect"
  ]

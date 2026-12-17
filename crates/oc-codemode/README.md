@@ -379,14 +379,14 @@ execution is interrupted.
   (the `gap` of `tests/fixtures/language-2.4.6/vm-2.3.0.json`).
 - `tests/openapi.rs` — every recorded `OpenAPI.fromSpec` call and HTTP round trip, plus 49 extra upstream-generated
   cases.
-- `tests/fetch_stream.rs` — 103 programs reading streaming responses from a local server (readers, `for await`
+- `tests/fetch_stream.rs` — 118 programs reading streaming responses from a local server (readers, `for await`
   with a streaming `TextDecoder`, one-shot bodies, null bodies, lock and reader errors, `Headers`, the response as
   JSON, a redirect, arguments that are promises or hold functions, programs that only log; since 2.4.3 `type`,
   `clone()`, a reader's `closed` and the refused `blob()`, `formData()`, `tee`, `pipeTo` and `pipeThrough`; request
-  bodies) with the `execute` outputs upstream core 2.4.5 gave against the same routes (`tests/fixtures/fetch-2.4.5.json`,
-  `tests/recorder/fetch-cases.ts`), plus the bodies the server sees cancelled
-  (left open at the program's end, a cancelled reader, a `break`, a redirect's body) and a pending request aborted
-  when `execute` is interrupted.
+  bodies; since 2.5.1 `redirect: "manual"` and `"error"`) with the `execute` outputs upstream core 2.5.1 gave against
+  the same routes (`tests/fixtures/fetch-2.5.1.json`, `tests/recorder/fetch-cases.ts`), plus the bodies the server
+  sees cancelled (left open at the program's end, a cancelled reader, a `break`, a redirect's body) and a pending
+  request aborted when `execute` is interrupted.
 - `tests/fetch.rs` (including the 2.2.7 fragment, credential and redirect rules), `tests/teardown.rs`, and unit
   tests in `number`, `tool_schema`, `catalog`, `execute_tool` (including upstream's `execute-output.test.ts`).
 

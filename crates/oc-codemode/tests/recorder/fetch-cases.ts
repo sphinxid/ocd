@@ -2,7 +2,7 @@
 // VM and `codemode/fetch.ts`) against a local server, and writes each program's `execute` output for
 // tests/fetch_stream.rs, which serves the same routes. The server's origin is written as `http://BASE`.
 //
-//   bun run fetch-cases.ts <opencode> crates/oc-codemode/tests/fixtures/fetch-2.4.5.json
+//   bun run fetch-cases.ts <opencode> crates/oc-codemode/tests/fixtures/fetch-2.5.1.json
 //
 // Every route also has to be served the same way by tests/fetch_stream.rs: keep them in sync.
 const [root, file] = process.argv.slice(2)
@@ -62,6 +62,12 @@ const server = Bun.serve({
         return text("no such thing", { status: 404 })
       case "/redirect":
         return text(open("redirect", encode("moved")), { status: 302, headers: { location: "/json" } })
+      case "/moved":
+        return text("moved", { status: 301, headers: { location: "/text" } })
+      case "/hop":
+        return text("hop", { status: 307, headers: { location: "/moved" } })
+      case "/noloc":
+        return text("nowhere", { status: 302 })
       case "/headers":
         return new Response("h", {
           headers: [
@@ -88,13 +94,13 @@ const server = Bun.serve({
 const base = `http://127.0.0.1:${server.port}`
 
 const allowAll = permissionService({ assert: () => Effect.void, assertNotDenied: () => Effect.void })
-// 2.4.5's signature: the inventory, the mode (a release build runs plain Code Mode), the tool runner, permissions.
-const codeMode = CodeModeTool.create(
-  { tools: new Map() },
-  CodeModeTool.plain,
-  (_: string, tool: any, input: unknown, context: any) => execute(tool, input, context),
-  allowAll,
-)
+// The inventory, the mode (a release build runs plain Code Mode), the tool runner and permissions (2.4.6's options).
+const codeMode = CodeModeTool.create({
+  inventory: { tools: new Map() },
+  mode: CodeModeTool.plain,
+  executeTool: (_: string, tool: any, input: unknown, context: any) => execute(tool, input, context),
+  permission: allowAll,
+})
 const context = {
   sessionID: "ses_fetch",
   agent: "build",
@@ -157,6 +163,22 @@ const programs: Array<string> = [
   `${fetchAt("/headers")} const h = new Headers(res.headers); h.set("x-c", "4"); return [h.get("x-c"), res.headers.get("x-c"), res.headers.get("content-type")]`,
   // Redirects.
   `${fetchAt("/redirect")} return [res.redirected, res.url === BASE + "/json", res.status, await res.json()]`,
+  // 2.5.1 (#69042): "manual" returns the redirect itself and "error" fails on it; any other value follows it.
+  `${fetchAt("/moved", '{ redirect: "manual" }')} return [res.status, res.ok, res.statusText, res.redirected, res.url === BASE + "/moved", res.headers.get("location"), res.type, await res.text()]`,
+  `try { await fetch(BASE + "/moved", { redirect: "error" }); return "followed" } catch (e) { return [e.name, e.message] }`,
+  `${fetchAt("/moved", '{ redirect: "follow" }')} return [res.status, res.redirected, res.url === BASE + "/text", await res.text()]`,
+  `${fetchAt("/moved", '{ redirect: "MANUAL" }')} return [res.status, res.redirected]`,
+  `${fetchAt("/moved", '{ redirect: 1 }')} return [res.status, res.redirected]`,
+  `${fetchAt("/moved", '{ redirect: Promise.resolve("manual") }')} return [res.status, res.redirected]`,
+  `${fetchAt("/moved", '{ method: "POST", body: "x", redirect: "manual" }')} return [res.status, await res.text()]`,
+  `${fetchAt("/hop", '{ redirect: "manual" }')} return [res.status, res.headers.get("location"), res.redirected]`,
+  `try { await fetch(BASE + "/hop", { redirect: "error" }); return "followed" } catch (e) { return [e.name, e.message] }`,
+  `${fetchAt("/hop")} return [res.status, res.redirected, res.url === BASE + "/text", await res.text()]`,
+  `${fetchAt("/noloc", '{ redirect: "error" }')} return [res.status, res.redirected, await res.text()]`,
+  `${fetchAt("/noloc", '{ redirect: "manual" }')} return [res.status, res.headers.get("location"), await res.text()]`,
+  `${fetchAt("/redirect", '{ redirect: "manual" }')} const r = res.body.getReader(); return [res.status, new TextDecoder().decode((await r.read()).value)]`,
+  `try { await fetch(BASE + "/redirect", { redirect: "error" }); return "followed" } catch (e) { return e.name }`,
+  `const res = await fetch(BASE + "/moved", { redirect: "manual" }); console.log(res.status); throw new Error("after " + res.status)`,
   // A response can be returned from a function and read later.
   `const get = async (p) => (await fetch(BASE + p)).text(); return await Promise.all([get("/text"), get("/json"), get("/chunks")])`,
   // Arguments cross as JSON would carry them (2.3.1, #64513): a promise is awaited, a function is left out.

@@ -214,6 +214,12 @@ impl HostFunction for Fetch {
                 return Err(type_error("fetch() URL is invalid"));
             }
             let mut request = build_request(&args)?;
+            // `init.redirect` (2.5.1, #69042): "manual" returns a redirect response itself, as Bun's and Node's fetch
+            // do, and "error" fails on it; anything else follows it here.
+            let mode = match args.get(1).and_then(|init| init.field("redirect")) {
+                Some(HostValue::String(mode)) if mode == "manual" || mode == "error" => Some(mode.clone()),
+                _ => None,
+            };
             // One deadline covers the whole redirect chain and the body.
             let deadline = tokio::time::Instant::now() + Duration::from_millis(TIMEOUT_MS);
             let mut target = url.clone();
@@ -228,13 +234,18 @@ impl HostFunction for Fetch {
                 let mut response =
                     client.send_streaming(request.clone()).await.map_err(transport_error)?;
                 let location = response.headers.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("location")).map(|(_, v)| v.clone());
-                let Some(location) = location.filter(|_| REDIRECT_STATUSES.contains(&response.status)) else {
+                let Some(location) =
+                    location.filter(|_| REDIRECT_STATUSES.contains(&response.status) && mode.as_deref() != Some("manual"))
+                else {
                     response.url = target;
                     response.redirected = redirects > 0;
                     return Ok(response_value(response, &request.method));
                 };
                 // The redirect's body is discarded (cancelled) before the next hop.
                 drop(std::mem::replace(&mut response.body, Box::pin(futures::stream::empty())));
+                if mode.as_deref() == Some("error") {
+                    return Err(type_error(&format!("fetch got a redirect from {target} with redirect: \"error\".")));
+                }
                 if redirects >= MAX_REDIRECTS {
                     return Err(HostValue::error("Error", format!("Too many redirects (more than {MAX_REDIRECTS})")));
                 }
@@ -724,12 +735,13 @@ fn reader_value(body: &Arc<Body>, reader: u64) -> HostValue {
     ])
 }
 
-/// `body.values()` as `{ next, return }`: the lock is released at the end, and `return` cancels the body.
+/// `body.values()` as `{ next, return }`: the lock is released at the end, and `return` cancels the body. Both
+/// functions are anonymous, as they are since 2.4.6 (psychoscript 0.15).
 fn iterator_value(body: &Arc<Body>, reader: u64) -> HostValue {
     let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let next = {
         let (body, finished) = (body.clone(), finished.clone());
-        host_fn_async("next", 0, move |_| {
+        host_fn_async("", 0, move |_| {
             let (body, finished) = (body.clone(), finished.clone());
             HostCall::Pending(Box::pin(async move {
                 if finished.load(std::sync::atomic::Ordering::SeqCst) {
@@ -746,7 +758,7 @@ fn iterator_value(body: &Arc<Body>, reader: u64) -> HostValue {
     };
     let finish = {
         let (body, finished) = (body.clone(), finished.clone());
-        host_fn_async("return", 0, move |_| {
+        host_fn_async("", 0, move |_| {
             let (body, finished) = (body.clone(), finished.clone());
             HostCall::Pending(Box::pin(async move {
                 if !finished.swap(true, std::sync::atomic::Ordering::SeqCst) {

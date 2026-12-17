@@ -205,6 +205,30 @@ async fn fetch_checks_every_redirect() {
     assert_eq!(denied.to_json()["value"], json!("Permission denied: webfetch"));
     assert_eq!(client.seen.lock().unwrap().len(), 1);
 
+    // tool-execute.test.ts (2.5.1, #69042): `redirect: "manual"` returns the redirect itself, with its Location and
+    // without checking the target; `redirect: "error"` fails on it; anything else follows it.
+    client.seen.lock().unwrap().clear();
+    checked.lock().unwrap().clear();
+    let modes = runtime
+        .execute(
+            r#"const manual = await fetch("https://a.test/denied", { redirect: "manual" })
+            const error = await fetch("https://a.test/denied", { redirect: "error" }).catch((e) => [e.name, e.message])
+            const denied = await fetch("https://a.test/denied", { redirect: "follow" }).catch((e) => e.message)
+            const other = await fetch("https://a.test/denied", { redirect: "MANUAL" }).catch((e) => e.message)
+            return [manual.status, manual.redirected, manual.url, manual.headers.get("location"), await manual.text(), error, denied, other]"#,
+        )
+        .await;
+    assert_eq!(
+        modes.to_json()["value"],
+        json!([
+            302, false, "https://a.test/denied", "https://a.test/blocked", "ok",
+            ["TypeError", "fetch got a redirect from https://a.test/denied with redirect: \"error\"."],
+            "Permission denied: webfetch", "Permission denied: webfetch"
+        ])
+    );
+    assert_eq!(client.seen.lock().unwrap().len(), 4);
+    assert_eq!(checked.lock().unwrap().len(), 2);
+
     for (url, message) in [
         ("https://a.test/ftp", "fetch cannot follow a redirect to ftp: URLs."),
         ("https://a.test/creds", "fetch cannot follow a redirect with credentials in the URL."),
