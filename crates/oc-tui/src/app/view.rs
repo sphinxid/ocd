@@ -1062,7 +1062,8 @@ impl App {
             let tw = inner.saturating_sub(aw + 2);
             let title = locale::truncate_width(title, tw);
             let message: Vec<SLine> = wrap(&[s(toast.message.clone(), t.text.base)], inner, Wrap::Word).into_iter().map(SLine::new).collect();
-            let message_w = message.iter().map(|l| l.width()).max().unwrap_or(0);
+            // A message that wraps measures as wide as it would be on one line, so the toast takes its max width.
+            let message_w = if message.len() > 1 { inner } else { message.iter().map(|l| l.width()).max().unwrap_or(0) };
             content_w = (sw(&title) + 2 + aw).max(message_w).max(more_w).min(inner);
             let gap = content_w.saturating_sub(sw(&title) + aw);
             body.push(SLine::new(vec![Seg::new(title, bold(fg(t.text.base))), pad(gap), s(affordance.clone(), t.text.muted)]));
@@ -1071,7 +1072,8 @@ impl App {
         } else {
             let mw = inner.saturating_sub(aw + 2).max(1);
             let lines = wrap(&[s(toast.message.clone(), t.text.base)], mw, Wrap::Word);
-            let text_w = lines.iter().map(|l| l.iter().map(|x| x.width()).sum::<usize>()).max().unwrap_or(0);
+            // As above: a message that wraps fills the toast's max width.
+            let text_w = if lines.len() > 1 { inner } else { lines.iter().map(|l| l.iter().map(|x| x.width()).sum::<usize>()).max().unwrap_or(0) };
             content_w = (text_w + 2 + aw).max(more_w).min(inner);
             for (i, l) in lines.into_iter().enumerate() {
                 let mut l = SLine::new(l);

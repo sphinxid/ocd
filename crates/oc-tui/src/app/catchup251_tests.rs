@@ -255,3 +255,21 @@ fn a_clipboard_image_is_kept_as_a_file_named_for_its_content() {
     assert_eq!(std::fs::read(&path).unwrap(), [1, 2, 3]);
     let _ = std::fs::remove_dir_all(&state);
 }
+
+/// A toast whose message wraps is as wide as its max width (60 columns here), as OpenTUI measures the text at its
+/// one-line width; a short one shrinks to its text.
+#[test]
+fn a_toast_whose_message_wraps_takes_its_max_width() {
+    let mut a = app();
+    session(&mut a);
+    // The toast's left border: the leftmost `┃` past the transcript's and the prompt's own borders.
+    let left_border = |a: &mut App| {
+        let lines = render(a, 100, 30);
+        lines.iter().flat_map(|l| l.char_indices().filter(|(_, c)| *c == '┃').map(|(b, _)| l[..b].chars().count()).collect::<Vec<_>>()).filter(|x| *x > 20).min()
+    };
+    a.toast(Toast::new("warning", "Could not read clipboard again, so the prompt was sent without it"));
+    assert_eq!(left_border(&mut a), Some(38));
+    a.toast = None;
+    a.toast(Toast::new("warning", "Short"));
+    assert_eq!(left_border(&mut a), Some(100 - 2 - (5 + 2 + 1 + 6)));
+}
