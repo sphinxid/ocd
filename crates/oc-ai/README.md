@@ -132,13 +132,16 @@ Endpoints)` lets tests point the fixed Google URLs at local servers.
 
 ## Traits that core implements
 
-- `catalog::CatalogCache`: `get`/`set`/`remove` of the models.dev KV values (2.4.6, #68631): the catalog row
-  `{updatedAt, digest, version, base, dateCosts}` under `models-dev:v5:catalog` (or `models-dev:v5:catalog:<hash>` for
-  a non-default source), `base` the base64 of the gzipped normalized snapshots, and the check row
-  `{updatedAt, version, digest?, etag?}` under `<key>:meta`. A row or check row written by another version
-  (`ModelsDevOptions::version`) is evicted or ignored, as is a row that doesn't decode, gunzip or hold snapshots. The
-  rows of earlier formats (the unversioned v1 key, v2, v3 and v4) are removed before the service is first used, as
-  upstream does at startup. `MemoryCache` is provided.
+- `catalog::CatalogCache`: `get`/`set`/`remove` of the models.dev KV values (2.4.6, #68631; 2.5.1, #69456): the
+  catalog row `{updatedAt, digest, version, base, dateCosts}` under `models-dev:v7:catalog` (or
+  `models-dev:v7:catalog:<hash>` for a non-default source), `base` the base64 of the gzipped normalized snapshots (each
+  provider's models and, when it has service tiers, its `speeds` list), `dateCosts` the dated prices and promotions,
+  and the check row `{updatedAt, version, digest?, etag?}` under `<key>:meta`. A row or check row written by another
+  version (`ModelsDevOptions::version`) is evicted or ignored, as is a row that doesn't decode, gunzip or hold
+  snapshots. The rows of earlier formats (the unversioned v1 key, v2 to v6) are removed before the service is first
+  used, as upstream does at startup. `ModelsDev::get` reads the catalog without speeds or promotions;
+  `get_view(speeds, promotions)` reads it as the `model_speeds` and `model_promotions` flags ask. `MemoryCache` is
+  provided.
 - `credentials::CredentialStore`: rows of `Credential { id, integration_id, label, value: CredentialValue, active }`
   in the `credential` table. The ordering and selection rules are exported as pure functions (`store::selected`,
   `store::list_order`, `store::plan_create`, `store::unique_label`).
@@ -253,12 +256,16 @@ overrides as tiers and service-tier multipliers for modes. The provider package 
 of its models. v1 catalogs (`OPENCODE_MODELS_PATH`, or a custom `OPENCODE_MODELS_URL` mirror that answers 404 for the
 v2 path) are converted first (`models_dev_v1`). Refreshes revalidate with the stored `ETag` and treat a 304 or an
 identical digest as unchanged; a refreshed catalog is normalized once, cached gzipped and handed to the next read.
-The catalog a fresh install boots from is `assets/models-dev/compiled.json`, the compiled snapshot the 2.4.6 release
-binary embeds (#67369: the catalog its build fetched, normalized and gzipped, with the dated prices applied for the
-current UTC day); `assets/models-dev/snapshot.txt`, 2.4.6's raw catalog (#68583), stays as the normalization tests'
-input. `tests/catalog_models_dev_upstream.rs` compares the normalization of that snapshot, the v1 fixture and edge
-cases with upstream's own `decodeSnapshot` and `decodeSnapshotForCompile`, and the decoding of the compiled catalog
-with its `decodeCompiledSnapshot` (run with Bun on the 2.4.6 checkout).
+Each provider is normalized into two lists (2.5.1, #69456): its models as a release lists them, and, when one of its
+models has service tiers, the list where each tier is a model of its own marked as a speed of it (`model_speeds`).
+A price for a while below the price on the day it ends is a promotion (`model_promotions`); `view` picks the list and
+drops the promotions as the flags ask. The catalog a fresh install boots from is `assets/models-dev/compiled.json`, the
+compiled snapshot the 2.5.1 release binary embeds (#67369: the catalog its build fetched, normalized and gzipped, with
+the dated prices and promotions applied for the current UTC day); `assets/models-dev/snapshot.txt`, 2.4.6's raw
+catalog (#68583, unchanged in 2.5.1), stays as the normalization tests' input. `tests/catalog_models_dev_upstream.rs`
+compares the normalization of that snapshot, the v1 fixture and edge cases (both lists) with upstream's own
+`decodeSnapshot` and `decodeSnapshotForCompile`, and the decoding of the compiled catalog with its
+`decodeCompiledSnapshot` (run with Bun on the 2.5.1 checkout).
 
 `catalog::transforms::ProviderTransforms` holds the provider transforms of the Amazon Bedrock (ambient AWS
 configuration enables the provider; `region` and `endpoint`), Google Vertex (project, location, `${GOOGLE_VERTEX_*}`

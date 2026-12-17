@@ -1,5 +1,5 @@
 //! Cross-checks ocd's models.dev normalization against upstream's `ModelsDev.decodeSnapshot`, run with
-//! Bun on the upstream checkout. Needs `OCD_SCRATCH` (with `src/opencode-2.4.6`, dependencies installed)
+//! Bun on the upstream checkout. Needs `OCD_SCRATCH` (with `src/opencode-2.5.1`, dependencies installed)
 //! and `OCD_BUN_PATH`; skipped otherwise.
 
 #![recursion_limit = "256"]
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 fn upstream_core() -> Option<(PathBuf, PathBuf)> {
     let scratch = std::env::var("OCD_SCRATCH").ok()?;
     let bun = PathBuf::from(std::env::var("OCD_BUN_PATH").ok()?);
-    let core = PathBuf::from(scratch).join("src/opencode-2.4.6/packages/core/src");
+    let core = PathBuf::from(scratch).join("src/opencode-2.5.1/packages/core/src");
     (core.join("models-dev.ts").is_file() && bun.is_file()).then_some((core, bun))
 }
 
@@ -65,6 +65,9 @@ fn numbers(value: Value) -> Value {
 fn ours(data: &[Snapshot]) -> Value {
     Value::Array(data.iter().map(|s| {
         let mut o = json!({"info": s.info, "models": s.models, "environment": s.environment});
+        if let Some(speeds) = &s.speeds {
+            o["speeds"] = json!(speeds);
+        }
         if let Some(lists) = &s.subscriptions {
             o["subscriptions"] = json!(lists);
         }
@@ -74,7 +77,7 @@ fn ours(data: &[Snapshot]) -> Value {
 
 fn compare(catalog: &str) {
     let Some((core, bun)) = upstream_core() else {
-        eprintln!("upstream 2.4.6 checkout or bun not found (set OCD_SCRATCH and OCD_BUN_PATH); skipping");
+        eprintln!("upstream 2.5.1 checkout or bun not found (set OCD_SCRATCH and OCD_BUN_PATH); skipping");
         return;
     };
     let expected = numbers(upstream_normalize(&core, &bun, catalog, false));
@@ -100,15 +103,19 @@ fn compare_snapshots(expected: &Value, actual: &Value) {
         // The ChatGPT plan lists attached to `openai` (2.4.1). Upstream's `voices` (realtime models) are not ported:
         // ocd has no voice routes.
         assert_eq!(a.get("subscriptions"), e.get("subscriptions"), "provider {}", e["info"]["id"]);
-        let (am, em) = (a["models"].as_array().unwrap(), e["models"].as_array().unwrap());
-        assert_eq!(
-            am.iter().map(|m| m["id"].clone()).collect::<Vec<_>>(),
-            em.iter().map(|m| m["id"].clone()).collect::<Vec<_>>(),
-            "models of {}",
-            e["info"]["id"]
-        );
-        for (m, u) in am.iter().zip(em) {
-            assert_eq!(m, u, "model {}/{}", e["info"]["id"], u["id"]);
+        // 2.5.1 (#69456): the second list, with service tiers as speeds, on providers that have one.
+        assert_eq!(a.get("speeds").is_some(), e.get("speeds").is_some(), "speeds of {}", e["info"]["id"]);
+        for list in ["models", "speeds"] {
+            let (Some(am), Some(em)) = (a[list].as_array(), e[list].as_array()) else { continue };
+            assert_eq!(
+                am.iter().map(|m| m["id"].clone()).collect::<Vec<_>>(),
+                em.iter().map(|m| m["id"].clone()).collect::<Vec<_>>(),
+                "{list} of {}",
+                e["info"]["id"]
+            );
+            for (m, u) in am.iter().zip(em) {
+                assert_eq!(m, u, "{list}: model {}/{}", e["info"]["id"], u["id"]);
+            }
         }
     }
 }
@@ -147,17 +154,18 @@ writeFileSync(process.argv[3], JSON.stringify(result))
     serde_json::from_slice(&std::fs::read(dir.path().join("out.json")).unwrap()).unwrap()
 }
 
-/// The bundled catalog is the compiled snapshot the 2.4.6 release binary embeds (#67369, one flat `dateCosts` list
-/// since #68766): ocd decodes it and applies the dated prices exactly as upstream's `decodeCompiledSnapshot`, on a day
-/// before and a day after an introductory price ends.
+/// The bundled catalog is the compiled snapshot the 2.5.1 release binary embeds (#67369, one flat `dateCosts` list
+/// since #68766, each provider's speeds list and the promotions since #69456): ocd decodes it and applies the dated
+/// prices and promotions exactly as upstream's `decodeCompiledSnapshot`, on a day before and a day after an
+/// introductory price ends, and on one before a promotion that has already ended.
 #[test]
 fn bundled_compiled_snapshot_decodes_like_upstream() {
     let Some((core, bun)) = upstream_core() else {
-        eprintln!("upstream 2.4.6 checkout or bun not found (set OCD_SCRATCH and OCD_BUN_PATH); skipping");
+        eprintln!("upstream 2.5.1 checkout or bun not found (set OCD_SCRATCH and OCD_BUN_PATH); skipping");
         return;
     };
     let compiled: CompiledSnapshot = serde_json::from_str(COMPILED).unwrap();
-    for today in ["2026-12-10", "2027-03-01"] {
+    for today in ["2026-11-30", "2026-12-10", "2027-03-01"] {
         let expected = numbers(upstream_compiled(&core, &bun, today));
         let actual = numbers(ours(&decode_compiled_snapshot(&compiled, today).unwrap()));
         let (a, e) = (actual.as_array().unwrap(), expected.as_array().unwrap());
@@ -176,8 +184,9 @@ fn bundled_snapshot_normalizes_like_upstream() {
     compare(SNAPSHOT);
 }
 
-/// models.test.ts "lists each service tier as a model of its own" (2.4.3), whose speeds 2.4.6 removed (#68766): the
-/// `service_tier` capability is no longer read, and a model's modes are models of their own.
+/// models.test.ts "lists each service tier as a model of its own" (2.4.3; 2.4.6 removed the speeds and 2.5.1 brings
+/// them back as a second list, #69456), with a malformed tier list, tiers on an AI SDK package and tiers priced by
+/// overrides.
 #[test]
 fn service_tiers_normalize_like_upstream() {
     let api = |protocol: &str, package: &str| json!({protocol: {"base_url": "https://api.acme.test/v1", "sdk": {"opencodeai": package}}});
@@ -363,6 +372,54 @@ fn edge_cases_normalize_like_upstream() {
         "openai-chatgpt": {"id": "openai-chatgpt", "name": "ChatGPT", "env": [], "models": {"bad": {"id": 5}}},
         "empty": {"id": "empty", "name": "Empty", "env": [], "models": {"broken": {"id": 1}}},
         "invalid": {"id": "invalid", "name": 1, "env": [], "models": {}},
+    });
+    compare(&catalog.to_string());
+}
+
+/// 2.5.1's promotions (#69456): a price for a while below the price on the day it ends, on base models (multipliers
+/// whose only condition is a date) and on modes and speeds (dated tier multipliers), with the bounds that make none.
+#[test]
+fn promotions_normalize_like_upstream() {
+    let model = |id: &str, extra: Value| {
+        let mut m = json!({
+            "id": id, "type": "chat", "name": id, "release_date": "2026-01-01",
+            "modalities": {"input": ["text"], "output": ["text"]},
+            "capabilities": {"tools": {"supported": true}, "reasoning": {"supported": false}},
+            "api": {"responses": {"base_url": "https://api.acme.test/v1", "sdk": {"opencodeai": "@opencode/ai/providers/openai/responses"}}},
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            m[k] = v.clone();
+        }
+        m
+    };
+    let priced = |multipliers: Value| json!({"cost": {"text": {"input": {"price": 2, "cache": {"read": 0.2}}, "output": {"price": 10}}, "multipliers": multipliers}});
+    let date = |range: Value, factor: Value| json!({"when": {"date": range}, "factor": factor});
+    let tier = |tier: &str, range: Value, factor: Value| json!({"when": {"service_tier": {"equals": tier}, "date": range}, "factor": factor});
+    let mut tiers = priced(json!([
+        tier("priority", json!({"lt": "2999-01-01"}), json!(1)),
+        tier("priority", json!({"gte": "2999-01-01"}), json!(2)),
+        tier("flex", json!({"lte": "2998-06-30"}), json!(0.25)),
+        tier("ultrafast", json!({"lt": "2020-01-01"}), json!(3))
+    ]));
+    tiers["capabilities"] = json!({"tools": {"supported": true}, "reasoning": {"supported": false}, "service_tier": ["priority", "flex", "ultrafast"]});
+    tiers["experimental"] = json!({"modes": {"flex": {}, "fast": {"service_tier": "priority"}, "pro": {"body": {"x": 1}}}});
+    let catalog = json!({
+        "acme": {"id": "acme", "name": "Acme", "env": ["ACME_KEY"], "models": {
+            "half": model("half", priced(json!([date(json!({"lt": "2999-01-01"}), json!(0.5))]))),
+            "free": model("free", priced(json!([date(json!({"lte": "2998-12-31"}), json!(0))]))),
+            "rising": model("rising", priced(json!([date(json!({"gte": "2999-01-01"}), json!(2))]))),
+            "ended": model("ended", priced(json!([date(json!({"lt": "2020-01-01"}), json!(0.5))]))),
+            "steps": model("steps", priced(json!([
+                date(json!({"lt": "2998-01-01"}), json!(0.25)),
+                date(json!({"gte": "2998-01-01", "lt": "2999-01-01"}), json!(0.5))
+            ]))),
+            "thirds": model("thirds", priced(json!([date(json!({"lte": "2998-02-28"}), json!({"text": {"input": 0.333}}))]))),
+            "empty-bounds": model("empty-bounds", priced(json!([date(json!({"lte": ""}), json!(0.5)), date(json!({"lt": ""}), json!(0.5))]))),
+            "two-conditions": model("two-conditions", priced(json!([{"when": {"date": {"lt": "2999-01-01"}, "region": "eu"}, "factor": 0.5}]))),
+            "bad-date": model("bad-date", priced(json!([{"when": {"date": {"lt": 5}}, "factor": 0.5}, {"when": {"date": null}, "factor": 0.5}]))),
+            "unpriced": model("unpriced", json!({"cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}, "multipliers": [date(json!({"lt": "2999-01-01"}), json!(0.5))]}})),
+            "tiers": model("tiers", tiers),
+        }},
     });
     compare(&catalog.to_string());
 }

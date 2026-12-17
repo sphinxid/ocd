@@ -7,8 +7,9 @@ use super::config::{ConfigReasoning, ConfigReasoningBudget};
 use super::models_dev_v1::{is_v1, to_v2};
 use super::native::{native, NativeContext};
 use super::types::{
-    aisdk, headers_from_value, package_name, supports_text, Activation, Capabilities, Cost, CostCache, CostTier,
-    HeaderMap, Limit, ModelInfo, ModelStatus, ModelTime, ProviderInfo, Variant, CATALOG_PACKAGES,
+    aisdk, headers_from_value, is_aisdk, package_name, supports_text, Activation, Capabilities, Cost, CostCache, CostTier,
+    HeaderMap, Limit, ModelExperimental, ModelInfo, ModelPromotion, ModelSpeed, ModelStatus, ModelTime, ProviderInfo,
+    Variant, CATALOG_PACKAGES,
 };
 use super::variant;
 use crate::json::Object;
@@ -23,8 +24,9 @@ use std::time::Duration;
 /// Default catalog source.
 pub const DEFAULT_SOURCE: &str = "https://models.opencode.ai";
 /// KV key for the default source. Versioned so an entry cached for another catalog query or format is never read: v1
-/// was the v1 API, v2 had no realtime models, v3 no embedding or transcription models, v4 stored raw JSON bodies.
-pub const DEFAULT_CACHE_KEY: &str = "models-dev:v5:catalog";
+/// was the v1 API, v2 had no realtime models, v3 no embedding or transcription models, v4 stored raw JSON bodies, v5 had
+/// no speeds, v6 no promotions.
+pub const DEFAULT_CACHE_KEY: &str = "models-dev:v7:catalog";
 /// Cache freshness and refresh interval.
 pub const TTL: Duration = Duration::from_secs(5 * 60);
 /// Fetch timeout (covers retries).
@@ -35,9 +37,10 @@ pub const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// (`models-dev/snapshot.txt`); the catalog ocd boots from is [`COMPILED`].
 pub const SNAPSHOT: &str = include_str!("../../../../assets/models-dev/snapshot.txt");
 
-/// The bundled catalog: the `ModelsDev.CompiledSnapshot` the 2.4.6 release binary embeds (#67369), as JSON. A release
+/// The bundled catalog: the `ModelsDev.CompiledSnapshot` the 2.5.1 release binary embeds (#67369), as JSON. A release
 /// build fetches models.dev, normalizes it and gzips the result, so boot skips normalization: `base` is the base64 of
-/// the gzipped snapshots, and `dateCosts` the dated prices, applied for the current UTC day.
+/// the gzipped snapshots (each provider's models, and with #69456 its `speeds` list when it has one), and `dateCosts`
+/// the dated prices and promotions, applied for the current UTC day.
 pub const COMPILED: &str = include_str!("../../../../assets/models-dev/compiled.json");
 
 /// One normalized provider (`ModelsDev.Snapshot`).
@@ -45,6 +48,9 @@ pub const COMPILED: &str = include_str!("../../../../assets/models-dev/compiled.
 pub struct Snapshot {
     pub info: ProviderInfo,
     pub models: Vec<ModelInfo>,
+    /// The models when service tiers are offered as speeds of a model ("gpt-5.5-fast" marked as a speed of
+    /// "gpt-5.5"), when that differs from `models` (2.5.1, #69456). Read through [`view`] with `speeds`.
+    pub speeds: Option<Vec<ModelInfo>>,
     pub environment: Vec<String>,
     /// On `openai` only: the model IDs (modes included) each ChatGPT subscription sign-in can use; see
     /// [`OPENAI_SUBSCRIPTIONS`].
@@ -71,15 +77,15 @@ pub fn cache_key(source: &str) -> String {
     if source == DEFAULT_SOURCE {
         return DEFAULT_CACHE_KEY.to_string();
     }
-    format!("models-dev:v5:catalog:{}", oc_util::hash::fast(source))
+    format!("models-dev:v7:catalog:{}", oc_util::hash::fast(source))
 }
 
-/// The keys earlier versions cached the catalog under: the unversioned v1 key and the v2, v3 and v4 keys (removed at
-/// startup).
+/// The keys earlier versions cached the catalog under: the unversioned v1 key and the v2 to v6 keys (removed at
+/// startup). 2.5.1 frees `v5`, the key ocd used before, and `v6`, which no ocd wrote.
 pub fn legacy_cache_keys(key: &str) -> Vec<String> {
-    ["models-dev:", "models-dev:v2:", "models-dev:v3:", "models-dev:v4:"]
+    ["models-dev:", "models-dev:v2:", "models-dev:v3:", "models-dev:v4:", "models-dev:v5:", "models-dev:v6:"]
         .iter()
-        .map(|prefix| key.replacen("models-dev:v5:", prefix, 1))
+        .map(|prefix| key.replacen("models-dev:v7:", prefix, 1))
         .collect()
 }
 
@@ -399,6 +405,9 @@ struct SourceModel {
     tools: bool,
     reasoning: ConfigReasoning,
     temperature: Option<bool>,
+    /// `capabilities.service_tier`: the faster and slower ways the provider serves the model, such as "priority" or
+    /// "flex". A value that isn't a list of strings fails the model, as upstream's schema does.
+    service_tier: Option<Vec<String>>,
     limit: Option<SourceLimit>,
     cost: Option<SourceCost>,
     /// Ordered: the first API is the model's default.
@@ -438,6 +447,10 @@ fn d_model(value: &Value) -> Decoded<SourceModel> {
         tools: d_bool(tools.get("supported"), "[\"capabilities\"][\"tools\"][\"supported\"]")?,
         reasoning: d_reasoning(capabilities.get("reasoning"), "[\"capabilities\"][\"reasoning\"]")?,
         temperature: d_opt_bool(capabilities.get("temperature"), "[\"capabilities\"][\"temperature\"]")?,
+        service_tier: match capabilities.get("service_tier") {
+            None => None,
+            value => Some(d_strings(value, "[\"capabilities\"][\"service_tier\"]")?),
+        },
         limit,
         cost: d_cost(o.get("cost"), &field("cost"))?,
         api: d_record(o.get("api"), &field("api"))?.clone(),
@@ -537,6 +550,8 @@ fn d_provider(value: &Value) -> Option<SourceProvider<'_>> {
 
 #[derive(Debug, Clone)]
 struct Route {
+    /// The API's name (`messages`, `responses`, `converse`…), which says where a service tier goes in a request.
+    protocol: String,
     /// Unset for a realtime model: a voice session starts through its API, not a package.
     package: Option<String>,
     freeform: Option<Vec<FreeformFormat>>,
@@ -599,7 +614,8 @@ fn route(provider_id: &str, model: &SourceModel, unknown: &mut IndexSet<String>)
             (protocol, api, opencodeai)
         })
         .collect();
-    let bare = |package: Option<String>, api: &SourceApi| Route {
+    let bare = |protocol: &str, package: Option<String>, api: &SourceApi| Route {
+        protocol: protocol.to_string(),
         package,
         freeform: None,
         base_url: api.base_url.clone().filter(|u| !u.is_empty()),
@@ -607,14 +623,14 @@ fn route(provider_id: &str, model: &SourceModel, unknown: &mut IndexSet<String>)
     };
     // A voice session starts through the model's first API, by the API's name, with no package.
     if model.kind == "realtime" {
-        let (_, api, _) = apis.first()?;
-        return Some(bare(None, api));
+        let (protocol, api, _) = apis.first()?;
+        return Some(bare(protocol, None, api));
     }
     // A transcription model names the transcription protocol of its `transcriptions` API
     // (`protocols/openai-transcription`), which isn't a provider package: it's kept for the model's caller to load.
     if model.kind == "transcription" {
         let (_, api, _) = apis.iter().find(|(protocol, api, _)| protocol == "transcriptions" && truthy(&api.opencodeai))?;
-        return Some(bare(api.opencodeai.clone(), api));
+        return Some(bare("transcriptions", api.opencodeai.clone(), api));
     }
     let suffix = format!("/{}s", model.kind);
     let eligible = |(_, api, opencodeai): &(String, SourceApi, Option<String>)| {
@@ -667,7 +683,7 @@ fn route(provider_id: &str, model: &SourceModel, unknown: &mut IndexSet<String>)
     // An empty base_url is how models.dev says it has no URL for the API.
     let base_url = if BUILDS_OWN_URL.contains(&package.as_str()) { None } else { api.base_url.clone().filter(|u| !u.is_empty()) };
     let freeform = api.freeform.as_ref().map(|names| names.iter().filter_map(|name| FreeformFormat::parse(name)).collect());
-    Some(Route { package: Some(package), freeform, base_url, compatibility: has_compatibility.then_some(compatibility) })
+    Some(Route { protocol, package: Some(package), freeform, base_url, compatibility: has_compatibility.then_some(compatibility) })
 }
 
 /// `mostCommon(values)`: the most frequent value, the first seen on ties.
@@ -836,11 +852,23 @@ fn scale_mode_cost(base: &[Cost], factor: &Factor) -> Vec<Cost> {
     std::iter::once(scaled).chain(base.iter().skip(1).cloned()).collect()
 }
 
-/// `modeCost`: a mode without its own cost takes the base prices scaled by its service tier's multiplier
-/// (the mode name by default), or else the tier's own prices, context tiers included. The base context tiers are
-/// otherwise kept as they are. A multiplier may only hold for some dates (an introductory price): the price for
-/// `today` is used, unless `date_costs` collects the cases (a compiled or cached snapshot keeps the fallback, and the
-/// day's price is applied when it is read).
+/// A model's price and, while it is below the regular price, its promotion (`Priced`).
+struct Priced {
+    cost: Vec<Cost>,
+    promotion: Option<ModelPromotion>,
+}
+
+impl Priced {
+    fn cost(cost: Vec<Cost>) -> Self {
+        Self { cost, promotion: None }
+    }
+}
+
+/// `modeCost`: a mode (a speed, or a mode listed as its own model) without its own cost takes the base prices scaled
+/// by its service tier's multiplier (the mode name by default), or else the tier's own prices, context tiers included.
+/// The base context tiers are otherwise kept as they are. A multiplier may only hold for some dates (an introductory
+/// price): the price for `today` is used, with its promotion (2.5.1), unless `date_costs` collects the cases (a
+/// compiled or cached snapshot keeps the fallback, and the day's price is applied when it is read).
 #[allow(clippy::too_many_arguments)]
 fn mode_cost(
     provider_id: &str,
@@ -851,12 +879,12 @@ fn mode_cost(
     mode: &SourceMode,
     today: &str,
     date_costs: Option<&mut Vec<DateCost>>,
-) -> Vec<Cost> {
+) -> Priced {
     if let Some(cost_) = &mode.cost {
-        return std::iter::once(cost(Some(cost_)).remove(0)).chain(base.iter().skip(1).cloned()).collect();
+        return Priced::cost(std::iter::once(cost(Some(cost_)).remove(0)).chain(base.iter().skip(1).cloned()).collect());
     }
     if base.is_empty() {
-        return vec![];
+        return Priced::cost(vec![]);
     }
     let tier = mode.service_tier.as_deref().unwrap_or(name);
     let mut cases: Vec<DateCase> = vec![];
@@ -866,25 +894,115 @@ fn mode_cost(
             continue;
         }
         let Some(date) = when.get("date") else {
-            cases.push(DateCase { date: None, cost: scale_mode_cost(base, factor) });
+            cases.push(DateCase { date: None, cost: scale_mode_cost(base, factor), promotion: None });
             break;
         };
         let Some(date) = decode_date(date) else { continue };
         dated = true;
-        cases.push(DateCase { date: Some(date), cost: scale_mode_cost(base, factor) });
+        cases.push(DateCase { date: Some(date), cost: scale_mode_cost(base, factor), promotion: None });
     }
     let fallback = match cases.last() {
         Some(last) if last.date.is_none() => last.cost.clone(),
         _ => base.iter().map(|prices| tier_prices(model.cost.as_ref(), prices, tier)).collect(),
     };
     if cases.last().is_none_or(|last| last.date.is_some()) {
-        cases.push(DateCase { date: None, cost: fallback.clone() });
+        cases.push(DateCase { date: None, cost: fallback.clone(), promotion: None });
     }
+    let priced = with_promotions(cases);
     if dated && let Some(date_costs) = date_costs {
-        date_costs.push(DateCost { provider_id: provider_id.into(), model_id: model_id.into(), cases });
-        return fallback;
+        date_costs.push(DateCost { provider_id: provider_id.into(), model_id: model_id.into(), cases: priced });
+        // Deterministic placeholder in compiled snapshots; the dated prices are applied for the current UTC day.
+        return Priced::cost(fallback);
     }
-    cases.into_iter().find(|case| case.date.as_ref().is_none_or(|d| d.matches(today))).map(|case| case.cost).unwrap_or(fallback)
+    match priced.into_iter().find(|case| case.date.as_ref().is_none_or(|d| d.matches(today))) {
+        Some(now) => Priced { cost: now.cost, promotion: now.promotion },
+        None => Priced::cost(fallback),
+    }
+}
+
+/// `withPromotions(cases)`: a price for a while that is below the price on the day it ends is a promotion: what it
+/// costs against that price (rounded to hundredths), until that day.
+fn with_promotions(cases: Vec<DateCase>) -> Vec<DateCase> {
+    let price = |item: &DateCase| item.cost.first().map(|c| c.input);
+    let promotions: Vec<Option<ModelPromotion>> = cases
+        .iter()
+        .map(|item| {
+            let date = item.date.as_ref()?;
+            // `date.lt ?? (date.lte && nextDay(date.lte))`: an empty bound is no end.
+            let until = match (&date.lt, &date.lte) {
+                (Some(lt), _) => lt.clone(),
+                (None, Some(lte)) if !lte.is_empty() => next_day(lte)?,
+                _ => return None,
+            };
+            if until.is_empty() {
+                return None;
+            }
+            let now = price(item)?;
+            let after = cases.iter().find(|other| other.date.as_ref().is_none_or(|d| d.matches(&until))).and_then(price)?;
+            // `!after`: a regular price of 0 (or none) makes no promotion.
+            if after == 0.0 || after.is_nan() || now >= after {
+                return None;
+            }
+            Some(ModelPromotion { factor: js_round(now / after * 100.0) / 100.0, until })
+        })
+        .collect();
+    cases
+        .into_iter()
+        .zip(promotions)
+        .map(|(item, promotion)| match promotion {
+            Some(promotion) => DateCase { promotion: Some(promotion), ..item },
+            None => item,
+        })
+        .collect()
+}
+
+/// `nextDay(day)`: the UTC day after an ISO day (`YYYY-MM-DD`). `None` for a day that isn't one: upstream's
+/// `toISOString` throws on it, which fails the whole catalog; here that bound just makes no promotion.
+fn next_day(day: &str) -> Option<String> {
+    let bytes = day.as_bytes();
+    let digits = |range: std::ops::Range<usize>| bytes[range].iter().all(u8::is_ascii_digit);
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' || !digits(0..4) || !digits(5..7) || !digits(8..10) {
+        return None;
+    }
+    let date = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?;
+    Some(date.succ_opt()?.format("%Y-%m-%d").to_string())
+}
+
+/// `basePromotion`: a model's own price for a while ("half price until December"), from multipliers whose only
+/// condition is a date. Its price stays the base price, as it always has; the promotion says what models.dev charges
+/// against it, and until when. With `date_costs` the cases are collected (each at the base price) and applied for the
+/// day a compiled or cached snapshot is read.
+fn base_promotion(
+    provider_id: &str,
+    model_id: &str,
+    model: &SourceModel,
+    base: &[Cost],
+    today: &str,
+    date_costs: Option<&mut Vec<DateCost>>,
+) -> Option<ModelPromotion> {
+    let mut cases: Vec<DateCase> = model
+        .cost
+        .iter()
+        .flat_map(|c| c.multipliers.iter())
+        .filter_map(|(when, factor)| {
+            if when.len() != 1 {
+                return None;
+            }
+            let date = decode_date(when.get("date")?)?;
+            Some(DateCase { date: Some(date), cost: scale_mode_cost(base, factor), promotion: None })
+        })
+        .collect();
+    if cases.is_empty() {
+        return None;
+    }
+    cases.push(DateCase { date: None, cost: base.to_vec(), promotion: None });
+    let priced: Vec<DateCase> =
+        with_promotions(cases).into_iter().map(|case| DateCase { cost: base.to_vec(), ..case }).collect();
+    if let Some(date_costs) = date_costs {
+        date_costs.push(DateCost { provider_id: provider_id.into(), model_id: model_id.into(), cases: priced });
+        return None;
+    }
+    priced.into_iter().find(|case| case.date.as_ref().is_none_or(|d| d.matches(today))).and_then(|case| case.promotion)
 }
 
 /// `tierPrices`: hosts such as DigitalOcean list a tier's prices instead of a multiplier, as overrides of the base
@@ -968,9 +1086,13 @@ struct ProviderDefaults<'a> {
 struct ModelInput {
     name: Option<String>,
     cost: Option<Vec<Cost>>,
+    /// Request settings, over the per-model ones (`request.settings`).
+    settings: Option<Object>,
     headers: Option<HeaderMap>,
     body: Option<Object>,
     variants: Option<Vec<Variant>>,
+    speed: Option<ModelSpeed>,
+    promotion: Option<ModelPromotion>,
 }
 
 fn model_info(provider_id: &str, provider: &ProviderDefaults<'_>, id: String, model: &SourceModel, route: &Route, input: ModelInput) -> ModelInfo {
@@ -984,6 +1106,11 @@ fn model_info(provider_id: &str, provider: &ProviderDefaults<'_>, id: String, mo
     if route.package.as_deref().is_some_and(|p| COMPATIBLE.contains(&p)) {
         settings.insert("provider".into(), json!(provider_id));
     }
+    for (key, value) in input.settings.into_iter().flatten() {
+        settings.insert(key, value);
+    }
+    let experimental = (input.speed.is_some() || input.promotion.is_some())
+        .then(|| ModelExperimental { speed: input.speed, promotion: input.promotion });
     let limit = model.limit.as_ref();
     ModelInfo {
         id,
@@ -1006,6 +1133,7 @@ fn model_info(provider_id: &str, provider: &ProviderDefaults<'_>, id: String, mo
             temperature: model.temperature,
         },
         variants: input.variants.unwrap_or_default(),
+        experimental,
         time: ModelTime { released: released(&model.release_date) },
         cost: input.cost.unwrap_or_else(|| cost(model.cost.as_ref())),
         status: match model.status.as_deref() {
@@ -1029,6 +1157,145 @@ fn capitalized(text: &str) -> String {
         Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
         None => String::new(),
     }
+}
+
+/// The service tiers models.dev names, slowest first. Any other tier counts as faster than the standard one.
+const TIERS: [&str; 5] = ["standby", "flex", "priority", "fast", "ultrafast"];
+const SLOWER: [&str; 2] = ["standby", "flex"];
+
+fn tier_rank(tier: &str) -> usize {
+    TIERS.iter().position(|t| *t == tier).unwrap_or(TIERS.len())
+}
+
+/// `tierRequest`: how a model is asked for a service tier. The request code of each API puts the `serviceTier`
+/// setting where that API reads it; the Messages API calls its fast tier a speed, and Converse only names Bedrock's
+/// own tiers, read as one of a model's request fields.
+fn tier_request(protocol: &str, tier: &str) -> (Option<Object>, Option<Object>) {
+    let object = |value: Value| value.as_object().cloned();
+    if protocol == "messages" && tier == "fast" {
+        return (object(json!({"speed": "fast"})), None);
+    }
+    if protocol == "converse" && tier != "priority" && tier != "flex" {
+        return (None, object(json!({"additionalModelRequestFields": {"service_tier": tier}})));
+    }
+    (object(json!({"serviceTier": tier})), None)
+}
+
+/// What one provider's model lists are built from.
+struct BuildContext<'a> {
+    provider_id: &'a str,
+    defaults: &'a ProviderDefaults<'a>,
+    sources: &'a [(SourceModel, Route)],
+    /// Every model ID the provider lists: a tier never takes the ID of a real model.
+    ids: &'a IndexSet<&'a str>,
+    today: &'a str,
+}
+
+/// `build(speeds)` of `normalize`: one provider's models. Without `speeds` a model's modes are models of their own
+/// and its service tiers add nothing (the list a release shows); with `speeds` each service tier is also a model of
+/// its own ("gpt-5.5-fast"), marked as a speed of the model (the `model_speeds` list). The base models' dated cases
+/// are collected once, with the first list: the speeds list has the same base models.
+fn build_models(context: &BuildContext<'_>, speeds: bool, mut date_costs: Option<&mut Vec<DateCost>>) -> Vec<ModelInfo> {
+    let BuildContext { provider_id, defaults, today, .. } = *context;
+    let mut models = vec![];
+    for (model, route) in context.sources {
+        let base_cost = cost(model.cost.as_ref());
+        let promotion = if speeds && date_costs.is_some() {
+            None
+        } else {
+            base_promotion(provider_id, &model.id, model, &base_cost, today, date_costs.as_deref_mut())
+        };
+        let mut base = model_info(
+            provider_id,
+            defaults,
+            model.id.clone(),
+            model,
+            route,
+            ModelInput { cost: Some(base_cost.clone()), promotion, ..Default::default() },
+        );
+        let Some(route_package) = route.package.clone() else {
+            models.push(base);
+            continue;
+        };
+        let mut probe = base.clone();
+        probe.package = Some(route_package);
+        let variants = variant::resolve(&probe, &variant::supports(&model.reasoning));
+        base.variants = variants.clone();
+        models.push(base);
+        let modes: Vec<(&String, SourceMode)> =
+            model.modes.iter().flatten().filter_map(|(k, v)| d_mode(v).map(|m| (k, m))).collect();
+        // Each service tier is a model of its own ("gpt-5.5-fast"), marked as a speed of this one. Only the request
+        // code of an @opencode/ai package knows where a tier goes in the request.
+        let mut tiers: Vec<&str> = if speeds && !is_aisdk(route.package.as_deref()) {
+            model.service_tier.iter().flatten().map(String::as_str).collect()
+        } else {
+            vec![]
+        };
+        tiers.sort_by_key(|tier| tier_rank(tier));
+        let speed = |name: &str, tier: &str| {
+            speeds.then(|| ModelSpeed { base: model.id.clone(), id: name.to_string(), faster: !SLOWER.contains(&tier) })
+        };
+        for tier in &tiers {
+            // A mode the catalog already lists for the tier keeps its ID ("oci-priority"), so saved IDs still work.
+            // Otherwise "priority" is named for what people know it as: fast.
+            let mode = modes.iter().find(|(key, options)| options.service_tier.as_deref().unwrap_or(key) == *tier);
+            let name = match mode {
+                Some((key, _)) => key.as_str(),
+                None if *tier == "priority" && !tiers.contains(&"fast") => "fast",
+                None => tier,
+            };
+            let speed_id = format!("{}-{name}", model.id);
+            if context.ids.contains(speed_id.as_str()) {
+                continue;
+            }
+            let priced = SourceMode { cost: mode.and_then(|(_, m)| m.cost.clone()), ..Default::default() };
+            let Priced { cost, promotion } =
+                mode_cost(provider_id, &speed_id, model, &base_cost, tier, &priced, today, date_costs.as_deref_mut());
+            let (settings, body) = tier_request(&route.protocol, tier);
+            models.push(model_info(
+                provider_id,
+                defaults,
+                speed_id,
+                model,
+                route,
+                ModelInput {
+                    name: Some(format!("{} {}", model.name, capitalized(name))),
+                    cost: Some(cost),
+                    settings,
+                    body,
+                    variants: Some(variants.clone()),
+                    speed: speed(name, tier),
+                    promotion,
+                    ..Default::default()
+                },
+            ));
+        }
+        // A mode says how to ask for it itself. models.dev keeps the modes of a service tier for versions that don't
+        // read the tiers, so here they only add what the tiers don't cover, such as OpenAI's "pro".
+        for (mode, options) in modes.iter().filter(|(mode, options)| !tiers.contains(&options.service_tier.as_deref().unwrap_or(mode))) {
+            let mode_id = format!("{}-{mode}", model.id);
+            let Priced { cost, promotion } =
+                mode_cost(provider_id, &mode_id, model, &base_cost, mode, options, today, date_costs.as_deref_mut());
+            models.push(model_info(
+                provider_id,
+                defaults,
+                mode_id,
+                model,
+                route,
+                ModelInput {
+                    name: Some(format!("{} {}", model.name, capitalized(mode))),
+                    cost: Some(cost),
+                    headers: options.headers.clone(),
+                    body: options.body.clone(),
+                    variants: Some(variants.clone()),
+                    speed: if TIERS.contains(&mode.as_str()) { speed(mode, mode) } else { None },
+                    promotion,
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+    models
 }
 
 /// `normalize(catalog)`: models.dev v2 (or v1, converted) providers → catalog snapshots, priced for today.
@@ -1103,48 +1370,14 @@ fn normalize_at(input: &Object, today: &str, mut date_costs: Option<&mut Vec<Dat
             body: None,
         };
         let defaults = ProviderDefaults { package: &package, base_url: base_url.as_deref() };
-        let mut models = vec![];
-        for (model, route) in &sources {
-            let base_cost = cost(model.cost.as_ref());
-            let mut base = model_info(
-                &provider_id,
-                &defaults,
-                model.id.clone(),
-                model,
-                route,
-                ModelInput { cost: Some(base_cost.clone()), ..Default::default() },
-            );
-            let Some(route_package) = route.package.clone() else {
-                models.push(base);
-                continue;
-            };
-            let mut probe = base.clone();
-            probe.package = Some(route_package);
-            let variants = variant::resolve(&probe, &variant::supports(&model.reasoning));
-            base.variants = variants.clone();
-            models.push(base);
-            let modes = model.modes.iter().flatten().filter_map(|(k, v)| d_mode(v).map(|m| (k, m)));
-            for (mode, options) in modes {
-                let mode_id = format!("{}-{mode}", model.id);
-                let cost = mode_cost(&provider_id, &mode_id, model, &base_cost, mode, &options, today, date_costs.as_deref_mut());
-                models.push(model_info(
-                    &provider_id,
-                    &defaults,
-                    mode_id,
-                    model,
-                    route,
-                    ModelInput {
-                        name: Some(format!("{} {}", model.name, capitalized(mode))),
-                        cost: Some(cost),
-                        headers: options.headers,
-                        body: options.body,
-                        variants: Some(variants.clone()),
-                    },
-                ));
-            }
-        }
+        let ids: IndexSet<&str> = sources.iter().map(|(model, _)| model.id.as_str()).collect();
+        let context = BuildContext { provider_id: &provider_id, defaults: &defaults, sources: &sources, ids: &ids, today };
+        let models = build_models(&context, false, date_costs.as_deref_mut());
+        let speeds = build_models(&context, true, date_costs.as_deref_mut());
+        // Only providers with a model served at other speeds carry the second list.
+        let speeds = speeds.iter().any(|m| m.experimental.as_ref().is_some_and(|e| e.speed.is_some())).then_some(speeds);
         let subscriptions = (provider_id == "openai" && !subscriptions.is_empty()).then(|| subscriptions.clone());
-        snapshots.push(Snapshot { info, models, environment: item.env.clone(), subscriptions });
+        snapshots.push(Snapshot { info, models, speeds, environment: item.env.clone(), subscriptions });
     }
     if !failed.is_empty() {
         let models: Vec<&str> = failed.iter().take(10).map(|(m, _)| m.as_str()).collect();
@@ -1242,6 +1475,8 @@ pub fn filter_snapshots(data: &[Snapshot]) -> Vec<Snapshot> {
             info: p.info.clone(),
             environment: p.environment.clone(),
             subscriptions: p.subscriptions.clone(),
+            // Read through [`view`] first, which leaves no second list.
+            speeds: None,
             models: p
                 .models
                 .iter()
@@ -1283,6 +1518,9 @@ pub struct DateCase {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date: Option<DateRange>,
     pub cost: Vec<Cost>,
+    /// The promotion while this case holds (2.5.1): its price against the regular one, and until when.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promotion: Option<ModelPromotion>,
 }
 
 /// ISO dates (`YYYY-MM-DD`), which compare as strings.
@@ -1313,6 +1551,8 @@ impl DateRange {
 struct SnapshotJson {
     info: ProviderInfo,
     models: Vec<ModelInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    speeds: Option<Vec<ModelInfo>>,
     environment: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     subscriptions: Option<IndexMap<String, Vec<String>>>,
@@ -1327,6 +1567,7 @@ pub fn gzip_snapshots(snapshots: &[Snapshot]) -> Result<String, String> {
         .map(|s| SnapshotJson {
             info: s.info.clone(),
             models: s.models.clone(),
+            speeds: s.speeds.clone(),
             environment: s.environment.clone(),
             subscriptions: s.subscriptions.clone(),
         })
@@ -1350,21 +1591,78 @@ pub fn gunzip_snapshots(input: &str) -> Result<Vec<Snapshot>, String> {
     let items: Vec<SnapshotJson> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     Ok(items
         .into_iter()
-        .map(|s| Snapshot { info: s.info, models: s.models, environment: s.environment, subscriptions: s.subscriptions })
+        .map(|s| Snapshot {
+            info: s.info,
+            models: s.models,
+            speeds: s.speeds,
+            environment: s.environment,
+            subscriptions: s.subscriptions,
+        })
         .collect())
 }
 
-/// `applyDateCosts(snapshots, overrides, today)`.
+/// `promoted(experimental, promotion)`: the day's promotion, if any, in place of the one a model had.
+fn promoted(experimental: Option<ModelExperimental>, promotion: Option<ModelPromotion>) -> Option<ModelExperimental> {
+    let next = ModelExperimental { promotion, ..experimental.unwrap_or_default() };
+    (next.speed.is_some() || next.promotion.is_some()).then_some(next)
+}
+
+/// `applyDateCosts(snapshots, overrides, today)`: each dated model's price and promotion for `today`, in both lists.
+/// The last override listed for a model wins.
 pub fn apply_date_costs(mut snapshots: Vec<Snapshot>, overrides: &[DateCost], today: &str) -> Vec<Snapshot> {
+    let mut by_provider: IndexMap<&str, IndexMap<&str, &DateCase>> = IndexMap::new();
     for item in overrides {
         let Some(matched) = item.cases.iter().find(|c| c.date.as_ref().is_none_or(|d| d.matches(today))) else { continue };
-        for snapshot in snapshots.iter_mut().filter(|s| s.info.id == item.provider_id) {
-            for model in snapshot.models.iter_mut().filter(|m| m.id == item.model_id) {
-                model.cost = matched.cost.clone();
+        by_provider.entry(item.provider_id.as_str()).or_default().insert(item.model_id.as_str(), matched);
+    }
+    for snapshot in &mut snapshots {
+        let Some(models) = by_provider.get(snapshot.info.id.as_str()) else { continue };
+        let priced = |list: &mut Vec<ModelInfo>| {
+            for model in list.iter_mut() {
+                if let Some(updated) = models.get(model.id.as_str()) {
+                    model.cost = updated.cost.clone();
+                    model.experimental = promoted(model.experimental.take(), updated.promotion.clone());
+                }
             }
+        };
+        priced(&mut snapshot.models);
+        if let Some(speeds) = snapshot.speeds.as_mut() {
+            priced(speeds);
         }
     }
     snapshots
+}
+
+/// `view(snapshots, speeds, promotions)`: one cached catalog serves every view. With `speeds` (`model_speeds`) a
+/// provider's models are the list that offers its service tiers as speeds of a model; without `promotions`
+/// (`model_promotions`) no model says it is on offer. The second list is dropped either way.
+pub fn view(snapshots: &[Snapshot], speeds: bool, promotions: bool) -> Vec<Snapshot> {
+    snapshots
+        .iter()
+        .map(|snapshot| {
+            let listed = match (&snapshot.speeds, speeds) {
+                (Some(models), true) => models,
+                _ => &snapshot.models,
+            };
+            let models = listed
+                .iter()
+                .map(|model| {
+                    let mut model = model.clone();
+                    if !promotions && model.experimental.as_ref().is_some_and(|e| e.promotion.is_some()) {
+                        model.experimental = promoted(model.experimental.take(), None);
+                    }
+                    model
+                })
+                .collect();
+            Snapshot {
+                info: snapshot.info.clone(),
+                models,
+                speeds: None,
+                environment: snapshot.environment.clone(),
+                subscriptions: snapshot.subscriptions.clone(),
+            }
+        })
+        .collect()
 }
 
 /// `decodeCompiledSnapshot(compiled, today)`: the snapshots with the dated prices for `today` (`YYYY-MM-DD`).
@@ -1669,6 +1967,9 @@ pub struct ModelsDev {
     key: String,
     meta_key: String,
     memo: parking_lot::Mutex<Option<Arc<Vec<Snapshot>>>>,
+    /// The views read from the memoized catalog ([`view`]), by `speeds * 2 + promotions`, each with the catalog it was
+    /// made from.
+    views: parking_lot::Mutex<[Option<(Arc<Vec<Snapshot>>, Arc<Vec<Snapshot>>)>; 4]>,
     /// A refreshed catalog handed straight to the next read, without rereading KV or normalizing again
     /// (`memory.pending`): its snapshots and dated prices.
     pending: parking_lot::Mutex<Option<(Vec<Snapshot>, Vec<DateCost>)>>,
@@ -1700,6 +2001,7 @@ impl ModelsDev {
             key,
             meta_key,
             memo: parking_lot::Mutex::new(None),
+            views: parking_lot::Mutex::new([None, None, None, None]),
             pending: parking_lot::Mutex::new(None),
             meta: parking_lot::Mutex::new(None),
             generation: std::sync::atomic::AtomicU64::new(0),
@@ -1903,8 +2205,32 @@ impl ModelsDev {
         Ok(apply_date_costs(snapshots, &date_costs, &utc_day()))
     }
 
-    /// The memoized catalog (single-flight; failures are not memoized).
+    /// The catalog as a release shows it (`get()`): without speeds or promotions.
     pub async fn get(&self) -> Result<Arc<Vec<Snapshot>>, ModelsDevError> {
+        self.get_view(false, false).await
+    }
+
+    /// `get(speeds, promotions)`: the memoized catalog read through [`view`]. `speeds` (`model_speeds`) also lists each
+    /// of a model's service tiers as a model of its own, marked as a speed of it; `promotions` (`model_promotions`)
+    /// keeps what models.dev says a model is on offer at.
+    pub async fn get_view(&self, speeds: bool, promotions: bool) -> Result<Arc<Vec<Snapshot>>, ModelsDevError> {
+        let catalog = self.catalog().await?;
+        let index = usize::from(speeds) * 2 + usize::from(promotions);
+        if let Some((source, value)) = &self.views.lock()[index]
+            && Arc::ptr_eq(source, &catalog)
+        {
+            return Ok(value.clone());
+        }
+        let source = catalog.clone();
+        let value = off_worker(move || Arc::new(view(&source, speeds, promotions)))
+            .await
+            .ok_or_else(|| ModelsDevError(CANCELLED.into()))?;
+        self.views.lock()[index] = Some((catalog, value.clone()));
+        Ok(value)
+    }
+
+    /// The memoized catalog with both lists (single-flight; failures are not memoized).
+    pub async fn catalog(&self) -> Result<Arc<Vec<Snapshot>>, ModelsDevError> {
         self.start().await;
         self.start_pending_refresh();
         if let Some(value) = self.memo.lock().clone() {

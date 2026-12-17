@@ -385,9 +385,10 @@ fn method(m: &IntegrationMethod) -> Method {
     }
 }
 
-/// The version ocd writes with its models.dev cache (upstream writes `App.version`, which fences the `models-dev:v5`
-/// rows since 2.4.6): `ocd-<version>`. The rows hold ocd's own normalization, so they are marked as another version's:
-/// opencode and ocd sharing a database each evict the other's row and refetch, as two versions of opencode do.
+/// The version ocd writes with its models.dev cache (upstream writes `App.version`, which fences the cached rows since
+/// 2.4.6; `models-dev:v7` since 2.5.1): `ocd-<version>`. The rows hold ocd's own normalization, so they are marked as
+/// another version's: opencode and ocd sharing a database each evict the other's row and refetch, as two versions of
+/// opencode do.
 pub fn cache_version(version: &str) -> String {
     format!("ocd-{version}")
 }

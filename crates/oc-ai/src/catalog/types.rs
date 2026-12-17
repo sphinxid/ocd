@@ -512,11 +512,46 @@ pub struct ModelInfo {
     pub body: Option<Object>,
     pub capabilities: Capabilities,
     pub variants: Vec<Variant>,
+    /// Experimental: may change without compatibility guarantees (`Model.Info.experimental`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experimental: Option<ModelExperimental>,
     pub time: ModelTime,
     pub cost: Vec<Cost>,
     pub status: ModelStatus,
     pub enabled: bool,
     pub limit: Limit,
+}
+
+/// `Model.Info.experimental`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelExperimental {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<ModelSpeed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promotion: Option<ModelPromotion>,
+}
+
+/// `Model.Speed`: set on a model that is another model served faster or slower, such as "gpt-5.5-fast" for
+/// "gpt-5.5". Clients offer it as a speed of that model instead of listing it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelSpeed {
+    /// The same provider's model at its standard speed.
+    pub base: String,
+    /// The speed's name, such as "fast" or "flex".
+    pub id: String,
+    /// Whether it is faster than the standard speed. A slower speed trades latency for a lower price.
+    pub faster: bool,
+}
+
+/// `Model.Promotion`: set on a model priced below its regular price for a while, as models.dev lists it ("half price
+/// until March"). Clients show it as an offer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelPromotion {
+    /// The price now as a share of the regular price: 0.5 is half price, 0 is free.
+    #[serde(serialize_with = "ser_num", deserialize_with = "de_num")]
+    pub factor: f64,
+    /// The first UTC day (YYYY-MM-DD) at the regular price again.
+    pub until: String,
 }
 
 impl ModelInfo {
@@ -537,6 +572,7 @@ impl ModelInfo {
             body: None,
             capabilities: Capabilities::default(),
             variants: vec![],
+            experimental: None,
             time: ModelTime { released: 0.0 },
             cost: vec![],
             status: ModelStatus::Active,
