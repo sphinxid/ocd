@@ -324,6 +324,19 @@ identical), as do `fcm231_tools` (with the two parallel shells' job order) and `
 `fcm246_restart_foreground_script` in `seq` numbers (as under 2.4.6); `fcm231_slow_script`, `fcm231_background_request`,
 `fcm245_cancel`, `fcm246_restart_background_script`, `fcm246_cancel_background_script` and `fcm246_direct_shell` are
 identical, and `fcm245_background_input` is identical alone (it differed in the loaded shard).
+**2.5.1 prompt images and revert by place (batch S9; debug build, 2026-12-17):** TUI changes, so checked in a pty
+with `scripts/tui_capture.py` (now with `--state-file`, which seeds the TUI's state directory, and `state.txt` and
+`requests.json`, which keep it and the mock's requests) against the official 2.5.1 binary, 100 columns, `highlights`
+off. Prompt images: a history holding a lost kept image, an inline image and a kept one, and `prompt-media` holding
+an old and a young unnamed file and an old named one; Up and Enter on the lost one, then Up twice and Enter on the
+inline one, then Up and Enter again. Both warn "Could not read clipboard again, so the prompt was sent without it",
+send the same four requests (the lost one as text only, the red image twice as the same data URL), keep the same
+history (the inline line as it was, the new one as `file://$STATE/prompt-media/<sha256>.png` with its `path`) and
+leave the same three files (the old unnamed one pruned); the first run differed in the warning's width (fixed: a
+wrapped toast takes its max width). Revert by place: a turn whose answer lands after a prompt queued behind it (so
+the queued prompt's ID sorts first), then `<leader>u`: both keep the first answer, show "1 message reverted" and put
+the queued prompt back in the composer. The screens differ only in durations, the logo and version, ocd's status row
+while busy, and, in the images run, the dot 2.5.1 put before the tab's title (as 2.4.5 did in S16).
 
 **2.5.1 AI wire and video jobs (batch S3; debug build, 2026-12-17):** against the official 2.5.1 binary, the new `ai251` group is **8 of 8 identical**: Chat and Responses refusals failing the step as `content-filter` (raw `refusal`) with their text kept, a refusal cut at `length`; a Workers AI tool-call-only message replayed with `content: ""` and the same history sent to an OpenAI-compatible model with `null`; a plugin's sampling options with `temperature` dropped for a model whose config says `capabilities.temperature: false`; a 408 `user_request_timeout` compacting and the turn continuing, a plain 408 retried; a string `provider` setting kept out of the body and OpenRouter's object sent; xAI video jobs that report `warming_up` (failed at once with `xAI Video reported an unknown job status`), a failure with and without a code, and `expired`; and `POST /generate/decisions` on `openai/decisions`. The harness masks 2.5.x versions now (the session's `version` and the User-Agent), as it did up to 2.4.6.
 **2.5.1 config, policy and pairing (batch S2; debug build, 2026-12-17):** against the official 2.5.1 binary, the new

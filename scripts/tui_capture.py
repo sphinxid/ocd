@@ -6,6 +6,7 @@ usage:
                  [--seed-session ses_…:TITLE] [--project-config JSON]
                  [--seed-prompt ses_…:JSON] [--session ses_…] [--no-standalone] [--file NAME:BASE64]
                  [--env K=V] [--terminal kitty|sixel|plain] [--pixels WxH]
+                 [--state-file NAME:BASE64[:HOURS]]
 
 Everything runs isolated: DIR/project holds `opencode.json` (provider `mock` → the mock on a free port),
 DIR/state holds XDG_* / HOME / OPENCODE_TEST_HOME (the background service is disabled), and the TUI runs with
@@ -21,6 +22,11 @@ graphics escape written (Kitty APC `ESC _ G`, Sixel DCS `ESC P ... q`) with the 
 summarized (length and SHA-256), image ids replaced by their order of first use so two programs compare.
 `--seed-prompt` sends a prompt (JSON body, `$PROJECT` replaced) to a seeded session and waits for its turn; `--file`
 writes a project file (`shot.png:<base64>`); `--session` opens the TUI on a session.
+
+TUI state: `--state-file` writes a file under the TUI's state directory (`prompt-media/x.png:<base64>:48`, its
+modification time HOURS ago; `$STATE` in the content is replaced by the directory). At the end DIR/state.txt lists the
+state directory's `prompt-media` files and holds `prompt-history.jsonl` and `prompt-stash.jsonl` (the directory
+written as `$STATE`), and DIR/requests.json the mock's requests.
 """
 import argparse
 import base64
@@ -143,6 +149,8 @@ def main():
     ap.add_argument("--terminal", default=None, choices=["kitty", "sixel", "plain"],
                     help="answer the graphics capability queries like this terminal")
     ap.add_argument("--pixels", default=None, metavar="WxH", help="window size in pixels")
+    ap.add_argument("--state-file", action="append", default=[], metavar="NAME:BASE64[:HOURS]",
+                    help="a file in the TUI's state directory, HOURS old")
     a = ap.parse_args()
 
     work = os.path.abspath(a.work)
@@ -200,6 +208,16 @@ def main():
                         break
         finally:
             server.close()
+    tui_state = os.path.join(env["XDG_STATE_HOME"], "opencode")
+    for spec in a.state_file:
+        name, data, *hours = spec.split(":")
+        target = os.path.join(tui_state, name)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "wb") as f:
+            f.write(base64.b64decode(data).replace(b"$STATE", tui_state.encode()))
+        if hours:
+            at = time.time() - float(hours[0]) * 3600
+            os.utime(target, (at, at))
     env.update(dict(kv.split("=", 1) for kv in a.env))
     pixels = tuple(int(v) for v in a.pixels.split("x")) if a.pixels else (0, 0)
     args = [os.path.abspath(a.bin)] + (["mini"] if a.mini else []) + ([] if a.no_standalone else ["--standalone"]) + (["--session", a.session] if a.session else [])
@@ -281,6 +299,15 @@ def main():
         for t, c in chunks:
             f.write(f"{t - prev:.6f} {len(c)}\n")
             prev = t
+    with open(os.path.join(work, "state.txt"), "w") as f:
+        media = os.path.join(tui_state, "prompt-media")
+        f.write("prompt-media: " + json.dumps(sorted(os.listdir(media)) if os.path.isdir(media) else None) + "\n")
+        for name in ("prompt-history.jsonl", "prompt-stash.jsonl"):
+            path = os.path.join(tui_state, name)
+            text = open(path).read() if os.path.exists(path) else "(none)\n"
+            f.write(f"--- {name}\n" + text.replace(tui_state, "$STATE"))
+    with open(os.path.join(work, "requests.json"), "w") as f:
+        json.dump([{"path": r["path"], "body": r["body"]} for r in mock.requests], f, indent=1)
     for at in a.snap:
         print(f"===== t={at:.1f}s ({a.cols}x{a.rows}) =====")
         print(screen_at(raw, marks, base + at, a.cols, a.rows))
