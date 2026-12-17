@@ -174,7 +174,7 @@ async fn interrupted_execute_sends_its_latest_rows() {
     assert_eq!(sent[0].1, json!({ "toolCalls": [row("step", "running")] }));
     assert_eq!(
         sent.last().unwrap().1,
-        json!({ "toolCalls": [row("step", "completed"), row("step", "completed"), row("wait", "error")] })
+        json!({ "toolCalls": [row("step", "completed"), row("step", "completed"), row("wait", "interrupted")] })
     );
 }
 

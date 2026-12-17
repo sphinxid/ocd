@@ -90,6 +90,12 @@ pub trait Host: Send + Sync + 'static {
         self.call(path, input)
     }
 
+    /// [`Host::call_keyed`] for the call `tool_before` saw (its `id`, `key`, canonical `name` and decoded `input`), so a
+    /// host can find the call's progress row again. Default: [`Host::call_keyed`].
+    fn call_invocation(&self, call: &ToolInvocation) -> BoxFuture<'static, Result<Option<Json>, ToolCallError>> {
+        self.call_keyed(call.key.as_deref(), &call.name, call.input.clone())
+    }
+
     /// Validates/decodes a tool input before the call is admitted. An `Err(message)` becomes
     /// `InvalidToolInput: Invalid input for tool '<path>': <message>`. Default: inputs pass through unchanged.
     fn decode_input(&self, _path: &str, input: Option<Json>) -> Result<Option<Json>, String> {

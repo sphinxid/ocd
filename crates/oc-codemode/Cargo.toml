@@ -17,6 +17,9 @@ indexmap.workspace = true
 regex.workspace = true
 url.workspace = true
 icu_locale_core = { version = "2", features = ["alloc"] }
+# Tool search splits non-ASCII words as `Intl.Segmenter` does, with ICU's dictionaries for the scripts written
+# without spaces (2.5.1, #69020).
+icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"] }
 chrono-tz = { version = "0.10", features = ["case-insensitive"] }
 base64.workspace = true
 chrono.workspace = true

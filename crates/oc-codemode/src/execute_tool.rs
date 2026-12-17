@@ -11,31 +11,30 @@ use crate::host::{CallResult, ExtensionInvocation, HostValue, ToolInvocation};
 
 pub const NAME: &str = "execute";
 
-/// Invariant model-facing guidance; the changing tool catalog is delivered through the catalog instructions.
+/// Invariant model-facing guidance; the changing tool catalog is delivered through the catalog instructions. 2.5.1
+/// (#69169) keeps every variant within 2,048 characters, where the local agent CLI's MCP bridge cuts descriptions.
 pub const DESCRIPTION: &str = concat!(
     "Run JavaScript in a confined Code Mode runtime to script tool calls and HTTP requests and compose their results.\n",
-    "Write plain JavaScript and send it exactly as written: no code fence, and no JSON or other wrapper around it.\n",
+    "Send plain JavaScript exactly as written: no code fence, JSON or other wrapper.\n",
     "Each call is a fresh program; nothing carries over from earlier calls.\n",
-    "`fetch` is available for HTTP requests. Imports, direct filesystem access, and timers are unavailable: there is no `setTimeout` or sleep. All other external access goes through `tools`.\n",
-    "Inside `execute`, the only callable tools are those explicitly listed in the Code Mode catalog instructions or returned by the `search` function. Ignore tools shown outside the Code Mode catalog. They are not available in the Code Mode runtime.\n",
-    "Call tools through `tools` using only exact paths and signatures from the catalog. Do not infer or normalize tool names; preserve bracket notation such as `tools.<namespace>[\"tool-name\"](input)`.\n",
+    "`fetch` does HTTP. No imports, direct filesystem access or timers (no `setTimeout` or sleep). All other external access is via `tools`.\n",
+    "Inside `execute`, call only tools listed in the Code Mode catalog instructions or returned by `search`, via `tools` with their exact paths and signatures; ignore tools shown outside that catalog, which this runtime lacks. Don't infer or normalize names; keep bracket notation like `tools.<namespace>[\"tool-name\"](input)`.\n",
     "Prefer an explicit `return`; if omitted, the final top-level expression becomes the result.\n",
-    "Await every call whose completion matters; pending calls are interrupted when execution ends. Do as much as you can in one script: start independent calls together with `Promise.allSettled`, and run dependent steps in order."
+    "Await every call whose completion matters; pending calls are interrupted when the script ends. Do as much as you can in one script: independent calls together with `Promise.allSettled`, dependent steps in order."
 );
 
-/// The description with `full_codemode` (2.4.5): the runtime also has Bun's file APIs, a script runs as a job that
-/// moves to the background after its timeout, and input blocks are described (`description(true)`).
+/// The description with `full_codemode`: the runtime also has Bun's file APIs, a script runs as a job that moves to
+/// the background after its timeout, and input blocks are described (`description(true, false)`).
 pub const FULL_DESCRIPTION: &str = concat!(
-    "Run JavaScript in a confined Code Mode runtime to work with files and data, script tool calls and HTTP requests, and compose their results.\n",
-    "Write plain JavaScript and send it exactly as written: no code fence, and no JSON or other wrapper around it.\n",
+    "Run JavaScript in a confined Code Mode runtime to work with files and data, script tool calls and HTTP requests, and compose results.\n",
+    "Send plain JavaScript exactly as written: no code fence, JSON or other wrapper.\n",
     "Each call is a fresh program; nothing carries over from earlier calls.\n",
-    "`fetch` is available for HTTP requests, and Bun's file APIs (`Bun.file`, `Bun.write`, `Bun.Glob`) for files, in place of Node's `fs`. Imports and timers are unavailable: there is no `setTimeout` or sleep. All other external access goes through `tools`.\n",
-    "Inside `execute`, the only callable tools are those explicitly listed in the Code Mode catalog instructions or returned by the `search` function. Ignore tools shown outside the Code Mode catalog. They are not available in the Code Mode runtime.\n",
-    "Call tools through `tools` using only exact paths and signatures from the catalog. Do not infer or normalize tool names; preserve bracket notation such as `tools.<namespace>[\"tool-name\"](input)`.\n",
+    "`fetch` does HTTP; `Bun.file`, `Bun.write` and `Bun.Glob` replace Node's `fs`. No imports or timers (no `setTimeout` or sleep). All other external access is via `tools`.\n",
+    "Inside `execute`, call only tools listed in the Code Mode catalog instructions or returned by `search`, via `tools` with their exact paths and signatures; ignore tools shown outside that catalog, which this runtime lacks. Don't infer or normalize names; keep bracket notation like `tools.<namespace>[\"tool-name\"](input)`.\n",
     "Prefer an explicit `return`; if omitted, the final top-level expression becomes the result.\n",
-    "Await every call whose completion matters; pending calls are interrupted when execution ends. Do as much as you can in one script: start independent calls together with `Promise.allSettled`, and run dependent steps in order.\n",
-    "A script still running after its timeout (2 minutes by default) moves to the background and keeps running; with `background: true` it starts there. Its result arrives later as a <background-result> message that wakes this session, even after your turn ends. Meanwhile, do other work or end your turn. Don't poll, sleep, or run it again.\n",
-    "Put multi-line text in an input block and read it as `inputs.<name>`; nothing in it needs escaping. Pick a tag that doesn't appear in the text. To end the text with a newline, leave an empty line before the closing tag.\n",
+    "Await every call whose completion matters; pending calls are interrupted when the script ends. Do as much as you can in one script: independent calls together with `Promise.allSettled`, dependent steps in order.\n",
+    "If a script is still running after its timeout (2 minutes by default), it moves to the background and keeps going; `background: true` starts it there. Its result arrives later as a <background-result> message that wakes this session, even after your turn ends. Until then, do other work or end your turn. Don't poll, sleep, or run it again.\n",
+    "Put multi-line text in an input block and read it as `inputs.<name>`; nothing in it needs escaping. Pick a tag absent from the text and close with a line of just that tag, not a comment; for a trailing newline, leave an empty line before it.\n",
     "// @input: readme <<'END'\n",
     "Run `npm run ${task}` from C:\\work\\app\n",
     "END\n",
@@ -43,8 +42,8 @@ pub const FULL_DESCRIPTION: &str = concat!(
     "A multi-line command works the same way: `tools.shell({ command: inputs.cmd })`."
 );
 
-/// The line `codemode_repl` (2.4.6) puts in place of "Each call is a fresh program; ..." when the REPL applies.
-pub const REPL_LINE: &str = "This is a persistent JavaScript REPL: top-level variables, functions, and classes persist across calls (and can be redeclared), so keep data you'll reuse in variables instead of re-reading files or re-running commands.";
+/// The line `codemode_repl` puts in place of "Each call is a fresh program; ..." when the REPL applies.
+pub const REPL_LINE: &str = "Persistent REPL: top-level variables, functions and classes persist across calls (redeclarable); keep reused data in variables instead of re-reading files or re-running commands.";
 
 const FRESH_LINE: &str = "Each call is a fresh program; nothing carries over from earlier calls.";
 
@@ -115,6 +114,9 @@ pub enum CallStatus {
     Running,
     Completed,
     Error,
+    /// A call the program stopped waiting for: a sibling of a failed call, or one still pending when the script
+    /// ends or is stopped (2.5.1, #68000). Not a failure: the Failed-call line counts only errors.
+    Interrupted,
 }
 
 /// One progress row: a nested tool call (or a listed extension call such as `fetch`).
@@ -124,6 +126,11 @@ pub struct ExecuteCall {
     pub status: CallStatus,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub input: Option<Map<String, Json>>,
+    /// The call's own metadata (without `files`), so a client shows the row as it would the call made directly
+    /// (2.5.1, #69288). A row with metadata has the call's full input, not the capped copy. The model's copy of the
+    /// rows (`ExecuteOutput.toolCalls`) leaves it out.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub metadata: Option<Map<String, Json>>,
 }
 
 /// The `execute` tool's structured output.
@@ -300,6 +307,19 @@ fn cap_input(input: Map<String, Json>, shown: &mut usize) -> Map<String, Json> {
     input.into_iter().map(|(key, value)| (key, cap(value, shown))).collect()
 }
 
+/// `rowMetadata`: a call's metadata as its row keeps it. Edits leave out their diffs (`files`), which the execute
+/// call lists in its own `files`; nothing else left is no metadata.
+fn row_metadata(metadata: Option<&Map<String, Json>>) -> Option<Map<String, Json>> {
+    let rest: Map<String, Json> =
+        metadata?.iter().filter(|(key, _)| key.as_str() != "files").map(|(k, v)| (k.clone(), v.clone())).collect();
+    if rest.is_empty() { None } else { Some(rest) }
+}
+
+/// `JSON.stringify(value).length`: UTF-16 code units of the compact JSON text.
+fn js_length(value: &Json) -> usize {
+    crate::data::marked_units(&crate::data::stringify(value, "")).len()
+}
+
 fn js_trim(s: &str) -> &str {
     s.trim_matches(|c: char| (c as u32) < 0x10000 && crate::number::is_js_whitespace(c as u16))
 }
@@ -395,28 +415,57 @@ impl ProgressRows {
     fn settle(&self, id: u64, result: &CallResult) -> Option<Vec<ExecuteCall>> {
         let mut inner = self.inner.lock().unwrap();
         let index = inner.1.iter().find(|(i, _)| *i == id).map(|(_, idx)| *idx)?;
-        inner.0[index].status =
-            if matches!(result, CallResult::Success(_)) { CallStatus::Completed } else { CallStatus::Error };
+        inner.0[index].status = match result {
+            CallResult::Success(_) => CallStatus::Completed,
+            CallResult::Interrupted => CallStatus::Interrupted,
+            CallResult::Failure(_) => CallStatus::Error,
+        };
         Some(inner.0.clone())
+    }
+    /// A nested call finished with this metadata: its row keeps it (without `files`, which the execute call lists
+    /// itself) and shows `input`, the call's full input, in place of the capped copy. Both count toward the rows'
+    /// budget, since every update resends them; past it, the row keeps no metadata (2.5.1, #69288). Returns whether
+    /// the call had metadata to keep: upstream then publishes the rows, whether or not its row took it.
+    pub fn attach_metadata(&self, id: u64, metadata: Option<&Map<String, Json>>, input: Option<&Json>) -> bool {
+        let Some(metadata) = row_metadata(metadata) else { return false };
+        let mut inner = self.inner.lock().unwrap();
+        let Some(index) = inner.1.iter().find(|(i, _)| *i == id).map(|(_, idx)| *idx) else { return true };
+        let args = display_input(input);
+        let size = js_length(&Json::Object(metadata.clone())) + js_length(&Json::Object(args.clone().unwrap_or_default()));
+        if inner.2 + size > ROW_BUDGET_CHARS {
+            return true;
+        }
+        inner.2 += size;
+        let row = &mut inner.0[index];
+        row.metadata = Some(metadata);
+        if args.is_some() {
+            row.input = args;
+        }
+        true
     }
     /// `tool.before`: adds a running row; returns the rows to publish.
     pub fn tool_started(&self, call: &ToolInvocation) -> Vec<ExecuteCall> {
         self.start(
             call.id,
-            ExecuteCall { tool: call.name.clone(), status: CallStatus::Running, input: display_input(call.input.as_ref()) },
+            ExecuteCall {
+                tool: call.name.clone(),
+                status: CallStatus::Running,
+                input: display_input(call.input.as_ref()),
+                metadata: None,
+            },
         )
     }
     /// `tool.after` / `extension.after`: flips the row's status; `None` when the call had no row.
     pub fn settled(&self, id: u64, result: &CallResult) -> Option<Vec<ExecuteCall>> {
         self.settle(id, result)
     }
-    /// The execution was interrupted: calls still running settle as errors, as their `tool.after` would see the
-    /// interruption. Returns whether a row changed.
+    /// The execution was interrupted: calls still running settle as interrupted, as their `tool.after` would see
+    /// the interruption (2.5.1, #68000). Returns whether a row changed.
     pub fn interrupt_running(&self) -> bool {
         let mut inner = self.inner.lock().unwrap();
         let mut changed = false;
         for row in inner.0.iter_mut().filter(|row| row.status == CallStatus::Running) {
-            row.status = CallStatus::Error;
+            row.status = CallStatus::Interrupted;
             changed = true;
         }
         changed
@@ -426,7 +475,12 @@ impl ProgressRows {
         match call.name.as_str() {
             "fetch" => Some(self.start(
                 call.id,
-                ExecuteCall { tool: call.name.clone(), status: CallStatus::Running, input: Some(fetch_display(&call.args)) },
+                ExecuteCall {
+                    tool: call.name.clone(),
+                    status: CallStatus::Running,
+                    input: Some(fetch_display(&call.args)),
+                    metadata: None,
+                },
             )),
             _ => None,
         }
@@ -434,18 +488,19 @@ impl ProgressRows {
     /// `extension.before` for a call the host shows under a tool name of its own (Code Mode's `Bun` calls show as the
     /// file tool they stand in for).
     pub fn extension_row(&self, id: u64, tool: String, input: Map<String, Json>) -> Vec<ExecuteCall> {
-        self.start(id, ExecuteCall { tool, status: CallStatus::Running, input: Some(input) })
+        self.start(id, ExecuteCall { tool, status: CallStatus::Running, input: Some(input), metadata: None })
     }
     pub fn rows(&self) -> Vec<ExecuteCall> {
         self.inner.lock().unwrap().0.clone()
     }
 }
 
-/// Assembles the execute tool's output from an execution result, progress rows, and collected files.
+/// Assembles the execute tool's output from an execution result, progress rows, and collected files. A row's
+/// metadata is for clients, which read it from the execute call's metadata, so the output's rows leave it out.
 pub fn output(result: &ExecResult, tool_calls: Vec<ExecuteCall>, files: Vec<ExecuteFile>) -> ExecuteOutput {
     ExecuteOutput {
         output: format_result_with(result, &tool_calls),
-        tool_calls,
+        tool_calls: tool_calls.into_iter().map(|call| ExecuteCall { metadata: None, ..call }).collect(),
         error: if result.ok() { None } else { Some(true) },
         files,
     }
@@ -535,6 +590,19 @@ mod tests {
             out.json.as_deref(),
             Some("{\n  \"1\": 1.5,\n  \"2\": 1e+21,\n  \"b\": \"\\ud800\",\n  \"e\": {},\n  \"f\": []\n}")
         );
+    }
+
+    // tool-execute.test.ts (#69169): the local agent CLI serves tools over MCP, which cuts every description at
+    // 2,048 characters; the longest variant is full Code Mode with the REPL.
+    #[test]
+    fn every_description_fits_2048_characters() {
+        let longest = description_for(true, true);
+        assert!(longest.contains("Persistent REPL"), "{longest}");
+        for (full, repl) in [(false, false), (true, false), (true, true)] {
+            let text = description_for(full, repl);
+            assert!(text.chars().count() <= 2048, "{full} {repl}: {}", text.chars().count());
+        }
+        assert_eq!(description_for(false, true), DESCRIPTION);
     }
 
     #[test]

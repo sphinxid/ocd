@@ -14,7 +14,7 @@ from parity.registry import scenario
 
 FLAG = {"experimental": {"full_codemode": True, "codemode_repl": True}}
 
-REPL_LINE = "This is a persistent JavaScript REPL"
+REPL_LINE = "Persistent REPL: "  # "This is a persistent JavaScript REPL" before 2.5.1
 NOTICE = "The Code Mode REPL is empty"
 
 

@@ -10234,5 +10234,1608 @@
     "toolCalls": []
    }
   }
- ]
+ ],
+ "intl": {
+  "namespaces": [
+   {
+    "path": "notes",
+    "description": "笔记和记录"
+   },
+   {
+    "path": "docs",
+    "description": "Documents et fichiers partagés"
+   },
+   {
+    "path": "chat",
+    "description": "メッセージとチャンネル"
+   },
+   {
+    "path": "misc"
+   }
+  ],
+  "catalog": [
+   {
+    "path": "notes.find",
+    "description": "搜索记录",
+    "params": []
+   },
+   {
+    "path": "notes.create",
+    "description": "创建新的笔记",
+    "params": [
+     "标题"
+    ]
+   },
+   {
+    "path": "notes.list_tags",
+    "description": "列出所有标签和分类",
+    "params": []
+   },
+   {
+    "path": "notes.archive",
+    "description": "Archive notes",
+    "params": []
+   },
+   {
+    "path": "docs.menu",
+    "description": "Lister le menu du café",
+    "params": []
+   },
+   {
+    "path": "docs.resume",
+    "description": "Résumé des documents à réviser",
+    "params": [
+     "résumé"
+    ]
+   },
+   {
+    "path": "docs.strasse",
+    "description": "Straße und Größe prüfen",
+    "params": []
+   },
+   {
+    "path": "docs.uebersicht",
+    "description": "Übersicht über alle Aufgaben",
+    "params": []
+   },
+   {
+    "path": "docs.nino",
+    "description": "El niño pidió más información",
+    "params": [
+     "año"
+    ]
+   },
+   {
+    "path": "chat.send",
+    "description": "メッセージを送信する",
+    "params": []
+   },
+   {
+    "path": "chat.history",
+    "description": "チャンネルの履歴を検索",
+    "params": []
+   },
+   {
+    "path": "chat.korean",
+    "description": "한국어 메시지 보내기",
+    "params": []
+   },
+   {
+    "path": "chat.russian",
+    "description": "Отправить сообщения в канал",
+    "params": []
+   },
+   {
+    "path": "chat.greek",
+    "description": "Στείλε μηνύματα στον Σίσυφο",
+    "params": []
+   },
+   {
+    "path": "misc.thai",
+    "description": "ภาษาไทยสำหรับทุกคน",
+    "params": []
+   },
+   {
+    "path": "misc.arabic",
+    "description": "إرسال الرسائل إلى القناة",
+    "params": []
+   },
+   {
+    "path": "misc.hebrew",
+    "description": "שלח הודעות לערוץ",
+    "params": []
+   },
+   {
+    "path": "misc.hindi",
+    "description": "संदेश भेजें और खोजें",
+    "params": []
+   },
+   {
+    "path": "misc.turkish",
+    "description": "İstanbul ve Iğdır şehirleri",
+    "params": []
+   },
+   {
+    "path": "misc.kelvin",
+    "description": "Temperature in K and °C",
+    "params": []
+   },
+   {
+    "path": "misc.digits",
+    "description": "Ölçüm ١٢٣ and x² values",
+    "params": []
+   },
+   {
+    "path": "misc.emoji",
+    "description": "Party 🎉 planner for teams",
+    "params": []
+   },
+   {
+    "path": "misc.decomposed",
+    "description": "Café au lait and naïve users",
+    "params": []
+   },
+   {
+    "path": "misc.mixed",
+    "description": "listÜsers and getÉtat in mixedCase",
+    "params": [
+     "userÄge"
+    ]
+   },
+   {
+    "path": "misc.plain",
+    "description": "List plain users",
+    "params": [
+     "userId"
+    ]
+   }
+  ],
+  "cases": [
+   {
+    "code": "const r = search({\"query\":\"记录\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.notes.find",
+       "tools.notes.archive",
+       "tools.notes.create",
+       "tools.notes.list_tags"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"搜索\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.notes.find"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"搜索记录\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.notes.find",
+       "tools.notes.archive",
+       "tools.notes.create",
+       "tools.notes.list_tags"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"笔记\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.notes.create",
+       "tools.notes.archive",
+       "tools.notes.find",
+       "tools.notes.list_tags"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"标签\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.notes.list_tags"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"创建\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.notes.create"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"新的\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.notes.create"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"履歴\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.chat.history"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"検索\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.chat.history"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"メッセージ\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.chat.send",
+       "tools.chat.greek",
+       "tools.chat.history",
+       "tools.chat.korean",
+       "tools.chat.russian"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"チャンネル\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.chat.history",
+       "tools.chat.greek",
+       "tools.chat.korean",
+       "tools.chat.russian",
+       "tools.chat.send"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"送信\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.chat.send"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"한국어\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.chat.korean"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"메시지\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.chat.korean"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"café\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.docs.menu",
+       "tools.misc.decomposed"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"café\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.docs.menu",
+       "tools.misc.decomposed"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"CAFÉ\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.docs.menu",
+       "tools.misc.decomposed"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"cafe\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"menu\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.docs.menu"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"résumé\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.docs.resume"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"resume\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.docs.resume"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"RÉSUMÉ\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.docs.resume"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"straße\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.docs.strasse"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"STRASSE\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.docs.strasse"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"größe\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.docs.strasse"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"übersicht\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.docs.uebersicht"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"uebersicht\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.docs.uebersicht"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"niño\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.docs.nino"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"año\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.docs.nino"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"información\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.docs.nino"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"сообщения\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.chat.russian"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"сообщение\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"СООБЩЕНИЯ\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.chat.russian"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"канал\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.chat.russian"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"Σίσυφο\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.chat.greek"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"σίσυφο\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.chat.greek"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"ΣΊΣΥΦΟ\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.chat.greek"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"μηνύματα\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.chat.greek"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"ภาษาไทย\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.misc.thai"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"ไทย\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.misc.thai"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"ภาษา\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.misc.thai"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"ทุกคน\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.misc.thai"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"الرسائل\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.misc.arabic"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"القناة\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.misc.arabic"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"הודעות\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.misc.hebrew"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"संदेश\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.misc.hindi"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"खोजें\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.misc.hindi"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"İstanbul\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.misc.turkish"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"istanbul\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"ıgdır\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"Iğdır\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.misc.turkish"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"K\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.misc.kelvin"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"k\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.misc.kelvin"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"°c\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.misc.kelvin"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"١٢٣\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.misc.digits"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"x²\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.misc.digits"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"x2\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"🎉\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.chat.greek",
+       "tools.chat.history",
+       "tools.chat.korean",
+       "tools.chat.russian",
+       "tools.chat.send",
+       "tools.docs.menu",
+       "tools.docs.nino",
+       "tools.docs.resume",
+       "tools.docs.strasse",
+       "tools.docs.uebersicht"
+      ],
+      "remaining": 15,
+      "next": {
+       "offset": 10
+      }
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"party\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.misc.emoji"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"naïve\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.misc.decomposed"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"naïve\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.misc.decomposed"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"listÜsers\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.misc.mixed"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"üsers\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"getÉtat\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.misc.mixed"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"état\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"userÄge\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.misc.mixed"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"äge\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"list users\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.misc.plain",
+       "tools.notes.list_tags",
+       "tools.misc.decomposed",
+       "tools.misc.mixed",
+       "tools.docs.menu"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"users 记录\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.misc.plain",
+       "tools.notes.find",
+       "tools.misc.decomposed",
+       "tools.notes.archive",
+       "tools.notes.create",
+       "tools.notes.list_tags",
+       "tools.misc.mixed"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"notes 笔记\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.notes.create",
+       "tools.notes.archive",
+       "tools.notes.find",
+       "tools.notes.list_tags"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"文書\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"é\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"partagés\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.docs.menu",
+       "tools.docs.nino",
+       "tools.docs.resume",
+       "tools.docs.strasse",
+       "tools.docs.uebersicht"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"fichiers\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.docs.menu",
+       "tools.docs.nino",
+       "tools.docs.resume",
+       "tools.docs.strasse",
+       "tools.docs.uebersicht"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"documents\"}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }",
+    "result": {
+     "ok": true,
+     "value": {
+      "paths": [
+       "tools.docs.resume",
+       "tools.docs.menu",
+       "tools.docs.nino",
+       "tools.docs.strasse",
+       "tools.docs.uebersicht"
+      ],
+      "remaining": 0,
+      "next": null
+     },
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"记录 café сообщения\",\"namespace\":\"notes\"}); return r.items.map((item) => item.path)",
+    "result": {
+     "ok": true,
+     "value": [
+      "tools.notes.find",
+      "tools.notes.archive",
+      "tools.notes.create",
+      "tools.notes.list_tags"
+     ],
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"记录 café сообщения\",\"namespace\":\"docs\"}); return r.items.map((item) => item.path)",
+    "result": {
+     "ok": true,
+     "value": [
+      "tools.docs.menu"
+     ],
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"记录 café сообщения\",\"namespace\":\"chat\"}); return r.items.map((item) => item.path)",
+    "result": {
+     "ok": true,
+     "value": [
+      "tools.chat.russian"
+     ],
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   },
+   {
+    "code": "const r = search({\"query\":\"记录 café сообщения\",\"namespace\":\"misc\"}); return r.items.map((item) => item.path)",
+    "result": {
+     "ok": true,
+     "value": [
+      "tools.misc.decomposed"
+     ],
+     "toolCalls": [
+      {
+       "name": "search"
+      }
+     ]
+    }
+   }
+  ]
+ }
 }

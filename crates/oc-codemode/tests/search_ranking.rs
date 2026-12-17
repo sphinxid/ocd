@@ -1,7 +1,8 @@
 //! `search(...)` ranking (name-weighted BM25) and the "Did you mean" suggestions of unknown tools and namespace calls,
-//! over a generated catalog of 400 tools, against opencode 2.4.5 (first recorded from 2.3.0; 2.4.5 changed only the
-//! unknown-tool diagnostics). `tests/fixtures/search-2.4.5.json` holds the catalog and upstream's result for every
-//! program (`tests/recorder/search-cases.ts` regenerates it).
+//! over a generated catalog of 400 tools, against opencode 2.5.1 (first recorded from 2.3.0; 2.4.5 changed only the
+//! unknown-tool diagnostics, 2.5.1 none of these), and over a second catalog of tools described in other scripts,
+//! whose words 2.5.1 splits with ICU's word segmenter (#69020). `tests/fixtures/search-2.5.1.json` holds the catalogs
+//! and upstream's result for every program (`tests/recorder/search-cases.ts` regenerates it).
 
 mod common;
 
@@ -13,18 +14,21 @@ use oc_codemode::host::NoTools;
 use oc_codemode::tool_runtime::{ToolDef, ToolEntry};
 use serde_json::{json, Value as Json};
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn search_ranking_matches_upstream() {
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/search-2.4.5.json");
-    let fixture: Json = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+fn fixture() -> Json {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/search-2.5.1.json");
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// A runtime over a recorded catalog: its namespaces and tools, each tool taking its parameters as strings.
+fn runtime(recorded: &Json) -> CodeMode {
     let mut entries = Vec::new();
-    for ns in fixture["namespaces"].as_array().unwrap() {
+    for ns in recorded["namespaces"].as_array().unwrap() {
         entries.push(ToolEntry::Namespace {
             path: ns["path"].as_str().unwrap().to_string(),
             description: ns["description"].as_str().map(String::from),
         });
     }
-    for tool in fixture["catalog"].as_array().unwrap() {
+    for tool in recorded["catalog"].as_array().unwrap() {
         let params: Vec<&str> = tool["params"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect();
         let properties: serde_json::Map<String, Json> =
             params.iter().map(|p| (p.to_string(), json!({ "type": "string" }))).collect();
@@ -34,14 +38,13 @@ async fn search_ranking_matches_upstream() {
                 .with_output(json!({ "type": "string" })),
         ));
     }
-    let runtime = CodeMode::new(
-        entries,
-        Arc::new(NoTools),
-        Vec::new(),
-        ExecutionLimits { timeout_ms: Some(5000.0), ..Default::default() },
-    )
-    .unwrap();
-    let cases = fixture["cases"].as_array().unwrap();
+    CodeMode::new(entries, Arc::new(NoTools), Vec::new(), ExecutionLimits { timeout_ms: Some(5000.0), ..Default::default() })
+        .unwrap()
+}
+
+async fn differences(recorded: &Json) -> (usize, Vec<String>) {
+    let runtime = runtime(recorded);
+    let cases = recorded["cases"].as_array().unwrap();
     let mut failures = Vec::new();
     for case in cases {
         let code = case["code"].as_str().unwrap();
@@ -50,8 +53,49 @@ async fn search_ranking_matches_upstream() {
             failures.push(format!("{code}\n  expected {}\n  got      {ours}", case["result"]));
         }
     }
-    assert!(cases.len() > 250);
-    assert!(failures.is_empty(), "{} of {} differ:\n\n{}", failures.len(), cases.len(), failures.join("\n\n"));
+    (cases.len(), failures)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_ranking_matches_upstream() {
+    let (count, failures) = differences(&fixture()).await;
+    assert!(count > 250);
+    assert!(failures.is_empty(), "{} of {count} differ:\n\n{}", failures.len(), failures.join("\n\n"));
+}
+
+// 2.5.1 (#69020): Chinese, Japanese and Thai words come from ICU's dictionaries, accented and other non-ASCII words
+// match in NFC and lowercase, as `Intl.Segmenter` splits them in Bun.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_ascii_search_matches_upstream() {
+    let (count, failures) = differences(&fixture()["intl"]).await;
+    assert!(count > 70);
+    assert!(failures.is_empty(), "{} of {count} differ:\n\n{}", failures.len(), failures.join("\n\n"));
+}
+
+// codemode.test.ts (2.5.1, #69020) "search matches non-ASCII words".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_matches_non_ascii_words() {
+    let tool = |path: &str, description: &str| {
+        ToolEntry::Tool(ToolDef::new(path, description, json!({ "type": "object", "properties": {} })).with_output(json!({ "type": "string" })))
+    };
+    let runtime = CodeMode::new(
+        vec![tool("notes.find", "搜索记录"), tool("notes.menu", "Lister le menu du café"), tool("notes.archive", "Archive notes")],
+        Arc::new(NoTools),
+        Vec::new(),
+        ExecutionLimits::default(),
+    )
+    .unwrap();
+    let paths = |query: &'static str| {
+        let runtime = &runtime;
+        async move {
+            let code = format!("return search({})", json!({ "query": query }));
+            let result = runtime.execute(&code).await.to_json();
+            result["value"]["items"].as_array().unwrap().iter().map(|item| item["path"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(paths("记录").await, ["tools.notes.find"]);
+    // A decomposed accent (NFD) matches the composed form.
+    assert_eq!(paths("cafe\u{301}").await, ["tools.notes.menu"]);
 }
 
 // codemode.test.ts "an exact match is the first tool in scope that the query names by path or by call expression"

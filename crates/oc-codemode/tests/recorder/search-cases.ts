@@ -1,8 +1,10 @@
 // Ranks a generated catalog of a few hundred tools through an upstream Code Mode package: `search(...)` queries
 // (whole words, plurals, camelCase, partial words, namespaces, paging) and calls to unknown tools and namespaces
-// (their "Did you mean" suggestions). Writes the catalog and every program's result for tests/search_ranking.rs.
+// (their "Did you mean" suggestions), then a second catalog of tools described in other scripts (2.5.1, #69020: CJK
+// and Thai words from ICU's dictionaries, accents and other non-ASCII letters, NFC). Writes the catalogs and every
+// program's result for tests/search_ranking.rs.
 //
-//   bun run search-cases.ts <opencode>/packages/codemode crates/oc-codemode/tests/fixtures/search-2.4.5.json
+//   bun run search-cases.ts <opencode>/packages/codemode crates/oc-codemode/tests/fixtures/search-2.5.1.json
 const [pkg, file] = process.argv.slice(2)
 const { CodeMode, Namespace, Tool } = await import(`${pkg}/src/index.ts`)
 const { Effect, Schema } = await import(Bun.resolveSync("effect", `${pkg}/src`))
@@ -122,5 +124,71 @@ for (const code of programs) {
   const result = JSON.parse(JSON.stringify(await Effect.runPromise(runtime.execute(code))))
   cases.push({ code, result })
 }
-await Bun.write(file, JSON.stringify({ namespaces, catalog, cases }, null, 1) + "\n")
-console.log(`${catalog.length} tools, ${cases.length} cases`)
+
+// Tools described in other scripts, in a runtime of their own so the catalog above ranks as before. Names stay
+// ASCII; descriptions, namespace descriptions and parameter names carry the words.
+const intlNamespaces = [
+  { path: "notes", description: "笔记和记录" },
+  { path: "docs", description: "Documents et fichiers partagés" },
+  { path: "chat", description: "メッセージとチャンネル" },
+  { path: "misc", description: undefined },
+]
+const intlCatalog: Array<Entry> = [
+  { path: "notes.find", description: "搜索记录", params: [] },
+  { path: "notes.create", description: "创建新的笔记", params: ["标题"] },
+  { path: "notes.list_tags", description: "列出所有标签和分类", params: [] },
+  { path: "notes.archive", description: "Archive notes", params: [] },
+  { path: "docs.menu", description: "Lister le menu du café", params: [] },
+  { path: "docs.resume", description: "Résumé des documents à réviser", params: ["résumé"] },
+  { path: "docs.strasse", description: "Straße und Größe prüfen", params: [] },
+  { path: "docs.uebersicht", description: "Übersicht über alle Aufgaben", params: [] },
+  { path: "docs.nino", description: "El niño pidió más información", params: ["año"] },
+  { path: "chat.send", description: "メッセージを送信する", params: [] },
+  { path: "chat.history", description: "チャンネルの履歴を検索", params: [] },
+  { path: "chat.korean", description: "한국어 메시지 보내기", params: [] },
+  { path: "chat.russian", description: "Отправить сообщения в канал", params: [] },
+  { path: "chat.greek", description: "Στείλε μηνύματα στον Σίσυφο", params: [] },
+  { path: "misc.thai", description: "ภาษาไทยสำหรับทุกคน", params: [] },
+  { path: "misc.arabic", description: "إرسال الرسائل إلى القناة", params: [] },
+  { path: "misc.hebrew", description: "שלח הודעות לערוץ", params: [] },
+  { path: "misc.hindi", description: "संदेश भेजें और खोजें", params: [] },
+  { path: "misc.turkish", description: "İstanbul ve Iğdır şehirleri", params: [] },
+  { path: "misc.kelvin", description: "Temperature in \u212A and °C", params: [] },
+  { path: "misc.digits", description: "Ölçüm ١٢٣ and x² values", params: [] },
+  { path: "misc.emoji", description: "Party 🎉 planner for teams", params: [] },
+  { path: "misc.decomposed", description: "Cafe\u0301 au lait and nai\u0308ve users", params: [] },
+  { path: "misc.mixed", description: "listÜsers and getÉtat in mixedCase", params: ["userÄge"] },
+  { path: "misc.plain", description: "List plain users", params: ["userId"] },
+]
+const intlTools: Record<string, unknown> = {}
+for (const ns of intlNamespaces) {
+  const children: Record<string, unknown> = {}
+  for (const entry of intlCatalog)
+    if (entry.path.startsWith(`${ns.path}.`)) children[entry.path.slice(ns.path.length + 1)] = tool(entry)
+  intlTools[ns.path] = Namespace.make({ ...(ns.description === undefined ? {} : { description: ns.description }), tools: children })
+}
+const intlRuntime = CodeMode.make({ tools: intlTools, limits: { timeoutMs: 5000 } })
+const intlQueries = [
+  "记录", "搜索", "搜索记录", "笔记", "标签", "创建", "新的", "履歴", "検索", "メッセージ", "チャンネル", "送信",
+  "한국어", "메시지", "café", "cafe\u0301", "CAFÉ", "cafe", "menu", "résumé", "resume", "RÉSUMÉ", "straße",
+  "STRASSE", "größe", "übersicht", "uebersicht", "niño", "año", "información", "сообщения", "сообщение",
+  "СООБЩЕНИЯ", "канал", "Σίσυφο", "σίσυφο", "ΣΊΣΥΦΟ", "μηνύματα", "ภาษาไทย", "ไทย", "ภาษา", "ทุกคน", "الرسائل",
+  "القناة", "הודעות", "संदेश", "खोजें", "İstanbul", "istanbul", "ıgdır", "Iğdır", "\u212A", "k", "°c", "١٢٣",
+  "x²", "x2", "🎉", "party", "naïve", "nai\u0308ve", "listÜsers", "üsers", "getÉtat", "état", "userÄge", "äge",
+  "list users", "users 记录", "notes 笔记", "文書", "e\u0301", "partagés", "fichiers", "documents",
+]
+const intlPrograms: Array<string> = []
+for (const query of intlQueries)
+  intlPrograms.push(
+    `const r = search(${JSON.stringify({ query })}); return { paths: r.items.map((item) => item.path), remaining: r.remaining, next: r.next }`,
+  )
+for (const ns of ["notes", "docs", "chat", "misc"])
+  intlPrograms.push(`const r = search(${JSON.stringify({ query: "记录 café сообщения", namespace: ns })}); return r.items.map((item) => item.path)`)
+const intlCases = []
+for (const code of intlPrograms) {
+  const result = JSON.parse(JSON.stringify(await Effect.runPromise(intlRuntime.execute(code))))
+  intlCases.push({ code, result })
+}
+const intl = { namespaces: intlNamespaces, catalog: intlCatalog, cases: intlCases }
+await Bun.write(file, JSON.stringify({ namespaces, catalog, cases, intl }, null, 1) + "\n")
+console.log(`${catalog.length} tools, ${cases.length} cases; ${intlCatalog.length} non-ASCII tools, ${intlCases.length} cases`)

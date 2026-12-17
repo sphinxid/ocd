@@ -234,7 +234,18 @@ async fn full_codemode_end_to_end() {
     let inputs: Vec<&String> = execute.input_schema["properties"].as_object().unwrap().keys().collect();
     assert_eq!(inputs, ["code", "timeout", "background"]);
     assert!(execute.description.contains("Don't poll, sleep, or run it again."), "{}", execute.description);
-    assert!(execute.description.contains("Bun's file APIs"), "{}", execute.description);
+    // tool-execute.test.ts "with full_codemode, execute names Bun's file APIs instead of ruling out filesystem
+    // access" (2.5.1 wording).
+    assert!(
+        execute.description.contains("`fetch` does HTTP; `Bun.file`, `Bun.write` and `Bun.Glob` replace Node's `fs`. No imports or timers (no `setTimeout` or sleep). All other external access is via `tools`."),
+        "{}",
+        execute.description
+    );
+    assert!(!execute.description.contains("direct filesystem access"), "{}", execute.description);
+    assert_eq!(
+        execute.description.lines().next(),
+        Some("Run JavaScript in a confined Code Mode runtime to work with files and data, script tool calls and HTTP requests, and compose results.")
+    );
     // Pinned: listed even when the catalog has no room for other tools, with the result contract in the field
     // annotations and no background parameter.
     let pinned: Vec<oc_codemode::catalog::Listing> =

@@ -524,7 +524,7 @@ impl ExecuteHost {
         }
     }
 
-    /// The execution ends without a result: running calls settle as errors, and the pending rows are sent.
+    /// The execution ends without a result: running calls settle as interrupted, and the pending rows are sent.
     fn interrupt(&self) {
         self.record(self.rows.interrupt_running());
         self.flush_trailing();
@@ -576,8 +576,17 @@ fn result_value(result: &ToolResult) -> Value {
     if text.is_empty() { Value::Null } else { Value::String(text) }
 }
 
-impl Host for ExecuteHost {
-    fn call(&self, path: &str, input: Option<Json>) -> BoxFuture<'static, Result<Option<Json>, ToolCallError>> {
+impl ExecuteHost {
+    /// A nested call's result reached the program: its row keeps the call's metadata (2.5.1, #69288).
+    fn attach(&self, row: Option<u64>, input: Option<&Json>, executed: &ToolResult) {
+        if let Some(row) = row {
+            self.record(self.rows.attach_metadata(row, executed.metadata.as_ref(), input));
+        }
+    }
+
+    /// [`Host::call`]; `row` is the call's progress row, which takes the call's metadata once it returns.
+    fn call_row(&self, row: Option<u64>, path: &str, input: Option<Json>) -> BoxFuture<'static, Result<Option<Json>, ToolCallError>> {
+        let shown = input.clone();
         let found = self.tools.iter().find(|(qualified, _, _)| qualified == path).cloned();
         let index = {
             let mut calls = self.calls.lock().unwrap();
@@ -617,6 +626,9 @@ impl Host for ExecuteHost {
                     crate::codemode_journal::Begin::Replay(outcome) => {
                         return Box::pin(async move {
                             let (name, called, executed) = rejournaled(&outcome).map_err(ToolCallError::Failure)?;
+                            if let Some(host) = this.upgrade() {
+                                host.attach(row, shown.as_ref(), &executed);
+                            }
                             let changed = crate::codemode_diffs::changes(&name, &called, &executed);
                             if !changed.is_empty() {
                                 let mut collector = diffs.lock().unwrap();
@@ -695,8 +707,21 @@ impl Host for ExecuteHost {
             if !collected.is_empty() {
                 files.lock().unwrap().push(Collected { index, files: collected });
             }
+            if let Some(host) = this.upgrade() {
+                host.attach(row, shown.as_ref(), &executed);
+            }
             Ok(Some(result_value(&executed)))
         })
+    }
+}
+
+impl Host for ExecuteHost {
+    fn call(&self, path: &str, input: Option<Json>) -> BoxFuture<'static, Result<Option<Json>, ToolCallError>> {
+        self.call_row(None, path, input)
+    }
+
+    fn call_invocation(&self, call: &ToolInvocation) -> BoxFuture<'static, Result<Option<Json>, ToolCallError>> {
+        self.call_row(Some(call.id), &call.name, call.input.clone())
     }
 
     fn tool_before(&self, call: &ToolInvocation) -> BoxFuture<'static, Result<(), ToolCallError>> {
@@ -706,7 +731,7 @@ impl Host for ExecuteHost {
     }
 
     fn tool_after(&self, call: &ToolInvocation, result: &CallResult) {
-        self.record(self.rows.settled(call.id, result).is_some());
+        self.record(self.rows.settled(call.id, self.cancelled_as_interrupted(result)).is_some());
     }
 
     fn extension_before(&self, call: &ExtensionInvocation) -> BoxFuture<'static, Result<(), HostValue>> {
@@ -731,7 +756,19 @@ impl Host for ExecuteHost {
     }
 
     fn extension_after(&self, call: &ExtensionInvocation, result: &CallResult) {
-        self.record(self.rows.settled(call.id, result).is_some());
+        self.record(self.rows.settled(call.id, self.cancelled_as_interrupted(result)).is_some());
+    }
+}
+
+impl ExecuteHost {
+    /// A call the execution's cancellation ended is interrupted, whether the runtime sees the call fail or the
+    /// execution end first (2.5.1, #68000).
+    fn cancelled_as_interrupted<'a>(&self, result: &'a CallResult) -> &'a CallResult {
+        static INTERRUPTED: CallResult = CallResult::Interrupted;
+        match result {
+            CallResult::Failure(_) if self.ctx.cancel.is_cancelled() => &INTERRUPTED,
+            result => result,
+        }
     }
 }
 
@@ -956,7 +993,7 @@ pub async fn execute_run(
     let mut collected = std::mem::take(&mut *files.lock().unwrap());
     collected.sort_by_key(|c| c.index);
     let files: Vec<ExecuteFile> = collected.into_iter().flat_map(|c| c.files).collect();
-    let value = execute_tool::output(&result, tool_calls, files);
+    let value = execute_tool::output(&result, tool_calls.clone(), files);
     let mut content = vec![ToolContent::Text { text: value.output.clone() }];
     for file in &value.files {
         content.push(ToolContent::File {
@@ -966,7 +1003,8 @@ pub async fn execute_run(
         });
     }
     let mut metadata = Metadata::new();
-    metadata.insert("toolCalls".into(), serde_json::to_value(&value.tool_calls).unwrap_or(Value::Array(Vec::new())));
+    // The rows with their calls' metadata, which the model's copy in `output` leaves out (2.5.1, #69288).
+    metadata.insert("toolCalls".into(), serde_json::to_value(&tool_calls).unwrap_or(Value::Array(Vec::new())));
     if value.error == Some(true) {
         metadata.insert("error".into(), Value::Bool(true));
     }

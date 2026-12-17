@@ -167,8 +167,11 @@ fn lower_or_digit(c: char) -> bool {
     c.is_ascii_lowercase() || c.is_ascii_digit()
 }
 
-/// Words split at case changes and non-alphanumerics: `listUserGroups` → list, user, groups.
+/// Words split at case changes and non-alphanumerics: `listUserGroups` → list, user, groups. Non-ASCII text keeps its
+/// letters and is split by the Unicode word segmenter, so scripts written without spaces (`搜索记录` → 搜索, 记录) and
+/// accented words still produce words (2.5.1, #69020).
 fn split_words(text: &str) -> Vec<String> {
+    use unicode_normalization::UnicodeNormalization;
     let chars: Vec<char> = text.chars().collect();
     let mut spaced = String::with_capacity(text.len() + 8);
     let mut i = 0;
@@ -184,24 +187,44 @@ fn split_words(text: &str) -> Vec<String> {
             i += 1;
         }
     }
-    spaced
-        .to_lowercase()
-        .split(|c: char| !lower_or_digit(c))
-        .filter(|t| !t.is_empty())
-        .map(String::from)
-        .collect()
+    let lower = spaced.nfc().collect::<String>().to_lowercase();
+    if lower.is_ascii() {
+        return lower.split(|c: char| !lower_or_digit(c)).filter(|t| !t.is_empty()).map(String::from).collect();
+    }
+    segment_words(&lower)
+}
+
+/// `Intl.Segmenter(undefined, { granularity: "word" })`'s word-like segments, each split where it holds anything but
+/// letters, marks and numbers (`/[^\p{L}\p{M}\p{N}]+/u`). ICU's dictionaries split the scripts written without spaces
+/// (Chinese, Japanese, Thai, Lao, Khmer, Burmese), as Bun's ICU does.
+fn segment_words(text: &str) -> Vec<String> {
+    static SEGMENTER: OnceLock<icu_segmenter::WordSegmenterBorrowed<'static>> = OnceLock::new();
+    static NON_WORD: OnceLock<regex::Regex> = OnceLock::new();
+    let segmenter = SEGMENTER.get_or_init(|| icu_segmenter::WordSegmenter::new_dictionary(Default::default()));
+    let non_word = NON_WORD.get_or_init(|| regex::Regex::new(r"[^\p{L}\p{M}\p{N}]+").unwrap());
+    let mut words = Vec::new();
+    let mut start = 0;
+    for (end, kind) in segmenter.segment_str(text).iter_with_word_type() {
+        if end > start && kind.is_word_like() {
+            words.extend(non_word.split(&text[start..end]).filter(|w| !w.is_empty()).map(String::from));
+        }
+        start = end;
+    }
+    words
 }
 
 /// Plural endings only, applied the same everywhere: `settings` → `setting`, `statuses` → `status`, `vms` → `vm`.
+/// Lengths count UTF-16 code units, as JavaScript's do.
 fn stem(word: String) -> String {
     let len = word.len();
-    if len > 4 && word.ends_with("ies") {
+    let units = word.encode_utf16().count();
+    if units > 4 && word.ends_with("ies") {
         return format!("{}y", &word[..len - 3]);
     }
-    if len > 4 && ["sses", "shes", "ches", "xes", "zes", "uses"].iter().any(|e| word.ends_with(e)) {
+    if units > 4 && ["sses", "shes", "ches", "xes", "zes", "uses"].iter().any(|e| word.ends_with(e)) {
         return word[..len - 2].to_string();
     }
-    if len > 2 && word.ends_with('s') && !["ss", "us", "is"].iter().any(|e| word.ends_with(e)) {
+    if units > 2 && word.ends_with('s') && !["ss", "us", "is"].iter().any(|e| word.ends_with(e)) {
         return word[..len - 1].to_string();
     }
     word
@@ -749,14 +772,13 @@ fn tool_work(rt: &Rt, target: ToolTarget, args: Vec<HostValue>) -> LocalBoxFutur
         };
         tools.record_call(&name)?;
         let invocation =
-            ToolInvocation { id: tools.next_call_id(), key: tools.next_key(), name: name.clone(), input: input.clone() };
+            ToolInvocation { id: tools.next_call_id(), key: tools.next_key(), name: name.clone(), input };
         let host = tools.host.clone();
-        let key = invocation.key.clone();
         host.tool_before(&invocation).await.map_err(tool_error)?;
         let mut guard = AfterGuard { host: host.clone(), call: Some(invocation.clone()) };
         let outcome: Result<Option<Json>, Thrown> = match search_request {
             Some(request) => Ok(Some(tools.prepared.search(&request))),
-            None => match host.call_keyed(key.as_deref(), &name, input).await {
+            None => match host.call_invocation(&invocation).await {
                 Ok(value) => Ok(if def.as_ref().unwrap().output.is_none() { None } else { value }),
                 Err(ToolCallError::Failure(m)) => Err(Thrown::tool_failure(m)),
                 Err(ToolCallError::InvalidOutput(m)) => Err(tool_runtime_error(

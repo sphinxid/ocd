@@ -283,6 +283,12 @@ impl Host for Router {
             None => Box::pin(async { Err(ToolCallError::failure(UNAVAILABLE)) }),
         }
     }
+    fn call_invocation(&self, call: &ToolInvocation) -> BoxFuture<'static, Result<Option<Json>, ToolCallError>> {
+        match self.target(run_of(call.key.as_deref())) {
+            Some(target) => target.host.call_invocation(call),
+            None => Box::pin(async { Err(ToolCallError::failure(UNAVAILABLE)) }),
+        }
+    }
     fn decode_input(&self, path: &str, input: Option<Json>) -> Result<Option<Json>, String> {
         match self.target(None) {
             Some(target) => target.host.decode_input(path, input),

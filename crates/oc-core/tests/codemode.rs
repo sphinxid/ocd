@@ -110,18 +110,17 @@ fn definition_is_verbatim_and_gated() {
     let snapshot = registry().snapshot(&[]);
     let definition = codemode::execute_definition(&snapshot).unwrap();
     assert_eq!(definition.name, "execute");
-    // 2.4.3 (#66007) adds the third line.
+    // 2.4.3 (#66007) adds the third line; 2.5.1 (#69169) rewords it to fit 2,048 characters.
     assert_eq!(
         definition.description,
         [
             "Run JavaScript in a confined Code Mode runtime to script tool calls and HTTP requests and compose their results.",
-            "Write plain JavaScript and send it exactly as written: no code fence, and no JSON or other wrapper around it.",
+            "Send plain JavaScript exactly as written: no code fence, JSON or other wrapper.",
             "Each call is a fresh program; nothing carries over from earlier calls.",
-            "`fetch` is available for HTTP requests. Imports, direct filesystem access, and timers are unavailable: there is no `setTimeout` or sleep. All other external access goes through `tools`.",
-            "Inside `execute`, the only callable tools are those explicitly listed in the Code Mode catalog instructions or returned by the `search` function. Ignore tools shown outside the Code Mode catalog. They are not available in the Code Mode runtime.",
-            "Call tools through `tools` using only exact paths and signatures from the catalog. Do not infer or normalize tool names; preserve bracket notation such as `tools.<namespace>[\"tool-name\"](input)`.",
+            "`fetch` does HTTP. No imports, direct filesystem access or timers (no `setTimeout` or sleep). All other external access is via `tools`.",
+            "Inside `execute`, call only tools listed in the Code Mode catalog instructions or returned by `search`, via `tools` with their exact paths and signatures; ignore tools shown outside that catalog, which this runtime lacks. Don't infer or normalize names; keep bracket notation like `tools.<namespace>[\"tool-name\"](input)`.",
             "Prefer an explicit `return`; if omitted, the final top-level expression becomes the result.",
-            "Await every call whose completion matters; pending calls are interrupted when execution ends. Do as much as you can in one script: start independent calls together with `Promise.allSettled`, and run dependent steps in order.",
+            "Await every call whose completion matters; pending calls are interrupted when the script ends. Do as much as you can in one script: independent calls together with `Promise.allSettled`, dependent steps in order.",
         ]
         .join("\n")
     );
@@ -735,4 +734,94 @@ async fn binds_input_blocks_as_raw_strings_and_keeps_the_programs_line_numbers()
     );
     // Without blocks there is no `inputs`.
     assert_eq!(run(vec!["return typeof inputs"]).await, "undefined");
+}
+
+/// A Code Mode tool for the 2.5.1 row tests: `slow` never settles, `fail` fails, `publish` returns metadata with
+/// the diffs an edit lists (`files`), and `chart` returns metadata for a view with its input.
+struct Row(&'static str);
+
+#[async_trait]
+impl Tool for Row {
+    fn name(&self) -> &str {
+        self.0
+    }
+    fn options(&self) -> ToolOptions {
+        ToolOptions { codemode: true, ..ToolOptions::default() }
+    }
+    fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
+        ToolDefinition::new(self.0, "A row", json!({ "type": "object", "properties": {} })).with_output(Some(json!({ "type": "string" })))
+    }
+    async fn execute(&self, input: Value, _ctx: ToolContext) -> Result<ToolResult, ToolError> {
+        match self.0 {
+            "slow" => std::future::pending().await,
+            "fail" => Err(ToolError::new(format!("File not found: {}", input["path"].as_str().unwrap_or_default()))),
+            "publish" => {
+                let metadata = json!({ "artifact": { "id": "art_a", "title": "Report" }, "files": [{ "file": "a.txt", "status": "added" }] });
+                Ok(ToolResult { metadata: metadata.as_object().cloned(), ..ToolResult::text("Published").with_output(json!("Published")) })
+            }
+            _ => {
+                let metadata = json!({ "mcpApp": { "server": "charts", "resourceUri": "ui://charts/chart" } });
+                Ok(ToolResult { metadata: metadata.as_object().cloned(), ..ToolResult::text("chart").with_output(json!("chart")) })
+            }
+        }
+    }
+}
+
+fn rows_snapshot() -> oc_tools::Snapshot {
+    let mut registry = Registry::new();
+    for name in ["slow", "fail", "publish", "chart"] {
+        registry.add(Arc::new(Row(name))).unwrap();
+    }
+    registry.snapshot(&[])
+}
+
+// tool-execute.test.ts (2.5.1, #68000) "execute marks interrupted sibling calls as interrupted, not error".
+#[tokio::test]
+async fn interrupted_sibling_calls_are_not_errors() {
+    let code = r#"await Promise.all([tools.slow({ name: "a" }), tools.fail({ path: "missing.ts" }), tools.slow({ name: "b" })])"#;
+    let result = codemode::execute(&rows_snapshot(), json!({ "code": code }), context(Arc::default())).await.unwrap();
+    let output = result.output.unwrap();
+    assert_eq!(output["error"], json!(true));
+    assert_eq!(
+        output["toolCalls"],
+        json!([
+            { "tool": "slow", "status": "interrupted", "input": { "name": "a" } },
+            { "tool": "fail", "status": "error", "input": { "path": "missing.ts" } },
+            { "tool": "slow", "status": "interrupted", "input": { "name": "b" } },
+        ])
+    );
+    assert!(output["output"].as_str().unwrap().contains("Failed call: fail({\"path\":\"missing.ts\"})"), "{}", output["output"]);
+}
+
+// execute-durable.test.ts (2.5.1, #69288) "a call's row keeps its metadata for the app, without the diffs the execute
+// call lists".
+#[tokio::test]
+async fn a_calls_row_keeps_its_metadata_without_the_diffs() {
+    let code = "return await tools.publish({ value: 1 })";
+    let result = codemode::execute(&rows_snapshot(), json!({ "code": code }), context(Arc::default())).await.unwrap();
+    let metadata = result.metadata.unwrap();
+    assert_eq!(
+        metadata["toolCalls"],
+        json!([{ "tool": "publish", "status": "completed", "input": { "value": 1 }, "metadata": { "artifact": { "id": "art_a", "title": "Report" } } }])
+    );
+    // The model reads the output's rows, which leave the metadata out.
+    assert_eq!(result.output.unwrap()["toolCalls"], json!([{ "tool": "publish", "status": "completed", "input": { "value": 1 } }]));
+}
+
+// mcp/app.test.ts (2.5.1, #69288): a row with metadata shows the call's whole input, not the 16k-character head; past
+// the rows' 1M-character budget the call still completes, without its metadata.
+#[tokio::test]
+async fn a_row_with_metadata_shows_the_whole_input_within_the_budget() {
+    let chart = |chars: usize| async move {
+        let code = format!("return await tools.chart({{ note: \"x\".repeat({chars}) }})");
+        let result = codemode::execute(&rows_snapshot(), json!({ "code": code }), context(Arc::default())).await.unwrap();
+        result.metadata.unwrap()["toolCalls"].clone()
+    };
+    let rows = chart(20_000).await;
+    assert_eq!(rows[0]["input"]["note"], json!("x".repeat(20_000)));
+    assert_eq!(rows[0]["metadata"], json!({ "mcpApp": { "server": "charts", "resourceUri": "ui://charts/chart" } }));
+    let rows = chart(1_100_000).await;
+    assert_eq!(rows[0]["status"], json!("completed"));
+    assert!(rows[0].get("metadata").is_none(), "{}", rows[0]["metadata"]);
+    assert_eq!(rows[0]["input"]["note"], json!(format!("{}… [1084000 more chars]", "x".repeat(16_000))));
 }
