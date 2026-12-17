@@ -331,3 +331,28 @@ harness still forces `machines` off.
   terminal. `google251_plan_requests` matches in every request and in Google's copy, and differs only in the Code Mode
   `execute` description (S8). No side-by-side step sends a code, refreshes or revokes, because 2.5.1's token and
   revoke URLs are fixed.
+- **S8** (done): the Code Mode surface follows 2.5.1. The execute description is 2.5.1's (#69169), every variant under
+  2,048 characters (`every_description_fits_2048_characters`; `full_codemode.rs` ports upstream's description
+  assertions). Rows can be `interrupted` (#68000): sub-calls a failed sibling or the script's end stops, and a call
+  the execution's cancellation ends whichever side the runtime sees first. A nested call's row keeps its own metadata
+  (without `files`) and then shows its whole input, both counted against the 1,000,000-unit budget (#69288); the
+  model's copy of the rows has no metadata, journal replay attaches it too, and a durable full-run shell call's row
+  keeps none, as upstream's durable phases give it none. Tool search (#69020) sends non-ASCII text through NFC and
+  lowercasing, then ICU4X `icu_segmenter` dictionary word segmentation (icu_* 2.3 to 2.4; about 3.1 MB on a standalone
+  release probe); ASCII text splits as before. `fetch` (#69042): `redirect: "manual"` returns the redirect response,
+  `"error"` throws a TypeError, any other value follows it. A top-level call to a Code Mode-only tool runs its before
+  hook as a Code Mode call (`codemode: true`, `info: null`) and is repaired against its Code Mode definition (#69414;
+  `Snapshot::repair_input_for`, the `codemode251-plugin` fixture). #68619's tests (scan ignoring `tools` shadowed by a
+  `for` loop head, OpenAPI media types matched by their essence) already held. Corpora re-recorded against 2.5.1:
+  search (`search-2.5.1.json`: the 272 earlier cases unchanged, 79 new over 25 tools, all matching), fetch
+  (`fetch-2.5.1.json`: 118 programs, 15 new redirect programs; a body iterator's `next`/`return` names, changed in
+  2.4.6 and never re-recorded, fixed in `web.rs`); path, catalog golden and scan unchanged. S16's `std:` message
+  reaches Code Mode through `cannot_import`. The workspace suite passes. Side by side with the 2.5.1 binary, the new
+  `codemode251` group is 8 of 8 identical (both descriptions, interrupted rows, row metadata with a 17,000-character
+  shell command, redirect modes, 14 non-ASCII searches, top-level repair, `std:` imports); `codemode230`,
+  `codemode231`, `codemode246`, `plugin_tool_repair` and `tools22_repair_codemode_mcp` stay identical;
+  `fcm231_env_flag`'s #69288 difference is gone, and it and four other `fcm` scenarios differ only in the known
+  job-update/usage-update ordering. Left: when a sibling's failure stops full Code Mode shells, upstream publishes
+  `experimental.job.updated` "cancelled" for their jobs from its durable `cancel` phase, which ocd's journal has no
+  counterpart for; tool-registry's cache of 32 Code Mode catalogs isn't visible from outside and has no counterpart.
+  `fcm231_all_flags` and `repl246_fork_revert_remove` are S17's.
