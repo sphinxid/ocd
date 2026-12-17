@@ -448,7 +448,7 @@ impl App {
                 let mut p = crate::state::PromptInfo::empty();
                 p.text = prompt;
                 self.history.reset();
-                self.editor.set(&p);
+                self.set_editor(&p);
                 self.dirty = true;
             }
             _ => {}

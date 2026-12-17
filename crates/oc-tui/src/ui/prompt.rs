@@ -606,6 +606,11 @@ impl Editor {
                     if let Some(n) = c.data.get("name") {
                         v["name"] = n.clone();
                     }
+                    // A kept image history or the stash recalled, whose bytes could not be read back: sending reads
+                    // it again from here, or reports it.
+                    if let Some(p) = c.data.get("path") {
+                        v["path"] = p.clone();
+                    }
                     files.push(v);
                 }
                 ChipKind::Paste if c.data.get("uri").is_some() => {

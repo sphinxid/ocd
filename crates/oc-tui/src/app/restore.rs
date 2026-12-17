@@ -200,7 +200,7 @@ impl App {
         }
         if routed {
             self.history.reset();
-            self.editor.set(&next);
+            self.set_editor(&next);
             self.editor.shell = false;
             self.dirty = true;
             return true;
@@ -226,7 +226,7 @@ impl App {
             let next = clear(&current);
             if next != current {
                 self.history.reset();
-                self.editor.set(&next);
+                self.set_editor(&next);
                 self.dirty = true;
             }
             return;

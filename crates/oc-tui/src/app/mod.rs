@@ -443,6 +443,13 @@ impl App {
         let syntax = SyntaxStyle::from_theme(&themes.current);
         let thinking_syntax = SyntaxStyle::muted(&themes.current);
         let state = crate::util::paths::state_dir();
+        let history = History { server: crate::state::prompt_server(&opts.url), ..History::load(state.join("prompt-history.jsonl")) };
+        let stash = Stash { server: crate::state::prompt_server(&opts.url), ..Stash::load(state.join("prompt-stash.jsonl")) };
+        // Once both are read (and rewritten), the kept images neither names are pruned (2.5.1). Unit tests leave the
+        // state directory's files alone.
+        if !cfg!(test) {
+            crate::state::prompt_media::prune_prompt_media(&state);
+        }
         let keybinds = config.keybinds();
         let channel = if opts.channel.is_empty() { "latest".to_string() } else { opts.channel.clone() };
         let autoaccept = opts.auto || config.permissions_mode() == "autoaccept";
@@ -474,8 +481,8 @@ impl App {
             tx,
             quit: false,
             start: Instant::now(),
-            history: History { server: crate::state::prompt_server(&opts.url), ..History::load(state.join("prompt-history.jsonl")) },
-            stash: Stash { server: crate::state::prompt_server(&opts.url), ..Stash::load(state.join("prompt-stash.jsonl")) },
+            history,
+            stash,
             models: ModelPrefs::load(state.join("model.json")),
             pins: SessionPins::load(state.join("session.json")),
             keyed: KeyedStore::new(&state, &channel),
@@ -872,7 +879,7 @@ impl App {
         self.route = route;
         let key = self.session_id().unwrap_or("").to_string();
         if let Some(d) = self.drafts.remove(&key) {
-            self.editor.set(&d);
+            self.set_editor(&d);
         }
         self.placeholder = rand::random_range(0..3);
         self.right_focus = false;
@@ -1583,13 +1590,24 @@ impl App {
         }
     }
 
+    /// Puts a prompt in the composer (`restoreExtmarksFromPrompt`): the kept images it names get a new grace window
+    /// and go back to their bytes, as pasted (2.5.1, `keepPromptMedia` and `readKeptImages`).
+    pub fn set_editor(&mut self, prompt: &crate::state::PromptInfo) {
+        let mut prompt = prompt.clone();
+        if let Some(state) = self.history.state_dir() {
+            crate::state::prompt_media::keep_prompt_media(&prompt, state);
+        }
+        crate::state::prompt_media::read_kept_images(&mut prompt);
+        self.editor.set(&prompt);
+    }
+
     /// The session `--continue` or `--session --fork` opened takes the startup prompt.
     fn seed_startup_prompt(&mut self, sid: &str) {
         let Some(p) = self.startup_prompt.take() else { return };
         if self.session_id() != Some(sid) {
             return;
         }
-        self.editor.set(&crate::state::PromptInfo { text: p.clone(), ..Default::default() });
+        self.set_editor(&crate::state::PromptInfo { text: p.clone(), ..Default::default() });
         self.startup_submit = Some((Some(sid.to_string()), p));
     }
 

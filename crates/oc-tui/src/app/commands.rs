@@ -919,7 +919,7 @@ impl App {
             "prompt.stash.pop" => match self.stash.pop() {
                 Some(p) => {
                     self.history.reset();
-                    self.editor.set(&p);
+                    self.set_editor(&p);
                 }
                 None => return false,
             },
@@ -1209,7 +1209,7 @@ impl App {
     fn paste_clipboard(&mut self) {
         if let Some(png) = crate::clipboard::read_png() {
             let label = self.editor.next_attachment_label("Image");
-            self.editor.insert_chip(&label, crate::ui::prompt::ChipKind::Paste, json!({ "uri": format!("data:image/png;base64,{png}"), "name": "clipboard", "mime": "image/png" }), true);
+            self.editor.insert_chip(&label, crate::ui::prompt::ChipKind::Paste, json!({ "uri": format!("data:image/png;base64,{png}"), "name": "clipboard" }), true);
             return;
         }
         match crate::clipboard::read_text_checked() {
@@ -1719,7 +1719,7 @@ impl App {
             app.navigate(Route::Session(id));
             if let Some(p) = prompt {
                 app.history.reset();
-                app.editor.set(&p);
+                app.set_editor(&p);
             }
             app.dialogs.clear();
             app.toast(Toast::new("success", "Forked session").duration(4000));

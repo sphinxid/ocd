@@ -121,7 +121,7 @@ impl App {
                 return;
             }
             app.history.reset();
-            app.editor.set(&restored);
+            app.set_editor(&restored);
             app.editor.buffer_end();
             app.free_limit_offer(&sid, go_limit, retry, created);
         });

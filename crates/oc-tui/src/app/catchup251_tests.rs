@@ -176,3 +176,82 @@ fn context_usage_is_the_latest_step_before_the_boundarys_place() {
     assert_eq!(id(super::view::last_assistant_with_usage(&compacted, None)), None);
     assert_eq!(id(super::view::last_assistant_with_usage(&compacted, Some("msg_0035"))), Some("msg_003".into()));
 }
+
+// ---- #69123/#69213: images kept as files --------------------------------------------------------------------------
+
+fn state_dir() -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("oc-tui-251-{}-{}", std::process::id(), crate::util::id_body(false)));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// A recalled kept image goes back to its bytes in the composer, and its file gets a new grace window; sending reads
+/// the kept files again, and one that is gone is left out with a warning.
+#[test]
+fn recalled_images_are_read_back_and_a_missing_one_is_sent_without() {
+    let mut a = app();
+    let sid = session(&mut a);
+    let state = state_dir();
+    a.history = crate::state::History::load(state.join("prompt-history.jsonl"));
+    let media = crate::state::prompt_media_directory(&state);
+    std::fs::create_dir_all(&media).unwrap();
+    let kept = media.join("ab.png");
+    std::fs::write(&kept, [1u8, 2, 3]).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 3600);
+    std::fs::File::options().write(true).open(&kept).unwrap().set_times(std::fs::FileTimes::new().set_modified(old)).unwrap();
+    let gone = media.join("cd.png");
+    // Gone when the prompt comes back, there again when it is sent.
+    let late = media.join("ef.png");
+    let file = |p: &std::path::Path, n: usize| {
+        let label = format!("[Image {n}]");
+        let start = (n - 1) * 10;
+        json!({"uri": crate::util::paths::path_to_file_url(&p.to_string_lossy()), "name": "clipboard",
+               "mention": {"start": start, "end": start + 9, "text": label}, "path": p.to_string_lossy()})
+    };
+    let prompt = crate::state::PromptInfo { text: "[Image 1] [Image 2] [Image 3] look".into(), files: vec![file(&kept, 1), file(&gone, 2), file(&late, 3)], ..crate::state::PromptInfo::empty() };
+    a.set_editor(&prompt);
+    let info = a.editor.info();
+    assert_eq!(info.files[0]["uri"], json!("data:image/png;base64,AQID"));
+    assert_eq!(info.files[0]["path"], json!(kept.to_string_lossy()));
+    assert!(info.files[1]["uri"].as_str().unwrap().starts_with("file://"));
+    assert!(info.files[2]["uri"].as_str().unwrap().starts_with("file://"));
+    std::fs::write(&late, [4u8]).unwrap();
+    let age = std::time::SystemTime::now().duration_since(std::fs::metadata(&kept).unwrap().modified().unwrap()).unwrap();
+    assert!(age.as_secs() < 3600, "{age:?}");
+    a.submit("steer");
+    assert_eq!(a.toast.as_ref().map(|t| (t.variant.as_str(), t.message.as_str())), Some(("warning", "Could not read clipboard again, so the prompt was sent without it")));
+    // The kept images are sent as their bytes, the missing one not at all.
+    let sent = a.store.messages(&sid).last().unwrap().clone();
+    let files = serde_json::to_value(&sent).unwrap()["files"].clone();
+    assert_eq!(files.as_array().map(|f| f.len()), Some(2), "{files}");
+    assert_eq!(files[1]["data"], json!("BA=="), "{files}");
+    // History keeps both as their files.
+    let line: Value = serde_json::from_str(std::fs::read_to_string(state.join("prompt-history.jsonl")).unwrap().trim_end()).unwrap();
+    assert_eq!(line["files"][0], file(&kept, 1));
+    assert_eq!(line["files"][1], file(&gone, 2));
+    assert_eq!(line["files"][2], file(&late, 3));
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// A clipboard image's entry is `{uri, name, mention}` as upstream writes it, and history keeps it as a file named for
+/// its content.
+#[test]
+fn a_clipboard_image_is_kept_as_a_file_named_for_its_content() {
+    let mut a = app();
+    session(&mut a);
+    let state = state_dir();
+    a.history = crate::state::History::load(state.join("prompt-history.jsonl"));
+    a.editor.insert_chip("[Image 1]", crate::ui::prompt::ChipKind::Paste, json!({ "uri": "data:image/png;base64,AQID", "name": "clipboard" }), true);
+    a.editor.insert("look");
+    a.submit("steer");
+    let text = std::fs::read_to_string(state.join("prompt-history.jsonl")).unwrap();
+    let path = crate::state::prompt_media_directory(&state).join("039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81.png");
+    let line: Value = serde_json::from_str(text.trim_end()).unwrap();
+    assert_eq!(
+        line["files"][0].to_string(),
+        json!({"uri": crate::util::paths::path_to_file_url(&path.to_string_lossy()), "name": "clipboard",
+               "mention": {"start": 0, "end": 9, "text": "[Image 1]"}, "path": path.to_string_lossy()}).to_string()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), [1, 2, 3]);
+    let _ = std::fs::remove_dir_all(&state);
+}

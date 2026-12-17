@@ -472,7 +472,7 @@ impl App {
                 let editor = &self.editor;
                 match self.history.step(if up { -1 } else { 1 }, &text, || editor.info()) {
                     Some(p) => {
-                        self.editor.set(&p);
+                        self.set_editor(&p);
                         if up {
                             self.editor.cursor = 0;
                         }
@@ -819,7 +819,7 @@ impl App {
             let uri = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes));
             // `path` is the local file the attachment was read from; it stays in the TUI.
             let path = crate::util::paths::resolve(&p);
-            self.editor.insert_chip(&label, ChipKind::Paste, json!({ "uri": uri, "name": name, "mime": mime, "path": path }), true);
+            self.editor.insert_chip(&label, ChipKind::Paste, json!({ "uri": uri, "name": name, "path": path }), true);
         }
         true
     }
@@ -1254,8 +1254,20 @@ impl App {
         let mut entry = self.editor.info();
         entry.mode = Some(if shell { "shell".into() } else { "normal".into() });
         let (files, agents, skills) = self.editor.api_parts();
-        let files = crate::util::paths::prompt_files_for_server(files, self.opts.local_server, &crate::state::prompt_media_directory(&crate::util::paths::state_dir()));
         self.history.append(entry);
+        // Files history or the stash kept as local paths are sent as the bytes read now, never as this machine's
+        // paths (2.5.1).
+        let files = if files.iter().any(crate::state::prompt_media::is_kept_attachment) {
+            let (read, unreadable) = crate::state::prompt_media::read_kept_attachments(&files);
+            if !unreadable.is_empty() {
+                let pronoun = if unreadable.len() == 1 { "it" } else { "them" };
+                self.toast(Toast::new("warning", format!("Could not read {} again, so the prompt was sent without {pronoun}", unreadable.join(", "))));
+            }
+            read
+        } else {
+            files
+        };
+        let files = crate::util::paths::prompt_files_for_server(files, self.opts.local_server, &crate::state::prompt_media_directory(&crate::util::paths::state_dir()));
         self.editor = crate::ui::prompt::Editor::new();
         self.composer_reset();
         self.autocomplete = None;
@@ -1771,7 +1783,7 @@ impl App {
                     && let Some(e) = self.stash.remove(i)
                 {
                     self.history.reset();
-                    self.editor.set(&e.prompt);
+                    self.set_editor(&e.prompt);
                 }
             }
             "queued" => {

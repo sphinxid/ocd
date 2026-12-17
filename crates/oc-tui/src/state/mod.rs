@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
+pub mod prompt_media;
+
 pub const MAX_HISTORY: usize = 50;
 pub const MAX_STASH: usize = 50;
 pub const MAX_FRECENCY: usize = 1000;
@@ -76,14 +78,10 @@ impl PromptInfo {
         Some(prompt)
     }
 
-    /// `persistablePrompt`'s default-on part: a server's own file keeps the server it came from, `server` unless it
-    /// was recalled from another.
-    pub fn persistable(mut self, server: &str) -> PromptInfo {
-        for f in self.files.iter_mut().filter(|f| is_server_file(f)) {
-            if f.get("server").is_none_or(|s| s.is_null()) {
-                f["server"] = json!(server);
-            }
-        }
+    /// `persistablePrompt`: a server's own file keeps the server it came from, `server` unless it was recalled from
+    /// another, and an image given as bytes is kept as a file under `state` (2.5.1, [`prompt_media`]).
+    pub fn persistable(mut self, state: Option<&Path>, server: &str) -> PromptInfo {
+        self.files = prompt_media::persistable_files(std::mem::take(&mut self.files), state, server);
         self
     }
 }
@@ -107,7 +105,8 @@ pub fn prompt_server(url: &str) -> String {
     url::Url::parse(url).map(|u| u.origin().ascii_serialization()).unwrap_or_default()
 }
 
-/// Where history and the stash keep the videos they were given as bytes (`promptMediaDirectory`).
+/// Where history and the stash keep the images (and, with `rich_media`, videos) they were given as bytes
+/// (`promptMediaDirectory`).
 pub fn prompt_media_directory(state: &Path) -> PathBuf {
     state.join("prompt-media")
 }
@@ -259,9 +258,15 @@ impl History {
         self.draft.take()
     }
 
+    /// The directory history and the stash keep their files in: the one their file is in.
+    pub fn state_dir(&self) -> Option<&Path> {
+        self.path.as_deref().and_then(|p| p.parent())
+    }
+
+    /// Writes the entry; a rewrite that trims the oldest one prunes the kept images it no longer names.
     pub fn append(&mut self, entry: PromptInfo) {
         self.reset();
-        let entry = entry.persistable(&self.server);
+        let entry = entry.persistable(self.state_dir(), &self.server);
         if self.entries.last() == Some(&entry) {
             return;
         }
@@ -270,6 +275,9 @@ impl History {
             self.entries = self.entries.split_off(self.entries.len() - MAX_HISTORY);
             if let Some(p) = &self.path {
                 write_lines(p, &self.entries);
+            }
+            if let Some(state) = self.state_dir() {
+                prompt_media::prune_prompt_media(state);
             }
             return;
         }
@@ -312,12 +320,21 @@ impl Stash {
         }
         Stash { path: Some(path), server: String::new(), entries }
     }
+    /// As [`History::state_dir`].
+    pub fn state_dir(&self) -> Option<&Path> {
+        self.path.as_deref().and_then(|p| p.parent())
+    }
+
+    /// Writes the entry; a rewrite that trims the oldest one prunes the kept images it no longer names.
     pub fn push(&mut self, prompt: PromptInfo) {
-        let e = StashEntry { prompt: prompt.persistable(&self.server), timestamp: crate::util::locale::now_ms() };
+        let e = StashEntry { prompt: prompt.persistable(self.state_dir(), &self.server), timestamp: crate::util::locale::now_ms() };
         self.entries.push(e.clone());
         if self.entries.len() > MAX_STASH {
             self.entries = self.entries.split_off(self.entries.len() - MAX_STASH);
             self.save();
+            if let Some(state) = self.state_dir() {
+                prompt_media::prune_prompt_media(state);
+            }
             return;
         }
         if let Some(p) = &self.path {
@@ -768,7 +785,7 @@ mod tests {
                 for b in a..all.len() {
                     for c in b..all.len() {
                         let files = vec![all[a].clone(), all[b].clone(), all[c].clone()];
-                        let saved = entry(files.clone()).persistable(server);
+                        let saved = entry(files.clone()).persistable(None, server);
                         let expected: Vec<Value> = files
                             .iter()
                             .map(|f| {
@@ -781,7 +798,7 @@ mod tests {
                             .collect();
                         assert_eq!(saved.files, expected);
                         assert_eq!(load(&saved), saved);
-                        assert_eq!(saved.clone().persistable(server), saved);
+                        assert_eq!(saved.clone().persistable(None, server), saved);
                         let legacy: Vec<Value> = files
                             .iter()
                             .map(|f| {
@@ -814,7 +831,9 @@ mod tests {
         };
         for (i, to_stash) in [false, true, true, false, true].into_iter().enumerate() {
             let prompt = PromptInfo { text: format!("p{i}"), ..entry(vec![json!({ "uri": "data:image/png;base64,AAAA", "name": "x.png" }), json!({ "uri": "file:///srv/a" })]) };
-            let want = serde_json::to_value(prompt.clone().persistable(SERVER)).unwrap();
+            let want = serde_json::to_value(prompt.clone().persistable(Some(&state), SERVER)).unwrap();
+            // 2.5.1: the image is kept as a file, the server's file records the server.
+            assert!(want["files"][0]["uri"].as_str().unwrap().starts_with("file://"), "{want}");
             assert_eq!(want["files"][1]["server"], SERVER);
             if to_stash {
                 stash.push(prompt);
