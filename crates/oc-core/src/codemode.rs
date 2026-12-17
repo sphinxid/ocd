@@ -588,6 +588,9 @@ impl ExecuteHost {
     fn call_row(&self, row: Option<u64>, path: &str, input: Option<Json>) -> BoxFuture<'static, Result<Option<Json>, ToolCallError>> {
         let shown = input.clone();
         let found = self.tools.iter().find(|(qualified, _, _)| qualified == path).cloned();
+        // A durable run's shell call runs as upstream's durable phases (`Tool.durable`), whose result never reaches the
+        // row, so its row keeps no metadata.
+        let row = row.filter(|_| self.journal.is_none() || found.as_ref().is_none_or(|(_, name, _)| name != "shell"));
         let index = {
             let mut calls = self.calls.lock().unwrap();
             let index = *calls;
