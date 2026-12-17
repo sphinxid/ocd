@@ -101,6 +101,11 @@ pub trait HttpHook: Send + Sync {
     fn wants_response(&self) -> bool {
         true
     }
+    /// Whether a response with `status` goes through [`HttpHook::response`] (read in full); others stream through
+    /// untouched. A built-in hook that reads only some statuses narrows this.
+    fn wants_response_for(&self, _status: u16) -> bool {
+        self.wants_response()
+    }
 }
 
 impl WireRequest {
@@ -413,7 +418,7 @@ pub async fn execute_with(
         return Err(redirect_error(&sent_url));
     }
     if let (Some(hook), Some(sent)) = (hook, &hooked)
-        && hook.wants_response()
+        && hook.wants_response_for(response.status().as_u16())
     {
         return hooked_response(hook, sent, response).await;
     }

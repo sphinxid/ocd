@@ -43,18 +43,24 @@ impl Request {
 pub struct Response {
     pub status: u16,
     pub content_type: Option<&'static str>,
+    /// Further headers (test servers standing in for token endpoints).
+    pub headers: Vec<(String, String)>,
     pub body: String,
 }
 
 impl Response {
     pub fn new(status: u16, body: impl Into<String>) -> Self {
-        Self { status, content_type: None, body: body.into() }
+        Self { status, content_type: None, headers: vec![], body: body.into() }
     }
     pub fn html(status: u16, body: impl Into<String>) -> Self {
-        Self { status, content_type: Some("text/html"), body: body.into() }
+        Self { status, content_type: Some("text/html"), headers: vec![], body: body.into() }
     }
     pub fn json(status: u16, body: impl Into<String>) -> Self {
-        Self { status, content_type: Some("application/json"), body: body.into() }
+        Self { status, content_type: Some("application/json"), headers: vec![], body: body.into() }
+    }
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
     }
     pub fn not_found(body: &str) -> Self {
         Self::new(404, body)
@@ -209,6 +215,9 @@ async fn write_response(stream: &mut TcpStream, response: &Response) -> io::Resu
     let mut head = format!("HTTP/1.1 {} {}\r\n", response.status, reason(response.status));
     if let Some(content_type) = response.content_type {
         head.push_str(&format!("Content-Type: {content_type}\r\n"));
+    }
+    for (name, value) in &response.headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", response.body.len()));
     stream.write_all(head.as_bytes()).await?;

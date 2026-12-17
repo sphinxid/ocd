@@ -8,6 +8,7 @@
 //! * [`config`]: custom providers from config and the v1 `provider` migration.
 //! * [`plugins`]: data-only effects of core provider plugins.
 //! * [`local`]: the provider transform of the LM Studio, Ollama and vLLM discovery plugins.
+//! * [`google_ai_plan`]: the Google AI plan provider over Google's models.
 //! * [`openai`]: the Codex, ChatGPT token-sharing and ChatGPT input-cap effects of the OpenAI sign-ins.
 //! * [`resolve`]: catalog model → runtime [`crate::LanguageModel`].
 //!
@@ -22,6 +23,7 @@
 
 pub mod config;
 pub mod copilot;
+pub mod google_ai_plan;
 pub mod local;
 pub mod models_dev;
 pub mod models_dev_v1;

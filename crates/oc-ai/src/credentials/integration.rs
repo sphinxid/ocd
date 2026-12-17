@@ -581,10 +581,11 @@ async fn refresh_stored(
     id: &str,
     implementation: Arc<dyn OAuthMethod>,
     timeout: std::time::Duration,
+    stale: Stale,
 ) -> Result<Option<CredentialValue>, String> {
     let Some(current) = store.get(id).await.map_err(|e| e.to_string())? else { return Ok(None) };
     let Some(oauth) = current.value.as_oauth() else { return Ok(None) };
-    if !expiring(&oauth, clock()) {
+    if !stale(&oauth, clock()) {
         tracing::info!(credentialID = id, reason = "already_refreshed", "credential refresh skipped");
         return Ok(Some(current.value));
     }
@@ -602,6 +603,9 @@ async fn refresh_stored(
     store.update(id, CredentialUpdate { label: None, value: Some(value.clone()) }).await.map_err(|e| e.to_string())?;
     Ok(Some(value))
 }
+
+/// `stale(value)` of `Credential.refresh`: whether the stored credential still needs the refresh (epoch ms `now`).
+pub type Stale = Arc<dyn Fn(&OAuthValue, u64) -> bool + Send + Sync>;
 
 /// The integration service (`Integration.Interface`): registry, connections, OAuth and command attempts.
 pub struct Integrations {
@@ -890,14 +894,26 @@ impl Integrations {
         if !expiring(&oauth, self.now()) {
             return Ok(Some(credential.value));
         }
-        self.refresh_locked(&credential.id, implementation).await.map_err(IntegrationError::authorization)
+        self.refresh_locked(&credential.id, implementation, Arc::new(expiring)).await.map_err(IntegrationError::authorization)
+    }
+
+    /// `Credential.refresh(id, {stale, refresh})` with the credential's own sign-in method: refreshes the stored
+    /// credential when `stale` still holds for it under the refresh lock (another caller may have refreshed it), and
+    /// returns the credential as stored afterwards. `Ok(None)`: no such OAuth credential, or its method can't refresh.
+    pub async fn refresh_credential(&self, credential_id: &str, stale: Stale) -> Result<Option<CredentialValue>, String> {
+        let Some(credential) = self.store.get(credential_id).await.map_err(|e| e.to_string())? else { return Ok(None) };
+        let Some(oauth) = credential.value.as_oauth() else { return Ok(None) };
+        let Some(implementation) = self.implementation(&credential.integration_id, &oauth.method_id).filter(|i| i.can_refresh()) else {
+            return Ok(None);
+        };
+        self.refresh_locked(&credential.id, implementation, stale).await
     }
 
     /// `Credential.refresh(id, {stale: expiring, refresh})`: concurrent callers for the same credential share the
     /// running refresh and its result, including failures. The refresh runs in its own task under the cross-process
     /// file lock `credential-refresh:<id>`, re-reads the stored credential (another location or process may have
     /// refreshed it meanwhile), takes at most 30 s and is discarded if the row changed while it ran.
-    async fn refresh_locked(&self, id: &str, implementation: Arc<dyn OAuthMethod>) -> Result<Option<CredentialValue>, String> {
+    async fn refresh_locked(&self, id: &str, implementation: Arc<dyn OAuthMethod>, stale: Stale) -> Result<Option<CredentialValue>, String> {
         use futures::FutureExt;
         let pending = {
             let mut pending = PENDING_REFRESHES.lock();
@@ -917,7 +933,7 @@ impl Integrations {
                         };
                         let result = match lease {
                             Some(Err(ref error)) => Err(error.clone()),
-                            _ => refresh_stored(&store, &clock, &key, implementation, timeout).await,
+                            _ => refresh_stored(&store, &clock, &key, implementation, timeout, stale).await,
                         };
                         if let Some(Ok(lease)) = lease {
                             let _ = lease.release();
