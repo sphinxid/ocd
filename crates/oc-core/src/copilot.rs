@@ -1,16 +1,19 @@
 //! The runtime half of the built-in `opencode.provider.github.copilot` plugin
 //! (`packages/core/src/plugin/provider/github-copilot.ts`); the catalog transforms are in `oc_ai::catalog::copilot`.
 //!
-//! - **Loaded state** per location (`ProviderRefresh.start`): the active `github-copilot` OAuth connection's API
-//!   base (the account's `/copilot_internal/user` endpoint, else the one stored at login), its token, and the
-//!   account's live `/models` list, both through the process-wide [`SharedCache`]. Loaded when the location's
+//! - **Loaded state** per location (`ProviderRefresh.start`): the active `github-copilot` connection's API base
+//!   (the account's `/copilot_internal/user` endpoint, else the one stored at login), its token (an OAuth login's
+//!   `refresh`, or a `COPILOT_GITHUB_TOKEN` key, 2.5.1), the account's live `/models` list and its enabled Auto
+//!   tiers (`/meta`, 2.5.1), all through the process-wide [`SharedCache`]. Loaded when the location's
 //!   catalog is first built (upstream: in the background when the plugin activates; here that first build waits
 //!   for it), every 10 minutes, and on every `credential.switched` for the integration (the cached list at once,
 //!   however old, then a forced load). Providers reload (`provider.updated`, `model.updated`) only when the
 //!   loaded state changed.
 //! - **`session.experimental.model.resolve`**: Copilot Auto. A session on the `auto` model is served by the model
-//!   Copilot's router (`POST <base>/auto`) picks, kept until its token nears expiry, the session is compacted, or
-//!   the account changes; when routing fails, the account's chat fallback.
+//!   Copilot's router (`POST <base>/auto`, with the Auto variant as its `tier`) picks, kept until its token nears
+//!   expiry, the session is compacted, its tier changes or the account changes. When routing fails the last pick
+//!   stays while its token is valid; else an untiered session gets the account's chat fallback and a tiered one
+//!   fails.
 //! - **`session.model.request`**: `X-Interaction-Type`, `X-Interaction-Id`, `x-initiator: agent` for background,
 //!   compaction and subagent requests, and the Auto pick's `Copilot-Session-Token`.
 //! - **`session.compaction`**: the request after a compaction routes Auto again.
@@ -22,7 +25,9 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use indexmap::IndexMap;
-use oc_ai::catalog::copilot::{decode_snapshot, Snapshot, State, API_VERSION, AUTO, PROVIDER_ID, UTILITY_TITLE_MODELS};
+use oc_ai::catalog::copilot::{
+    decode_snapshot, decode_tiers, Snapshot, State, API_VERSION, AUTO, PROVIDER_ID, STANDARD_TIERS, UTILITY_TITLE_MODELS,
+};
 use oc_ai::credentials::flows::copilot::{normalize_domain, USER_API_VERSION};
 use oc_ai::credentials::{CredentialValue, Integrations};
 use oc_ai::route::transport::WireRequest;
@@ -51,10 +56,14 @@ struct AutoRoute {
     model: String,
     /// The account token the pick was made with: a pick belongs to the account that made it.
     account: String,
+    /// The Auto tier the pick was made for (2.5.1, #63093).
+    tier: Option<String>,
     /// The session token that unlocks the pick and its Auto discount (none for a fallback).
     token: Option<String>,
     /// Epoch milliseconds until which the pick is kept.
     until: i64,
+    /// Asks for a new pick on the next request while keeping this one if routing fails (set by a compaction).
+    reroute: bool,
 }
 
 struct Location {
@@ -327,7 +336,8 @@ impl Copilot {
     }
 
     /// `GithubCopilotPlugin.load`: the account's API endpoint (read again on every refresh, since it changes with
-    /// the plan; the one stored at login is the fallback) and its model list, through the shared cache.
+    /// the plan; the one stored at login is the fallback), its model list and its Auto tiers, through the shared
+    /// cache. An OAuth login or a `COPILOT_GITHUB_TOKEN` key connection (2.5.1, #69152) loads them.
     async fn load(&self, location: &Location, interval: Duration, force: bool) -> Loaded {
         let integrations = &location.integrations;
         let connection = integrations.active(PROVIDER_ID).await.ok().flatten();
@@ -336,8 +346,12 @@ impl Copilot {
             None => None,
         };
         let connection_key = connection.as_ref().map(|c| c.key());
-        let (Some(key), Some(CredentialValue::Oauth { refresh, metadata, .. })) = (connection_key.clone(), credential) else {
+        let (Some(key), Some(refresh)) = (connection_key.clone(), credential.as_ref().and_then(copilot_token)) else {
             return Loaded { connection: connection_key, state: State::default() };
+        };
+        let metadata = match credential {
+            Some(CredentialValue::Oauth { metadata, .. }) => metadata,
+            _ => None,
         };
         let enterprise = metadata.as_ref().and_then(|m| m.get("enterpriseUrl")).and_then(Value::as_str).map(String::from);
         let endpoint = {
@@ -353,15 +367,32 @@ impl Copilot {
         };
         let url = endpoint.filter(|e| !e.is_empty()).unwrap_or_else(|| oc_ai::credentials::flows::copilot::copilot_base_url(metadata.as_ref()));
         let headers = location.headers.read().clone().unwrap_or_default();
+        let models_key = models_key(&key, &url, &headers);
+        // The model list and the Auto tiers load side by side.
         let models = {
-            let models_key = models_key(&key, &url, &headers);
-            let (http, user_agent, token, base) = (self.http.clone(), self.user_agent.clone(), refresh.clone(), url.clone());
-            self.cache
-                .get(&models_key, interval, force, move || fetch_models(http.clone(), base.clone(), headers.clone(), token.clone(), user_agent.clone()))
-                .await
-                .ok()
+            let (http, user_agent, token, base, headers) = (self.http.clone(), self.user_agent.clone(), refresh.clone(), url.clone(), headers.clone());
+            let cache = self.cache.clone();
+            let key = models_key.clone();
+            async move {
+                cache
+                    .get(&key, interval, force, move || fetch_models(http.clone(), base.clone(), headers.clone(), token.clone(), user_agent.clone()))
+                    .await
+                    .ok()
+            }
         };
-        Loaded { connection: Some(key.clone()), state: State { base_url: Some(url), token: Some(refresh), models, connection: Some(key) } }
+        let tiers = {
+            let (http, user_agent, token, base) = (self.http.clone(), self.user_agent.clone(), refresh.clone(), url.clone());
+            let cache = self.cache.clone();
+            let key = format!("{models_key}:tiers");
+            async move {
+                cache
+                    .get(&key, interval, force, move || fetch_tiers(http.clone(), base.clone(), headers.clone(), token.clone(), user_agent.clone()))
+                    .await
+                    .ok()
+            }
+        };
+        let (models, tiers) = tokio::join!(models, tiers);
+        Loaded { connection: Some(key.clone()), state: State { base_url: Some(url), token: Some(refresh), models, tiers, connection: Some(key) } }
     }
 
     /// Test-only: the API base that replaces `https://api.github.com` for the account lookup.
@@ -380,36 +411,67 @@ impl Copilot {
     }
 
     /// The `experimental.model.resolve` hook: a session on Copilot's `auto` model is served by the model Copilot's
-    /// router picked for it. Titles use Copilot's utility model, so they never route. `prompt` gives the session's
-    /// last user message text and whether it carries an image. `None` leaves the model as it is.
-    pub async fn resolve(&self, key: &str, session_id: &str, kind: Kind, model: &ModelRef, prompt: impl FnOnce() -> (String, bool)) -> Option<ModelRef> {
+    /// router picked for it, for the Auto tier its variant names (2.5.1, #63093; `default` is no tier). Titles use
+    /// Copilot's utility model, so they never route. `prompt` gives the session's last user message text and whether
+    /// it carries an image. `Ok(None)` leaves the model as it is; an error fails the request (upstream's defect).
+    pub async fn resolve(
+        &self,
+        key: &str,
+        session_id: &str,
+        kind: Kind,
+        model: &ModelRef,
+        prompt: impl FnOnce() -> (String, bool),
+    ) -> Result<Option<ModelRef>, String> {
         if model.provider_id != PROVIDER_ID || model.id != AUTO || kind == Kind::Title {
-            return None;
+            return Ok(None);
         }
-        let location = self.locations.lock().get(key).cloned()?;
-        let now = oc_schema::id::now_ms() as i64;
+        let Some(location) = self.locations.lock().get(key).cloned() else { return Ok(None) };
+        let tier = model.variant.clone().filter(|v| v != "default");
         let state = location.state.read().clone();
-        let cached = location.routes.lock().get(session_id).cloned();
-        let current = match cached {
-            Some(route) if route.until > now && Some(&route.account) == state.token.as_ref() => Some(route),
-            _ => self.route(&location, &state, prompt).await,
-        }?;
+        // An unknown tier list leaves the tier to Copilot's router, which routes tiers it doesn't know untiered.
+        if let (Some(tier), Some(tiers)) = (&tier, &state.tiers)
+            && !tiers.contains(tier)
+        {
+            return Err(format!("Copilot Auto tier '{tier}' is not enabled for this account"));
+        }
         let now = oc_schema::id::now_ms() as i64;
+        let cached = location.routes.lock().get(session_id).cloned();
+        let usable = cached.filter(|route| route.until > now && Some(&route.account) == state.token.as_ref() && route.tier == tier);
+        let current = match usable {
+            Some(route) if !route.reroute => route,
+            usable => match self.route(&location, &state, tier, usable, prompt).await? {
+                Some(route) => route,
+                None => return Ok(None),
+            },
+        };
         let mut routes = location.routes.lock();
         routes.retain(|_, route| route.until > now);
         routes.insert(session_id.to_string(), current.clone());
-        Some(ModelRef { id: current.model, provider_id: PROVIDER_ID.into(), variant: None })
+        Ok(Some(ModelRef { id: current.model, provider_id: PROVIDER_ID.into(), variant: None }))
     }
 
-    /// `route`: asks Copilot's router (`POST <base>/auto`, 5 s) for the session's model. Without an answer for a
-    /// listed model, the account's chat fallback (or the first Auto pool model), routed again in 5 minutes.
-    async fn route(&self, location: &Location, state: &State, prompt: impl FnOnce() -> (String, bool)) -> Option<AutoRoute> {
-        let (Some(base_url), Some(token), Some(models)) = (&state.base_url, &state.token, &state.models) else { return None };
+    /// `route`: asks Copilot's router (`POST <base>/auto`, 5 s) for the session's model in `tier`. Without an
+    /// answer for a listed model, the `previous` pick (still valid, kept like Copilot's own clients keep it); else a
+    /// tiered session fails, and an untiered one gets the account's chat fallback (or the first Auto pool model with
+    /// a discount), routed again in 5 minutes. Without one, routing fails: an Auto-only model needs the router's
+    /// session token.
+    async fn route(
+        &self,
+        location: &Location,
+        state: &State,
+        tier: Option<String>,
+        previous: Option<AutoRoute>,
+        prompt: impl FnOnce() -> (String, bool),
+    ) -> Result<Option<AutoRoute>, String> {
+        let (Some(base_url), Some(token), Some(models)) = (&state.base_url, &state.token, &state.models) else { return Ok(None) };
         let (text, image) = prompt();
         let mut body = serde_json::Map::new();
         body.insert("prompt".into(), json!(text));
         if image {
             body.insert("has_image".into(), json!(true));
+        }
+        if let Some(tier) = &tier {
+            body.insert("tier".into(), json!(tier));
         }
         let mut headers = location.headers.read().clone().unwrap_or_default();
         headers.insert("Authorization".into(), format!("Bearer {token}"));
@@ -440,18 +502,39 @@ impl Copilot {
             }
         };
         let now = oc_schema::id::now_ms() as i64;
+        let answered = picked.is_some();
         if let Some((session_token, expires_at, selected)) = picked
             && models.contains_key(&selected)
         {
             // Route again before the token can expire mid-request.
-            return Some(AutoRoute { model: selected, account: token.clone(), token: Some(session_token), until: (expires_at * 1000.0) as i64 - AUTO_MARGIN_MS });
+            return Ok(Some(AutoRoute {
+                model: selected,
+                account: token.clone(),
+                tier,
+                token: Some(session_token),
+                until: (expires_at * 1000.0) as i64 - AUTO_MARGIN_MS,
+                reroute: false,
+            }));
         }
-        // Retry routing soon when the router fails or picks a model this client cannot serve.
+        // Keep the last pick while its token is valid, like Copilot's own clients, and try routing again next request.
+        if let Some(previous) = previous {
+            return Ok(Some(previous));
+        }
+        if let Some(tier) = tier {
+            return Err(if answered {
+                format!("Copilot Auto tier '{tier}' selected an unavailable model")
+            } else {
+                format!("Copilot Auto could not select tier '{tier}'")
+            });
+        }
         let fallback = models
             .values()
             .find(|m| m.is_chat_fallback == Some(true))
-            .or_else(|| models.values().find(|m| m.auto_discount.is_some_and(|d| d != 0.0 && !d.is_nan())))?;
-        Some(AutoRoute { model: fallback.id.clone(), account: token.clone(), token: None, until: now + AUTO_MARGIN_MS })
+            .or_else(|| models.values().find(|m| m.auto_discount.is_some_and(|d| d != 0.0 && !d.is_nan())));
+        // An Auto-only model needs the session token from the router, not a direct request.
+        let Some(fallback) = fallback else { return Err("Copilot Auto could not select a model".into()) };
+        // Retry routing soon when the router fails or picks a model this client cannot serve.
+        Ok(Some(AutoRoute { model: fallback.id.clone(), account: token.clone(), tier: None, token: None, until: now + AUTO_MARGIN_MS, reroute: false }))
     }
 
     /// The Auto pick's session token for a request on `model_id`: Copilot rejects it for any other model.
@@ -466,7 +549,7 @@ impl Copilot {
     pub fn compacted(&self, key: &str, session_id: &str) {
         let Some(location) = self.locations.lock().get(key).cloned() else { return };
         if let Some(route) = location.routes.lock().get_mut(session_id) {
-            route.until = 0;
+            route.reroute = true;
         }
     }
 }
@@ -541,6 +624,43 @@ fn decode_user_endpoint(user: &Value) -> Option<Option<String>> {
         Some(_) => return None,
     };
     Some(api)
+}
+
+/// `copilotToken`: a `/connect` login keeps its token as `refresh`; `COPILOT_GITHUB_TOKEN` arrives as a key (2.5.1,
+/// #69152).
+fn copilot_token(credential: &CredentialValue) -> Option<String> {
+    match credential {
+        CredentialValue::Oauth { refresh, .. } => Some(refresh.clone()),
+        CredentialValue::Key { key, .. } => Some(key.clone()),
+        CredentialValue::External { .. } => None,
+    }
+}
+
+/// `CopilotModels.loadTiers` (2.5.1, #63093): `GET <base>/meta` (5 s timeout) lists the account's enabled Auto
+/// tiers. Older deployments have no discovery endpoint (404 or 405), so they offer the standard tiers: `/auto`
+/// accepts unknown tiers and routes them untiered, so this list is what limits the choices.
+async fn fetch_tiers(http: reqwest::Client, base_url: String, provider_headers: IndexMap<String, String>, token: String, user_agent: String) -> Result<Vec<String>, LoadError> {
+    let mut headers = provider_headers;
+    headers.insert("Authorization".into(), format!("Bearer {token}"));
+    headers.insert("User-Agent".into(), user_agent);
+    headers.insert("X-GitHub-Api-Version".into(), API_VERSION.into());
+    let exchange = async {
+        let mut request = http.get(format!("{base_url}/meta"));
+        for (name, value) in &headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
+        let response = request.headers(trace_headers()).send().await.map_err(|e| LoadError::request(&e))?;
+        let status = response.status().as_u16();
+        if status == 404 || status == 405 {
+            return Ok(STANDARD_TIERS.iter().map(|t| t.to_string()).collect());
+        }
+        if !response.status().is_success() {
+            return Err(LoadError::status(status));
+        }
+        let body: Value = response.json().await.map_err(|e| LoadError::new(e.to_string(), false))?;
+        decode_tiers(&body).map_err(|e| LoadError::new(e, false))
+    };
+    tokio::time::timeout(Duration::from_secs(5), exchange).await.map_err(|_| LoadError::new("TimeoutError", true))?
 }
 
 /// `CopilotModels.load`: `GET <base>/models` (5 s timeout).

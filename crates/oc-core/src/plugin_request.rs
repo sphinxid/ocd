@@ -529,7 +529,8 @@ pub async fn resolve_model(plugins: &Arc<Plugins>, key: &str, session_id: &str, 
     let mut model = model.clone();
     if model.provider_id == oc_ai::catalog::copilot::PROVIDER_ID && plugins.copilot_enabled(key) {
         let prompt = || last_prompt(plugins, session_id);
-        if let Some(routed) = plugins.copilot.resolve(key, session_id, kind, &model, prompt).await {
+        // A tier the account lacks, or Auto with nothing to route to, fails the request (upstream: a defect).
+        if let Some(routed) = plugins.copilot.resolve(key, session_id, kind, &model, prompt).await.map_err(HookError::Failed)? {
             model = routed;
         }
     }

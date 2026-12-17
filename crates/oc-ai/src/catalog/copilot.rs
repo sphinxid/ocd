@@ -44,6 +44,8 @@ pub struct RemoteModel {
     pub model_picker_enabled: bool,
     /// The model Auto falls back to when routing fails.
     pub is_chat_fallback: Option<bool>,
+    /// The model is in the account's Auto pool (2.5.1, #63093), like one with `billing.auto_discount`.
+    pub auto: Option<bool>,
     pub id: String,
     pub name: String,
     pub version: String,
@@ -129,6 +131,7 @@ pub fn decode_model(value: &Value) -> Option<RemoteModel> {
     let mut model = RemoteModel {
         model_picker_enabled: boolean(raw.get("model_picker_enabled")?)?,
         is_chat_fallback: optional(raw, "is_chat_fallback", boolean)?,
+        auto: optional(raw, "auto", boolean)?,
         id: string(raw.get("id")?)?,
         name: string(raw.get("name")?)?,
         version: string(raw.get("version")?)?,
@@ -191,6 +194,31 @@ pub fn decode_snapshot(body: &Value) -> Result<Snapshot, String> {
         }
     }
     Ok(snapshot)
+}
+
+/// The Auto tiers Copilot offered before `/meta` listed them per account (`standardTiers`).
+pub const STANDARD_TIERS: [&str; 3] = ["efficiency", "balance", "intelligence"];
+
+/// `loadTiers`' decoding of a `/meta` answer (`{auto?: {tiers: unknown[]}}`, else an error): the ids of the enabled
+/// `auto` tiers. Tiers this client can't read are skipped rather than losing the whole list, as for `/models`.
+pub fn decode_tiers(body: &Value) -> Result<Vec<String>, String> {
+    let invalid = || "Expected { readonly auto?: { readonly tiers: ReadonlyArray<unknown> } }".to_string();
+    let metadata = body.as_object().ok_or_else(invalid)?;
+    let tiers = match metadata.get("auto") {
+        None => return Ok(vec![]),
+        Some(auto) => auto.as_object().and_then(|a| a.get("tiers")).and_then(Value::as_array).ok_or_else(invalid)?,
+    };
+    let tier = |value: &Value| -> Option<(String, String, bool)> {
+        let tier = object(value)?;
+        let enabled = boolean(object(tier.get("status")?)?.get("enabled")?)?;
+        Some((string(tier.get("id")?)?, string(tier.get("type")?)?, enabled))
+    };
+    Ok(tiers
+        .iter()
+        .filter_map(tier)
+        .filter(|(_, kind, enabled)| kind == "auto" && *enabled)
+        .map(|(id, _, _)| id)
+        .collect())
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -280,10 +308,11 @@ fn fallback_endpoint(model_id: &str) -> Endpoint {
     Endpoint::Chat
 }
 
-/// `autoModel`: Copilot's Auto model when the account has an Auto pool (models with `billing.auto_discount`).
-/// Any pool model may serve a session, so it shows the smallest window.
-pub fn auto_model(base_url: &str, remote: &Snapshot) -> Option<ModelInfo> {
-    let pool: Vec<&RemoteModel> = remote.values().filter(|m| m.auto_discount.is_some()).collect();
+/// `autoModel`: Copilot's Auto model when the account has an Auto pool (models with `auto: true` or
+/// `billing.auto_discount`), with the account's Auto tiers as its variants. Any pool model may serve a session, so
+/// it shows the smallest window.
+pub fn auto_model(base_url: &str, remote: &Snapshot, tiers: &[String]) -> Option<ModelInfo> {
+    let pool: Vec<&RemoteModel> = remote.values().filter(|m| m.auto == Some(true) || m.auto_discount.is_some()).collect();
     if pool.is_empty() {
         return None;
     }
@@ -293,6 +322,7 @@ pub fn auto_model(base_url: &str, remote: &Snapshot) -> Option<ModelInfo> {
     model.name = "Auto".into();
     model.package = Some(route.package.into());
     model.settings = json!({"baseURL": route.base_url}).as_object().cloned();
+    model.variants = tiers.iter().map(|tier| Variant { id: tier.clone(), ..Variant::default() }).collect();
     model.capabilities = Capabilities { tools: true, freeform: None, input: vec!["text".into(), "image".into()], output: vec!["text".into()], temperature: None };
     model.limit = Limit {
         context: min(&mut pool.iter().map(|m| m.max_context_window_tokens.or(m.max_prompt_tokens).unwrap_or_default())) as i64,
@@ -309,7 +339,11 @@ pub fn build(id: &str, remote: &RemoteModel, base_url: &str, previous: Option<&M
     let vision = remote.vision.unwrap_or(false);
     let media = remote.vision_media_types.as_deref().unwrap_or_default();
     let image = vision || media.iter().any(|m| m.starts_with("image/"));
-    let pdf = vision && remote.vision_media_types.as_ref().is_some_and(|m| m.iter().any(|x| x == "application/pdf"));
+    // Copilot's /chat/completions accepts only text and image_url parts, even for models whose /models entry lists
+    // application/pdf, so only the Messages and Responses routes take PDFs (2.5.1, #69148).
+    let pdf = route.endpoint != Endpoint::Chat
+        && vision
+        && remote.vision_media_types.as_ref().is_some_and(|m| m.iter().any(|x| x == "application/pdf"));
     let mut input = vec!["text".to_string()];
     if image {
         input.push("image".into());
@@ -406,6 +440,9 @@ pub struct State {
     pub token: Option<String>,
     /// The synced `/models` list, when the fetch succeeded.
     pub models: Option<Arc<Snapshot>>,
+    /// The account's enabled Auto tiers from `/meta` (the standard ones where it has none), when that read
+    /// succeeded.
+    pub tiers: Option<Vec<String>>,
     /// Key of the connection the list was fetched with (`sourceConnection`).
     pub connection: Option<String>,
 }
@@ -438,7 +475,9 @@ impl CatalogPlugin for GithubCopilot {
         if let Some(models) = &self.state.models {
             let existing: Vec<ModelInfo> = record.models.values().cloned().collect();
             let mut derived = derive(&base_url, models, &existing);
-            derived.extend(auto_model(&base_url, models));
+            // Until the account's tiers are known, offer the standard ones and let Copilot's router check them.
+            let standard: Vec<String> = STANDARD_TIERS.iter().map(|t| t.to_string()).collect();
+            derived.extend(auto_model(&base_url, models, self.state.tiers.as_deref().unwrap_or(&standard)));
             editor.add(record.provider.clone(), derived, self.state.connection.clone());
             return;
         }
@@ -457,6 +496,11 @@ impl CatalogPlugin for GithubCopilot {
                 let mut overlay = Object::new();
                 overlay.insert("baseURL".into(), json!(route.base_url));
                 model.settings = merge_overlay(model.settings.as_ref(), Some(&overlay));
+                // models.dev lists PDF input for Gemini, which Copilot serves only on /chat/completions, and that API
+                // rejects PDF parts (2.5.1, #69148).
+                if route.endpoint == Endpoint::Chat {
+                    model.capabilities.input.retain(|item| item != "pdf");
+                }
             });
         }
     }
@@ -610,7 +654,7 @@ mod tests {
         assert_eq!(record.models[CHAT_ALIAS].package.as_deref(), Some("@opencode/ai/providers/openai-compatible-responses"));
         // A connection whose model sync failed: its API base for every model (`/v1` for Messages).
         let mut editor = copilot_editor();
-        let state = State { base_url: Some("http://x".into()), token: Some("t".into()), models: None, connection: Some("credential:c".into()) };
+        let state = State { base_url: Some("http://x".into()), token: Some("t".into()), models: None, tiers: None, connection: Some("credential:c".into()) };
         GithubCopilot { state, login: None }.providers(&mut editor);
         let record = editor.get(PROVIDER_ID).unwrap();
         assert_eq!(serde_json::to_value(&record.models["claude-sonnet-4.6"].settings).unwrap(), json!({"baseURL": "http://x/v1"}));
@@ -653,7 +697,7 @@ mod tests {
         let snapshot = decode_snapshot(&body).unwrap();
         assert_eq!(snapshot["fallback"].is_chat_fallback, Some(true));
         assert_eq!(snapshot["routed"].auto_discount, Some(0.1));
-        let auto = auto_model("http://x", &snapshot).unwrap();
+        let auto = auto_model("http://x", &snapshot, &[]).unwrap();
         assert_eq!(auto.id, AUTO);
         assert_eq!(auto.name, "Auto");
         assert_eq!(auto.package.as_deref(), Some("@opencode/ai/providers/openai-compatible"));
@@ -664,20 +708,98 @@ mod tests {
         assert!(decode_model(&pick("bad", json!({"billing": {"auto_discount": "x"}}))).is_none());
         assert!(decode_model(&pick("bad", json!({"is_chat_fallback": 1}))).is_none());
         let plain = decode_snapshot(&json!({"data": [remote("a", json!({}))]})).unwrap();
-        assert!(auto_model("http://x", &plain).is_none());
+        assert!(auto_model("http://x", &plain, &[]).is_none());
         // The synced catalog lists it after the derived models.
         let mut editor = copilot_editor();
-        let state = State { base_url: Some("http://x".into()), token: None, models: Some(Arc::new(snapshot)), connection: None };
+        let state = State { base_url: Some("http://x".into()), token: None, models: Some(Arc::new(snapshot)), tiers: None, connection: None };
         GithubCopilot { state, login: None }.providers(&mut editor);
         let record = editor.get(PROVIDER_ID).unwrap();
         assert_eq!(record.models.keys().collect::<Vec<_>>(), vec!["routed", "other", "fallback", "auto"]);
+        // Until the account's tiers are known, the standard ones are offered (2.5.1, #63093).
+        let variants: Vec<&str> = record.models["auto"].variants.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(variants, STANDARD_TIERS);
+        assert_eq!(serde_json::to_value(&record.models["auto"].variants[0]).unwrap(), json!({"id": "efficiency"}));
+    }
+
+    // provider-github-copilot.test.ts "offers account-enabled Auto tiers ..." (2.5.1, #63093): a model marked `auto`
+    // joins the pool, and the account's enabled tiers become the Auto model's variants.
+    #[test]
+    fn auto_tiers_become_the_auto_model_variants() {
+        let snapshot = decode_snapshot(&json!({"data": [remote("routed", json!({"model_picker_enabled": false, "auto": true,
+            "billing": {"restricted_to": ["free"]}}))]}))
+        .unwrap();
+        assert_eq!(snapshot["routed"].auto, Some(true));
+        assert!(decode_model(&remote("bad", json!({"auto": "yes"}))).is_none());
+        let tiers = vec!["efficiency".to_string(), "intelligence".to_string()];
+        let auto = auto_model("http://x", &snapshot, &tiers).unwrap();
+        assert_eq!(auto.variants.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), ["efficiency", "intelligence"]);
+        let mut editor = copilot_editor();
+        let state = State { base_url: Some("http://x".into()), models: Some(Arc::new(snapshot)), tiers: Some(tiers), ..State::default() };
+        GithubCopilot { state, login: None }.providers(&mut editor);
+        let record = editor.get(PROVIDER_ID).unwrap();
+        let variants: Vec<&str> = record.models["auto"].variants.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(variants, ["efficiency", "intelligence"]);
+    }
+
+    // models.test.ts "keeps the readable enabled Auto tiers when metadata has entries it can't read" (2.5.1).
+    #[test]
+    fn keeps_the_readable_enabled_auto_tiers() {
+        let body = json!({"auto": {"tiers": [
+            {"id": "efficiency", "type": "auto", "status": {"enabled": true}},
+            {"id": "balance", "type": "auto", "status": "enabled"},
+            {"id": "intelligence", "type": "auto", "status": {"enabled": true}},
+            {"id": "manual", "type": "manual", "status": {"enabled": true}},
+            {"id": "off", "type": "auto", "status": {"enabled": false}},
+        ]}});
+        assert_eq!(decode_tiers(&body).unwrap(), ["efficiency", "intelligence"]);
+        // No Auto block: no tiers. A body that isn't the metadata shape fails the read.
+        assert_eq!(decode_tiers(&json!({})).unwrap(), Vec::<String>::new());
+        assert!(decode_tiers(&json!({"auto": {}})).is_err());
+        assert!(decode_tiers(&json!({"auto": null})).is_err());
+        assert!(decode_tiers(&json!([])).is_err());
+    }
+
+    // models.test.ts "offers PDF input only on the Copilot APIs that accept PDF parts" (2.5.1, #69148).
+    #[test]
+    fn offers_pdf_input_only_on_the_apis_that_accept_pdf_parts() {
+        let item = |id: &str, endpoint: &str| {
+            remote(id, json!({"version": format!("{id}-2026-08-01"), "supported_endpoints": [endpoint],
+                "capabilities": {"supports": {"vision": true}, "limits": {"vision": {"max_prompt_image_size": 10000000,
+                    "max_prompt_images": 10, "supported_media_types": ["image/png", "application/pdf"]}}}}))
+        };
+        let snapshot = decode_snapshot(&json!({"data": [item("gemini", "/chat/completions"), item("claude", "/v1/messages"), item("gpt", "/responses")]})).unwrap();
+        let models = derive("http://x", &snapshot, &[]);
+        let input = |id: &str| models.iter().find(|m| m.id == id).unwrap().capabilities.input.clone();
+        assert_eq!(input("gemini"), ["text", "image"]);
+        assert_eq!(input("claude"), ["text", "image", "pdf"]);
+        assert_eq!(input("gpt"), ["text", "image", "pdf"]);
+    }
+
+    // provider-github-copilot.test.ts "routes models.dev fallback models to native Copilot APIs" (2.5.1, #69148):
+    // without a list, models.dev's PDF input only survives on the routes that take PDF parts.
+    #[test]
+    fn without_a_list_chat_models_drop_pdf_input() {
+        let mut editor = copilot_editor();
+        let record = editor.get(PROVIDER_ID).unwrap().clone();
+        let mut models: Vec<ModelInfo> = record.models.values().cloned().collect();
+        models.push(ModelInfo::default_for(PROVIDER_ID, "gemini-3.8-flash"));
+        for model in &mut models {
+            model.capabilities.input = vec!["text".into(), "image".into(), "pdf".into()];
+        }
+        editor.add(record.provider.clone(), models, None);
+        GithubCopilot { state: State::default(), login: None }.providers(&mut editor);
+        let record = editor.get(PROVIDER_ID).unwrap();
+        assert_eq!(record.models["gemini-3.8-flash"].package.as_deref(), Some("@opencode/ai/providers/openai-compatible"));
+        assert_eq!(record.models["gemini-3.8-flash"].capabilities.input, ["text", "image"]);
+        assert_eq!(record.models["claude-sonnet-4.6"].capabilities.input, ["text", "image", "pdf"]);
+        assert_eq!(record.models["gpt-5.4"].capabilities.input, ["text", "image", "pdf"]);
     }
 
     #[test]
     fn a_synced_list_replaces_the_inventory_for_its_connection() {
         let mut editor = copilot_editor();
         let snapshot = decode_snapshot(&json!({"data": [remote("gpt-5.4", json!({"supported_endpoints": ["/responses"]})), remote("new", json!({}))]})).unwrap();
-        let state = State { base_url: Some("http://x".into()), token: None, models: Some(Arc::new(snapshot)), connection: Some("credential:c".into()) };
+        let state = State { base_url: Some("http://x".into()), token: None, models: Some(Arc::new(snapshot)), tiers: None, connection: Some("credential:c".into()) };
         GithubCopilot { state, login: None }.providers(&mut editor);
         let record = editor.get(PROVIDER_ID).unwrap();
         assert_eq!(record.models.keys().collect::<Vec<_>>(), vec!["gpt-5.4", "new"]);
