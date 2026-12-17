@@ -430,13 +430,8 @@ impl App {
         let Some(sid) = self.session_id() else { return vec![] };
         let Some(session) = self.store.session(sid) else { return vec![] };
         let boundary = session.revert.as_ref().map(|r| r.message_id.clone());
-        let last = self
-            .store
-            .messages(sid)
-            .iter()
-            .rev()
-            .filter(|m| boundary.as_ref().is_none_or(|b| m.id < *b))
-            .find(|m| m.kind == "assistant" && m.tokens.as_ref().is_some_and(|t| t.total() > 0.0));
+        // `contextUsage`: the latest step's usage since the last compaction, before the revert boundary.
+        let last = last_assistant_with_usage(self.store.messages(sid), boundary.as_deref()).filter(|m| m.tokens.as_ref().is_some_and(|t| t.total() > 0.0));
         let mut out = Vec::new();
         if let Some(m) = last {
             let tokens = m.tokens.as_ref().unwrap().total();
@@ -837,12 +832,8 @@ impl App {
         let pending = self.store.pending.get(sid).cloned().unwrap_or_default();
         let queued: HashSet<String> = pending.iter().filter(|i| i.kind == "user" && i.delivery == "queue").map(|i| i.id.clone()).collect();
         let boundary = self.store.session(sid).and_then(|s| s.revert.as_ref().map(|r| r.message_id.clone()));
-        let visible: Vec<Message> = messages
-            .iter()
-            .filter(|m| !queued.contains(&m.id))
-            .filter(|m| boundary.as_ref().is_none_or(|b| m.id < *b))
-            .cloned()
-            .collect();
+        let queued_ids: HashSet<&str> = queued.iter().map(|s| s.as_str()).collect();
+        let visible: Vec<Message> = transcript::revert_cut(&messages, &queued_ids, boundary.as_deref()).into_iter().cloned().collect();
         let inputs: HashSet<String> = pending.iter().filter(|i| i.kind != "compaction").map(|i| i.id.clone()).collect();
         let compactions: Vec<String> = pending.iter().filter(|i| i.kind == "compaction").map(|i| i.id.clone()).collect();
         let blocked: HashSet<String> = self
@@ -908,7 +899,7 @@ impl App {
             }
         }
         if let Some(b) = boundary {
-            let count = messages.iter().filter(|m| m.kind == "user" && m.id >= b).count();
+            let count = transcript::reverted_prompts(&messages, &b);
             let files = self.store.session(sid).and_then(|s| s.revert.as_ref().and_then(|r| r.files.clone())).unwrap_or_default();
             out.push(SLine::blank());
             out.extend(transcript::revert_banner(&ctx, count, &files));
@@ -1418,6 +1409,18 @@ impl App {
 }
 
 /// KnightRider "blocks" spinner: 8 cells, `■` active / `⬝` inactive.
+/// `lastAssistantWithUsage` (`client/src/solid/usage.ts`): the assistant step whose tokens fill the context window now,
+/// the latest one after the last completed compaction and before the revert boundary's place; none when the boundary
+/// isn't loaded.
+pub(super) fn last_assistant_with_usage<'a>(messages: &'a [Message], boundary: Option<&str>) -> Option<&'a Message> {
+    let end = match boundary {
+        Some(b) => messages.iter().position(|m| m.id == b)?,
+        None => messages.len(),
+    };
+    let compaction = messages[..end].iter().rposition(|m| m.kind == "compaction" && m.status.as_deref() == Some("completed"));
+    messages[..end].iter().enumerate().rev().find(|(i, m)| m.kind == "assistant" && m.tokens.is_some() && compaction.is_none_or(|c| *i > c)).map(|(_, m)| m)
+}
+
 fn knight_rider(frame: usize, color: Rgba, t: &Theme) -> Vec<Seg> {
     let width = 8usize;
     let cycle = (width - 1) * 2;

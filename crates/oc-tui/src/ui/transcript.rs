@@ -2094,6 +2094,25 @@ pub fn reasoning_title(text: &str) -> Option<String> {
     re.captures(text.trim()).map(|c| c[1].trim().to_string())
 }
 
+/// The messages the transcript shows (`createSessionRows`, 2.5.1 #68219): queued prompts hidden, then everything from the
+/// revert boundary's place on. IDs don't follow the transcript (a queued or steered prompt keeps the ID it was admitted
+/// with and moves to the end on delivery), so only a boundary that isn't loaded falls back to IDs.
+pub fn revert_cut<'a>(all: &'a [Message], queued: &HashSet<&str>, boundary: Option<&str>) -> Vec<&'a Message> {
+    let mut visible: Vec<&Message> = all.iter().filter(|m| !queued.contains(m.id.as_str())).collect();
+    let Some(b) = boundary else { return visible };
+    match visible.iter().position(|m| m.id == b) {
+        Some(cut) => visible.truncate(cut),
+        None => visible.retain(|m| m.id.as_str() < b),
+    }
+    visible
+}
+
+/// The revert banner's count (`messagesFromRevert`): the prompts from the boundary's place on, none when it isn't
+/// loaded.
+pub fn reverted_prompts(all: &[Message], boundary: &str) -> usize {
+    all.iter().position(|m| m.id == boundary).map(|i| all[i..].iter().filter(|m| m.kind == "user").count()).unwrap_or(0)
+}
+
 fn activity_summary(ctx: &RCtx, entries: &[&Entry], pending: &[PartRef], closed: bool) -> (String, bool) {
     let mut counts = [0usize; 6]; // command, edit, thought, read, tool, instruction
     let mut files: HashSet<String> = HashSet::new();

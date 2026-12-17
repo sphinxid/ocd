@@ -1939,9 +1939,10 @@ pub fn btw_answer(app: &App, question: &str, answer: &str, copied: bool) -> Dial
 /// (whichever is later) before the revert point. `None` when there is none; empty text when the
 /// assistant message has no text parts.
 pub fn last_assistant_text(messages: &[Message], revert: Option<&str>) -> Option<String> {
-    let m = messages
+    // `messagesBeforeRevert`: the messages before the boundary's place, all of them when it isn't loaded.
+    let end = revert.and_then(|b| messages.iter().position(|m| m.id == b)).unwrap_or(messages.len());
+    let m = messages[..end]
         .iter()
-        .filter(|m| revert.is_none_or(|b| m.id.as_str() < b))
         .rev()
         .find(|m| m.kind == "assistant" || (m.kind == "compaction" && m.status.as_deref() == Some("completed") && m.summary.as_deref().is_some_and(|s| !s.trim().is_empty())))?;
     if m.kind == "compaction" {
