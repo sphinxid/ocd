@@ -474,6 +474,22 @@ class Mock:
                     "content": [{"type": "output_text", "text": "".join(parts), "annotations": []}]}
             events.append({"type": "response.output_item.done", "output_index": len(output), "item": done})
             output.append(done)
+        refusal = turn.get("refusal") if kind != "title" else None
+        if refusal:
+            # A structured refusal: a message whose content part is `refusal`, streamed as `response.refusal.*`.
+            parts = [refusal] if isinstance(refusal, str) else list(refusal)
+            iid = f"msg_{n}_{len(output)}"
+            at = {"item_id": iid, "output_index": len(output), "content_index": 0}
+            added(len(output), {"id": iid, "type": "message", "role": "assistant", "content": []})
+            events.append({"type": "response.content_part.added", **at, "part": {"type": "refusal", "refusal": ""}})
+            for p in parts:
+                events.append({"type": "response.refusal.delta", **at, "delta": p})
+            whole = {"type": "refusal", "refusal": "".join(parts)}
+            events.append({"type": "response.refusal.done", **at, "refusal": whole["refusal"]})
+            events.append({"type": "response.content_part.done", **at, "part": whole})
+            done = {"id": iid, "type": "message", "role": "assistant", "status": "completed", "content": [whole]}
+            events.append({"type": "response.output_item.done", "output_index": len(output), "item": done})
+            output.append(done)
         for i, tool in enumerate((turn.get("tools") or []) if kind != "title" else []):
             if tool.get("custom"):
                 # A custom (freeform) tool call: raw `input` text streamed in `chunks` (default: two halves).
