@@ -430,10 +430,25 @@ fn loads_system_configuration_at_highest_priority() {
 #[test]
 fn resolves_the_system_configuration_directory_per_platform() {
     use oc_config::discovery::system_directory;
-    assert_eq!(system_directory("darwin", None), PathBuf::from("/Library/Application Support/opencode"));
-    assert_eq!(system_directory("linux", None), PathBuf::from("/etc/opencode"));
-    assert_eq!(system_directory("win32", Some("D:\\ProgramData")), PathBuf::from("D:\\ProgramData\\opencode"));
-    assert_eq!(system_directory("win32", None), PathBuf::from("C:\\ProgramData\\opencode"));
+    let windows = || -> String { unreachable!("only Windows reads its directory") };
+    assert_eq!(system_directory("darwin", windows), PathBuf::from("/Library/Application Support/opencode"));
+    assert_eq!(system_directory("linux", windows), PathBuf::from("/etc/opencode"));
+}
+
+#[test]
+fn resolves_the_windows_system_directory_from_the_windows_directory_never_the_environment() {
+    use oc_config::discovery::system_directory;
+    // The environment's `ProgramData` is never read: only the root of the Windows directory counts.
+    assert_eq!(system_directory("win32", || "E:\\WINDOWS".into()), PathBuf::from("E:\\ProgramData\\opencode"));
+    assert_eq!(system_directory("win32", || "C:\\Windows".into()), PathBuf::from("C:\\ProgramData\\opencode"));
+    assert_eq!(
+        system_directory("win32", || "\\\\host\\share\\Windows".into()),
+        PathBuf::from("\\\\host\\share\\ProgramData\\opencode")
+    );
+    // Off Windows the kernel isn't asked; ocd assumes Windows' default directory like upstream's Node build.
+    if !cfg!(windows) {
+        assert_eq!(oc_config::host::windows_directory(), "C:\\Windows");
+    }
 }
 
 #[test]
@@ -445,6 +460,44 @@ fn resolves_macos_managed_preferences_with_user_specific_profiles_first() {
             PathBuf::from("/Library/Managed Preferences/ai.opencode.managed.plist"),
         ]
     );
+}
+
+#[test]
+fn checks_per_user_managed_preferences_only_for_a_name_that_is_one_path_segment() {
+    let machine = PathBuf::from("/Library/Managed Preferences/ai.opencode.managed.plist");
+    for user in ["", ".", "..", "../../tmp/evil", "a/b", "a\0b"] {
+        assert_eq!(oc_config::discovery::preference_paths(user), [machine.clone()], "{user:?}");
+    }
+    // Posix separators whatever the build (#69173).
+    assert_eq!(
+        oc_config::discovery::preference_paths("alex")[0].to_string_lossy(),
+        "/Library/Managed Preferences/alex/ai.opencode.managed.plist"
+    );
+}
+
+/// The account comes from the user database, never `$USER`: a child with a forged `$USER` still reads its own
+/// account. Upstream checks the same against `/usr/bin/id -un` on macOS only; this runs on any Unix.
+#[cfg(unix)]
+#[test]
+fn reads_the_managed_preferences_account_from_the_effective_user_never_user() {
+    if std::env::var("OCD_HOST_USER_PROBE").is_ok() {
+        println!("probe:{}", oc_config::host::user_name());
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "reads_the_managed_preferences_account_from_the_effective_user_never_user", "--nocapture"])
+        .env("OCD_HOST_USER_PROBE", "1")
+        .env("USER", "../../tmp/evil")
+        .env("LOGNAME", "../../tmp/evil")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let probed = stdout.lines().find_map(|l| l.strip_prefix("probe:")).expect("probe output").to_string();
+    let id = std::process::Command::new("id").arg("-un").output();
+    if let Ok(id) = &id && id.status.success() {
+        assert_eq!(probed, String::from_utf8_lossy(&id.stdout).trim());
+    }
+    assert_ne!(probed, "../../tmp/evil");
 }
 
 #[test]

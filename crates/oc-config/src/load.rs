@@ -156,14 +156,14 @@ fn load_directory_with(directory: &Path, references: &References) -> Result<Vec<
 }
 
 /// `Config.loadPreferences`: a macOS MDM managed preferences plist converted with
-/// `plutil -convert json -o - <plist>` (10 s), MDM payload metadata stripped.
+/// `/usr/bin/plutil -convert json -o - <plist>` (10 s, by absolute path: 2.5.1 #69132), MDM payload metadata stripped.
 pub async fn load_preferences(plist: &Path) -> Vec<Entry> {
     load_preferences_with(plist, &References::default()).await
 }
 
 async fn load_preferences_with(plist: &Path, references: &References) -> Vec<Entry> {
     let source = plist.to_string_lossy().to_string();
-    let run = tokio::process::Command::new("plutil")
+    let run = tokio::process::Command::new("/usr/bin/plutil")
         .args(["-convert", "json", "-o", "-"])
         .arg(plist)
         .stdin(std::process::Stdio::null())

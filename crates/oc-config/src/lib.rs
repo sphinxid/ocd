@@ -7,6 +7,7 @@ pub mod decode;
 pub mod discovery;
 pub mod flag;
 pub mod fold;
+pub mod host;
 pub mod integration;
 pub mod jsonc_edit;
 pub mod legacy;

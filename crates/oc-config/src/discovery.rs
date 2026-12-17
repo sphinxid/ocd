@@ -74,30 +74,71 @@ pub fn claude_disabled() -> bool {
 }
 
 /// Platform system configuration directory (`/Library/Application Support/opencode`,
-/// `/etc/opencode`, `%ProgramData%\opencode`), `ConfigDiscovery.systemDirectory`.
-pub fn system_directory(platform: &str, program_data: Option<&str>) -> PathBuf {
+/// `/etc/opencode`, `C:\ProgramData\opencode`), `ConfigDiscovery.systemDirectory`.
+///
+/// On Windows it is `ProgramData` on the drive Windows runs from (`windows_directory`, read from the kernel), never
+/// `%ProgramData%`: whoever launches ocd sets its environment, and managed policy must not follow it (2.5.1 #69132).
+pub fn system_directory(platform: &str, windows_directory: impl FnOnce() -> String) -> PathBuf {
     match platform {
         "darwin" | "macos" => PathBuf::from("/Library/Application Support/opencode"),
         "win32" | "windows" => {
-            let base = program_data.filter(|p| !p.is_empty()).unwrap_or("C:\\ProgramData");
-            PathBuf::from(format!("{}\\opencode", base.trim_end_matches(['\\', '/'])))
+            let root = win32_root(&windows_directory());
+            PathBuf::from(win32_join(&[&root, "ProgramData", "opencode"]))
         }
         _ => PathBuf::from("/etc/opencode"),
     }
 }
 
-/// The current platform's system configuration directory.
-pub fn platform_system_directory() -> PathBuf {
-    let program_data = std::env::var("ProgramData").ok();
-    system_directory(std::env::consts::OS, program_data.as_deref())
+/// `path.win32.parse(p).root`: `C:\`, `C:`, `\\server\share\`, `\` or nothing.
+fn win32_root(p: &str) -> String {
+    let sep = |c: char| c == '\\' || c == '/';
+    let chars: Vec<char> = p.chars().collect();
+    if chars.len() >= 2 && chars[0].is_ascii_alphabetic() && chars[1] == ':' {
+        return if chars.len() >= 3 && sep(chars[2]) { format!("{}:\\", chars[0]) } else { format!("{}:", chars[0]) };
+    }
+    if chars.len() >= 2 && sep(chars[0]) && sep(chars[1]) {
+        // UNC: `\\server\share\`.
+        let rest: String = chars[2..].iter().collect();
+        let mut parts = rest.splitn(3, sep);
+        if let (Some(server), Some(share)) = (parts.next(), parts.next()) {
+            if !server.is_empty() && !share.is_empty() {
+                return format!("\\\\{server}\\{share}\\");
+            }
+        }
+        return "\\".into();
+    }
+    if chars.first().is_some_and(|c| sep(*c)) {
+        return "\\".into();
+    }
+    String::new()
 }
 
-/// macOS MDM managed preferences plists, most specific first; the first one present wins.
-pub fn preference_paths(user: &str) -> [PathBuf; 2] {
-    [
-        Path::new("/Library/Managed Preferences").join(user).join("ai.opencode.managed.plist"),
-        PathBuf::from("/Library/Managed Preferences/ai.opencode.managed.plist"),
-    ]
+/// `path.win32.join` for a root and plain segments.
+fn win32_join(parts: &[&str]) -> String {
+    let mut out = String::new();
+    for part in parts.iter().filter(|p| !p.is_empty()) {
+        if !out.is_empty() && !out.ends_with(['\\', '/']) && !out.ends_with(':') {
+            out.push('\\');
+        }
+        out.push_str(part);
+    }
+    out.replace('/', "\\")
+}
+
+/// The current platform's system configuration directory.
+pub fn platform_system_directory() -> PathBuf {
+    system_directory(std::env::consts::OS, crate::host::windows_directory)
+}
+
+/// macOS MDM managed preferences plists, most specific first; the first one present wins. Anything but one path
+/// segment could point the per-user plist outside Managed Preferences, so such a name checks the machine one only.
+pub fn preference_paths(user: &str) -> Vec<PathBuf> {
+    let machine = PathBuf::from("/Library/Managed Preferences/ai.opencode.managed.plist");
+    if user.is_empty() || user == "." || user == ".." || user.contains(['/', '\0']) {
+        return vec![machine];
+    }
+    // Posix separators whatever the build (#69173).
+    vec![PathBuf::from(format!("/Library/Managed Preferences/{user}/ai.opencode.managed.plist")), machine]
 }
 
 /// Keys macOS and MDM profiles inject into managed preferences that are not OpenCode config.
@@ -202,11 +243,6 @@ pub fn walk_up(start: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// `os.userInfo().username`.
-fn whoami_user() -> Option<String> {
-    std::env::var("USER").ok().filter(|u| !u.is_empty()).or_else(|| std::env::var("LOGNAME").ok().filter(|u| !u.is_empty()))
-}
-
 fn dedupe(items: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     for item in items {
@@ -284,8 +320,7 @@ pub fn discover(global_config: &Path, home: &Path, directory: &Path, options: &O
     }
     // A custom system directory replaces platform discovery, so it also skips host MDM preferences.
     let preferences = if global_enabled && options.system == System::Platform && cfg!(target_os = "macos") {
-        let user = whoami_user().unwrap_or_else(|| "user".into());
-        preference_paths(&user).into_iter().find(|p| p.is_file())
+        preference_paths(&crate::host::user_name()).into_iter().find(|p| p.is_file())
     } else {
         None
     };
