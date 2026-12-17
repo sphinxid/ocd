@@ -23,7 +23,7 @@ Mapping rules (see README "Generated types"):
   * `number`                       -> `f64` serialized as an integer when integral (JS parity)
   * `number | "Infinity"|...`      -> `JsNumber`
   * `{type: object}`               -> `JsonObject` (`serde_json::Map`)
-  * `additionalProperties: X`      -> `IndexMap<String, X>`
+  * `additionalProperties: X`      -> `IndexMap<String, X>` (with `propertyNames.minLength`, empty keys dropped)
   * `{}` / `not`                   -> `serde_json::Value`
 """
 
@@ -599,6 +599,12 @@ class Gen:
                     attrs.append('serialize_with = "crate::support::ser_opt_map_f64"')
                 else:
                     raise Exception(f"map f64 shape {ty} at {name}.{pname}")
+            names = pschema.get("propertyNames") if isinstance(pschema, dict) else None
+            if isinstance(names, dict) and names.get("minLength", 0) >= 1:
+                # 2.5.1 `Config.Patch.agents`, `Record(NonEmptyString, …)`: an empty key is an excess key Effect
+                # drops without decoding its value.
+                assert ty.startswith("Option<indexmap::IndexMap<String, "), (name, pname, ty)
+                attrs.append('deserialize_with = "crate::support::de_opt_map_nonempty_keys"')
             doc = pschema.get("description") if isinstance(pschema, dict) else None
             fields.append((fid, ty, attrs, doc))
         if flatten_extra:

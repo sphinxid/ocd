@@ -432,8 +432,14 @@ fn check(schema: &Value, name: Option<&str>, v: &Value, path: &mut Vec<Seg>) -> 
                 }
             }
             if let Some(extra) = schema.get("additionalProperties").filter(|a| a.is_object()) {
+                // A record's key schema (`propertyNames`, 2.5.1's `Config.Patch.agents`): a key that fails it is an
+                // excess key, which Effect drops without checking its value.
+                let names = schema.get("propertyNames");
                 for (key, x) in obj {
                     if props.is_some_and(|p| p.contains_key(key)) {
+                        continue;
+                    }
+                    if names.is_some_and(|n| check(n, None, &Value::String(key.clone()), &mut Vec::new()).is_err()) {
                         continue;
                     }
                     path.push(Seg::Key(key.clone()));
@@ -823,5 +829,10 @@ mod tests {
             call(json!({"sessionID": "ses_1", "name": "t", "arguments": [1]})).unwrap(),
             "Expected object | null\n  at [\"arguments\"]"
         );
+        // `Config.Patch.agents` is `Record(NonEmptyString, …)`: an empty agent ID is an excess key, dropped unchecked.
+        let patch = |body: Value| msg("experimental.config.update", body);
+        assert_eq!(patch(json!({"agents": {"": "a/b", "x": {"model": "a/b#c"}}})), None);
+        assert_eq!(patch(json!({"agents": {"": {"model": "bad"}}})), None);
+        assert_eq!(patch(json!({"agents": {"x": "a/b"}})).unwrap(), "Expected object\n  at [\"agents\"][\"x\"]");
     }
 }

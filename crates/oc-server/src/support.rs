@@ -115,6 +115,21 @@ pub fn de_double_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserial
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
+/// An optional record keyed by a non-empty string (`Record(NonEmptyString, V)`): an empty key is an excess key, dropped
+/// before its value is decoded.
+pub fn de_opt_map_nonempty_keys<'de, D: Deserializer<'de>, V: serde::de::DeserializeOwned>(
+    deserializer: D,
+) -> Result<Option<indexmap::IndexMap<String, V>>, D::Error> {
+    let Some(raw) = Option::<indexmap::IndexMap<String, serde_json::Value>>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    raw.into_iter()
+        .filter(|(key, _)| !key.is_empty())
+        .map(|(key, value)| V::deserialize(value).map(|v| (key, v)).map_err(serde::de::Error::custom))
+        .collect::<Result<_, _>>()
+        .map(Some)
+}
+
 /// `Vec<f64>` variant of [`ser_f64`].
 pub fn ser_vec_f64<S: Serializer>(value: &[f64], serializer: S) -> Result<S::Ok, S::Error> {
     use serde::ser::SerializeSeq;
@@ -352,5 +367,16 @@ mod tests {
         let n: JsNumber = serde_json::from_str("2.5").unwrap();
         assert_eq!(n.0, 2.5);
         assert!(serde_json::from_str::<JsNumber>("\"x\"").is_err());
+    }
+
+    #[test]
+    fn a_non_empty_key_record_drops_the_empty_key_unchecked() {
+        use crate::generated::ConfigPatch;
+        let patch: ConfigPatch = serde_json::from_str(r#"{"agents":{"":"a/b","x":{"model":"a/b#c"}}}"#).unwrap();
+        let agents = patch.agents.unwrap();
+        assert_eq!(agents.keys().collect::<Vec<_>>(), ["x"]);
+        assert_eq!(agents["x"].model, Some(Some("a/b#c".to_string())));
+        assert_eq!(serde_json::from_str::<ConfigPatch>(r#"{"agents":null}"#).unwrap().agents, None);
+        assert!(serde_json::from_str::<ConfigPatch>(r#"{"agents":{"x":"a/b"}}"#).is_err());
     }
 }

@@ -2258,7 +2258,7 @@ pub type ConfigModelShort = String;
 pub struct ConfigPatch {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::support::de_double_option")]
     pub shell: Option<Option<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::support::de_opt_map_nonempty_keys")]
     pub agents: Option<indexmap::IndexMap<String, ConfigPatchAgentsValue>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub experimental: Option<ConfigPatchExperimental>,
