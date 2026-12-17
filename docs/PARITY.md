@@ -27,7 +27,7 @@ export PATH=$HOME/.cargo/bin:$PATH
 cargo build -p ocd                          # debug build is enough
 python3 scripts/parity.py --list            # scenarios and groups
 python3 scripts/parity.py -q                # everything (about 2.5 hours; split it with --group to run shards side by side)
-python3 scripts/parity.py --group session   # one group: loop session permission form readonly errors cli plugin websocket stop todo wire22 goal compaction tools22 tools227 hg browser shell225 api225 api227 claude session225 automation image artifact media wire227 run227 mcp227 acp session243 local api230 freeform230 auth230 subagent codemode230 codemode231 tls230 api231 providers231 daemon231 partrows mcpopt231 mcp241 warming231 console231 clientmcp231 fcm231 fcm245 wire241 session241 video claude241 api243 cli243 providers243 mcp243 space243 push243 session245 providers245 mcp245 tools245 opt245 optmcp245 cma245 stream245 automation246 codemode246 providers246 media246 fcm246 context246 artifact246 opt246 cma246 repl246 resume246 foundation251 instructions251 ai251 catalog251 config251 mcp251 copilot251 claude251 google251
+python3 scripts/parity.py --group session   # one group: loop session permission form readonly errors cli plugin websocket stop todo wire22 goal compaction tools22 tools227 hg browser shell225 api225 api227 claude session225 automation image artifact media wire227 run227 mcp227 acp session243 local api230 freeform230 auth230 subagent codemode230 codemode231 tls230 api231 providers231 daemon231 partrows mcpopt231 mcp241 warming231 console231 clientmcp231 fcm231 fcm245 wire241 session241 video claude241 api243 cli243 providers243 mcp243 space243 push243 session245 providers245 mcp245 tools245 opt245 optmcp245 cma245 stream245 automation246 codemode246 providers246 media246 fcm246 context246 artifact246 opt246 cma246 repl246 resume246 foundation251 instructions251 ai251 catalog251 config251 mcp251 copilot251 claude251 google251 codemode251
 python3 scripts/parity.py 'loop_*' cli_run  # by name or glob
 ```
 
@@ -301,6 +301,30 @@ again; a fork from before the parent's compaction (the newest context in its sys
 revert that sends a source's removal again; and reverting between entering and leaving the plan agent. Against the
 2.4.6 binary the first and third scenarios differ, as they should.
 **2.5.1 Copilot and the local agent CLI (batch S4; debug build, 2026-12-17):** against the official 2.5.1 binary, the new `copilot251` and `claude251` groups are **5 of 5 identical but for the Code Mode `execute` description** (2.5.1's shorter text, batch S8): the account's Auto tiers from `/meta` as the Auto variants, the router called with `tier`, a pick per tier, a tier the account lacks and a route with nothing to keep failing as `unknown`, a compaction keeping the last pick; the standard tiers after a failed `/meta` read; PDF input only on Messages and Responses, synced and from models.dev; and the local agent CLI's spent plan as `provider.quota` (with `retryAfterMs: 0` for a window that already reset, without it when the CLI names no window) while another failure stays `provider.unknown`. Against the 2.4.6 binary all five differ. The Copilot syncs are now recorded by path (2.5.1 reads `/models` and `/meta` side by side, each on its own trace). With 2.5.1, `plugin_copilot`, `claude_errors` and `claude_accounts` differ only in the `execute` description, `plugin_copilot_unsynced` also in the free title model (the catalog, S5), and `plugin_copilot_auto` sends the same Copilot requests, but 2.5.1 has already woken the parent session with its child's `<background-result>` when the scenario reads the messages. A `COPILOT_GITHUB_TOKEN` connection is not compared: its account lookup needs api.github.com, which the dead proxy keeps out of reach.
+**2.5.1 Code Mode surface (batch S8; debug build, 2026-12-17):** against the official 2.5.1 binary, the new
+`codemode251` group is **8 of 8 identical**: the shorter execute descriptions (plain, and full Code Mode with the REPL
+line); two fetches a failed sibling call stops, and one still pending when the script returns, recorded `interrupted`
+rather than `error`; a full Code Mode script's rows with each call's own metadata (a read's `truncated`; an edit's diffs
+left out, which leaves it none) while a durable shell call's row keeps none and its capped input, as upstream's durable
+phases do; `fetch` with `redirect: "manual"` (the 301 and 307 themselves), `"error"` (a `TypeError` naming the URL) and
+any other value followed; 14 searches over plugin tools described in Chinese, French, Japanese, Thai, Russian and German
+(words from ICU's dictionaries, a decomposed accent, other cases); a plugin tool whose Code Mode input adds a field,
+repaired against it when the model calls it at the top level as when a program does; and `std:` imports (psychoscript
+0.16, S16). The first run differed in three scenarios: progress updates thinned by the 100 ms throttle at different
+points (the redirect scenario now leaves progress out, as `fcm231` does), a durable shell call's row carrying metadata
+(fixed) and, in a variant with two shells a failing read stops, upstream's `experimental.job.updated` for the shells'
+cancelled jobs (the durable phases' `cancel`, which ocd has no counterpart for; 2.4.6 does the same, so the scenario
+uses fetches). As regressions, `codemode230` (2 of 2), `codemode231` (4 of 4; `codemode231_nested_permission` differed
+once in a loaded shard and is identical alone), `codemode246` (5 of 5), `plugin_tool_repair` and
+`tools22_repair_codemode_mcp` are identical, and `repl246` is 2 of 3 (`repl246_fork_revert_remove` differs in 2.5.1's
+REPL reset notices after a fork and a revert, S17); `fcm231_env_flag` and `fcm245_bun` now differ only in where a
+foreground script's `experimental.job.updated` lands among the usage updates (the nested `read`'s row metadata is
+identical), as do `fcm231_tools` (with the two parallel shells' job order) and `fcm246_handoff_refuses_scripts` and
+`fcm246_cancel_foreground_script`; `fcm231_all_flags` differs in the REPL's warm-empty notice (S17),
+`fcm246_restart_foreground_script` in `seq` numbers (as under 2.4.6); `fcm231_slow_script`, `fcm231_background_request`,
+`fcm245_cancel`, `fcm246_restart_background_script`, `fcm246_cancel_background_script` and `fcm246_direct_shell` are
+identical, and `fcm245_background_input` is identical alone (it differed in the loaded shard).
+
 **2.5.1 AI wire and video jobs (batch S3; debug build, 2026-12-17):** against the official 2.5.1 binary, the new `ai251` group is **8 of 8 identical**: Chat and Responses refusals failing the step as `content-filter` (raw `refusal`) with their text kept, a refusal cut at `length`; a Workers AI tool-call-only message replayed with `content: ""` and the same history sent to an OpenAI-compatible model with `null`; a plugin's sampling options with `temperature` dropped for a model whose config says `capabilities.temperature: false`; a 408 `user_request_timeout` compacting and the turn continuing, a plain 408 retried; a string `provider` setting kept out of the body and OpenRouter's object sent; xAI video jobs that report `warming_up` (failed at once with `xAI Video reported an unknown job status`), a failure with and without a code, and `expired`; and `POST /generate/decisions` on `openai/decisions`. The harness masks 2.5.x versions now (the session's `version` and the User-Agent), as it did up to 2.4.6.
 **2.5.1 config, policy and pairing (batch S2; debug build, 2026-12-17):** against the official 2.5.1 binary, the new
 `config251` group is **5 of 5 identical**: the config patch for native and V1 agent blocks and the two new
