@@ -138,11 +138,12 @@ def record_requests(ctx):
     The credential's switch syncs the model list at every loaded location running the plugin: the project and the
     global config location credential creation boots, so two identical syncs. Upstream sometimes sends a third:
     that location's plugin also syncs when it finishes activating, and whether its switch subscription exists by
-    then is a race. Identical syncs are recorded once, with whether there were at least two."""
+    then is a race. Identical syncs are recorded once, with whether there were at least two. Since 2.5.1 each sync
+    reads the model list and the Auto tiers (`/meta`) side by side, so syncs are ordered by path."""
     order = {"GET": 0, "title": 1, "main": 2, "POST": 3}
     out = []
     syncs = 0
-    for r in sorted(ctx.mock.requests, key=lambda r: (order.get(r["kind"], 3), r["at"])):
+    for r in sorted(ctx.mock.requests, key=lambda r: (order.get(r["kind"], 3), r["path"] if r["kind"] == "GET" else "", r["at"])):
         headers = {k.lower(): v for k, v in r["headers"].items() if k.lower() not in TRANSPORT_HEADERS}
         entry = {"kind": r["kind"], "path": r["path"], "headers": dict(sorted(headers.items())), "body": r["body"]}
         if r["kind"] == "GET":
