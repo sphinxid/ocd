@@ -256,7 +256,11 @@ impl ShellTool {
     async fn cancelled(&self, ctx: &ToolContext, info: &oc_schema::message::ShellInfo, job_id: &str) -> ToolError {
         let _ = self.service.stop(&info.id, oc_schema::message::ShellStatus::Killed);
         // The stop escalates to SIGKILL on its own; the session does not wait for that to settle the call.
-        let result = self.service.result_within(info, Some(INTERRUPT_WAIT), ctx.config.max_lines(), ctx.config.max_bytes()).await;
+        let redactor = ctx.host.secret_redactor();
+        let result = self
+            .service
+            .result_with(info, Some(INTERRUPT_WAIT), ctx.config.max_lines(), ctx.config.max_bytes(), redactor.as_deref())
+            .await;
         // The stopped job settles from the same exit (`completed`, as upstream's job fiber sees the exit first); this
         // only releases it. A command still running is cancelled with its job.
         if result.info.status != oc_schema::message::ShellStatus::Running {
@@ -438,6 +442,12 @@ async fn unanalyzable(ctx: &ToolContext, command: &str, opaque: &parse::OpaqueEr
         .map_err(super::perm(leaf))
 }
 
+/// The session location's secret redactor, read when asked.
+fn redaction(ctx: &ToolContext) -> Redaction {
+    let host = ctx.host.clone();
+    Arc::new(move || host.secret_redactor())
+}
+
 /// A shell command's job run and the structured result it settles with (`startJob`).
 pub struct ShellJob {
     pub run: futures::future::BoxFuture<'static, Result<String, String>>,
@@ -447,13 +457,26 @@ pub struct ShellJob {
 /// `startJob`'s run: waits for the command's result and renders it. Dropping the run before it settles (its job
 /// cancelled or its registry closing) stops the command, keeping it and its output file, unless the server is
 /// handing its daemon over. `timeout` is the call's final timeout, for the timed-out notice.
-pub fn job(service: Arc<ShellService>, started: oc_schema::message::ShellInfo, max_lines: usize, max_bytes: usize, timeout: Option<Arc<AtomicU64>>) -> ShellJob {
+/// Where a shell job gets the secret redactor its result is scrubbed with, when the command ends.
+pub type Redaction = Arc<dyn Fn() -> Option<Arc<crate::redact::Redactor>> + Send + Sync>;
+
+pub fn job(
+    service: Arc<ShellService>,
+    started: oc_schema::message::ShellInfo,
+    max_lines: usize,
+    max_bytes: usize,
+    timeout: Option<Arc<AtomicU64>>,
+    redaction: Option<Redaction>,
+) -> ShellJob {
     let (settled_tx, settled) = tokio::sync::watch::channel::<Option<ShellOutput>>(None);
     let guard = StopOnDrop { service: service.clone(), id: started.id.clone(), armed: true, job: None };
     let run = async move {
         // The whole guard moves into the run, so dropping the run drops it.
         let mut guard = guard;
-        let result = service.result(&started, max_lines, max_bytes).await;
+        // Waits for the exit first, so the redactor covers secrets set while the command ran.
+        let _ = service.wait(&started.id).await;
+        let redactor = redaction.and_then(|redaction| redaction());
+        let result = service.result_with(&started, None, max_lines, max_bytes, redactor.as_deref()).await;
         guard.armed = false;
         if result.capture.is_none() {
             return Err("Command failed".to_string());
@@ -727,7 +750,7 @@ impl ShellTool {
         // so the notices say how long it waited.
         let final_timeout = Arc::new(AtomicU64::new(final_timeout));
         let ShellJob { run, settled: settled_rx } =
-            job(self.service.clone(), info.clone(), ctx.config.max_lines(), ctx.config.max_bytes(), Some(final_timeout.clone()));
+            job(self.service.clone(), info.clone(), ctx.config.max_lines(), ctx.config.max_bytes(), Some(final_timeout.clone()), Some(redaction(&ctx)));
         if mode.automation {
             // The command runs until it exits (or its timeout stops it); an interrupt drops the run, which stops it.
             let ran = tokio::select! {

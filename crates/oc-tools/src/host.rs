@@ -426,6 +426,12 @@ pub trait ToolHost: Send + Sync {
         Err(unsupported("forms"))
     }
 
+    /// The secret redactor of the session's location while `env_secrets` is on and a secret is set (2.5.1): the shell
+    /// service scrubs command output with it. `None` scrubs nothing.
+    fn secret_redactor(&self) -> Option<std::sync::Arc<crate::redact::Redactor>> {
+        None
+    }
+
     /// The web search service of the session's location (`None`: the tool's own service).
     fn websearch(&self) -> Option<std::sync::Arc<crate::websearch::WebSearch>> {
         None

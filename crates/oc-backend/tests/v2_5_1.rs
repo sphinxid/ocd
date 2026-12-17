@@ -1,6 +1,7 @@
 //! opencode 2.5.1 API behaviour in a release build that the foundation batch brings: the flag route's three flags,
 //! and the `experimental.secret.*` and `experimental.mcp.app.*` routes while their flags are off (their requests
-//! decoded first). Bodies were checked against the 2.5.1 binary.
+//! decoded first), and the secret store behind the routes once `env_secrets` is on (S11). Bodies were checked against
+//! the 2.5.1 binary.
 
 mod common;
 
@@ -92,9 +93,10 @@ async fn secret_routes_are_forbidden_while_env_secrets_is_off() {
         invalid("Query", "Missing key\n  at [\"scope\"]")
     );
 
-    // Where the request's location turns the flag on, the routes pass the gate (the store comes in a later batch).
+    // Where the request's location turns the flag on, the routes pass the gate.
     let on = sub(&h, "secrets", json!({ "env_secrets": true }));
-    assert_ne!(h.req_in(Some(&on), "GET", "/api/experimental/secret", None).await.status, 403);
+    let r = h.req_in(Some(&on), "GET", "/api/experimental/secret", None).await;
+    assert_eq!(res(&r), (200, json!({ "data": [] })));
 }
 
 /// `McpTool.appResource`/`appCall` (2.5.1): with `mcp_apps` off, a 403 before the session or server is looked up,
@@ -125,4 +127,71 @@ async fn mcp_app_routes_are_forbidden_while_mcp_apps_is_off() {
         res(&post("call", json!({ "sessionID": sid, "name": "tool", "arguments": [1] })).await),
         invalid("Payload", "Expected object | null\n  at [\"arguments\"]")
     );
+}
+
+/// `server/test/env-secret.test.ts` "gates env secrets behind experimental.env_secrets and supports write-only CRUD
+/// once enabled": off in a release build until `PATCH /api/experimental/config` turns it on; then a global and a
+/// project secret of one name, the project's rotated under the same ID, listed without any value, the project's
+/// removed, a project secret without its project refused (`env_secret_invalid`), and locked again once turned off.
+#[tokio::test]
+async fn secret_routes_store_write_only_secrets_once_env_secrets_is_on() {
+    let h = harness();
+    let project_id = h.get("/api/location").await.json()["project"]["id"].as_str().unwrap().to_string();
+    let (global, project, rotated) = ("sk_global_top_secret_1234", "sk_project_top_secret_5678", "sk_project_rotated_9999");
+    let set = |body: Value| h.req("PUT", "/api/experimental/secret", Some(body));
+    let list_path = format!("/api/experimental/secret?projectID={project_id}");
+    let list = || h.get(&list_path);
+    assert_eq!(res(&list().await), forbidden(SECRETS_OFF));
+    assert_eq!(res(&set(json!({ "name": "ELEVENLABS_API_KEY", "value": global, "scope": "global" })).await), forbidden(SECRETS_OFF));
+
+    let r = h.req("PATCH", "/api/experimental/config", Some(json!({ "experimental": { "env_secrets": true } }))).await;
+    assert_eq!(r.status.as_u16(), 204, "{:?}", String::from_utf8_lossy(&r.body));
+
+    let r = set(json!({ "name": "ELEVENLABS_API_KEY", "value": global, "scope": "global" })).await;
+    let created_global = r.json()["data"].clone();
+    assert_eq!((created_global["name"].as_str(), created_global["scope"].as_str()), (Some("ELEVENLABS_API_KEY"), Some("global")));
+    assert!(!String::from_utf8_lossy(&r.body).contains(global));
+    let r = set(json!({ "name": "ELEVENLABS_API_KEY", "value": project, "scope": "project", "projectID": project_id })).await;
+    let created_project = r.json()["data"].clone();
+    assert_eq!(created_project["scope"], "project");
+    assert_eq!(created_project["projectID"], project_id.as_str());
+    assert!(!String::from_utf8_lossy(&r.body).contains(project));
+    let r = set(json!({ "name": "ELEVENLABS_API_KEY", "value": rotated, "scope": "project", "projectID": project_id })).await;
+    assert_eq!(r.json()["data"]["id"], created_project["id"]);
+    assert!(!String::from_utf8_lossy(&r.body).contains(rotated));
+    assert_eq!(
+        r.json()["data"].as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["id", "name", "scope", "projectID", "timeCreated", "timeUpdated"]
+    );
+
+    let r = list().await;
+    assert_eq!(r.json()["data"].as_array().unwrap().len(), 2);
+    let text = String::from_utf8_lossy(&r.body).into_owned();
+    assert!(![global, project, rotated].iter().any(|v| text.contains(v)), "{text}");
+
+    let r = h.req("DELETE", &format!("/api/experimental/secret?name=ELEVENLABS_API_KEY&scope=project&projectID={project_id}"), None).await;
+    assert_eq!(r.status.as_u16(), 204);
+    let after = list().await.json()["data"].clone();
+    assert_eq!(after.as_array().unwrap().len(), 1);
+    assert_eq!(after[0]["scope"], "global");
+
+    assert_eq!(
+        res(&set(json!({ "name": "MISSING_PROJECT_KEY", "value": "some_value", "scope": "project" })).await),
+        (
+            400,
+            json!({ "_tag": "InvalidRequestError", "message": "projectID is required for project-scoped secrets", "kind": "env_secret_invalid", "field": "projectID" })
+        )
+    );
+    assert_eq!(
+        res(&set(json!({ "name": "PATH", "value": "/evil/bin", "scope": "global" })).await),
+        (
+            400,
+            json!({ "_tag": "InvalidRequestError", "message": "Environment variable name is reserved: PATH", "kind": "env_secret_invalid", "field": "name" })
+        )
+    );
+
+    // Turning the experiment back off locks the routes again at once.
+    let r = h.req("PATCH", "/api/experimental/config", Some(json!({ "experimental": { "env_secrets": false } }))).await;
+    assert_eq!(r.status.as_u16(), 204);
+    assert_eq!(res(&list().await), forbidden(SECRETS_OFF));
 }

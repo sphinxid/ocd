@@ -185,7 +185,9 @@ impl Engine {
         notification_id: Option<String>,
         limits: (usize, usize),
     ) {
-        let job = oc_tools::tools::shell::job(self.shell.clone(), info.clone(), limits.0, limits.1, None);
+        let key = self.app.sessions.get(session_id).ok().map(|s| s.location.directory).unwrap_or_default();
+        let redaction = crate::env_secret::redaction(&self.app.plugins, &key);
+        let job = oc_tools::tools::shell::job(self.shell.clone(), info.clone(), limits.0, limits.1, None, Some(redaction));
         let started = self.app.jobs.start_input(crate::job::StartInput {
             id: info.id.clone(),
             kind: "shell".into(),

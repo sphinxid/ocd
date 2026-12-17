@@ -37,7 +37,7 @@ use crate::location::Location;
 
 /// Built-in (internal) plugin ids in activation order (`core/src/plugin/internal.ts` `pre`, the
 /// provider and web-search plugins, `post`), as `plugin.list` reports them.
-pub const BUILTIN_PLUGINS: [&str; 105] = [
+pub const BUILTIN_PLUGINS: [&str; 106] = [
     "opencode.tool.input.repair",
     "opencode.config.worktree",
     "opencode.config.mcp",
@@ -99,6 +99,8 @@ pub const BUILTIN_PLUGINS: [&str; 105] = [
     "opencode.prompt.verbosity",
     "opencode.prompt.identity",
     "opencode.tool.edit",
+    // 2.5.1: write-only environment secrets (`env_secrets`, opt-in only); nothing without its flag.
+    "opencode.tool.env-secret",
     "opencode.tool.glob",
     "opencode.tool.grep",
     "opencode.tool.image-generate",
@@ -159,7 +161,7 @@ pub const BUILTIN_PLUGINS: [&str; 105] = [
 ];
 
 /// Index of the first `post` internal plugin in [`BUILTIN_PLUGINS`].
-const POST_START: usize = 85;
+const POST_START: usize = 86;
 
 /// The ocd-native internal plugins in upstream order.
 pub fn internal_plugins() -> InternalPlugins {
@@ -257,6 +259,7 @@ pub fn tool_plugin(tool: &dyn Tool) -> Option<&'static str> {
     Some(match tool.name() {
         "patch" => "opencode.tool.patch",
         "edit" => "opencode.tool.edit",
+        crate::env_secret::TOOL if tool.options().namespace.is_none() => crate::env_secret::PLUGIN_ID,
         "glob" => "opencode.tool.glob",
         "grep" => "opencode.tool.grep",
         oc_tools::tools::image_generate::NAME => "opencode.tool.image-generate",
@@ -411,6 +414,8 @@ pub struct Plugins {
     pub browsers: Arc<crate::browser::Browsers>,
     /// The built-in session warming plugin (`opencode.warming`).
     pub warming: Arc<crate::warming::Warming>,
+    /// The write-only environment secrets (`env_secrets`) that `opencode.tool.env-secret` injects and scrubs.
+    pub env_secrets: Arc<crate::env_secret::EnvSecrets>,
     /// The built-in Claude Agent provider plugin (`opencode.provider.claude-agent`).
     pub claude: Arc<crate::claude_agent::ClaudeAgent>,
     /// The built-in LM Studio, Ollama and vLLM discovery plugins.
@@ -475,6 +480,7 @@ impl Plugins {
             global,
             claude: crate::claude_agent::ClaudeAgent::new(db.clone(), bus.clone(), me.clone()),
             local: crate::local_providers::LocalProviders::new(bus.clone(), me.clone()),
+            env_secrets: Arc::new(crate::env_secret::EnvSecrets::new(db.clone(), bus.clone())),
             db,
             copilot: crate::copilot::Copilot::new(bus.clone(), version),
             account_models: crate::account_models::AccountModels::new(bus.clone(), version),
@@ -1348,8 +1354,15 @@ impl Plugins {
         }
     }
 
-    /// `shell.create.before`: plugins may rewrite the command, cwd, timeout, shell and env.
+    /// The latest location with this key, as the plugins last saw it.
+    pub fn location(&self, key: &str) -> Option<Arc<Location>> {
+        self.locations.lock().get(key).and_then(|state| state.location.clone())
+    }
+
+    /// `shell.create.before`: the built-in env secret plugin adds the location's secrets to the environment (2.5.1,
+    /// `env_secrets`), then plugins may rewrite the command, cwd, timeout, shell and env.
     pub async fn shell_before(&self, key: &str, invocation: &mut oc_tools::host::ShellInvocation) -> Result<(), String> {
+        crate::env_secret::inject(self, key, &mut invocation.env);
         if !self.has_hook(key, "shell.create.before", None) {
             return Ok(());
         }

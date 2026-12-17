@@ -2975,6 +2975,7 @@ dependencies = [
 name = "oc-tools"
 version = "2.4.6"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "async-trait",
  "base64 0.22.1",

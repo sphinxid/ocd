@@ -94,8 +94,10 @@ impl Engine {
         let entries = &location.entries;
         let max_lines = oc_config::fold::tool_output(entries).and_then(|t| t.max_lines).unwrap_or(2000) as usize;
         let max_bytes = oc_config::fold::tool_output(entries).and_then(|t| t.max_bytes).unwrap_or(51200) as usize;
-        let terminal = self.shell.result(&started, max_lines, max_bytes).await;
-        let preview = self.shell.output(&started.id, None, Some(1024 * 1024)).unwrap_or(oc_schema::message::ShellOutput {
+        let _ = self.shell.wait(&started.id).await;
+        let redactor = crate::env_secret::shell_redactor(&self.app.plugins, &location.key);
+        let terminal = self.shell.result_with(&started, None, max_lines, max_bytes, redactor.as_deref()).await;
+        let preview = self.shell.output_with(&started.id, None, Some(1024 * 1024), redactor.as_deref()).unwrap_or(oc_schema::message::ShellOutput {
             output: result::MISSING.into(),
             cursor: 0,
             size: 0,

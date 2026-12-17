@@ -874,6 +874,12 @@ impl Engine {
             let _ = registry.namespace(crate::automation::tools::namespace());
             crate::plugins::insert_tools(&mut registry, crate::automation::PLUGIN_ID, crate::automation::tools::tools(&self.automations));
         }
+        // `opencode.tool.env-secret` adds `request_secret` while `env_secrets` is on (2.5.1, opt-in only).
+        if oc_config::flag::enabled(&location.entries, crate::env_secret::FLAG)
+            && self.app.plugins.enabled(key).is_none_or(|enabled| enabled.iter().any(|e| e == crate::env_secret::PLUGIN_ID))
+        {
+            crate::plugins::insert_tools(&mut registry, crate::env_secret::PLUGIN_ID, vec![crate::env_secret::RequestSecretTool::new(&self.app)]);
+        }
         // `opencode.tool.cancel` adds `cancel` only with `full_codemode` (2.4.5).
         if full_codemode(&location.entries)
             && self.app.plugins.enabled(key).is_none_or(|enabled| enabled.iter().any(|e| e == crate::cancel_tool::PLUGIN_ID))
@@ -1007,6 +1013,8 @@ impl Engine {
                 &g.tmp.display().to_string(),
             ),
             cwd_instructions,
+            // `core/secrets` (2.5.1, `env_secrets`).
+            crate::env_secret::instruction_source(&self.app.plugins, location),
         ];
         let entries: Vec<(String, Option<String>)> = self.app.db.with(|c| {
             let mut s = c.prepare("SELECT key, value FROM instruction_entry WHERE session_id = ? ORDER BY key")?;
@@ -2680,6 +2688,10 @@ impl oc_tools::registry::ExecuteHooks for CoreHooks {
         }
         if let Some(plan) = &self.plan {
             plan.after(tool, input, result, ctx).await;
+        }
+        // `opencode.tool.env-secret` scrubs the location's secrets from every result and failure (2.5.1).
+        if let Some(redactor) = crate::env_secret::tool_redactor(&self.plugins, &self.key) {
+            crate::env_secret::scrub_result(&redactor, result);
         }
         // The OpenCode Console plugin watches what a finished shell command started.
         if tool == "shell"

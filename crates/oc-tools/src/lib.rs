@@ -16,6 +16,7 @@ pub mod mime;
 mod mime_db;
 pub mod patch;
 pub mod policy;
+pub mod redact;
 pub mod registry;
 pub mod repair;
 pub mod ripgrep;

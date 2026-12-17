@@ -265,6 +265,8 @@ pub struct Store<'a> {
     pub running: bool,
     /// The file's bytes in `[start, start + length)`.
     pub read: &'a dyn Fn(u64, u64) -> Vec<u8>,
+    /// The location's secret redactor while `env_secrets` is on (2.5.1 #68325): the capture never shows a secret.
+    pub redactor: Option<&'a crate::redact::Redactor>,
 }
 
 /// `formatSize`: bytes under 1 KB, whole KB, or MB with one decimal (JS `toFixed(1)`, which rounds ties up).
@@ -337,7 +339,11 @@ pub fn capture(store: &Store<'_>, max_lines: usize, max_bytes: usize, file: &str
         && newlines_in(whole) + u64::from(!(whole.last() == Some(&b'\n') || whole.is_empty())) <= max_lines as u64
     {
         let stopped_early = stopped_early();
-        let text = String::from_utf8_lossy(whole);
+        let raw = String::from_utf8_lossy(whole);
+        let text = match store.redactor.filter(|r| r.active()) {
+            Some(redactor) => std::borrow::Cow::Owned(redactor.text(&raw)),
+            None => raw,
+        };
         // One blank line before the notice, whether or not the output ended with a newline.
         let shown = if !stopped_early.is_empty() { text.strip_suffix('\n').unwrap_or(&text) } else { &text };
         let output = if shown.is_empty() { stopped_early.trim_start().to_string() } else { format!("{shown}{stopped_early}") };
@@ -359,7 +365,20 @@ pub fn capture(store: &Store<'_>, max_lines: usize, max_bytes: usize, file: &str
         Some(newlines) if !(size > 0 && tail.is_empty()) => Some(newlines + u64::from(tail.last() != Some(&b'\n'))),
         _ => None,
     };
-    let output = [String::from_utf8_lossy(ends.start).into_owned(), cut_note(&ends, total, file), String::from_utf8_lossy(ends.end).into_owned()]
+    let mut start_text = String::from_utf8_lossy(ends.start).into_owned();
+    let mut end_text = String::from_utf8_lossy(ends.end).into_owned();
+    if let Some(redactor) = store.redactor.filter(|r| r.active()) {
+        // Each end is scrubbed with the bytes next to its cut, so a secret the cut splits is still redacted.
+        let overlap = redactor.max_needle_length() as u64;
+        let start_suffix_len = (size - ends.start.len() as u64).min(overlap);
+        let end_abs_start = size - ends.end.len() as u64;
+        let end_prefix_start = end_abs_start.saturating_sub(overlap);
+        let start_suffix = if start_suffix_len > 0 { read(ends.start.len() as u64, start_suffix_len) } else { Vec::new() };
+        let end_prefix = if end_abs_start > end_prefix_start { read(end_prefix_start, end_abs_start - end_prefix_start) } else { Vec::new() };
+        start_text = redactor.window("", &start_text, &String::from_utf8_lossy(&start_suffix), true);
+        end_text = redactor.window(&String::from_utf8_lossy(&end_prefix), &end_text, "", true);
+    }
+    let output = [start_text, cut_note(&ends, total, file), end_text]
         .into_iter()
         .filter(|part| !part.is_empty())
         .map(|part| {
@@ -489,8 +508,27 @@ mod tests {
     /// The capture of a whole file `content` of an exited command, as the service reads it.
     fn capture_of(content: &[u8], max_lines: usize, max_bytes: usize) -> Capture {
         let read = |start: u64, length: u64| content[start as usize..(start + length) as usize].to_vec();
-        let store = Store { written: content.len() as u64, newlines: Some(newlines_in(content)), error: None, running: false, read: &read };
+        let store = Store { written: content.len() as u64, newlines: Some(newlines_in(content)), error: None, running: false, read: &read, redactor: None };
         capture(&store, max_lines, max_bytes, "/f")
+    }
+
+    /// 2.5.1 (#68325, `env_secrets`): a whole capture is scrubbed; a cut one scrubs each end with the bytes past its
+    /// cut, so a secret the cut splits shows as redacted at both ends, never as a fragment.
+    #[test]
+    fn scrubs_secrets_from_whole_and_cut_output() {
+        let redactor = crate::redact::Redactor::new([("API_KEY", "secret_value_42")], []);
+        let content = b"key=secret_value_42\n";
+        let read = |start: u64, length: u64| content[start as usize..(start + length) as usize].to_vec();
+        let store = Store { written: content.len() as u64, newlines: Some(1), error: None, running: false, read: &read, redactor: Some(&redactor) };
+        assert_eq!(capture(&store, 2000, 51200, "/f").output, "key=[REDACTED:API_KEY]\n");
+        // One long line: 8 bytes kept at each end, the secret split by both cuts.
+        let content = b"aaaasecret_value_42zzzzsecret_value_42bb";
+        let read = |start: u64, length: u64| content[start as usize..(start + length) as usize].to_vec();
+        let store = Store { written: content.len() as u64, newlines: Some(0), error: None, running: false, read: &read, redactor: Some(&redactor) };
+        let output = capture(&store, 2000, 16, "/f").output;
+        assert!(!output.contains("secret") && !output.contains("_42"), "{output}");
+        assert!(output.starts_with("aaaa[REDACTED:API_KEY]\n\n["), "{output}");
+        assert!(output.ends_with("]\n\n[REDACTED:API_KEY]bb"), "{output}");
     }
 
     #[test]
@@ -554,17 +592,17 @@ mod tests {
     fn running_output_and_unknown_line_counts() {
         let content = "ab€".as_bytes();
         let read = |start: u64, length: u64| content[start as usize..(start + length) as usize].to_vec();
-        let partial = Store { written: 4, newlines: Some(0), error: None, running: true, read: &read };
+        let partial = Store { written: 4, newlines: Some(0), error: None, running: true, read: &read, redactor: None };
         assert_eq!(capture(&partial, 2000, 51200, "/f").output, "ab");
         let big = format!("{}\n{}", "y".repeat(17 * 1024 * 1024), "line\n".repeat(10));
         let read = |start: u64, length: u64| big.as_bytes()[start as usize..(start + length) as usize].to_vec();
-        let store = Store { written: big.len() as u64, newlines: None, error: Some("disk full".into()), running: true, read: &read };
+        let store = Store { written: big.len() as u64, newlines: None, error: Some("disk full".into()), running: true, read: &read, redactor: None };
         let output = capture(&store, 2000, 51200, "/f").output;
         assert!(output.contains("y\n\n[17.0 MB cut; full output saved to /f]\n\ny"));
         assert!(output.ends_with("line\n\n[output file /f stopped early: disk full]"), "{}", &output[output.len() - 80..]);
         // Nothing written but a write error: only the notice.
         let read = |_: u64, _: u64| Vec::new();
-        let store = Store { written: 0, newlines: Some(0), error: Some("disk full".into()), running: false, read: &read };
+        let store = Store { written: 0, newlines: Some(0), error: Some("disk full".into()), running: false, read: &read, redactor: None };
         assert_eq!(capture(&store, 2000, 51200, "/f").output, "[output file /f stopped early: disk full]");
     }
 

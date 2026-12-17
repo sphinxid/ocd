@@ -132,6 +132,8 @@ pub struct Started {
     info: oc_schema::message::ShellInfo,
     max_lines: usize,
     max_bytes: usize,
+    /// The location's secret redactor (`env_secrets`).
+    redaction: oc_tools::tools::shell::Redaction,
 }
 
 /// Stops the command if its wait is dropped before it ends (the server shutting down).
@@ -153,7 +155,9 @@ impl Started {
     /// `Exit code: N\n<output tail>`, and whether it exited with 0.
     pub async fn wait(self) -> (String, bool) {
         let mut guard = StopOnDrop { service: self.service.clone(), id: self.info.id.clone(), armed: true };
-        let result = self.service.result(&self.info, self.max_lines, self.max_bytes).await;
+        let _ = self.service.wait(&self.info.id).await;
+        let redactor = (self.redaction)();
+        let result = self.service.result_with(&self.info, None, self.max_lines, self.max_bytes, redactor.as_deref()).await;
         guard.armed = false;
         let captured = oc_tools::shell::result::output(&result);
         let exit = captured.exit.map(|e| e.to_string()).unwrap_or_else(|| "unknown".into());
@@ -193,7 +197,8 @@ pub async fn start(automations: &Automations, owner: &SessionInfo, project_id: &
     let entries = &env.location.entries;
     let max_lines = oc_config::fold::tool_output(entries).and_then(|t| t.max_lines).unwrap_or(2000) as usize;
     let max_bytes = oc_config::fold::tool_output(entries).and_then(|t| t.max_bytes).unwrap_or(51200) as usize;
-    Ok(Started { service: engine.shell.clone(), info, max_lines, max_bytes })
+    let redaction = crate::env_secret::redaction(&app.plugins, &env.location.key);
+    Ok(Started { service: engine.shell.clone(), info, max_lines, max_bytes, redaction })
 }
 
 #[cfg(test)]

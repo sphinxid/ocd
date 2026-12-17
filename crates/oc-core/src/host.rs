@@ -197,6 +197,10 @@ impl ToolHost for CoreHost {
         }
     }
 
+    fn secret_redactor(&self) -> Option<Arc<oc_tools::redact::Redactor>> {
+        crate::env_secret::shell_redactor(&self.app.plugins, self.location.as_deref()?)
+    }
+
     async fn load_instructions(&self, session_id: &str, paths: Vec<PathBuf>) -> Result<(), String> {
         self.inject_instructions(session_id, paths.into_iter().map(|p| (p.display().to_string(), None)).collect())
     }
