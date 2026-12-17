@@ -305,11 +305,18 @@ impl Snapshot {
     /// against the registered input schema of the tool named `name`. The outer CodeMode `execute`
     /// tool is not registered, so its input (and an unknown tool's) is left alone.
     pub fn repair_input(&self, name: &str, input: &mut Value) {
+        self.repair_input_for(name, input, false)
+    }
+
+    /// [`Snapshot::repair_input`] for a call inside Code Mode when `codemode` is set: against the tool's Code Mode
+    /// input schema where it has one (`definition(tool, event.codemode)`, 2.5.1 #69414).
+    pub fn repair_input_for(&self, name: &str, input: &mut Value, codemode: bool) {
         if name == "execute" {
             return;
         }
         let Some((_, tool)) = self.registered.iter().find(|(n, _)| n == name) else { return };
-        let schema = tool.definition(&DefinitionContext::default()).input_schema;
+        let direct = || tool.definition(&DefinitionContext::default());
+        let schema = if codemode { tool.codemode_definition().unwrap_or_else(direct) } else { direct() }.input_schema;
         if name == "shell" {
             crate::repair::rename_cwd(input);
         }

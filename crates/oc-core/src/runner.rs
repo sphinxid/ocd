@@ -2092,6 +2092,7 @@ impl Engine {
             key: env.location.key.clone(),
             notes: Default::default(),
             in_program: Default::default(),
+            top_level: Default::default(),
             nested: Default::default(),
         });
         // `tool.call` reaches only the check's tools.
@@ -2179,6 +2180,7 @@ impl LocalTools {
             key: self.key.clone(),
             notes: Default::default(),
             in_program: Default::default(),
+            top_level: Default::default(),
             nested: Default::default(),
         });
         let hooks: Arc<dyn oc_tools::registry::ExecuteHooks> = core_hooks.clone();
@@ -2268,6 +2270,7 @@ impl ToolRunner for LocalTools {
             key: self.key.clone(),
             notes: Default::default(),
             in_program: Default::default(),
+            top_level: Default::default(),
             nested: Default::default(),
         });
         let hooks: Arc<dyn oc_tools::registry::ExecuteHooks> = core_hooks.clone();
@@ -2278,12 +2281,27 @@ impl ToolRunner for LocalTools {
         let (mut name, mut input) = (call.name.clone(), call.input);
         let execute_enabled = self.snapshot.execute_enabled;
         let misplaced = core_hooks.misplaced(&name);
+        // A call to a tool this request offers only inside Code Mode runs its before hook as a Code Mode call, so it is
+        // repaired against the tool's Code Mode input schema (2.5.1, #69414).
+        let initial = self.advertised.get(&name).cloned().unwrap_or_else(|| name.clone());
+        let initial_codemode = execute_enabled
+            && initial != oc_codemode::execute_tool::NAME
+            && self.snapshot.direct_tool(&initial).is_none()
+            && self.advertised.values().any(|n| n == oc_codemode::execute_tool::NAME);
         // A Code Mode tool called by its path is repaired against that tool's schema (an alias is renamed, then
         // repaired, in the before hook).
         if let Some(note) = misplaced.as_ref().filter(|note| !note.aliased) {
-            self.snapshot.repair_input(&note.tool, &mut input);
+            self.snapshot.repair_input_for(&note.tool, &mut input, initial_codemode);
         }
-        let result = match hooks.before(&mut name, &mut input, &ctx).await {
+        let outer = ctx.codemode;
+        if initial_codemode {
+            ctx.codemode = true;
+            core_hooks.top_level.lock().insert(ctx.call_id.clone());
+        }
+        let before = hooks.before(&mut name, &mut input, &ctx).await;
+        core_hooks.top_level.lock().remove(&ctx.call_id);
+        ctx.codemode = outer;
+        let result = match before {
             Err(e) => Err(e),
             Ok(()) => {
                 if let Some(note) = misplaced
@@ -2448,6 +2466,8 @@ struct CoreHooks {
     notes: parking_lot::Mutex<HashMap<String, Misplaced>>,
     /// Top-level calls that ran as Code Mode calls.
     in_program: parking_lot::Mutex<std::collections::HashSet<String>>,
+    /// Top-level calls whose before hook runs as a Code Mode call (2.5.1, #69414): it names no tool (`info`).
+    top_level: parking_lot::Mutex<std::collections::HashSet<String>>,
     /// Calls a tool made through `context.tool.call` (2.4.3), running now: their hook events' `info` is the called
     /// tool's registration wherever the request offers it.
     nested: parking_lot::Mutex<std::collections::HashSet<String>>,
@@ -2556,6 +2576,9 @@ impl CoreHooks {
             let (_, tool) = reachable(&self.snapshot).find(|(id, _)| id == name)?;
             return Some(crate::plugins::tool_json(name, tool.as_ref()));
         }
+        if self.top_level.lock().contains(&ctx.call_id) {
+            return None;
+        }
         if ctx.codemode {
             let tool = self.snapshot.codemode_tool(name)?;
             return Some(crate::plugins::tool_json(name, tool.as_ref()));
@@ -2595,7 +2618,8 @@ impl oc_tools::registry::ExecuteHooks for CoreHooks {
             if let Some(target) = self.snapshot.alias(tool) {
                 *tool = target.to_string();
             }
-            self.snapshot.repair_input(tool, input);
+            // Against the Code Mode input schema for a call inside Code Mode (`definition(tool, event.codemode)`).
+            self.snapshot.repair_input_for(tool, input, ctx.codemode);
         }
         if let Some(found) = self.snapshot.direct_tool(tool) {
             *input = found.prepare_input(std::mem::take(input));

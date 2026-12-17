@@ -1145,7 +1145,8 @@ const FOUND_AND_PWD: &str = "const a = await search(\"tools.shell_like\"); const
 /// info and codemode to hooks"): a tool's `options.codemode` object gives Code Mode its own description and schemas,
 /// the tool runs with `context.codemode` there, and `tool.execute.*` hooks get the called tool's `info` and
 /// `codemode`. A top-level call to a Code Mode tool runs as a Code Mode call with no `info`, as upstream's snapshot
-/// has none for it. A `codemode` that is neither a boolean nor an object is refused (`core/src/tool.ts` `register`).
+/// has none for it, and its before hook sees `codemode` (2.5.1). A `codemode` that is neither a boolean nor an object
+/// is refused (`core/src/tool.ts` `register`).
 #[tokio::test]
 async fn plugin_tools_with_codemode_overrides_and_hook_info() {
     require_bun!();
@@ -1221,9 +1222,50 @@ async fn plugin_tools_with_codemode_overrides_and_hook_info() {
         json!([
             { "tool": "execute", "codemode": false, "info": "execute", "override": false },
             { "tool": "shell_like", "codemode": true, "info": "shell_like", "override": true },
-            { "tool": "shell_like", "codemode": false, "info": null, "override": false },
+            // 2.5.1 (#69414): the top-level call's before hook runs as a Code Mode call, still with no `info`.
+            { "tool": "shell_like", "codemode": true, "info": null, "override": false },
             { "tool": "execute", "codemode": false, "info": "execute", "override": false },
             { "tool": "plain_typed", "codemode": true, "info": "plain_typed", "override": false },
+        ])
+    );
+    s.shutdown().await;
+}
+
+/// opencode 2.5.1 (#69414, `core/test/plugin/tool-input-repair-integration.test.ts`, "repairs a top-level call to a
+/// Code Mode tool against its Code Mode input schema", and the nested case before it): the built-in input repair
+/// repairs a call to a Code Mode tool against the tool's Code Mode input, whose `detail` the direct input lacks,
+/// whether the model calls it at the top level or a program does; the before hook sees `codemode` both times.
+#[tokio::test]
+async fn code_mode_calls_are_repaired_against_their_code_mode_input() {
+    require_bun!();
+    let input = json!({ "count": "3", "detail": "true", "extra": true });
+    let s = setup(
+        json!([fixture("codemode251-plugin")]),
+        vec![
+            Turn::Tool("inspect", input.clone()),
+            Turn::Text("top level"),
+            Turn::Tool("execute", json!({ "code": format!("return await tools.inspect({input})") })),
+            Turn::Text("nested"),
+        ],
+    )
+    .await;
+    let session = s.h.session().await;
+    s.run(&session, "top level").await;
+    s.run(&session, "nested").await;
+    let parts = tool_parts(&s, &session);
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    for part in &parts {
+        let texts: Vec<&str> =
+            part["state"]["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect();
+        assert!(texts.iter().any(|t| t.contains(r#"{"count":3,"detail":true}"#)), "{part}");
+    }
+    let seen = s.h.app.db.kv_get(&kv_key("fixture.codemode251", "seen")).unwrap().expect("hooks recorded");
+    let repaired = json!({ "count": 3, "detail": true });
+    assert_eq!(
+        seen,
+        json!([
+            { "codemode": true, "info": null, "input": repaired },
+            { "codemode": true, "info": "inspect", "input": repaired },
         ])
     );
     s.shutdown().await;
