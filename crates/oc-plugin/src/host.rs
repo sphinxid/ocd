@@ -65,7 +65,8 @@ pub enum HostEvent {
     Restarted,
 }
 
-/// Managed-policy check: true when `plugin:<target>` is denied.
+/// Managed-policy check: true when `plugin.use` denies the operation target (an absolute path already resolved), which
+/// the check compares by what npm installs for it.
 pub type BlockedFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// Receives `context.progress(metadata)` calls of a plugin tool.
 pub type ProgressFn = Arc<dyn Fn(Value) + Send + Sync>;
@@ -82,7 +83,7 @@ pub struct LoadRequest {
     /// Configured operations in order (discovered directory plugins first).
     pub operations: Vec<Operation>,
     pub internal: InternalPlugins,
-    /// Managed policy: returns true when the unversioned target is denied (`plugin.use`).
+    /// Managed policy: returns true when the target is denied (`plugin.use`), see [`BlockedFn`].
     pub blocked: Option<BlockedFn>,
 }
 
@@ -795,11 +796,19 @@ impl Inner {
     }
 
     async fn load_module(self: Arc<Self>, operation: &Operation, blocked: Option<&(dyn Fn(&str) -> bool + Send + Sync)>) -> LoadOutcome {
+        // Resolve `..` in a local path so the policy check and the load see the same directory (2.5.1 #69172).
+        let resolved;
+        let operation = match operation {
+            Operation::Add { target, options, mtime } if Path::new(target).has_root() => {
+                let target = oc_util::variable::normalize(Path::new(target)).to_string_lossy().into_owned();
+                resolved = Operation::Add { target, options: options.clone(), mtime: *mtime };
+                &resolved
+            }
+            other => other,
+        };
         let Operation::Add { target, .. } = operation else { return LoadOutcome::Blocked };
         let absolute = Path::new(target).has_root();
-        let version = target.rfind('@');
-        let unversioned = if absolute || version.is_none_or(|v| v == 0) { target.as_str() } else { &target[..version.unwrap_or(0)] };
-        if blocked.is_some_and(|blocked| blocked(unversioned)) {
+        if blocked.is_some_and(|blocked| blocked(target)) {
             return LoadOutcome::Blocked;
         }
         let failed = |message: &str, cause: String| {

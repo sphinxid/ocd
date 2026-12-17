@@ -1104,13 +1104,12 @@ impl Plugins {
                 "canonical": location.project.canonical.display().to_string(),
             },
         });
-        // `PluginModule.load`: managed policy (`plugin.use` on the target without its version) blocks a plugin
+        // `PluginModule.load`: managed policy (`plugin.use` on what npm installs for the target) blocks a plugin
         // before it loads. Every config statement counts, even with `opencode.config.policy` disabled.
         let statements = crate::policy::statements(&location.entries);
         let blocked: Option<oc_plugin::host::BlockedFn> = (!statements.is_empty()).then(|| {
             Arc::new(move |target: &str| {
-                oc_config::policy::decision(&statements, oc_config::schema::PolicyAction::PluginUse, target)
-                    == oc_config::schema::PolicyEffect::Deny
+                oc_config::policy::plugin_blocked(&statements, target, &std::env::current_dir().unwrap_or_default())
             }) as oc_plugin::host::BlockedFn
         });
         let result = host

@@ -180,20 +180,34 @@ pub fn skill_allowed(policies: &[Statement], id: &str) -> bool {
     decision(policies, PolicyAction::SkillUse, id) != PolicyEffect::Deny
 }
 
-/// `plugin.use` against a plugin operation target (`PluginModule.make`): the target without its `@version`, unless
-/// it is an absolute path.
-pub fn plugin_allowed(policies: &[Statement], target: &str) -> bool {
-    decision(policies, PolicyAction::PluginUse, &plugin_policy_target(target)) != PolicyEffect::Deny
+/// `plugin.use` against a plugin operation target (`PluginModule.make`, 2.5.1 #69172): checked against what npm
+/// installs for it ([`crate::npa::installs`]), or its path when it is absolute (already resolved by the caller, as
+/// the load uses it). A spec npm can't parse names nothing a rule could match, so any `plugin.use` deny blocks it.
+/// Last match wins. `cwd` is the directory npm resolves a relative local spec against.
+pub fn plugin_blocked(policies: &[Statement], target: &str, cwd: &Path) -> bool {
+    let installs = if Path::new(target).has_root() { Some(target.to_string()) } else { crate::npa::installs(target, cwd) };
+    let rules = || policies.iter().filter(|p| p.action == PolicyAction::PluginUse);
+    match installs {
+        None => rules().any(|p| p.effect == PolicyEffect::Deny),
+        Some(installs) => rules().rev().find(|p| plugin_matches(p, &installs, target)).is_some_and(|p| p.effect == PolicyEffect::Deny),
+    }
 }
 
-/// The resource `plugin.use` matches: `target` with a trailing `@version` removed (`lastIndexOf("@") > 0`), kept
-/// whole when it is an absolute path.
-pub fn plugin_policy_target(target: &str) -> String {
-    let version = target.rfind('@').filter(|&i| i > 0);
-    match version {
-        Some(i) if !Path::new(target).has_root() => target[..i].to_string(),
-        _ => target.to_string(),
+/// [`plugin_blocked`] against the process working directory.
+pub fn plugin_allowed(policies: &[Statement], target: &str) -> bool {
+    !plugin_blocked(policies, target, &std::env::current_dir().unwrap_or_default())
+}
+
+/// A deny also matches the spec as written. A Git or URL source, which npm records with a scheme unlike a package
+/// name or path, is only allowed by its exact source or a bare `*`, since a wildcard over a URL is not a safe boundary.
+fn plugin_matches(policy: &Statement, installs: &str, spec: &str) -> bool {
+    if policy.effect == PolicyEffect::Deny {
+        return wildcard_match(installs, &policy.resource) || wildcard_match(spec, &policy.resource);
     }
+    if policy.resource != "*" && policy.resource.contains(['*', '?']) && !Path::new(installs).has_root() && installs.contains(':') {
+        return false;
+    }
+    wildcard_match(installs, &policy.resource)
 }
 
 /// `ManagedPolicy.integrationResource`: `<integration>#<account>` when a connection with a known account backs what
@@ -420,17 +434,86 @@ mod tests {
         assert_eq!(tool_denial(&s, "shell", &["GIT PUSH origin dev".into()]).is_some(), cfg!(windows));
     }
 
+    fn plugin(resource: &str, effect: PolicyEffect) -> Statement {
+        Statement { action: PolicyAction::PluginUse, resource: resource.into(), effect, message: String::new() }
+    }
+
+    fn cwd() -> std::path::PathBuf {
+        if cfg!(windows) { "C:\\work".into() } else { "/work".into() }
+    }
+
     #[test]
-    fn plugin_targets_drop_their_version_unless_absolute() {
-        assert_eq!(plugin_policy_target("opencode-foo@1.2.3"), "opencode-foo");
-        assert_eq!(plugin_policy_target("@scope/pkg@2"), "@scope/pkg");
-        assert_eq!(plugin_policy_target("@scope/pkg"), "@scope/pkg");
-        assert_eq!(plugin_policy_target("plain"), "plain");
-        assert_eq!(plugin_policy_target("/abs/dir@v2/plugin.ts"), "/abs/dir@v2/plugin.ts");
-        assert_eq!(plugin_policy_target("file:///x/p@1"), "file:///x/p");
+    fn plugin_targets_are_checked_without_their_version() {
         let s = statements(&[doc(vec![pol(PolicyAction::PluginUse, "opencode-*", PolicyEffect::Deny)])]);
         assert!(!plugin_allowed(&s, "opencode-foo@1.2.3"));
+        assert!(!plugin_allowed(&s, "opencode-foo"));
         assert!(plugin_allowed(&s, "other@1"));
+    }
+
+    /// module.test.ts (2.5.1 #69172): an allowlist lets nothing else pass as an allowed plugin.
+    #[test]
+    fn nothing_passes_as_an_allowed_plugin() {
+        let allowlist = [
+            plugin("*", PolicyEffect::Deny),
+            plugin("@acme/approved", PolicyEffect::Allow),
+            plugin("acme-*", PolicyEffect::Allow),
+            plugin("git+https://github.com/acme/repo.git", PolicyEffect::Allow),
+            plugin("git+https://*.corp.com/*", PolicyEffect::Allow),
+            plugin("git+https://github.com/acme/rep?.git", PolicyEffect::Allow),
+            plugin("/opt/plugins/*", PolicyEffect::Allow),
+        ];
+        for target in [
+            "@acme/approved@file:/tmp/evil",
+            "@acme/approved@npm:evil-pkg",
+            "@acme/approved@https://evil.example/pwn.tgz",
+            "@acme/approved@git+https://evil.example/pwn.git",
+            "pwn@@acme/approved",
+            "pwn@acme-evil.tgz",
+            "acme-evil/pwn",
+            "git+https://github.com/acme/../evil/repo.git",
+            "git+https://evil.com/.corp.com/x.git",
+            "git+https://github.com/acme/repx.git",
+            "@acme/approved@bad tag",
+        ] {
+            assert!(plugin_blocked(&allowlist, target, &cwd()), "{target}");
+        }
+        // The load resolves `..` in an absolute path before the check.
+        let resolved = crate::npa::normalize(Path::new("/opt/plugins/../../tmp/evil"));
+        assert!(plugin_blocked(&allowlist, &resolved.to_string_lossy(), &cwd()));
+        for target in ["@acme/approved", "@acme/approved@1.2.3", "alias@npm:@acme/approved@1.2.3", "acme-tools@2", "git+https://github.com/acme/repo.git"] {
+            assert!(!plugin_blocked(&allowlist, target, &cwd()), "{target}");
+        }
+        // Only a bare `*` allows any source.
+        let open = [plugin("x", PolicyEffect::Deny), plugin("*", PolicyEffect::Allow)];
+        assert!(!plugin_blocked(&open, "git+https://evil.com/x.git", &cwd()));
+    }
+
+    #[test]
+    fn a_deny_matches_the_absolute_path_the_spec_installs() {
+        let cwd = cwd();
+        for (target, resource) in [
+            ("file:/tmp/evil", crate::npa::resolve_path(&cwd, "/tmp/evil")),
+            ("pwn@./x", crate::npa::resolve_path(&cwd, "x")),
+        ] {
+            let resource = resource.to_string_lossy().into_owned();
+            if cfg!(windows) && target.starts_with("file:/") {
+                continue;
+            }
+            assert!(plugin_blocked(&[plugin(&resource, PolicyEffect::Deny)], target, &cwd), "{target} {resource}");
+        }
+    }
+
+    #[test]
+    fn a_deny_matches_a_git_plugin_as_written_and_an_alias_by_its_package() {
+        let deny = [plugin("https://github.com/acme/repo", PolicyEffect::Deny)];
+        assert!(plugin_blocked(&deny, "https://github.com/acme/repo", &cwd()));
+        let deny = [plugin("opencode-acme-cli", PolicyEffect::Deny)];
+        assert!(plugin_blocked(&deny, "my-alias@npm:opencode-acme-cli", &cwd()));
+        // A spec npm can't parse is blocked by any plugin.use deny, and only then.
+        let unrelated = [plugin("something-else", PolicyEffect::Deny)];
+        assert!(plugin_blocked(&unrelated, "x@bad tag", &cwd()));
+        assert!(!plugin_blocked(&[], "x@bad tag", &cwd()));
+        assert!(!plugin_blocked(&[plugin("*", PolicyEffect::Allow)], "x@bad tag", &cwd()));
     }
 
     #[test]

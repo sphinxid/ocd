@@ -649,6 +649,26 @@ async fn no_sidecar_without_package_plugins() {
     assert!(!s.host.is_running());
 }
 
+/// module.test.ts (2.5.1 #69172): the policy sees the operation as written, with an absolute path resolved first (the
+/// load uses the same path), and a blocked plugin never reaches npm or the sidecar.
+#[tokio::test]
+async fn policy_checks_the_spec_as_written_and_a_resolved_absolute_path() {
+    require_bun!();
+    let s = setup();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let mut load = request(&s, vec![add("/opt/plugins/../../tmp/evil".into(), json!({})), add("@acme/approved@1.2.3".into(), json!({}))]);
+    let record = seen.clone();
+    load.blocked = Some(Arc::new(move |target: &str| {
+        record.lock().unwrap().push(target.to_string());
+        true
+    }));
+    let result = s.host.load(load).await;
+    let evil = PathBuf::from("/tmp/evil").components().collect::<PathBuf>().to_string_lossy().into_owned();
+    assert_eq!(*seen.lock().unwrap(), [evil, "@acme/approved@1.2.3".to_string()]);
+    assert!(result.resolution.failures.is_empty());
+    assert!(!s.host.is_running());
+}
+
 #[tokio::test]
 async fn restarts_after_a_crash() {
     require_bun!();

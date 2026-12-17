@@ -14,6 +14,7 @@ pub mod legacy;
 pub mod load;
 pub mod markdown;
 pub mod normalize;
+pub mod npa;
 pub mod policy;
 pub mod redact;
 pub mod schema;
