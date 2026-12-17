@@ -356,3 +356,26 @@ harness still forces `machines` off.
   `experimental.job.updated` "cancelled" for their jobs from its durable `cancel` phase, which ocd's journal has no
   counterpart for; tool-registry's cache of 32 Code Mode catalogs isn't visible from outside and has no counterpart.
   `fcm231_all_flags` and `repl246_fork_revert_remove` are S17's.
+- **S10** (done): on Windows a bare command name is found the way 2.5.1's spawner finds it (cross-spawn 7.1.2 with
+  which 2.0.2 and isexe 2.0.0), so `npx`-launched MCP stdio servers, formatters configured by a bare name (`npx
+  prettier`, composer's `./vendor/bin/pint`, which is `pint.bat` there) and `ocd upgrade`'s package-manager probes and
+  `ocd uninstall`'s removal command start their `.cmd` shims instead of failing. `oc_util::command` searches the
+  working directory first, then each `PATH` folder (quoted folders unquoted, relative ones against the working
+  directory). In each folder it tries the child's `PATHEXT` in order (else this process's, else
+  `.EXE;.CMD;.BAT;.COM`), spelled as `PATHEXT` spells it and compared without case. A name with a dot is tried as
+  written first, and the exact name with no extension is tried last. A name with a separator is only checked where it
+  points, and a shebang names the interpreter. An `.exe`/`.com` runs directly. A `.bat`/`.cmd` runs by its resolved
+  path through `%ComSpec% /d /e:on /v:off /s /c "…"` with `""`-quoted arguments (trailing dots and spaces still count
+  as a batch file). Any other file runs by name with `^`-escaped arguments. `%` becomes `%%cd:~,%`, and a line break
+  bound for `cmd.exe` is refused with cross-spawn's message as an `InvalidInput` spawn error. One deliberate
+  difference: a name found nowhere is left to CreateProcess and fails with NotFound, as before, instead of starting
+  `cmd.exe` to print "is not recognized". The rules are a pure function of PATH, PATHEXT and a file check, unit-tested
+  on every platform (14 tests, escaping checked against golden values from cross-spawn's `escape.js` and
+  shebang-command 2.0.0). Off Windows the command is built exactly as before. Windows-only tests (run by CI's
+  windows-2022 job) are upstream's two spawner cases (a `.cmd` in a folder with a space, and a refused line break),
+  plus an argument round trip through a `.cmd` shim found by bare name (`&|`, `%PATH%`, quotes, `^`, `!`, a trailing
+  backslash), a missing bare name still giving NotFound, and an MCP stdio server started as `fake-npx` through its
+  shim. The configured-formatter-by-bare-name test runs on all platforms. `cargo check --target x86_64-pc-windows-gnu`
+  passes for oc-util, oc-mcp, oc-tools and ocd with tests. Left: upstream's Microsoft Store app-alias `readLink` for
+  absolute paths, and killing the process tree of a `.cmd`-launched MCP server (only `cmd.exe` is killed on close; a
+  server that exits when stdin closes is fine).
