@@ -185,3 +185,36 @@ harness still forces `machines` off.
   side with the 2.5.1 binary, the new `instructions251` group is 3 of 3 identical (fork and revert, fork before
   compaction, a source's removal and the plan agent); against 2.4.6 its fork and revert scenarios differ. Left:
   nothing.
+- **S3** (done): the AI wire follows 2.5.1. Request options drop `temperature`, `topP` and `topK` when the model marks
+  them unsupported (#69016). The catalog's `capabilities.temperature` reaches the model on the native path
+  (`with_temperature`) and the AI SDK path (`aisdk.rs`), so a config model with `temperature: false` never sends one.
+  Cloudflare Workers AI gets `requireAssistantContent`, so a replayed tool-call-only message goes out with `content:
+  ""` (#69017). The AI Gateway's `workers-ai/` models never get it, as in 2.5.1: the entry point strips the prefix
+  before the check. Structured refusals finish as `content-filter` with raw `refusal` and keep their text (#69281). On
+  Chat this happens when `delta.refusal` streams and the finish is `stop`, and a cut at `length` keeps `length`. On
+  Responses it happens on `response.refusal.*` for the active message or on a non-empty `refusal` part in the finished
+  item. Copilot's 408 `user_request_timeout` ("use a smaller request size") is an invalid request classed
+  payload-too-large, so the session compacts; a plain 408 stays retryable (#69149). A string `provider` setting is
+  never a provider option and names only the OpenAI- and Anthropic-compatible hosts (their ID and metadata key, media
+  included); any other value stays an option (#69248). The catalog lists the 11 new entry points (#69211/#69221:
+  deepgram, google, google-vertex, openai, openai-compatible and opencode speech/transcriptions, plus
+  `openai/decisions`), 125 in all. `openai/decisions` builds a decision model with the key, base URL,
+  organization/project headers and query parameters. Video jobs have typed outcomes (#69276/#69300). An unknown status
+  fails as invalid provider output ("… reported an unknown job status: \"x\""), inherited property names included.
+  Google adds `queued`/`idle`/`budget_exceeded`, counts `requires_action` as finished and never fails a start on its
+  status, while an OpenRouter start with an unknown status fails. Failed statuses carry the provider's error. A result
+  read of an unfinished, cancelled or expired job is `JobIncomplete` ("… generation X has not finished; await it
+  before reading the result" / "was cancelled" / "expired", with OpenRouter's detail), never retried and reported as
+  `provider.invalid-request`. Core ends a job whose status read fails for good with that message. Cancelled and
+  expired jobs read "The provider reported the job as …". Bedrock signs for the region its URL was built for (#69242).
+  Tests: compile.test's sampling drop and the model-resolver temperature case; cloudflare.test's three replays; the
+  Chat and Responses refusal streams with their replay; provider-error.test's Copilot 408 cases; the provider-setting
+  cases and the `openai/decisions` entry point; bedrock-converse.test's region test, in its own binary, with
+  environment credentials and `AWS_CONFIG_FILE`/`AWS_SHARED_CREDENTIALS_FILE` pointed at paths that don't exist;
+  job-outcomes.test's video rows and the per-provider status tables; Google's queued and unknown start; the core job
+  ending with the provider's message for failed and unknown statuses, and the state for expired. The workspace suite
+  passes (4,484, 14 ignored). Side by side with the 2.5.1 binary, the new `ai251` group is 8 of 8 identical (the
+  harness now masks 2.5.x versions). The image no-finish change (#69280) does not apply: ocd has no image stream
+  folding. The `DecisionErrorReason` change has no visible effect because the decision protocols only produce
+  `refusal`. Left: a chat model whose package is a speech or transcription entry point still fails as "not installed"
+  (upstream core never calls those, so only the package list was ported).
