@@ -266,3 +266,21 @@ harness still forces `machines` off.
   patching the flags, identities, pairing, plugin policy); `foundation251` and the config-key scenarios stay
   identical. Managed config can't be compared side by side on Linux; the Windows directory and macOS preference paths
   are covered by tests (`oc-config` checks clean for `x86_64-pc-windows-gnu`).
+- **S6** (done): MCP's default-on changes. Remote servers share one connection across the directories that configure
+  them identically unless they say `pool: false` (#68977); a local server still shares only with `pool: true`,
+  `legacy` never does, and the `pool` description says "Defaults to true". `list_mcp_resources` leaves MCP App views
+  (`ui://` resources and templates) out of what the model sees whatever the flag (#69443), while the catalog route
+  still lists them. A resource read keeps each part's `_meta` (#68890), where an MCP App keeps its view's CSP, and
+  `read_mcp_resource` takes it off before the model sees the parts. Tests: the capability contract's pool column as a
+  table (remote, local and legacy with `pool` unset, true and false); a remote server with no `pool` listed once for
+  two Locations and a local one spawned per Location; the tests that meant a direct connection now say `pool: false`,
+  as upstream's quirks and resilience tests do; a read part's `_meta` kept (and one that isn't an object dropped); and
+  `tool.test.ts`'s `ui://` list plus `_meta` stripped from the read tool's output. The workspace suite passes. Side by
+  side with the 2.5.1 binary, the new `mcp251` group is 2 of 2 identical: two Locations on a remote server with no
+  `pool` (one discover and one listing), with `pool: false` (one each per Location), a legacy-only remote (one shared
+  attempt, then a session per Location), `protocol: "legacy"` (never tried shared) and a local server with a fixed
+  `cwd` (a process per Location); and the resource tools with `mcp_apps` off (`ui://` entries left out, parts without
+  `_meta`, the catalog route unchanged). The MCP groups `mcp227`, `mcp241`, `mcp243`, `mcp245`, `mcpopt231`,
+  `optmcp245` and `clientmcp231` are unchanged by it (20 of 22 identical; `clientmcp231_model_calls_client_tool`
+  differs in the execute description, S8, and `mcp227_slow_server_misses_the_first_step` reads the slow local server
+  `connected` before 2.5.1 does, without S6 too). S13 builds on the part `_meta` and the pooled key (it adds `apps`).
