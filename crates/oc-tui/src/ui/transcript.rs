@@ -1146,10 +1146,11 @@ fn render_tool(ctx: &RCtx, msg: &Message, t: &ToolPart) -> Vec<SLine> {
                 for call in calls {
                     let Some(tool) = str_of(call, "tool") else { continue };
                     let st = str_of(call, "status").unwrap_or("");
-                    if !matches!(st, "running" | "completed" | "error") {
+                    if !matches!(st, "running" | "completed" | "error" | "interrupted") {
                         continue;
                     }
-                    let c = if st == "error" { th.text.feedback.error.base } else { th.text.muted };
+                    // 2.5.1 (#68000): an interrupted call shows in the dimmed colour of an expanded one.
+                    let c = if st == "error" { th.text.feedback.error.base } else if st == "interrupted" { th.dec(th.text.muted) } else { th.text.muted };
                     let args = primitive_summary(call.get("input").unwrap_or(&Value::Null)).split_whitespace().collect::<Vec<_>>().join(" ");
                     let text = if args.is_empty() { tool.to_string() } else { format!("{tool} {args}") };
                     let line = vec![pad(3), s(format!("{:<2}", if st == "error" { "✗" } else { "›" }), c), s(text, c)];
@@ -2138,7 +2139,7 @@ fn activity_summary(ctx: &RCtx, entries: &[&Entry], pending: &[PartRef], closed:
                             let calls: Vec<&Value> = if st == "streaming" {
                                 vec![]
                             } else {
-                                t.state.metadata.as_ref().and_then(|m| m.get("toolCalls")).and_then(|c| c.as_array()).map(|a| a.iter().filter(|c| matches!(str_of(c, "status"), Some("completed") | Some("error"))).collect()).unwrap_or_default()
+                                t.state.metadata.as_ref().and_then(|m| m.get("toolCalls")).and_then(|c| c.as_array()).map(|a| a.iter().filter(|c| str_of(c, "tool").is_some() && matches!(str_of(c, "status"), Some("completed") | Some("error") | Some("interrupted"))).collect()).unwrap_or_default()
                             };
                             for c in &calls {
                                 if canonical_tool(str_of(c, "tool").unwrap_or("")) == "read" {

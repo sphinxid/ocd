@@ -1802,6 +1802,8 @@ mod catchup245_tests;
 #[cfg(test)]
 mod catchup246_tests;
 #[cfg(test)]
+mod catchup251_tests;
+#[cfg(test)]
 mod opentui094_tests;
 #[cfg(test)]
 mod new_designs_tests;
