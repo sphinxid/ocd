@@ -167,3 +167,21 @@ harness still forces `machines` off.
   0.15), all identical apart from save sizes and a trimmed group's `bytes` (`tests/repl_0_16_0.rs`, no skips). The
   host in oc-core is unchanged (S17 switches it to `trim` and `store_keys`). Fenced suite: 4,466 passed, 14 ignored,
   none failed.
+- **S1** (done): instruction state at fork and revert boundaries follows 2.5.1 (#69000). An instruction update notice
+  records the delta it applied (`metadata.instructionDelta`), so the state the model was given through any message can
+  be rebuilt (`InstructionState.at`): the epoch baseline plus the deltas of the notices up to it, or none before the
+  epoch start or past a notice that records no valid delta (one from before 2.5.1). A fork starts from the parent's
+  state at the copied boundary (its epoch start, baseline, fold and current values), so its request starts as the
+  parent's did and reuses its prompt cache. A fork from before the parent's last compaction, or one with nothing
+  copied, falls back to the newest values with its epoch after the copied messages, which hides the copied notices.
+  Projecting the fork event again gives the same state while the parent moves on or reverts past the boundary. A
+  committed revert no longer drops the state: it folds the surviving updates onto the baseline, which stays, and the
+  removed changes (a source's removal, leaving the plan agent) are sent again at the next step. It clears the state
+  only when the revert removed the epoch start or the surviving updates can't be rebuilt. The logic is in the new
+  `oc-storage` `instruction_state` module. Tests: upstream's `at` test; the projector's revert cases (nothing to fold
+  back, rebuilt, no delta, epoch start removed) and `at` cases (a delta that isn't `Instructions.Delta`, at or past
+  the fold); and upstream's changed session-runner scenarios against a mock provider. The workspace suite passes
+  (4,474, 14 ignored; `catalog_models_dev`'s off-thread decode check failed once under load and passed alone). Side by
+  side with the 2.5.1 binary, the new `instructions251` group is 3 of 3 identical (fork and revert, fork before
+  compaction, a source's removal and the plan agent); against 2.4.6 its fork and revert scenarios differ. Left:
+  nothing.
