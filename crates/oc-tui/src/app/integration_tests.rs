@@ -810,6 +810,43 @@ async fn switches_rename_and_delete_accounts() {
     assert_eq!(a.toast.as_ref().map(|t| t.message.as_str()), Some("Disconnected OpenAI"));
 }
 
+/// A shared identity's sign-in (2.5.1): `experimental.identity` names it.
+fn acme() -> Value {
+    json!({ "type": "credential", "method": "oauth", "id": "cred_acme", "label": "alice@acme.test · Acme SSO", "experimental": { "identity": "Acme SSO" } })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offers_neither_another_account_nor_a_rename_for_an_identity_sign_in() {
+    let state: Shared = Arc::new(Mutex::new(MockState { accounts: vec![acme()], ..Default::default() }));
+    let (mut a, mut rx) = flow_app(&state).await;
+    a.open_integrations(false, Some("openai".into()), true);
+    let frame = render(&mut a, 100, 30).join("\n");
+    assert!(!frame.contains("Add account"), "{frame}");
+    assert!(frame.contains("alice@acme.test · Acme SSO") && frame.contains("delete") && !frame.contains("rename"), "{frame}");
+
+    a.on_key(Stroke::ctrl("r"));
+    drive_until(&mut a, &mut rx, 300, |_| false).await;
+    assert!(!render(&mut a, 100, 30).join("\n").contains("Rename account"));
+    assert!(requests(&state).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn says_that_removing_an_identity_shared_sign_in_signs_out_everywhere() {
+    let state: Shared = Arc::new(Mutex::new(MockState { accounts: vec![acme()], ..Default::default() }));
+    let (mut a, mut rx) = flow_app(&state).await;
+    a.open_integrations(false, Some("openai".into()), true);
+
+    a.on_key(Stroke::ctrl("d"));
+    let frame = render(&mut a, 100, 30).join("\n");
+    assert!(frame.contains("Press ctrl+d again to sign out of Acme SSO"), "{frame}");
+    assert!(requests(&state).is_empty());
+
+    a.on_key(Stroke::ctrl("d"));
+    drive_until(&mut a, &mut rx, 2000, |a| a.toast.as_ref().is_some_and(|t| t.message == "Signed out of Acme SSO everywhere")).await;
+    assert_eq!(a.toast.as_ref().map(|t| t.message.as_str()), Some("Signed out of Acme SSO everywhere"));
+    assert_eq!(requests(&state), [("DELETE".to_string(), "/api/credential/cred_acme".to_string())]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn device_sign_in_shows_the_link_copies_the_code_and_cancels_when_closed() {
     let state: Shared = Arc::new(Mutex::new(MockState { oauth_mode: "auto".into(), ..Default::default() }));

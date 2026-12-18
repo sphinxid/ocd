@@ -451,13 +451,19 @@ impl App {
         let active = credentials.first().map(|c| s(c, "id").to_string());
         credentials.sort_by(|a, b| locale::compare(s(a, "label"), s(b, "label")).then(locale::compare(s(a, "id"), s(b, "id"))));
         let mut options = Vec::new();
-        if !methods.is_empty() {
+        if adding(methods, &current) {
             options.push(Opt::new("Add account", "add"));
         }
         for c in &credentials {
             let id = s(c, "id");
             let confirming = deleting == Some(id);
-            let title = if confirming { format!("Press {} again to confirm", self.keybinds.shortcut("dialog.integration.delete")) } else { s(c, "label").to_string() };
+            // A shared identity's sign-in belongs to every provider and MCP server that uses it.
+            let shortcut = self.keybinds.shortcut("dialog.integration.delete");
+            let title = match (confirming, identity_of(c)) {
+                (true, Some(identity)) => format!("Press {shortcut} again to sign out of {identity}"),
+                (true, None) => format!("Press {shortcut} again to confirm"),
+                (false, _) => s(c, "label").to_string(),
+            };
             let mut o = Opt::new(title, id).cat("Connected accounts");
             if status_of(c).is_some() {
                 o.footer = Some("Sign in required →".into());
@@ -473,8 +479,10 @@ impl App {
         sel.current = active;
         sel.focus_current = false;
         let account = selected.is_some_and(|v| v != "add");
-        let mut rename = Action::new("dialog.integration.rename", "rename").hidden(!account);
-        rename.disabled = !account;
+        // An identity's sign-in keeps the name the identity gives it.
+        let shared = selected.is_some_and(|v| identity_in(&current, v).is_some());
+        let mut rename = Action::new("dialog.integration.rename", "rename").hidden(!account || shared);
+        rename.disabled = !account || shared;
         let mut delete = Action::new("dialog.integration.delete", if self.new_designs() { "remove account" } else { "delete" }).hidden(!account);
         delete.disabled = !account;
         sel.actions = vec![rename, delete];
@@ -482,7 +490,9 @@ impl App {
     }
 
     fn manage_connections(&mut self, ctx: Ctx, integration: Value, methods: Vec<Value>) {
-        let selected = if !methods.is_empty() { Some("add".to_string()) } else { credential_connections(&integration).first().map(|c| s(c, "id").to_string()) };
+        let current = self.integration_current(&ctx, &integration);
+        let selected =
+            if adding(&methods, &current) { Some("add".to_string()) } else { credential_connections(&integration).first().map(|c| s(c, "id").to_string()) };
         let sel = self.manage_select(&ctx, &integration, &methods, None, selected.as_deref());
         self.integration_show(ctx, Step::Manage { integration, methods, deleting: None, selected }, Dialog::select(PURPOSE, sel, Size::Medium));
     }
@@ -529,6 +539,9 @@ impl App {
         let current = self.integration_current(&ctx, &integration);
         match action {
             "dialog.integration.rename" => {
+                if identity_in(&current, &value).is_some() {
+                    return;
+                }
                 let label = credential_connections(&current).iter().find(|c| s(c, "id") == value).map(|c| s(c, "label").to_string()).unwrap_or_default();
                 let d = Dialog::new(PURPOSE, Body::Prompt(PromptDialog::new("Rename account", "Account name", &label)));
                 self.integration_show(ctx, Step::Rename { integration, methods, credential: value }, d);
@@ -543,6 +556,7 @@ impl App {
                 }
                 let last = credential_connections(&current).len() == 1;
                 let name = s(&integration, "name").to_string();
+                let signed_out = identity_in(&current, &value);
                 let c = self.client.clone();
                 self.spawn(async move { c.credential_remove(&value).await }, move |app, r| {
                     if let Some(Live { step: Step::Manage { deleting, .. }, .. }) = app.live(token) {
@@ -552,7 +566,11 @@ impl App {
                     match r {
                         Ok(()) => {
                             if last {
-                                app.toast(Toast::new("success", format!("Disconnected {name}")));
+                                let message = match &signed_out {
+                                    Some(identity) => format!("Signed out of {identity} everywhere"),
+                                    None => format!("Disconnected {name}"),
+                                };
+                                app.toast(Toast::new("success", message));
                                 app.dialogs.clear();
                             }
                         }
@@ -1477,4 +1495,20 @@ pub(super) fn oauth_footer(nd: bool, instructions: &str) -> Footer {
     }
     let code = regex::Regex::new(OAUTH_CODE).unwrap().is_match(instructions);
     Footer { primary: vec![FooterItem::new(if code { "copy code" } else { "copy link" }, "c"), FooterItem::new("open link", "enter")], ..Default::default() }
+}
+
+/// The identity a connection's sign-in belongs to (`experimental.identity`, 2.5.1).
+fn identity_of(connection: &Value) -> Option<String> {
+    connection.get("experimental").and_then(|e| e.get("identity")).and_then(|i| i.as_str()).map(String::from)
+}
+
+/// The identity of the credential connection `id` of `integration`.
+fn identity_in(integration: &Value, id: &str) -> Option<String> {
+    credential_connections(integration).iter().find(|c| s(c, "id") == id).and_then(|c| identity_of(c))
+}
+
+/// Whether the account manager offers "Add account": an identity has one sign-in, so once it is signed in another
+/// account would only sign in again, and its label belongs to everything that uses the identity.
+fn adding(methods: &[Value], integration: &Value) -> bool {
+    !methods.is_empty() && !credential_connections(integration).iter().any(|c| identity_of(c).is_some())
 }
