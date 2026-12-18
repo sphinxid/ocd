@@ -674,3 +674,100 @@ async fn full_codemode_end_to_end() {
 
     std::fs::remove_dir_all(&root).ok();
 }
+
+struct NoHost;
+
+#[async_trait]
+impl oc_tools::host::ToolHost for NoHost {
+    async fn ask_permission(&self, _request: oc_tools::host::PermissionRequest) -> Result<(), oc_tools::host::PermissionError> {
+        Ok(())
+    }
+}
+
+// job.test.ts (2.5.1, #68617) "sends no notice for a Code Mode script whose worker closed before it settled": the
+// delivery still runs and settles the job, so a wait sees it, but a closed worker isn't woken by its notice.
+#[tokio::test]
+async fn sends_no_notice_for_a_script_whose_worker_closed_before_it_settled() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = |name: &str| {
+        let path = root.path().join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    };
+    let global = oc_util::Global {
+        home: dir("home"),
+        data: dir("data"),
+        cache: dir("cache"),
+        config: dir("config"),
+        state: dir("state"),
+        tmp: dir("tmp"),
+        bin: dir("bin"),
+        log: dir("log"),
+        repos: dir("repos"),
+    };
+    let project = dir("project");
+    let app = App::new(global.clone(), oc_storage::Database::memory().unwrap(), "2.5.1");
+    let session = app
+        .sessions
+        .create(CreateInput { location: Some(LocationRef { directory: project.display().to_string(), workspace_id: None }), ..Default::default() })
+        .await
+        .unwrap()
+        .id;
+    oc_core::codemode_agents::open_worker(&session);
+    struct Release(String);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            oc_core::codemode_agents::release_worker(&self.0);
+        }
+    }
+    let _release = Release(session.clone());
+    let ctx = ToolContext {
+        session_id: session.clone(),
+        message_id: "msg_worker".into(),
+        call_id: "call_worker".into(),
+        agent: "build".into(),
+        directory: project.clone(),
+        worktree: project.clone(),
+        project_id: "global".into(),
+        workspace_id: None,
+        global: Arc::new(global),
+        cancel: tokio_util::sync::CancellationToken::new(),
+        stop: oc_tools::tool::Stop::none(),
+        progress: Arc::new(|_| {}),
+        config: Arc::new(oc_tools::tool::ToolConfig::default()),
+        host: Arc::new(NoHost),
+        codemode: false,
+        parent_call_id: None,
+        calls: None,
+    };
+    let (open, gate) = tokio::sync::oneshot::channel::<()>();
+    let output = oc_core::codemode_job::Output { max_lines: 2000, max_bytes: 50 * 1024, data: root.path().join("data") };
+    let options = oc_core::codemode_job::Options { timeout: None, background: true };
+    let id = oc_core::codemode_job::id();
+    let receipt = oc_core::codemode_job::run(
+        app.clone(),
+        id.clone(),
+        ctx,
+        output,
+        options,
+        Box::new(move |_ctx| {
+            Box::pin(async move {
+                let _ = gate.await;
+                Ok(ToolResult::text("done"))
+            })
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(receipt.metadata.unwrap()["jobID"], json!(id));
+    // The wait starts while the delivery is still to come.
+    let mut waiting = Box::pin(oc_core::codemode_job::wait_background(&session));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    oc_core::codemode_agents::release_worker(&session);
+    open.send(()).unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(30), waiting).await.unwrap());
+    let messages = app.db.session_messages(&session).unwrap();
+    assert!(messages.iter().all(|(_, m)| !matches!(m, Message::Synthetic { .. })), "{messages:?}");
+    assert!(app.db.session_inbox(&session).unwrap().is_empty());
+    assert!(app.jobs.get(&id).is_none_or(|job| job.status != oc_tools::host::JobStatus::Running));
+}

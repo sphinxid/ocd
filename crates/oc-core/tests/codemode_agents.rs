@@ -168,6 +168,18 @@ async fn codemode_agents_end_to_end() {
                     return sse(&tool_call("r1", "respond", answer));
                 }
                 if user.contains("You are a subagent started by a Code Mode script") || user.contains("structured_output") {
+                    // The first answer misses the schema, and the reminder turn fails.
+                    if body.to_string().contains("EXPLODE task") {
+                        if user.starts_with("You ended without calling structured_output.") {
+                            let error = json!({"error": {"message": "provider exploded", "type": "invalid_request_error"}});
+                            return Response::builder()
+                                .status(400)
+                                .header("content-type", "application/json")
+                                .body(Body::from(error.to_string()))
+                                .unwrap();
+                        }
+                        return sse(&text("I forgot"));
+                    }
                     // Answered once the script's `agent("HANG agent")` reached the model, so the script ends with it running.
                     if user.contains("AFTER-HANG") {
                         let reached = || recorded.0.lock().iter().any(|(_, b)| last_user(b).contains("HANG agent"));
@@ -382,6 +394,18 @@ return JSON.stringify({ id: w.id, keys, a, b, err })"#,
     assert_eq!(texts.len(), 2, "{texts:?}");
     assert!(texts[0].starts_with("You are a subagent started by a Code Mode script.") && texts[0].ends_with("Task:\nASK one"));
     assert!(texts[1].starts_with("ASK two\n\nWhen you are done, call the `structured_output` tool once"));
+
+    // ---- agent() whose reminder turn fails ends with that turn's error and the child session (2.5.1, #68616).
+    let before = children(&app, &s_on.id);
+    let out = run(
+        s_on.id.clone(),
+        "explode",
+        r#"return await agent("EXPLODE task", { schema: { type: "object", properties: { bugs: { type: "array", items: { type: "string" } } }, required: ["bugs"], additionalProperties: false } }).then(() => "no error", (error) => error.message)"#,
+    )
+    .await;
+    let exploded: Vec<String> = children(&app, &s_on.id).into_iter().filter(|k| !before.contains(k)).collect();
+    assert_eq!(exploded.len(), 1);
+    assert!(out.contains(&format!("provider exploded (session {})", exploded[0])), "{out}");
 
     // ---- llm(): no tools but `respond`, no history, and asked again with what was wrong.
     let out = run(
