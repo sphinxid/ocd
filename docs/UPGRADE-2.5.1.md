@@ -379,3 +379,24 @@ harness still forces `machines` off.
   passes for oc-util, oc-mcp, oc-tools and ocd with tests. Left: upstream's Microsoft Store app-alias `readLink` for
   absolute paths, and killing the process tree of a `.cmd`-launched MCP server (only `cmd.exe` is killed on close; a
   server that exits when stdin closes is fine).
+- **S9** (done): the TUI follows 2.5.1's prompt images, revert by place and interrupted Code Mode rows. Pasted images
+  are kept as files (#69123, #69213): history and the stash write a data-URL image to `<state>/prompt-media/<sha256 of
+  its bytes><ext>` (2.5.1's extension table, so `image/jpeg` is `.jpeg`; Bun's media types read it back) and store a
+  `file://` URI with its `path`. An existing file is touched instead of rewritten, and a gone one is written again. On
+  start, and after a trimmed rewrite, `prune_prompt_media` deletes files over 24 hours old that neither history nor
+  the stash names, and deletes nothing if either is unreadable. A recalled prompt reads its kept images back, and a
+  send reads them again (20 MiB cap); one that can't be read is dropped with "Could not read {names} again, so the
+  prompt was sent without it/them". Pasted chips no longer carry `mime`. Reverts cut by place (#68219): the
+  transcript, the banner's count, `/copy`'s last text, context usage (the last assistant with tokens after the last
+  compaction, nothing when the boundary isn't loaded) and todos use the boundary's position, so a queued prompt whose
+  ID sorts before the answer is cut there. A committed revert truncates at the loaded boundary or re-reads the
+  messages. Interrupted Code Mode calls (#68000) are dimmed rows and count as finished in the activity summary. Ported
+  tests: `history.test`'s image case and the prune and read-again properties (`state/prompt_media.rs`), the solid-data
+  revert tests (`store/mod.rs`), and session-verbosity's execute counts (`app/catchup251_tests.rs`, also the staged
+  revert at a queued prompt, banner counts, `/copy`, context usage, recalled and missing images, a clipboard image
+  named by content, and toast width). The workspace suite passes. Side by side with the 2.5.1 binary in a pty
+  (`tui_capture.py --state-file`), the prompt-image run sends the same four requests and leaves the same history,
+  stash and `prompt-media` files. The revert run keeps the first answer, shows "1 message reverted" and puts the
+  queued prompt back in the composer on both. The first run differed in the warning toast's width; a wrapped toast now
+  takes its max width. Left: `rich_media` (the media viewer and video prompt media) is not ported; ocd re-reads a
+  reverted session with its 100-message page where 2.5.1 asks for 20.
