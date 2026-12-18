@@ -700,3 +700,31 @@ fn responses_websocket_transport_defaults() {
     p.package = "@opencode/ai/providers/azure/chat".into();
     assert!(!azure_websocket_capable(&p));
 }
+
+/// model-free.test.ts (2.5.1): a model's speeds are offered only while the model is. A speed whose model was removed
+/// (a provider that does not offer it) is never offered, and disabling the model, as a workspace's settings do by its
+/// ID, takes its speeds with it.
+#[test]
+fn a_models_speeds_are_offered_only_while_the_model_is() {
+    use oc_ai::catalog::types::{ModelExperimental, ModelSpeed};
+    let speed = |base: &str| Some(ModelExperimental { speed: Some(ModelSpeed { base: base.into(), id: "fast".into(), faster: true }), promotion: None });
+    let seed = |e: &mut ProviderEditor| {
+        e.update("other", |_| {});
+        e.update_model("other", "base", |_| {});
+        e.update_model("other", "base-fast", |m| m.experimental = speed("base"));
+        // Its model was removed, for example by a provider that does not offer it.
+        e.update_model("other", "gone-fast", |m| m.experimental = speed("gone"));
+    };
+    let available = |catalog: &Catalog| {
+        let mut ids: Vec<String> = catalog.available_models().iter().map(|m| m.id.clone()).collect();
+        ids.sort();
+        ids
+    };
+    let catalog = build(vec![providers(seed)]);
+    assert_eq!(available(&catalog), ["base", "base-fast"]);
+    assert_eq!(catalog.model("other", "gone-fast").map(|m| m.enabled), Some(false));
+
+    let catalog = build(vec![providers(seed), models(|e| e.update("other", "base", |m| m.enabled = false))]);
+    assert!(available(&catalog).is_empty(), "{:?}", available(&catalog));
+    assert_eq!(catalog.model("other", "base-fast").map(|m| m.enabled), Some(false));
+}

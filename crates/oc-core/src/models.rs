@@ -691,7 +691,12 @@ impl Models {
     }
 
     async fn build_catalog_at(&self, entries: &[Entry], key: Option<&str>) -> anyhow::Result<Catalog> {
-        let snapshots = self.models_dev.get().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        // The models.dev plugin reads the catalog view the location's flags pick (plugin/models-dev.ts): `model_speeds`
+        // lists each service tier as a speed of its model, `model_promotions` keeps the promotions. Each view is its own
+        // memoized copy, so a flag change rebuilds the catalog from the other one (`flags.changes()`).
+        let speeds = oc_config::flag::enabled(entries, "model_speeds");
+        let promotions = oc_config::flag::enabled(entries, "model_promotions");
+        let snapshots = self.models_dev.get_view(speeds, promotions).await.map_err(|e| anyhow::anyhow!("{e}"))?;
         // Integration documents are left out: their providers authenticate with the integration's connection, so they
         // add no integration or method, and the integration's own plugin applies them earlier in the provider chain.
         let sections: Vec<Value> = entries

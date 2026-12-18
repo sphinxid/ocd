@@ -325,6 +325,9 @@ const RELOAD_NOTIFICATIONS: [&str; 11] = [
     "plugin",
 ];
 
+/// The flags that pick the models.dev catalog view.
+const CATALOG_FLAGS: [&str; 2] = ["model_speeds", "model_promotions"];
+
 /// The `*.updated` notifications of a location's boot batch (or configuration reload), then the branch watcher.
 async fn boot_notifications(app: &Arc<App>, git: &Git, loc: &Arc<Loc>, at: &oc_schema::types::LocationRef, notify: Notify) {
     if notify.reload {
@@ -349,6 +352,16 @@ async fn boot_notifications(app: &Arc<App>, git: &Git, loc: &Arc<Loc>, at: &oc_s
                 }
             }
             app.bus.publish(&format!("{domain}.updated"), json!({}), Some(at.clone()));
+        }
+        // The models.dev plugin re-applies the catalog when `model_speeds` or `model_promotions` changed
+        // (`flags.changes()` in plugin/models-dev.ts): its provider reload notifies once more.
+        if let Some(previous) = &notify.previous
+            && CATALOG_FLAGS.iter().any(|flag| {
+                oc_config::flag::enabled(&previous.location.entries, flag) != oc_config::flag::enabled(&loc.location.entries, flag)
+            })
+        {
+            app.bus.publish("provider.updated", json!({}), Some(at.clone()));
+            app.bus.publish("model.updated", json!({}), Some(at.clone()));
         }
         // The local model discovery plugins follow the reloaded configuration (after its notifications).
         app.plugins.local.reconfigure(&loc.key);

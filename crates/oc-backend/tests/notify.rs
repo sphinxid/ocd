@@ -118,6 +118,29 @@ async fn reloads_announce_only_changed_domains() {
     get(router.clone()).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(drain(&mut rx), ["provider.updated", "model.updated", "provider.updated", "model.updated"]);
+
+    // 2.5.1: a change of `model_speeds` or `model_promotions` makes the models.dev plugin re-apply the catalog, which
+    // reloads the providers once more (recorded from the 2.5.1 binary, speeds251_flag_change); a change that leaves
+    // both alone doesn't.
+    let flagged = |experimental: serde_json::Value, username: &str| {
+        json!({ "agents": { "extra": { "prompt": "x", "mode": "primary" } }, "username": username,
+                "commands": { "hello": { "template": "say hello", "description": "greet" } },
+                "experimental": experimental })
+    };
+    let pairs = |n: usize| ["provider.updated", "model.updated"].repeat(n);
+    for (experimental, username, expected) in [
+        (json!({ "model_speeds": true }), "z", 3),
+        (json!({ "model_speeds": true }), "y", 2),
+        (json!({ "model_promotions": true }), "y", 3),
+        (json!({ "model_promotions": true }), "x", 2),
+        (json!({}), "y", 3),
+    ] {
+        reload(flagged(experimental.clone(), username));
+        wait_for(&mut rx, "config.updated").await;
+        get(router.clone()).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(drain(&mut rx), pairs(expected), "{experimental}");
+    }
 }
 
 /// The MCP State notifies first when a location boots (`opencode.config.mcp` is the first plugin to touch a

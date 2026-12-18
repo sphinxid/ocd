@@ -302,6 +302,19 @@ fn materialize(
             }
         }
     }
+    // A model's speeds ("gpt-5.5-fast") are offered only while the model is: whatever disabled or removed the model,
+    // such as a workspace's settings, did not name its speeds. In list order, as upstream's `forEach` does.
+    for models in by_provider.values_mut() {
+        for index in 0..models.len() {
+            let model = &models[index];
+            let Some(base) = model.experimental.as_ref().and_then(|e| e.speed.as_ref()).map(|s| s.base.as_str()) else {
+                continue;
+            };
+            if model.enabled && !models.get(base).is_some_and(|b| b.enabled) {
+                models[index].enabled = false;
+            }
+        }
+    }
     let mut other: IndexMap<String, Vec<ModelInfo>> = IndexMap::new();
     for models in by_provider.values_mut() {
         models.retain(|_, model| {
