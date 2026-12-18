@@ -539,3 +539,50 @@ async fn logs_a_warning_on_a_broken_or_undecodable_frame_but_not_on_a_closed_car
     assert!(undecodable.contains("Link frame decode failed"), "{undecodable}");
     assert!(undecodable.contains("bytes=5"), "{undecodable}");
 }
+
+// 2.5.1 (#69227, `machine-frames.test.ts`): binary payloads round-trip through the wire's base64, which the platform's
+// own decoder now reads, and malformed base64 is still refused.
+#[test]
+fn round_trips_binary_wire_payloads_via_base64_and_rejects_malformed_base64() {
+    use oc_machine::wire::{FileCall, FromWorker, bytes, decode_base64};
+    for payload in [Vec::new(), rand::random_iter::<u8>().take(257).collect(), rand::random_iter::<u8>().take(256 * 1024 + 3).collect::<Vec<u8>>()] {
+        let call = FileCall::Write("/tmp/data.bin".into(), payload.clone());
+        let encoded = call.encode(1);
+        assert!(encoded["bytes"].is_string());
+        assert_eq!(encoded.to_string().len(), call.encoded_len(1));
+        assert_eq!(bytes(encoded.get("bytes")).expect("decodes"), payload);
+    }
+    let output = |data: &str| FromWorker::decode(&json!({ "type": "output", "id": "proc-1", "offset": 0, "stream": "stdout", "data": data }));
+    assert!(output("not!valid*base64").is_none());
+    assert!(matches!(output("aGkK"), Some(FromWorker::Output { data, .. }) if data == b"hi\n"));
+    // What `Uint8Array.fromBase64` takes and refuses, as Bun 1.4.4 answers.
+    let cases: &[(&str, Option<&[u8]>)] = &[
+        ("aGkK", Some(b"hi\n")),
+        ("aGk", Some(b"hi")),
+        ("aGk=", Some(b"hi")),
+        ("a Gk K", Some(b"hi\n")),
+        ("aGkK\n", Some(b"hi\n")),
+        ("aGl=", Some(b"hi")),
+        ("aG==", Some(b"h")),
+        ("aG", Some(b"h")),
+        ("aG\t==", Some(b"h")),
+        ("aG=\n=", Some(b"h")),
+        ("", Some(b"")),
+        ("a", None),
+        ("aGk==", None),
+        ("aG=k", None),
+        ("aG=", None),
+        ("aGkK=", None),
+        ("aGkKa", None),
+        ("aGkK====", None),
+        ("=", None),
+        ("==", None),
+        ("aGkK-_", None),
+        ("aGkK\u{a0}", None),
+        ("aGkK\u{b}", None),
+        ("not!valid*base64", None),
+    ];
+    for (text, expected) in cases {
+        assert_eq!(decode_base64(text).as_deref(), *expected, "{text:?}");
+    }
+}

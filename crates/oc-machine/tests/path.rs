@@ -156,3 +156,68 @@ async fn read_ahead_ends_at_the_first_short_read_or_failure() {
     assert_eq!(chunks.len(), 2);
     assert!(chunks[0].is_ok() && chunks[1] == Err("gone".into()));
 }
+
+// 2.5.1 (#69227, `tool-machine.test.ts`): a copy from a machine reads ahead with at most 3 MiB in flight, so each read
+// is at most 1 MiB and three go at once; and each read takes the chunk cap as it is when that read is made, so a
+// transfer whose chunk size shrinks part way reads smaller from the next read on.
+#[tokio::test]
+async fn read_ahead_keeps_three_reads_in_flight_and_reads_the_cap_again_for_each() {
+    use futures::StreamExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    const K: u64 = 1024;
+    let size = 6 * 1024 * K + 7;
+    let data: Arc<Vec<u8>> = Arc::new((0..size).map(|i| (i % 253) as u8).collect());
+    let made = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let (running, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let read = {
+        let (data, made, running, most) = (data.clone(), made.clone(), running.clone(), most.clone());
+        move |offset: u64, length: u64| {
+            made.lock().push((offset, length));
+            let (data, running, most) = (data.clone(), running.clone(), most.clone());
+            async move {
+                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                running.fetch_sub(1, Ordering::SeqCst);
+                let start = (offset as usize).min(data.len());
+                let end = (start + length as usize).min(data.len());
+                Ok::<_, String>(data[start..end].to_vec())
+            }
+        }
+    };
+    let chunks: Vec<_> = oc_machine::files::read_ahead_capped(0, u64::MAX, Some(3 * 1024 * K), || 4 * 1024 * K, read).collect().await;
+    let joined: Vec<u8> = chunks.iter().flat_map(|c| c.clone().unwrap()).collect();
+    assert_eq!(joined, *data);
+    assert!(chunks.iter().all(|c| c.as_ref().unwrap().len() as u64 <= 1024 * K));
+    let made = made.lock().clone();
+    assert_eq!(made[..4], [(0, 256 * K), (256 * K, 512 * K), (768 * K, 1024 * K), (1792 * K, 1024 * K)]);
+    assert!(made.iter().all(|(_, length)| *length <= 1024 * K));
+    assert_eq!(most.load(Ordering::SeqCst), 3);
+
+    // The cap drops to 64 KiB once the first read was made: every later read is at most that.
+    let cap = Arc::new(AtomicU64::new(4 * 1024 * K));
+    let made = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let read = {
+        let (data, made, cap) = (data.clone(), made.clone(), cap.clone());
+        move |offset: u64, length: u64| {
+            made.lock().push((offset, length));
+            cap.store(64 * K, Ordering::SeqCst);
+            let data = data.clone();
+            async move {
+                let start = (offset as usize).min(data.len());
+                let end = (start + length as usize).min(data.len());
+                Ok::<_, String>(data[start..end].to_vec())
+            }
+        }
+    };
+    let chunks: Vec<_> = {
+        let cap = cap.clone();
+        oc_machine::files::read_ahead_capped(0, u64::MAX, Some(3 * 1024 * K), move || cap.load(Ordering::SeqCst), read).collect().await
+    };
+    let joined: Vec<u8> = chunks.into_iter().flat_map(|c| c.unwrap()).collect();
+    assert_eq!(joined, *data);
+    let made = made.lock().clone();
+    assert_eq!(made[0], (0, 256 * K));
+    assert!(made[1..].iter().all(|(_, length)| *length <= 64 * K), "{made:?}");
+}

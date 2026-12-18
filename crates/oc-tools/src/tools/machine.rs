@@ -34,6 +34,9 @@ const MOVE_DESCRIPTION: &str = "Move one file between two machines, or between a
 /// What a transfer streams per read and write: 4 MiB, so no message exceeds the link's limit.
 const COPY_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 
+/// What a transfer from a machine has in flight at once: 3 MiB, so three reads of at most 1 MiB each (2.5.1).
+const READ_AHEAD_BYTES: u64 = 3 * 1024 * 1024;
+
 /// `editor.namespace({ name: "machine", description })`.
 pub fn namespace() -> Namespace {
     Namespace { name: NAMESPACE.into(), description: NAMESPACE_DESCRIPTION.into() }
@@ -270,6 +273,42 @@ impl<'a> Side<'a> {
         }
     }
 
+    /// The file's bytes in order, none empty. A machine's are read ahead (2.5.1, #69227): up to three reads in flight,
+    /// at most 3 MiB in all, each capped at the transfer's chunk size when it is made; this server's are read one
+    /// chunk at a time.
+    fn chunks(&self) -> futures::stream::BoxStream<'_, Result<Vec<u8>, Relay>> {
+        use futures::StreamExt;
+        match self {
+            Side::Machine(machine, path) => {
+                let (driver, path) = (machine.driver.clone(), path.clone());
+                oc_machine::files::read_ahead_capped(0, u64::MAX, Some(READ_AHEAD_BYTES), || COPY_CHUNK_BYTES, move |offset, length| {
+                    let (driver, path) = (driver.clone(), path.clone());
+                    async move {
+                        driver.read(&path, Some((offset, length))).await.map(|(_, bytes)| bytes).map_err(|e| Relay::Failed(crate::environment::Failed::file(&e)))
+                    }
+                })
+            }
+            Side::Local(_) => {
+                let path = self.path();
+                futures::stream::unfold(Some(0u64), move |offset| {
+                    let path = path.clone();
+                    async move {
+                        let offset = offset?;
+                        match self.read(&path, offset, COPY_CHUNK_BYTES).await {
+                            Err(error) => Some((Err(error), None)),
+                            Ok(bytes) => {
+                                let next = ((bytes.len() as u64) == COPY_CHUNK_BYTES).then_some(offset + COPY_CHUNK_BYTES);
+                                Some((Ok(bytes), next))
+                            }
+                        }
+                    }
+                })
+                .filter(|chunk| futures::future::ready(!matches!(chunk, Ok(bytes) if bytes.is_empty())))
+                .boxed()
+            }
+        }
+    }
+
     async fn write(&self, path: &str, bytes: Vec<u8>, append: bool) -> Result<(), Relay> {
         match self {
             Side::Local(_) => {
@@ -333,18 +372,15 @@ async fn relay_copy(source: &Target, target: &Target, remove: bool) -> Result<()
     let temporary = rules.join(&directory, &format!(".opencode-copy-{}.tmp", uuid::Uuid::new_v4()));
     let mut created = false;
     let copied: Result<(), Relay> = async {
-        let mut offset = 0u64;
-        loop {
-            let bytes = from.read(&from.path(), offset, COPY_CHUNK_BYTES).await?;
-            let short = (bytes.len() as u64) < COPY_CHUNK_BYTES;
-            if !bytes.is_empty() || !created {
-                offset += bytes.len() as u64;
-                to.write(&temporary, bytes, created).await?;
-                created = true;
-            }
-            if short {
-                break;
-            }
+        use futures::StreamExt;
+        let mut chunks = from.chunks();
+        while let Some(bytes) = chunks.next().await {
+            to.write(&temporary, bytes?, created).await?;
+            created = true;
+        }
+        if !created {
+            to.write(&temporary, Vec::new(), false).await?;
+            created = true;
         }
         to.rename(&temporary, &destination).await
     }

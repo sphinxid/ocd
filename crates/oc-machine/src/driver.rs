@@ -665,10 +665,15 @@ impl Machine {
                 if !processes.contains_key(&id) {
                     return;
                 }
-                // A refused attach can leave the process running on the worker, so it is killed and released.
+                // A refused start never ran. A refused attach can leave the process running on the worker, so it is
+                // killed and released. A refused kill means the worker has no running process by that ID, and its
+                // exit may never have reached this connection: attaching again brings the exit, or a refused attach.
                 if request == "start" {
                     let proc = processes.remove(&id).expect("tracked");
                     Self::gone(proc, MachineError::Other(message));
+                } else if request == "kill" {
+                    let from = processes.get(&id).expect("tracked").delivered;
+                    link.send(to_worker::attach(&id, from));
                 } else if request == "attach" {
                     link.send(to_worker::kill(&id, "SIGKILL"));
                     link.send(to_worker::release(&id));

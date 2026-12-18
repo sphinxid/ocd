@@ -57,7 +57,25 @@ fn optional_strings(object: &Map<String, Value>, key: &str) -> Result<Option<Vec
 }
 
 pub fn bytes(value: Option<&Value>) -> Option<Vec<u8>> {
-    STANDARD.decode(value?.as_str()?).ok()
+    decode_base64(value?.as_str()?)
+}
+
+/// Standard base64 as the platform's own decoder reads it (2.5.1, #69227: `Uint8Array.fromBase64`): ASCII whitespace
+/// is skipped, the padding may be left off and unused bits of the last character are ignored, but a character outside
+/// the alphabet, padding in the wrong place or a lone last character is refused.
+pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    const LOOSE: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent).with_decode_allow_trailing_bits(true),
+    );
+    let whitespace = |c: char| matches!(c, '\t' | '\n' | '\x0c' | '\r' | ' ');
+    let text: std::borrow::Cow<str> = if text.contains(whitespace) { text.chars().filter(|c| !whitespace(*c)).collect::<String>().into() } else { text.into() };
+    // Padding, when there is any, completes the last group of four.
+    if text.contains('=') && !text.len().is_multiple_of(4) {
+        return None;
+    }
+    LOOSE.decode(text.as_bytes()).ok()
 }
 
 /// A process the worker still holds, as its hello lists it.

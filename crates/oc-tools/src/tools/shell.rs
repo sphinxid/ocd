@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use futures::FutureExt;
+use oc_machine::driver::MachineError;
 use oc_schema::ToolContent;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,7 +16,7 @@ use crate::file_access::{self, Kind};
 use crate::host::{JobBlockResult, JobRecovery, JobStart, JobStatus, ShellInvocation, SyntheticMessage};
 use crate::shell::result::{self as shell_result, Output};
 use crate::shell::daemon::{Placement, ToolCall};
-use crate::shell::service::ShellService;
+use crate::shell::service::{RemoteStartError, ShellService};
 use crate::shell::{parse, select};
 use crate::tool::{DefinitionContext, ErrorCause, Tool, ToolContext, ToolDefinition, ToolError, ToolOptions, ToolResult, decode, meta};
 
@@ -346,7 +347,7 @@ impl ShellTool {
             Ok(parsed) => parsed,
             Err(opaque) => {
                 unanalyzable(ctx, &invocation.command, &opaque, leaf).await?;
-                return working_directory_at(&target).await.map(|()| timeout).map_err(|e| workdir_error(leaf, e));
+                return working_directory_upfront(&target).await.map(|()| timeout).map_err(|e| workdir_error(leaf, e));
             }
         };
         // Directory arguments are relative to the command's working directory on the same machine.
@@ -372,7 +373,7 @@ impl ShellTool {
             .await
             .map_err(super::perm(leaf))?;
         }
-        working_directory_at(&target).await.map_err(|e| workdir_error(leaf, e))?;
+        working_directory_upfront(&target).await.map_err(|e| workdir_error(leaf, e))?;
         Ok(timeout)
     }
 }
@@ -382,17 +383,21 @@ fn place_of(target: &file_access::Target) -> Place {
     Place { absolute: target.path(), environment: target.environment().to_string() }
 }
 
-/// [`working_directory`] in the target's environment: a machine's is asked of the machine.
-async fn working_directory_at(target: &file_access::Target) -> Result<(), crate::environment::Failed> {
-    let Some(machine) = &target.machine else {
-        return working_directory(&target.absolute).map_err(|message| crate::environment::Failed { message, machine: false });
-    };
-    let abs = target.path();
-    match machine.type_following(&abs).await {
-        Ok(None) => Err(plain(format!("Working directory does not exist on {}: {abs}", machine.id))),
-        Ok(Some(oc_machine::wire::FileType::Directory)) => Ok(()),
-        Ok(Some(_)) => Err(plain(format!("Working directory is not a directory: {abs}"))),
-        Err(error) => Err(crate::environment::Failed::file(&error)),
+/// [`working_directory`] before the command starts, in this server's environment only (2.5.1, #69227): a paired
+/// machine's worker checks the directory as it starts the command, so the round trip for a stat is saved there, and
+/// the directory is asked of the machine only once a start failed ([`machine_working_directory`]).
+async fn working_directory_upfront(target: &file_access::Target) -> Result<(), crate::environment::Failed> {
+    match &target.machine {
+        None => working_directory(&target.absolute).map_err(|message| crate::environment::Failed { message, machine: false }),
+        Some(_) => Ok(()),
+    }
+}
+
+/// What is wrong with a working directory on machine `id` that is not a directory (`None`: nothing is there).
+fn machine_working_directory(id: &str, abs: &str, kind: Option<oc_machine::wire::FileType>) -> String {
+    match kind {
+        None => format!("Working directory does not exist on {id}: {abs}"),
+        Some(_) => format!("Working directory is not a directory: {abs}"),
     }
 }
 
@@ -699,8 +704,28 @@ impl Tool for ShellTool {
         let metadata = meta(fields);
         let working_local = placed.as_ref().is_none_or(|(_, _, working)| working.is_local());
         let created = match &machine {
-            // On a paired machine, its worker writes the output file there.
-            Some(machine) => self.service.spawn_remote(&invocation, metadata, &ctx.project_id, machine).await,
+            // On a paired machine, its worker writes the output file there. A start the machine refused may be the
+            // working directory's fault: only then is the directory asked of the machine, to say what is wrong with
+            // it. An offline machine, or one whose answer was lost, is asked nothing more (2.5.1, #69227).
+            Some(machine) => match self.service.start_remote(&invocation, metadata, &ctx.project_id, machine).await {
+                Ok(info) => Ok(info),
+                Err(RemoteStartError::Machine(error @ (MachineError::NotSent { .. } | MachineError::Unknown { .. }))) => Err(error.to_string()),
+                Err(RemoteStartError::Local(message)) => Err(message),
+                Err(RemoteStartError::Machine(error)) => {
+                    let kind = tokio::select! {
+                        biased;
+                        _ = stopped() => return Err(ToolError::new("Command interrupted by the user before it started.")),
+                        kind = machine.type_following(&invocation.cwd) => kind,
+                    };
+                    // A directory, or a stat that failed too, leaves the start's own error.
+                    match kind {
+                        Ok(kind) if kind != Some(oc_machine::wire::FileType::Directory) => {
+                            return Err(workdir_error(&leaf, plain(machine_working_directory(&machine.id, &invocation.cwd, kind))));
+                        }
+                        _ => Err(error.to_string()),
+                    }
+                }
+            },
             // A local command while the session's cwd is on a machine: its output path says it is this server's.
             None if !working_local => self.service.spawn_prefixed(&invocation, metadata, &ctx.project_id, crate::environment::LOCAL).await,
             None => self.service.create(&invocation, metadata, &placement).await,

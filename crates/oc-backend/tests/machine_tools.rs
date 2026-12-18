@@ -85,6 +85,8 @@ struct Setup {
     /// The machine's directory: a plain folder on this host, served by the stand-in worker.
     remote: std::path::PathBuf,
     worker: tokio::task::JoinHandle<()>,
+    /// Every message the server sent the stand-in worker, in order.
+    received: Arc<Mutex<Vec<Value>>>,
 }
 
 /// A backend with the session runner, `machines` on, a mock provider, every permission allowed, and a stand-in worker
@@ -130,12 +132,13 @@ async fn setup_with(permission: Value, machines: bool) -> Setup {
     tokio::spawn(async move { axum::serve(listener, served).await.unwrap() });
     let engine = oc_backend::Engine::new(app.clone());
     let h = Harness { app, engine, router, root, cwd };
-    let worker = if machines { link(&h, &base, "gpu", 9, &remote).await } else { tokio::spawn(async {}) };
-    Setup { h, base, bodies, script, remote, worker }
+    let received: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let worker = if machines { link(&h, &base, "gpu", 9, &remote, received.clone()).await } else { tokio::spawn(async {}) };
+    Setup { h, base, bodies, script, remote, worker, received }
 }
 
 /// Pairs and links a stand-in worker as `name`, whose home is `home`.
-async fn link(h: &Harness, base: &str, name: &str, seed: u8, home: &std::path::Path) -> tokio::task::JoinHandle<()> {
+async fn link(h: &Harness, base: &str, name: &str, seed: u8, home: &std::path::Path, received: Arc<Mutex<Vec<Value>>>) -> tokio::task::JoinHandle<()> {
     let machines = h.app.machines();
     let _ = machines.add(name).await;
     let invite = join::decode(&machines.invite(name, &[InviteReach::Url(base.into())], true).await.unwrap()).unwrap();
@@ -143,7 +146,7 @@ async fn link(h: &Harness, base: &str, name: &str, seed: u8, home: &std::path::P
     let carrier = WsCarrier::connect(&url).await.unwrap();
     let key = Key::from_seed(&[seed; 32]);
     let link = worker::connect(carrier, &invite.home, &key, Some(&invite.secret), &Fixed::default()).await.expect("linked");
-    let task = tokio::spawn(worker::serve(link, worker::hello(&home.display().to_string(), &format!("{name}-1")), UpdateAnswer::default()));
+    let task = tokio::spawn(worker::serve_recording(link, worker::hello(&home.display().to_string(), &format!("{name}-1")), UpdateAnswer::default(), received));
     for _ in 0..2400 {
         if h.app.machines().list().iter().any(|m| m["id"] == name && m["status"]["type"] == "online") {
             return task;
@@ -519,4 +522,108 @@ async fn a_machine_cwd_is_the_boundary_for_external_directories() {
     assert!(results[4].contains("1: local"), "{}", results[4]);
     // A relative write lands in the machine cwd.
     assert_eq!(std::fs::read_to_string(app.join("new.txt")).unwrap(), "made in the cwd\n");
+}
+
+/// The file calls the server sent the stand-in worker since `from`: `(call, path)`.
+fn fs_calls(s: &Setup, from: usize) -> Vec<(String, String)> {
+    s.received.lock()[from..]
+        .iter()
+        .filter(|m| m["type"] == "fs")
+        .map(|m| (m["call"].as_str().unwrap_or_default().to_string(), m["path"].as_str().unwrap_or_default().to_string()))
+        .collect()
+}
+
+// 2.5.1 (#69227, `machine-path.test.ts`): a paired machine's worker checks the working directory as it starts the
+// command, so the happy path asks the machine nothing about it first.
+#[cfg(unix)]
+#[tokio::test]
+async fn skips_the_upfront_stat_on_a_remote_shell_happy_path() {
+    let s = setup().await;
+    std::fs::create_dir_all(s.remote.join("work")).unwrap();
+    s.script(vec![Turn::Tool("shell", json!({ "command": "true", "workdir": s.on("work") })), Turn::Text("done")]);
+    let session = s.session().await;
+    let before = s.received.lock().len();
+    s.run(&session, "run there").await;
+    let results = s.results();
+    assert_eq!(results.len(), 1, "{results:#?}");
+    assert!(!results[0].contains("Unable to execute command"), "{}", results[0]);
+    let work = s.remote.join("work").display().to_string();
+    assert!(s.received.lock()[before..].iter().any(|m| m["type"] == "start" && m["cwd"] == work.as_str()));
+    let stats: Vec<_> = fs_calls(&s, before).into_iter().filter(|(call, path)| call == "stat" && *path == work).collect();
+    assert_eq!(stats, Vec::<(String, String)>::new());
+}
+
+// 2.5.1 (#69227, `machine-path.test.ts`): once the worker refused the start, the server asks the machine what is
+// wrong with the working directory, and says so.
+#[cfg(unix)]
+#[tokio::test]
+async fn reports_a_non_directory_remote_working_directory_when_the_start_fails() {
+    let s = setup().await;
+    std::fs::write(s.remote.join("not-a-dir"), "hello").unwrap();
+    s.script(vec![
+        Turn::Tool("shell", json!({ "command": "pwd", "workdir": s.on("not-a-dir") })),
+        Turn::Tool("shell", json!({ "command": "pwd", "workdir": s.on("no/such/dir") })),
+        Turn::Text("done"),
+    ]);
+    let session = s.session().await;
+    let before = s.received.lock().len();
+    s.run(&session, "run there").await;
+    let results = s.results();
+    assert_eq!(results.len(), 2, "{results:#?}");
+    let file = s.remote.join("not-a-dir").display().to_string();
+    assert!(results[0].contains(&format!("Working directory is not a directory: {file}")), "{}", results[0]);
+    let missing = s.remote.join("no").join("such").join("dir").display().to_string();
+    assert!(results[1].contains(&format!("Working directory does not exist on gpu: {missing}")), "{}", results[1]);
+    // Each start went out first, then the stat that explains it; nothing ran.
+    let order: Vec<String> = s.received.lock()[before..]
+        .iter()
+        .filter(|m| m["type"] == "start" || (m["type"] == "fs" && m["call"] == "stat" && (m["path"] == file.as_str() || m["path"] == missing.as_str())))
+        .map(|m| format!("{} {}", m["type"].as_str().unwrap(), m["cwd"].as_str().or(m["path"].as_str()).unwrap()))
+        .collect();
+    assert_eq!(order, [format!("start {file}"), format!("fs {file}"), format!("start {missing}"), format!("fs {missing}")]);
+    assert!(!s.remote.join(".cache").join("opencode").join("shell").exists() || std::fs::read_dir(s.remote.join(".cache").join("opencode").join("shell")).unwrap().next().is_none());
+}
+
+// 2.5.1 (#69227, `tool-machine.test.ts`): a copy from a machine reads ahead, three reads of at most 1 MiB in flight,
+// each written as it arrives: a write, then appends, none over 1 MiB. An empty file is one empty write.
+#[tokio::test]
+async fn a_copy_from_a_machine_reads_ahead_in_chunks_of_at_most_one_mib() {
+    let s = setup().await;
+    let payload: Vec<u8> = (0..4 * 1024 * 1024 + 100u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(s.remote.join("big.bin"), &payload).unwrap();
+    std::fs::write(s.remote.join("empty.bin"), b"").unwrap();
+    let call = |from: &str, to: &str| {
+        json!({ "code": format!("return await tools.machine.copy({{ from: {}, to: {} }})", serde_json::to_string(from).unwrap(), serde_json::to_string(to).unwrap()) })
+    };
+    let out = s.h.cwd.join("out.bin");
+    let empty = s.h.cwd.join("empty.bin");
+    s.script(vec![
+        Turn::Tool("execute", call(&s.on("big.bin"), &out.display().to_string())),
+        Turn::Tool("execute", call(&s.on("empty.bin"), &empty.display().to_string())),
+        Turn::Text("done"),
+    ]);
+    let session = s.session().await;
+    let before = s.received.lock().len();
+    s.run(&session, "transfer").await;
+    assert_eq!(s.results().len(), 2, "{:#?}", s.results());
+    assert_eq!(std::fs::read(&out).unwrap(), payload);
+    assert_eq!(std::fs::read(&empty).unwrap(), b"");
+    let big = s.remote.join("big.bin").display().to_string();
+    let reads: Vec<(u64, u64)> = s.received.lock()[before..]
+        .iter()
+        .filter(|m| m["type"] == "fs" && m["call"] == "read" && m["path"] == big.as_str() && m["range"]["length"].as_u64() != Some(0))
+        .map(|m| (m["range"]["offset"].as_u64().unwrap(), m["range"]["length"].as_u64().unwrap()))
+        .collect();
+    const K: u64 = 1024;
+    // The first read alone, then doubling up to 1 MiB, so three fit in 3 MiB; reads go on until one comes back short.
+    assert_eq!(reads[..4], [(0, 256 * K), (256 * K, 512 * K), (768 * K, 1024 * K), (1792 * K, 1024 * K)]);
+    assert!(reads.iter().all(|(_, length)| *length <= 1024 * K), "{reads:?}");
+    let mut next = 0;
+    for (offset, length) in &reads {
+        assert_eq!(*offset, next, "{reads:?}");
+        next += length;
+    }
+    assert!(next >= payload.len() as u64, "{reads:?}");
+    let leftovers = std::fs::read_dir(&s.h.cwd).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(".opencode-copy-")).count();
+    assert_eq!(leftovers, 0);
 }

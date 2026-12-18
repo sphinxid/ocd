@@ -215,6 +215,40 @@ async fn kills_a_running_process_and_sends_a_lost_kill_again_on_the_next_connect
     assert_eq!(process.exit().await.unwrap().signal.as_deref(), Some("SIGINT"));
 }
 
+// 2.5.1 (#69021): a refused kill means the worker has no running process by that ID; the exit it sent may have been
+// lost, so the home attaches again from what it delivered and the exit arrives on the same connection.
+#[tokio::test]
+async fn attaches_again_when_a_kill_is_refused_for_a_process_whose_exit_was_lost() {
+    let machine = Machine::new("gpu");
+    let mut worker = connect(&machine, hello("one", json!([]), json!({})));
+    settle().await;
+    let spawn = tokio::spawn({
+        let machine = machine.clone();
+        async move { machine.spawn(echo()).await }
+    });
+    let id = worker.next().await["id"].as_str().unwrap().to_string();
+    worker.send(json!({ "type": "started", "id": id, "pid": 1 }));
+    let mut process = spawn.await.unwrap().unwrap();
+    worker.send(json!({ "type": "output", "id": id, "offset": 0, "stream": "stdout", "data": "aGkK" }));
+    assert_eq!(process.output().await.unwrap().unwrap().data, b"hi\n");
+    // The process exits with 3 on the worker, and that exit never reaches the home.
+    let process = Arc::new(process);
+    let killing = tokio::spawn({
+        let process = process.clone();
+        async move { process.kill(None, None).await }
+    });
+    assert_eq!(worker.next().await["type"], "kill");
+    worker.send(json!({ "type": "failed", "id": id, "request": "kill", "message": "unknown process" }));
+    // The exit arrives on the same connection, without waiting for a reconnect.
+    assert_eq!(worker.next().await, json!({ "type": "attach", "id": id, "from": 3 }));
+    worker.send(json!({ "type": "exit", "id": id, "bytes": 3, "code": 3 }));
+    assert_eq!(process.exit().await.unwrap().code, Some(3));
+    tokio::time::timeout(Duration::from_secs(10), killing).await.expect("the kill finishes").unwrap();
+    assert_eq!(worker.next().await, json!({ "type": "release", "id": id }));
+    assert!(worker.quiet());
+    assert_eq!(process.exit().await.unwrap().code, Some(3));
+}
+
 #[tokio::test]
 async fn round_trips_the_file_operations_and_fails_a_waiting_call_when_the_link_is_lost() {
     let machine = Machine::new("gpu");

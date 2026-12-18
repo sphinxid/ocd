@@ -270,6 +270,11 @@ pub fn permission_presentation(action: &str, resources: &[String], metadata: Opt
             };
             ("←".into(), format!("Access external directory {}", fmt(&dir)), resources.iter().map(|r| format!("- {r}")).collect(), None)
         }
+        // 2.5.1 (#69153): where the artifact goes; a missing value reads as "".
+        "artifact_publish" => {
+            let value = |k: &str| meta.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            ("↑".into(), format!("Publish \"{}\" to {} ({})", value("title"), value("destination"), value("visibility")), vec![], None)
+        }
         "doom_loop" => ("⟳".into(), "Continue after repeated failures".into(), vec!["This keeps the session running despite repeated failures.".into()], None),
         _ => ("⚙".into(), format!("Call tool {action}"), vec![format!("Tool: {action}")], None),
     }
@@ -320,5 +325,18 @@ mod tests {
         assert_eq!((icon.as_str(), title.as_str()), ("#", "Shell command"));
         assert_eq!(lines, vec!["$ ls -la"]);
         assert_eq!(always_lines("edit", &["*".into()]), vec!["This will always allow edit for this project."]);
+    }
+
+    // 2.5.1 (#69153, `permission.test.ts`): the session dock's publish prompt says what goes where, and how visible.
+    #[test]
+    fn artifact_publish_says_where_it_publishes() {
+        let metadata = json!({ "title": "Report", "provider": "console", "destination": "console:opencode.ai:org_1", "visibility": "private" });
+        let (icon, title, lines, diff) = permission_presentation("artifact_publish", &["console:opencode.ai:org_1:private".into()], Some(&metadata), &|s| s.to_string());
+        assert_eq!((icon.as_str(), title.as_str()), ("↑", "Publish \"Report\" to console:opencode.ai:org_1 (private)"));
+        assert!(lines.is_empty() && diff.is_none());
+        // A missing or non-text value reads as "", and the tool's input is not consulted.
+        let partial = json!({ "visibility": "public", "input": { "title": "From input" }, "destination": null });
+        assert_eq!(permission_presentation("artifact_publish", &[], Some(&partial), &|s| s.to_string()).1, "Publish \"\" to  (public)");
+        assert_eq!(permission_presentation("artifact_publish", &[], None, &|s| s.to_string()).1, "Publish \"\" to  ()");
     }
 }

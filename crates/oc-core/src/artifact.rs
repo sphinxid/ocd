@@ -1005,7 +1005,7 @@ impl<'a> Service<'a> {
         let id = &existing.info.id;
         Err(Error::invalid(
             match &existing.destination {
-                None => format!("Provider {} can't find artifact {id} at {destination}, so it isn't changed or deleted there.", provider.id),
+                None => format!("Provider {} couldn't confirm artifact {id} at {destination}, so it isn't changed or deleted there.", provider.id),
                 Some(pinned) => format!(
                     "Artifact {id} was published to {pinned}, but provider {} now publishes to {destination}. Switch back to change or delete it.",
                     provider.id

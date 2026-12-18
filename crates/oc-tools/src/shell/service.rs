@@ -42,6 +42,15 @@ pub struct ShellLocation {
     pub workspace_id: Option<String>,
 }
 
+/// Why a command on a paired machine did not start: the driver's error, or this server's own output file.
+#[derive(Debug, thiserror::Error)]
+pub enum RemoteStartError {
+    #[error("{0}")]
+    Machine(oc_machine::driver::MachineError),
+    #[error("{0}")]
+    Local(String),
+}
+
 /// Bus events (`Shell.Event.*`). A daemon command's events name its location; a spawned command's leave it to the
 /// sink (`None`).
 #[derive(Debug, Clone, PartialEq)]
@@ -786,13 +795,25 @@ impl ShellService {
         project_id: &str,
         machine: &crate::environment::MachineEnv,
     ) -> Result<ShellInfo, String> {
+        self.start_remote(invocation, metadata, project_id, machine).await.map_err(|e| e.to_string())
+    }
+
+    /// [`ShellService::spawn_remote`], keeping the driver's error when the machine did not start the command, so the
+    /// shell tool can tell an offline machine from a start the worker refused.
+    pub async fn start_remote(
+        self: &Arc<Self>,
+        invocation: &ShellInvocation,
+        metadata: Metadata,
+        project_id: &str,
+        machine: &crate::environment::MachineEnv,
+    ) -> Result<ShellInfo, RemoteStartError> {
         let id = oc_schema::id::shell();
         let home = machine.home().ok();
         let storage = remote_storage_path(machine.rules().windows, home.as_deref(), &invocation.cwd, project_id, &id);
         let dir = self.output_dir(project_id);
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dir).map_err(|e| RemoteStartError::Local(e.to_string()))?;
         let file = dir.join(format!("{id}.out"));
-        let out = std::fs::File::create(&file).map_err(|e| e.to_string())?;
+        let out = std::fs::File::create(&file).map_err(|e| RemoteStartError::Local(e.to_string()))?;
         let mut argv = vec![invocation.shell.clone()];
         argv.extend(super::select::args(&invocation.shell, &invocation.command));
         let mut env: Vec<(String, String)> = invocation.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -805,7 +826,7 @@ impl ShellService {
             kill_signal: None,
             output_file: Some(storage.clone()),
         };
-        let process = Arc::new(machine.driver.spawn(spawn).await.map_err(|e| e.to_string())?);
+        let process = Arc::new(machine.driver.spawn(spawn).await.map_err(RemoteStartError::Machine)?);
         self.sweep_remote(machine, &storage);
         let info = ShellInfo {
             id: id.clone(),

@@ -553,10 +553,11 @@ async fn refuses_to_change_or_delete_an_artifact_pinned_elsewhere() {
     // One published before destinations were pinned takes the current one only once the provider reads it there; a
     // write-only host never confirms.
     h.app.db.artifact_set_destination(&created.id, None).unwrap();
-    assert_eq!(
-        service.remove(&created.id).await.unwrap_err().message(),
-        format!("Provider cloud can't find artifact {} at cloud:acct_1, so it isn't changed or deleted there.", created.id)
-    );
+    // 2.5.1 (#69153): the provider couldn't confirm it there, rather than "can't find" it.
+    let unconfirmed = format!("Provider cloud couldn't confirm artifact {} at cloud:acct_1, so it isn't changed or deleted there.", created.id);
+    let error = service.update(&created.id, UpdateInput { files: text(&[("index.html", "y")]), ..Default::default() }).await.unwrap_err();
+    assert_eq!(error, Error::Invalid { reason: unconfirmed.clone(), field: Some("provider") });
+    assert_eq!(service.remove(&created.id).await.unwrap_err().message(), unconfirmed);
     assert_eq!(cloud.inputs.lock().len(), 1);
 }
 

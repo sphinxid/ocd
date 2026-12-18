@@ -187,6 +187,12 @@ pub fn permission_presentation(action_raw: &str, resources: &[String], metadata:
             let directory = wildcard_directory(&raw);
             p("←", format!("Access external directory {}", fmt(&directory)), resources.iter().map(|r| format!("- {r}")).collect())
         }
+        // 2.5.1 (#69153): where the artifact goes; a missing value reads as "".
+        "artifact_publish" => p(
+            "↑",
+            format!("Publish \"{}\" to {} ({})", text(meta.get("title")), text(meta.get("destination")), text(meta.get("visibility"))),
+            vec![],
+        ),
         "doom_loop" => p("⟳", "Continue after repeated failures".into(), vec!["This keeps the session running despite repeated failures.".into()]),
         _ => p("⚙", format!("Call tool {action_raw}"), vec![format!("Tool: {action_raw}")]),
     }
@@ -351,6 +357,21 @@ mod tests {
         assert_eq!(permission_info(&req("doom_loop", &[], json!({}), None), None, false).title, "Continue after repeated failures");
         let custom = permission_info(&req("custom_tool", &[], json!({}), None), None, false);
         assert_eq!((custom.title.as_str(), custom.lines.clone()), ("Call tool custom_tool", vec!["Tool: custom_tool".to_string()]));
+    }
+
+    // 2.5.1 (#69153, `permission.test.ts`): the publish prompt says what goes where, and how visible.
+    #[test]
+    fn artifact_publish_says_where_it_publishes() {
+        let metadata = json!({ "title": "Report", "provider": "console", "destination": "console:opencode.ai:org_1", "visibility": "private" });
+        let shown = permission_presentation("artifact_publish", &["console:opencode.ai:org_1:private".into()], Some(&metadata), None, None, &|s: &str| s.to_string());
+        assert_eq!((shown.icon.as_str(), shown.title.as_str(), shown.lines.clone()), ("↑", "Publish \"Report\" to console:opencode.ai:org_1 (private)", vec![]));
+        let info = permission_info(&req("artifact_publish", &["console:opencode.ai:org_1:private"], metadata, None), None, false);
+        assert_eq!((info.title.as_str(), info.lines.clone()), ("Publish \"Report\" to console:opencode.ai:org_1 (private)", vec![]));
+        // A missing or non-text value reads as "".
+        let partial = permission_presentation("artifact_publish", &[], Some(&json!({ "title": 5, "visibility": "public" })), None, None, &|s: &str| s.to_string());
+        assert_eq!(partial.title, "Publish \"\" to  (public)");
+        let none = permission_presentation("artifact_publish", &[], None, None, None, &|s: &str| s.to_string());
+        assert_eq!(none.title, "Publish \"\" to  ()");
     }
 
     #[test]

@@ -144,13 +144,19 @@ struct Proc {
 }
 
 /// Serves the home's messages with this host's files and processes until the link ends. Sends `hello` first.
-pub async fn serve(mut link: WorkerLink, hello: Value, update: UpdateAnswer) {
+pub async fn serve(link: WorkerLink, hello: Value, update: UpdateAnswer) {
+    serve_recording(link, hello, update, Arc::default()).await
+}
+
+/// [`serve`], keeping every message the home sent in `received`, in order.
+pub async fn serve_recording(mut link: WorkerLink, hello: Value, update: UpdateAnswer, received: Arc<Mutex<Vec<Value>>>) {
     link.send(&hello);
     let outbox = link.outbox.clone();
     let send = move |message: Value| outbox.send(message.to_string().into_bytes());
     let procs: Arc<Mutex<HashMap<String, Proc>>> = Arc::default();
     let children: Arc<Mutex<HashMap<String, u32>>> = Arc::default();
     while let Some(message) = link.next().await {
+        received.lock().push(message.clone());
         let kind = message["type"].as_str().unwrap_or_default().to_string();
         match kind.as_str() {
             "fs" => send(fs(&message).await),
@@ -229,8 +235,13 @@ async fn start(
 ) {
     let id = message["id"].as_str().unwrap_or_default().to_string();
     let argv: Vec<String> = message["argv"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+    // The worker checks the working directory as it starts a command (upstream's fixture with `validateCwd`).
+    let cwd = message["cwd"].as_str().unwrap_or(".");
+    if !std::path::Path::new(cwd).is_dir() {
+        return send(json!({ "type": "failed", "id": id, "request": "start", "message": format!("invalid cwd: {cwd}") }));
+    }
     let mut command = tokio::process::Command::new(&argv[0]);
-    command.args(&argv[1..]).current_dir(message["cwd"].as_str().unwrap_or("."));
+    command.args(&argv[1..]).current_dir(cwd);
     if let Some(env) = message["env"].as_object() {
         for (k, v) in env {
             command.env(k, v.as_str().unwrap_or_default());
