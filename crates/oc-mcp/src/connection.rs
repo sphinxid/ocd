@@ -76,6 +76,8 @@ pub struct ConnectOptions<'a> {
     pub events: bool,
     /// Experimental: declares MCP Skills, a beta extension, for a server that offers them with resources.
     pub skills: bool,
+    /// Experimental: declares MCP Apps, so servers attach their interactive views to the tools they list.
+    pub apps: bool,
 }
 
 type Callback = Arc<dyn Fn() + Send + Sync>;
@@ -266,6 +268,7 @@ async fn initialize(
             roots: options.roots,
             events: options.events,
             skills: options.skills,
+            apps: options.apps,
             negotiation: Some(protocol),
             probe: (protocol == Protocol::Auto).then(|| PROBE_TIMEOUT.min(configured)),
             startup,
@@ -285,6 +288,7 @@ struct Handshake<'a> {
     roots: bool,
     events: bool,
     skills: bool,
+    apps: bool,
     negotiation: Option<crate::config::Protocol>,
     /// How long the version probe waits, when shorter than `startup`.
     probe: Option<Duration>,
@@ -311,6 +315,7 @@ async fn handshake(
             without_roots: !options.roots,
             events: options.events,
             skills: options.skills,
+            apps: options.apps,
         },
     );
     let name = server.to_string();
@@ -451,7 +456,7 @@ impl Connection {
         elicitation: Option<Arc<dyn ElicitationHandler>>,
         client_info: &ClientInfo,
     ) -> Result<Connection, ConnectError> {
-        Self::open(ConnectOptions { server, config, directory, auth_provider, elicitation, client_info, roots: true, events: false, skills: false })
+        Self::open(ConnectOptions { server, config, directory, auth_provider, elicitation, client_info, roots: true, events: false, skills: false, apps: false })
             .await
     }
 
@@ -630,6 +635,7 @@ impl Connection {
                 roots: true,
                 events: false,
                 skills: false,
+                apps: false,
                 negotiation: Some(crate::config::Protocol::Legacy),
                 probe: None,
                 startup: Duration::from_millis(TimeoutConfig::startup_ms(None)),

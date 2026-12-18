@@ -114,6 +114,8 @@ pub struct LinkInput {
     pub shared: bool,
     /// Lists the server's MCP Skills when it offers them (`mcp_skills`).
     pub skills: bool,
+    /// Declares MCP Apps (`mcp_apps`).
+    pub apps: bool,
     pub client_info: ClientInfo,
     pub auth_provider: AuthProvider,
     pub elicitation: Option<Arc<dyn ElicitationHandler>>,
@@ -397,6 +399,7 @@ impl Link {
                 // Every connection declares MCP Events (`McpConnection.make`).
                 events: true,
                 skills: input.skills,
+                apps: input.apps,
             })
             .await?;
             if input.shared && !client.modern() {

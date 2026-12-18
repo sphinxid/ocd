@@ -602,6 +602,7 @@ async fn stdio_handshake_declares_capabilities() {
             without_roots: false,
             events: false,
             skills: false,
+            apps: false,
         },
     );
     client.connect(Duration::from_secs(20)).await.unwrap();

@@ -936,8 +936,15 @@ impl Engine {
         for tool in self.extra_tools.lock().iter() {
             let _ = registry.add(tool.clone());
         }
+        let apps = mcp.apps();
         for t in mcp.registered_tools() {
+            // MCP Apps: a tool the server shows only to its app is never offered to the model.
+            let view = apps.then(|| t.app_view());
+            if view.as_ref().is_some_and(|view| !view.for_model()) {
+                continue;
+            }
             let _ = registry.add(Arc::new(oc_tools::tools::mcp::McpTool::new(oc_tools::tools::mcp::McpToolInfo {
+                app_view: view.and_then(|view| view.resource_uri),
                 server: t.server.clone(),
                 name: t.name.clone(),
                 description: t.description.clone(),
@@ -1969,6 +1976,16 @@ impl CheckEnv {
 }
 
 impl Engine {
+    /// Makes the agents of the location at `directory` (its config's permissions included) the ones permission asks
+    /// evaluate against, for an ask made outside a session's step, such as an MCP App view's (2.5.1).
+    pub async fn use_location_agents(&self, directory: &str) -> anyhow::Result<()> {
+        let location = self.location(directory).await?;
+        self.app.plugins.await_activation(&location.key).await;
+        let agents = self.app.plugins.agents(&location, &self.app.global.home).await;
+        *self.app.agents.write() = agents;
+        Ok(())
+    }
+
     /// The location services an automation's work for `session` runs with in `directory`: plugins activated, the
     /// session's agent and the registered tools.
     pub async fn check_env(&self, session: &SessionInfo, directory: &str) -> anyhow::Result<CheckEnv> {

@@ -184,6 +184,9 @@ pub struct ClientConfig {
     pub events: bool,
     /// Declares MCP Skills (`extensions: {"io.modelcontextprotocol/skills": {}}`).
     pub skills: bool,
+    /// Declares MCP Apps (`extensions: {"io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;profile=mcp-app"]}}`),
+    /// so servers attach their views to the tools they list.
+    pub apps: bool,
 }
 
 enum Pending {
@@ -232,13 +235,16 @@ impl Client {
         if !config.without_roots {
             capabilities.insert("roots".into(), json!({}));
         }
-        if config.events || config.skills {
+        if config.events || config.skills || config.apps {
             let mut extensions = Map::new();
             if config.events {
                 extensions.insert(EVENTS_EXTENSION.into(), json!({}));
             }
             if config.skills {
                 extensions.insert(crate::skills::SKILLS_EXTENSION.into(), json!({}));
+            }
+            if config.apps {
+                extensions.insert(crate::types::APP_EXTENSION.into(), json!({"mimeTypes": [crate::types::APP_MIME]}));
             }
             capabilities.insert("extensions".into(), Value::Object(extensions));
         }

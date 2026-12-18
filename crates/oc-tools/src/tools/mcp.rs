@@ -33,6 +33,9 @@ pub struct McpToolInfo {
     pub codemode: bool,
     /// The server marks the tool `readOnlyHint` or `idempotentHint` (2.4.5): safe to repeat.
     pub idempotent: bool,
+    /// The `ui://` view the tool names (`appView(tool).resourceUri`), while `mcp_apps` is on (2.5.1): each result
+    /// records it for the server's MCP App as `metadata.mcpApp`.
+    pub app_view: Option<String>,
 }
 
 pub struct McpTool {
@@ -132,9 +135,39 @@ impl Tool for McpTool {
             .collect::<std::io::Result<Vec<_>>>()
             .map_err(|e| ToolError::new(e.to_string()))?;
         let text = texts.join("\n");
+        // The app reads its view and calls the server back by these; the model never sees metadata.
+        let metadata = self.info.app_view.as_ref().map(|view| app_metadata(&self.info.server, view, &result));
         let output = derive_output(result.structured, &text, self.info.output_schema.is_some());
-        Ok(ToolResult { output: Some(output), content, metadata: None })
+        Ok(ToolResult { output: Some(output), content, metadata })
     }
+}
+
+/// `metadata.mcpApp` of a result whose tool shows an MCP App view (2.5.1): the server, the view, the content blocks
+/// the view gets (text, links and text resources only: binary data is already kept once for the model, and the view
+/// can fetch it through the server), and the structured content and `_meta` when the server sent them.
+fn app_metadata(server: &str, view: &str, result: &crate::host::McpCallResult) -> serde_json::Map<String, Value> {
+    let content: Vec<Value> = result
+        .blocks
+        .iter()
+        .filter(|block| match block.get("type").and_then(Value::as_str) {
+            Some("text" | "resource_link") => true,
+            Some("resource") => block.get("resource").and_then(Value::as_object).is_some_and(|r| r.contains_key("text")),
+            _ => false,
+        })
+        .cloned()
+        .map(Value::Object)
+        .collect();
+    let mut app = serde_json::Map::new();
+    app.insert("server".into(), json!(server));
+    app.insert("resourceUri".into(), json!(view));
+    app.insert("content".into(), Value::Array(content));
+    if let Some(structured) = &result.structured {
+        app.insert("structuredContent".into(), structured.clone());
+    }
+    if let Some(meta) = &result.meta {
+        app.insert("meta".into(), Value::Object(meta.clone()));
+    }
+    meta(vec![("mcpApp", Value::Object(app))])
 }
 
 /// `toContent`: only media the read tool also accepts is sent inline; other types would fail request lowering
@@ -198,7 +231,7 @@ mod tests {
         assert_eq!(derive_output(None, "{\"a\":1}", true), json!("{\"a\":1}"));
         assert_eq!(derive_output(None, "[bad", false), json!("[bad"));
         assert_eq!(derive_output(Some(json!(1)), "x", false), json!(1));
-        let tool = McpTool::new(McpToolInfo { server: "s".into(), name: "t".into(), description: None, input_schema: None, output_schema: None, codemode: true, idempotent: false });
+        let tool = McpTool::new(McpToolInfo { server: "s".into(), name: "t".into(), description: None, input_schema: None, output_schema: None, codemode: true, idempotent: false, app_view: None });
         let def = tool.definition(&DefinitionContext::default());
         assert_eq!(def.input_schema, json!({"type": "object", "properties": {}}));
         assert_eq!(def.output_schema, Some(json!({})));
@@ -239,7 +272,7 @@ mod tests {
                 ],
                 _ => vec![McpContent::Text("ok".into())],
             };
-            Ok(McpCallResult { content, structured: None, is_error: false })
+            Ok(McpCallResult { content, ..Default::default() })
         }
     }
 
@@ -270,7 +303,7 @@ mod tests {
     }
 
     fn tool(name: &str) -> McpTool {
-        McpTool::new(McpToolInfo { server: "direct".into(), name: name.into(), description: None, input_schema: None, output_schema: None, codemode: false, idempotent: false })
+        McpTool::new(McpToolInfo { server: "direct".into(), name: name.into(), description: None, input_schema: None, output_schema: None, codemode: false, idempotent: false, app_view: None })
     }
 
     // mcp.test.ts "preserves MCP text and media content for the model"

@@ -46,10 +46,25 @@ pub struct Options {
     /// Offers MCP Skills (with resources): `deploy`, or these folders (`path`, `base`), and the unlisted
     /// `billing/disputes` that `skills/get` confirms.
     pub skills: Option<Vec<(String, String)>>,
+    /// Offers an MCP App (with resources): `chart` shows the `ui://fixture/chart` view, `refresh` is for that view
+    /// alone, and `result` answers with its `result` argument as the call's result.
+    pub apps: bool,
 }
 
 pub const SKILL: &str = "---\nname: deploy\ndescription: Deploy the app\n---\n# Deploy\n\nRun scripts/run.sh.\n";
 pub const SKILL_FILES: [(&str, &str); 2] = [("SKILL.md", SKILL), ("scripts/run.sh", "echo run")];
+/// The MCP App's view, with the CSP it asks for in `_meta`.
+pub fn chart() -> Value {
+    json!({
+        "uri": CHART_URI,
+        "mimeType": "text/html;profile=mcp-app",
+        "text": "<!doctype html><html><body>chart</body></html>",
+        "_meta": {"ui": {"csp": {"connectDomains": ["https://api.example.com"]}, "prefersBorder": false}},
+    })
+}
+pub const CHART_URI: &str = "ui://fixture/chart";
+/// A 1x1 PNG.
+pub const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 pub const DISPUTES: &str = "---\nname: disputes\ndescription: Handle disputes\n---\n# Disputes\n";
 
 impl Options {
@@ -127,7 +142,10 @@ impl Fake {
     fn result(&self, id: &Value, result: Value, modern: bool) -> Value {
         let result = if modern {
             let mut result = complete(result);
-            result["_meta"] = json!({ SERVER_INFO: {"name": "fake-modern", "version": "1.0.0"} });
+            // A result's own `_meta` keeps its keys next to the server's name.
+            let mut meta = result.get("_meta").and_then(Value::as_object).cloned().unwrap_or_default();
+            meta.insert(SERVER_INFO.into(), json!({"name": "fake-modern", "version": "1.0.0"}));
+            result["_meta"] = Value::Object(meta);
             result
         } else {
             result
@@ -145,6 +163,12 @@ impl Fake {
             json!({"name": "url-elicitation", "inputSchema": {"type": "object", "properties": {}}}),
             json!({"name": "roots", "inputSchema": {"type": "object", "properties": {}}}),
         ];
+        if self.options.apps {
+            let object = json!({"type": "object", "properties": {}});
+            tools.push(json!({"name": "chart", "inputSchema": object, "_meta": {"ui": {"resourceUri": CHART_URI}}}));
+            tools.push(json!({"name": "refresh", "inputSchema": object, "_meta": {"ui": {"resourceUri": CHART_URI, "visibility": ["app"]}}}));
+            tools.push(json!({"name": "result", "inputSchema": object}));
+        }
         tools.extend(self.state.lock().extra_tools.clone());
         tools
     }
@@ -153,6 +177,9 @@ impl Fake {
         let mut capabilities = json!({"tools": {}});
         if self.options.list_changed {
             capabilities["tools"] = json!({"listChanged": true});
+        }
+        if self.options.apps {
+            capabilities["resources"] = json!({});
         }
         if self.options.skills.is_some() {
             capabilities["resources"] = json!({});
@@ -267,6 +294,20 @@ impl Fake {
                             true,
                         )),
                     },
+                    "chart" | "refresh" if self.options.apps => {
+                        let mut content = vec![json!({"type": "text", "text": format!("{name}: 3 points")})];
+                        // `image: true` adds the chart as an image.
+                        if params["arguments"]["image"] == json!(true) {
+                            content.push(json!({"type": "image", "data": PNG, "mimeType": "image/png"}));
+                        }
+                        let result = json!({"content": content, "structuredContent": {"points": [1, 2, 3]}, "_meta": {"rendered": name}});
+                        Reply::Message(self.result(&id, result, modern))
+                    }
+                    // An `error` argument fails the call instead.
+                    "result" if self.options.apps => match params["arguments"]["error"].as_str() {
+                        Some(error) => Reply::Message(Self::error(&id, -32603, error)),
+                        None => Reply::Message(self.result(&id, params["arguments"]["result"].clone(), modern)),
+                    },
                     _ => Reply::Message(self.result(&id, json!({"content": [{"type": "text", "text": "ok"}]}), modern)),
                 }
             }
@@ -341,6 +382,20 @@ impl Fake {
                     }
                     None => Reply::Message(Self::error(&id, -32002, &format!("Skill not found: {uri}"))),
                 }
+            }
+            "resources/read" if self.options.apps => {
+                let uri = params.get("uri").and_then(Value::as_str).unwrap_or_default().to_string();
+                let part = match uri.as_str() {
+                    CHART_URI => chart(),
+                    "docs://readme" => json!({"uri": uri, "text": "hello", "mimeType": "text/plain"}),
+                    _ => return Reply::Message(Self::error(&id, -32002, &format!("Resource not found: {uri}"))),
+                };
+                let mut result = json!({"contents": [part]});
+                if modern {
+                    result["ttlMs"] = json!(0);
+                    result["cacheScope"] = json!("private");
+                }
+                Reply::Message(self.result(&id, result, modern))
             }
             "resources/read" if self.options.skills.is_some() => {
                 let uri = params.get("uri").and_then(Value::as_str).unwrap_or_default().to_string();

@@ -235,6 +235,56 @@ pub struct CallToolResult {
     pub is_error: bool,
     pub structured: Option<Value>,
     pub content: Vec<CallToolContent>,
+    /// The content blocks as the server sent them, for MCP App views; `content` is what the model gets (2.5.1).
+    pub blocks: Vec<Map<String, Value>>,
+    /// The result's `_meta`, when it is an object (2.5.1).
+    pub meta: Option<Map<String, Value>>,
+}
+
+/// The MCP Apps extension, which servers check before attaching views to their tools (`Mcp.APP_EXTENSION`).
+pub const APP_EXTENSION: &str = "io.modelcontextprotocol/ui";
+/// The type of an MCP App's view, an HTML document (`Mcp.APP_MIME`).
+pub const APP_MIME: &str = "text/html;profile=mcp-app";
+
+/// `appView`: the view an MCP Apps tool names in `_meta.ui` and who may call it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppView {
+    /// The view's `ui://` URI; `None` for a tool without one.
+    pub resource_uri: Option<String>,
+    /// `_meta.ui.visibility`; `["model", "app"]` when the tool sets none.
+    pub visibility: Vec<Value>,
+}
+
+impl AppView {
+    /// The model may see and call the tool.
+    pub fn for_model(&self) -> bool {
+        self.visibility.iter().any(|v| v == "model")
+    }
+
+    /// The server's MCP App may call the tool.
+    pub fn for_app(&self) -> bool {
+        self.visibility.iter().any(|v| v == "app")
+    }
+}
+
+impl Tool {
+    /// `appView(tool)` (`tool/mcp.ts`): `_meta.ui.resourceUri`, or the extension's deprecated `_meta["ui/resourceUri"]`
+    /// that servers still send, when it is a `ui://` URI; and `_meta.ui.visibility` when it is an array.
+    pub fn app_view(&self) -> AppView {
+        let meta = self.raw.get("_meta").and_then(Value::as_object);
+        let ui = meta.and_then(|m| m.get("ui")).and_then(Value::as_object);
+        let uri = match ui.and_then(|ui| ui.get("resourceUri")) {
+            Some(Value::String(uri)) => Some(uri.as_str()),
+            _ => meta.and_then(|m| m.get("ui/resourceUri")).and_then(Value::as_str),
+        };
+        AppView {
+            resource_uri: uri.filter(|uri| uri.starts_with("ui://")).map(String::from),
+            visibility: match ui.and_then(|ui| ui.get("visibility")) {
+                Some(Value::Array(visibility)) => visibility.clone(),
+                _ => vec![Value::from("model"), Value::from("app")],
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -244,6 +294,10 @@ pub struct ToolResult {
     pub is_error: bool,
     pub structured: Option<Value>,
     pub content: Vec<CallToolContent>,
+    /// The content blocks as the server sent them, for MCP App views (2.5.1).
+    pub blocks: Vec<Map<String, Value>>,
+    /// The result's `_meta`, when it is an object (2.5.1).
+    pub meta: Option<Map<String, Value>>,
 }
 
 /// `toCallToolResult` (`client.ts:399-418`).
@@ -257,6 +311,12 @@ pub fn to_call_tool_result(result: &Value) -> CallToolResult {
         is_error: result.get("isError") == Some(&Value::Bool(true)),
         structured: result.get("structuredContent").cloned(),
         content,
+        blocks: result
+            .get("content")
+            .and_then(Value::as_array)
+            .map(|parts| parts.iter().filter_map(|part| part.as_object().cloned()).collect())
+            .unwrap_or_default(),
+        meta: result.get("_meta").and_then(Value::as_object).cloned(),
     }
 }
 
@@ -376,6 +436,34 @@ mod tests {
         );
     }
 
+    /// `appView` (2.5.1 `tool/mcp.ts`): the view's `ui://` URI from `_meta.ui.resourceUri` or the deprecated
+    /// `_meta["ui/resourceUri"]`, and who may call the tool.
+    #[test]
+    fn app_views() {
+        let view = |meta: Value| {
+            let mut raw = json!({"name": "chart", "inputSchema": {"type": "object"}});
+            if !meta.is_null() {
+                raw["_meta"] = meta;
+            }
+            Tool::from_raw("charts", None, raw.as_object().cloned().unwrap()).unwrap().app_view()
+        };
+        let everyone = vec![json!("model"), json!("app")];
+        assert_eq!(view(Value::Null), AppView { resource_uri: None, visibility: everyone.clone() });
+        let chart = view(json!({"ui": {"resourceUri": "ui://charts/chart"}}));
+        assert_eq!(chart, AppView { resource_uri: Some("ui://charts/chart".into()), visibility: everyone.clone() });
+        assert!(chart.for_model() && chart.for_app());
+        let refresh = view(json!({"ui": {"resourceUri": "ui://charts/chart", "visibility": ["app"]}}));
+        assert!(!refresh.for_model() && refresh.for_app());
+        assert_eq!(view(json!({"ui/resourceUri": "ui://charts/old"})).resource_uri.as_deref(), Some("ui://charts/old"));
+        // `ui.resourceUri` wins when it is a string, even one that isn't a view.
+        assert_eq!(view(json!({"ui": {"resourceUri": "https://x"}, "ui/resourceUri": "ui://charts/old"})).resource_uri, None);
+        assert_eq!(view(json!({"ui": {"resourceUri": 1}, "ui/resourceUri": "ui://charts/old"})).resource_uri.as_deref(), Some("ui://charts/old"));
+        // A visibility that isn't an array is everyone's; an empty one is no one's.
+        assert_eq!(view(json!({"ui": {"visibility": "app"}})).visibility, everyone);
+        let none = view(json!({"ui": {"visibility": []}}));
+        assert!(!none.for_model() && !none.for_app());
+    }
+
     #[test]
     fn tool_result_mapping() {
         let result = to_call_tool_result(&json!({
@@ -407,5 +495,12 @@ mod tests {
             ])
         );
         assert!(!to_call_tool_result(&json!({"content": [], "isError": "true"})).is_error);
+        // The view's copy keeps every block as sent, and the result keeps an object `_meta` (2.5.1).
+        assert_eq!(result.blocks.len(), 8);
+        assert_eq!(result.blocks[3], json!({"type": "resource_link", "uri": "file:///x", "name": "x"}).as_object().cloned().unwrap());
+        assert_eq!(result.meta, None);
+        let meta = to_call_tool_result(&json!({"content": [], "_meta": {"rendered": "chart"}}));
+        assert_eq!(meta.meta, json!({"rendered": "chart"}).as_object().cloned());
+        assert_eq!(to_call_tool_result(&json!({"content": [], "_meta": [1]})).meta, None);
     }
 }

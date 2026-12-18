@@ -377,6 +377,8 @@ mod tests {
             is_error,
             structured,
             content,
+            blocks: vec![],
+            meta: None,
         };
         let err = tool_output(&result(vec![CallToolContent::Text { text: " bad \n".into() }], None, true), None);
         assert_eq!(err.unwrap_err(), "bad");

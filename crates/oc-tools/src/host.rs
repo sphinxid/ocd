@@ -367,11 +367,15 @@ pub enum McpContent {
     Data { data: String, mime: String, uri: Option<String> },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct McpCallResult {
     pub content: Vec<McpContent>,
     pub structured: Option<Value>,
     pub is_error: bool,
+    /// The content blocks as the server sent them, for MCP App views; `content` is what the model gets (2.5.1).
+    pub blocks: Vec<serde_json::Map<String, Value>>,
+    /// The result's `_meta` (2.5.1).
+    pub meta: Option<serde_json::Map<String, Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

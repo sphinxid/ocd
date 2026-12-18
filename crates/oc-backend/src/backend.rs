@@ -77,13 +77,33 @@ impl Engine {
         Err(ApiError::forbidden("Environment secrets are disabled; enable experimental.env_secrets."))
     }
 
-    /// `McpTool`'s `enabled` (2.5.1): the location must turn on `mcp_apps` for a view's routes.
-    async fn require_mcp_apps(&self, ctx: &RequestContext) -> Result<(), ApiError> {
+    /// `McpTool`'s `enabled` (2.5.1): the location's MCP service must have started with `mcp_apps` on, as upstream's
+    /// layer reads the flag once, for a view's routes. Returns that MCP service.
+    async fn require_mcp_apps(&self, ctx: &RequestContext) -> Result<Arc<oc_mcp::McpManager>, ApiError> {
         let loc = self.locations.get(&ctx.location.directory).await?;
-        if oc_config::flag::enabled(&loc.location.entries, "mcp_apps") {
-            return Ok(());
+        match self.mcp(&loc).await {
+            Some(m) if m.apps() => Ok(m),
+            Some(_) => Err(app_refused("MCP Apps are not enabled")),
+            None if oc_config::flag::enabled(&loc.location.entries, "mcp_apps") => Err(unavailable("mcp")),
+            None => Err(app_refused("MCP Apps are not enabled")),
         }
-        Err(ApiError::forbidden("MCP Apps are not enabled"))
+    }
+
+    /// `McpTool`'s `ask`: a view acts for the user, so a denial or decline goes back to it as a 403 rather than ending
+    /// a step as a tool call's does. The session must exist (`Session.NotFoundError`, a 404).
+    async fn app_ask(&self, ctx: &RequestContext, input: oc_core::permission::AssertInput) -> Result<(), ApiError> {
+        if self.app.sessions.get(&input.session_id).is_err() {
+            return Err(ApiError::session_not_found(input.session_id));
+        }
+        // The request's Location resolves the session's agent, as upstream's Location-scoped permission service does.
+        if let Some(runner) = &self.runner {
+            runner.use_location_agents(&ctx.location.directory).await.map_err(|e| defect(format!("{e:?}")))?;
+        }
+        self.app.permissions.assert(input).await.map_err(|error| match error {
+            oc_core::permission::PermissionError::Declined => app_refused("The user declined the request"),
+            oc_core::permission::PermissionError::Corrected { feedback } => app_refused(feedback),
+            blocked => app_refused(blocked.to_string()),
+        })
     }
 }
 
@@ -1221,22 +1241,81 @@ impl Backend for Engine {
         Ok(crate::client_mcp::attach(m, req.name, loc.key.clone(), self.app.bus.subscribe()))
     }
 
-    /// `experimental.mcp.app.resource` (2.5.1, `McpTool.appResource`): while `mcp_apps` is off, a 403 before the
-    /// session or server is looked up. MCP Apps come with S13 of the 2.5.1 catch-up; until then the route answers
-    /// as an operation not yet ported does when the flag is on.
+    /// `experimental.mcp.app.resource` (2.5.1, `McpTool.appResource`): reads a resource for an MCP App's view shown in a
+    /// session. While `mcp_apps` is off, a 403 before the session or server is looked up. A view reads its server's
+    /// `ui://` resources freely; any other resource asks as `opencode_read_mcp_resource` does. An unknown server is a
+    /// 404, a failed read or a server offering no resources a 403.
     async fn experimental_mcp_app_resource(
         &self,
         ctx: &RequestContext,
-        _req: ExperimentalMcpAppResourceRequest,
+        req: ExperimentalMcpAppResourceRequest,
     ) -> Result<McpResourceContent, ApiError> {
-        self.require_mcp_apps(ctx).await?;
-        Err(ApiError::not_implemented("experimental.mcp.app.resource"))
+        let m = self.require_mcp_apps(ctx).await?;
+        let (server, uri) = (req.server, req.body.uri);
+        if !uri.starts_with("ui://") {
+            let mut metadata = serde_json::Map::new();
+            metadata.insert("server".into(), json!(server));
+            metadata.insert("uri".into(), json!(uri));
+            self.app_ask(ctx, oc_core::permission::AssertInput {
+                id: None,
+                session_id: req.body.session_id.as_str().unwrap_or_default().to_string(),
+                action: "opencode_read_mcp_resource".into(),
+                resources: vec![format!("{server}:{uri}")],
+                save: Some(vec![format!("{server}:*")]),
+                metadata: Some(metadata),
+                source: None,
+                agent: None,
+            })
+            .await?;
+        }
+        if !m.servers().iter().any(|s| s.name == server) {
+            return Err(mcp_not_found(&server));
+        }
+        match m.read_resource(&server, &uri).await {
+            Ok(Some(content)) => conv(content),
+            Ok(None) => Err(app_refused(format!("MCP server \"{server}\" offers no resources"))),
+            Err(error) => Err(app_refused(error.to_string())),
+        }
     }
 
-    /// `experimental.mcp.app.call` (2.5.1, `McpTool.appCall`): as `experimental.mcp.app.resource`.
-    async fn experimental_mcp_app_call(&self, ctx: &RequestContext, _req: ExperimentalMcpAppCallRequest) -> Result<McpAppCallResult, ApiError> {
-        self.require_mcp_apps(ctx).await?;
-        Err(ApiError::not_implemented("experimental.mcp.app.call"))
+    /// `experimental.mcp.app.call` (2.5.1, `McpTool.appCall`): calls a tool for an MCP App's view shown in a session,
+    /// asking as the model's call of it would (with `app: true` in the metadata). Only tools the server lets its app
+    /// call run; any other is a 403, as a refused ask is. A failed call is a result with `isError`, as the view expects.
+    async fn experimental_mcp_app_call(&self, ctx: &RequestContext, req: ExperimentalMcpAppCallRequest) -> Result<McpAppCallResult, ApiError> {
+        let m = self.require_mcp_apps(ctx).await?;
+        let (server, name) = (req.server, req.body.name.as_str().unwrap_or_default().to_string());
+        let args = Value::Object(req.body.arguments.unwrap_or_default());
+        // An app reaches only its own server's tools that the server lets it call; the route takes the server the
+        // view came from.
+        let Some(tool) = m.tools().into_iter().find(|t| t.server == server && t.name == name).filter(|t| t.app_view().for_app()) else {
+            return Err(app_refused(format!("MCP server \"{server}\" has no tool \"{name}\" its app can call")));
+        };
+        let session_id = req.body.session_id.as_str().unwrap_or_default().to_string();
+        self.app_ask(ctx, oc_core::permission::AssertInput {
+            id: None,
+            session_id: session_id.clone(),
+            action: oc_tools::tools::mcp::name(&tool.server, &tool.name),
+            resources: vec!["*".into()],
+            save: Some(vec!["*".into()]),
+            metadata: Some(serde_json::Map::from_iter([("input".to_string(), args.clone()), ("app".to_string(), json!(true))])),
+            source: None,
+            agent: None,
+        })
+        .await?;
+        match m.call_tool(&tool.server, &tool.name, Some(args), Some(&session_id)).await {
+            Ok(result) => Ok(McpAppCallResult {
+                is_error: result.is_error,
+                content: result.blocks,
+                structured_content: result.structured,
+                meta: result.meta,
+            }),
+            Err(error) => Ok(McpAppCallResult {
+                is_error: true,
+                content: vec![serde_json::Map::from_iter([("type".to_string(), json!("text")), ("text".to_string(), json!(error.to_string()))])],
+                structured_content: None,
+                meta: None,
+            }),
+        }
     }
 
     // ---- environment secrets ------------------------------------------------------------------
@@ -2412,6 +2491,11 @@ fn pty_error(e: oc_core::pty::PtyError) -> ApiError {
         oc_core::pty::PtyError::NotFound(id) | oc_core::pty::PtyError::Exited(id) => ApiError::pty_not_found(id),
         oc_core::pty::PtyError::Spawn(m) => ApiError::defect(m),
     }
+}
+
+/// `McpTool.AppRefusedError`: why an MCP App's view could not read a resource or call a tool, a 403.
+fn app_refused(message: impl Into<String>) -> ApiError {
+    ApiError::forbidden(message)
 }
 
 fn mcp_not_found(server: &str) -> ApiError {

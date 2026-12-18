@@ -121,6 +121,8 @@ pub async fn manager(
 ) -> Arc<McpManager> {
     let manager = Arc::new(McpManager::new(ManagerOptions {
         skills,
+        // `mcp_apps` is read once, when the Location's MCP service starts, as upstream's layers do.
+        apps: oc_config::flag::enabled(&location.entries, "mcp_apps"),
         pool: Some(pool.clone()),
         saved,
         workspace_id: None,

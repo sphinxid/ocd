@@ -561,7 +561,7 @@ async fn asks_every_holder_about_an_elicitation_no_request_claims_and_takes_the_
     let (_root, d0, d1) = directories();
     let config: ServerConfig =
         serde_json::from_value(json!({"type": "remote", "url": server.url, "oauth": false, "protocol": "2026-07-28"})).unwrap();
-    let key = oc_mcp::pool::key(&oc_mcp::pool::KeyInput { config: &config, cwd: None, credential: None, client_info: None, skills: false });
+    let key = oc_mcp::pool::key(&oc_mcp::pool::KeyInput { config: &config, cwd: None, credential: None, client_info: None, skills: false, apps: false });
     // Each holder knows the server by its own name; the connection carries the first one's.
     let holder = |directory: &Path, name: &str, handler: Arc<Recorder>| {
         let key = key.clone();
@@ -572,6 +572,7 @@ async fn asks_every_holder_about_an_elicitation_no_request_claims_and_takes_the_
                 directory: directory.to_path_buf(),
                 shared: false,
                 skills: false,
+                apps: false,
                 client_info: ClientInfo::default(),
                 auth_provider: oc_mcp::link::no_auth(),
                 elicitation: Some(handler),
