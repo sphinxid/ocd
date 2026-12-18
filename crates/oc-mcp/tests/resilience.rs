@@ -659,6 +659,7 @@ impl Legacy {
             url: self.url.clone(),
             headers: None,
             oauth,
+            identity: None,
             disabled: None,
             codemode: None,
             timeout: Some(TimeoutConfig { startup: Some(10_000), catalog: None, execution: Some(10_000) }),

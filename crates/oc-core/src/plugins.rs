@@ -37,7 +37,7 @@ use crate::location::Location;
 
 /// Built-in (internal) plugin ids in activation order (`core/src/plugin/internal.ts` `pre`, the
 /// provider and web-search plugins, `post`), as `plugin.list` reports them.
-pub const BUILTIN_PLUGINS: [&str; 106] = [
+pub const BUILTIN_PLUGINS: [&str; 107] = [
     "opencode.tool.input.repair",
     "opencode.config.worktree",
     "opencode.config.mcp",
@@ -153,6 +153,7 @@ pub const BUILTIN_PLUGINS: [&str; 106] = [
     "opencode.config.skill",
     // 2.4.3: skills from MCP servers (`mcp_skills`); nothing without its flag.
     "opencode.mcp.skill",
+    "opencode.config.identity",
     "opencode.config.provider",
     // Runs the dynamic npm SDK loader after SDK, instance and external plugins registered their `sdk` hooks (#60380).
     "opencode.provider.dynamic",
@@ -3187,7 +3188,8 @@ mod tests {
         assert_eq!(after(&ids.pre, "opencode.tool.cd"), "opencode.tool.machine");
         assert_eq!(after(&ids.pre, "opencode.tool.subagent"), "opencode.tool.codemode-agents");
         assert_eq!(after(&ids.post, "opencode.config.skill"), "opencode.mcp.skill");
-        assert_eq!(after(&ids.post, "opencode.mcp.skill"), "opencode.config.provider");
+        assert_eq!(after(&ids.post, "opencode.mcp.skill"), "opencode.config.identity");
+        assert_eq!(after(&ids.post, "opencode.config.identity"), "opencode.config.provider");
     }
 
     /// The skill domain's files cross the sidecar as `[[id, [[path, text]]]]`; skills without files are left out.

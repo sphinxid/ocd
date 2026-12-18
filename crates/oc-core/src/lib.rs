@@ -44,6 +44,7 @@ pub mod google_ai_plan;
 pub mod handoff;
 pub mod history;
 pub mod home_memory;
+pub mod identity;
 pub mod hook_message;
 pub mod host;
 pub mod inbox;

@@ -3,7 +3,7 @@
 use super::registry::Catalog;
 use super::types::{
     headers_to_object, is_aisdk, merge_headers, merge_overlay, model_settings, native_settings, omit, package_name,
-    encoding, timeout, timeouts, Activation, Capabilities, Cost, Limit, ModelInfo, ProviderInfo, BUILTIN_PACKAGES,
+    encoding, timeout, timeouts, Activation, Capabilities, HeaderMap, Cost, Limit, ModelInfo, ProviderInfo, BUILTIN_PACKAGES,
 };
 use crate::credentials::CredentialValue;
 use crate::error::ProviderConfigurationError;
@@ -109,6 +109,44 @@ pub struct ResolveOptions {
     pub native_compaction: Option<CompactionSupportFn>,
     /// AI SDK bridge for `aisdk:` packages (upstream `loadAISDK`); without it they are unsupported.
     pub aisdk: Option<Arc<dyn crate::aisdk::AiSdkBridge>>,
+    /// What the Location's identities put on this resolve (2.5.1, the `identities` flag): read on every resolve, so
+    /// each request carries the identity's current token.
+    pub identity: Option<IdentityAuth>,
+}
+
+/// An identity's part in one resolve (`ModelResolver.prepare`, 2.5.1).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct IdentityAuth {
+    /// The selected variant's headers with every `{identity:<id>}` replaced by that identity's token, plus the
+    /// `Authorization: Bearer` header of the identity the provider names unless one of them already carries it.
+    pub headers: Option<HeaderMap>,
+    /// Whether the identity the provider names supplies the token, replacing any configured key.
+    pub replaces_key: bool,
+}
+
+/// `AISDK.IDENTITY_KEY`: AI SDK packages require a key, so a provider that sends an identity's token gets this
+/// placeholder, which the sidecar's transport removes before the request leaves.
+pub const IDENTITY_KEY: &str = "opencode-identity-bearer";
+
+/// Packages whose auth isn't a plain key (request signing, cloud OAuth): an identity's token leaves it in place.
+fn keeps_own_auth(package: Option<&str>) -> bool {
+    let name = package_name(package.unwrap_or_default());
+    name.starts_with("@opencode/ai/providers/amazon-bedrock") || name.starts_with("@opencode/ai/providers/google-vertex")
+}
+
+/// `ModelResolver.prepare`'s identity step: the variant's headers replaced, and the configured key dropped for the
+/// identity's token (`apiKey: false` for native packages, [`IDENTITY_KEY`] for AI SDK ones).
+fn apply_identity(runtime_info: &mut ModelInfo, options: &ResolveOptions) {
+    let Some(identity) = &options.identity else { return };
+    runtime_info.headers = identity.headers.clone();
+    if identity.replaces_key {
+        let settings = runtime_info.settings.get_or_insert_with(Object::new);
+        for key in ["apiKey", "authToken", "accessToken"] {
+            settings.shift_remove(key);
+        }
+        let key = if is_aisdk(runtime_info.package.as_deref()) { Value::String(IDENTITY_KEY.into()) } else { Value::Bool(false) };
+        settings.insert("apiKey".into(), key);
+    }
 }
 
 impl ResolveOptions {
@@ -696,6 +734,7 @@ pub fn resolve_media(
         provider.and_then(|p| p.settings.as_ref()),
         model_settings(selected_variant.settings.as_ref()).as_ref(),
     );
+    apply_identity(&mut runtime_info, options);
     // Same no-key rule as chat in `resolve_model`. A built image or decision model can't have its auth swapped like
     // chat, so the package gets `apiKey: false` up front and builds the model without auth.
     let keyless = provider.map(|p| p.activation == Activation::Enabled).unwrap_or(false)
@@ -722,11 +761,21 @@ pub fn resolve_model(
         provider.and_then(|p| p.settings.as_ref()),
         model_settings(selected_variant.settings.as_ref()).as_ref(),
     );
-    let model = from_catalog_model(&runtime_info, credential, options)?;
+    apply_identity(&mut runtime_info, options);
+    // `apiKey: false` sends no key: a native chat package builds its route without one (`Auth.fromAuthentication`),
+    // which here means building it keyless and sending no auth.
+    let identity_keyless = runtime_info.settings.as_ref().and_then(|s| s.get("apiKey")) == Some(&Value::Bool(false))
+        && !is_aisdk(runtime_info.package.as_deref());
+    let mut built_info = runtime_info.clone();
+    if identity_keyless && let Some(settings) = built_info.settings.as_mut() {
+        settings.shift_remove("apiKey");
+    }
+    let model = from_catalog_model(&built_info, credential, options)?;
     let keyless = provider.map(|p| p.activation == Activation::Enabled).unwrap_or(false)
         && credential.is_none()
         && !has_configured_auth(&runtime_info)
         && uses_api_key_auth(runtime_info.package.as_deref());
+    let keyless = keyless || (identity_keyless && !keeps_own_auth(runtime_info.package.as_deref()));
     let language_model = if keyless { model.map_route(|route| route.auth(auth::none())) } else { model };
     Ok(ResolvedModel {
         language_model,

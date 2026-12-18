@@ -261,7 +261,27 @@ function mapBodyToProviderOptions(model: any, pkg: string) {
   }
 }
 
-function prepareOptions(model: any, pkg: string) {
+/**
+ * The API key an AI SDK package gets for a provider that sends an identity's token instead (2.5.1). The package puts it
+ * wherever it sends its key (a header, a query parameter); the transport removes it there and sends the identity's
+ * bearer token from the model's headers.
+ */
+export const IDENTITY_KEY = "opencode-identity-bearer"
+
+// Removes the placeholder key from the request and sends the identity's `Authorization` header instead.
+function identityBearer(input: any, init: any, authorization: string | undefined) {
+  const url = new URL(input instanceof Request ? input.url : String(input))
+  for (const [key, value] of Array.from(url.searchParams)) if (value.includes(IDENTITY_KEY)) url.searchParams.delete(key)
+  const headers = new Headers(init.headers ?? (input instanceof Request ? input.headers : undefined))
+  for (const [key, value] of Array.from(headers)) if (value.includes(IDENTITY_KEY)) headers.delete(key)
+  if (authorization) headers.set("authorization", authorization)
+  return {
+    input: input instanceof Request ? new Request(url.toString(), input) : url.toString(),
+    init: { ...init, headers },
+  }
+}
+
+function prepareOptions(model: any, pkg: string, bearer?: () => string | undefined) {
   const projected = mapBodyToProviderOptions(model, pkg)
   const settings = model.settings ?? {}
   const options: Record<string, any> = {
@@ -294,6 +314,9 @@ function prepareOptions(model: any, pkg: string) {
       } catch {}
       if (isRecord(decoded)) opts.body = JSON.stringify(mergeOverlay(decoded, model.body))
     }
+    const target = settings.apiKey === IDENTITY_KEY ? identityBearer(input, opts, bearer?.()) : { input, init: opts }
+    Object.assign(opts, target.init)
+    input = target.input
     const https = String(input instanceof Request ? input.url : input).startsWith("https:")
     // Bun's fetch takes the client certificate per request. A followed redirect keeps the TLS options, so it would
     // present the client certificate to another host.
@@ -367,6 +390,8 @@ export class AISDKService {
   /** Internal plugin ids still enabled by the location's configuration (`-opencode.provider.x`). */
   enabled: ReadonlySet<string> | undefined
   private readonly languages = new Map<string, any>()
+  /** The current identity bearer token of each cached model that sends one. */
+  private readonly bearers = new Map<string, string>()
   private readonly sdks = new Map<string, SDK>()
   private readonly functionIDs = new WeakMap<object, number>()
   private nextFunctionID = 0
@@ -422,7 +447,20 @@ export class AISDKService {
   }
 
   /** `AISDK.language(model)`. */
-  async language(model: any) {
+  async language(requested: any) {
+    // An identity's token renews often. One model serves all of them, and its transport sends the latest.
+    const authorization: [string, string] | undefined =
+      requested.settings?.apiKey === IDENTITY_KEY
+        ? (Object.entries(requested.headers ?? {}).find(([name]) => name.toLowerCase() === "authorization") as
+            | [string, string]
+            | undefined)
+        : undefined
+    const model = authorization
+      ? {
+          ...requested,
+          headers: Object.fromEntries(Object.entries(requested.headers ?? {}).filter((entry) => entry[0] !== authorization[0])),
+        }
+      : requested
     const key = this.cacheKey({
       providerID: model.providerID,
       canonical: model.canonical,
@@ -434,12 +472,13 @@ export class AISDKService {
       body: model.body,
       limit: model.limit,
     })
+    if (authorization) this.bearers.set(key, authorization[1])
     const existing = this.languages.get(key)
     if (existing) return existing
     if (typeof model.package !== "string" || !model.package.startsWith(AISDK_PREFIX))
       throw new InitError(new Error(`Unsupported package ${model.package}`))
     const pkg = packageName(model.package)
-    const options = prepareOptions(model, pkg)
+    const options = prepareOptions(model, pkg, () => this.bearers.get(key))
     const sdkKey = this.cacheKey({
       providerID: model.providerID,
       canonical: model.canonical,

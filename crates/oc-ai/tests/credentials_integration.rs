@@ -543,7 +543,7 @@ fn method_json_key_order() {
     assert_eq!(serde_json::to_string(&method).unwrap(), r#"{"type":"key","label":"API key"}"#);
     let parsed: Method = serde_json::from_str(r#"{"type":"env","names":["X"]}"#).unwrap();
     assert_eq!(parsed, Method::Env { names: vec!["X".into()] });
-    assert_eq!(ConnectionInfo::Credential { id: "cred_1".into(), label: "l".into(), method: "key".into(), status: None }.key(), "credential:cred_1");
+    assert_eq!(ConnectionInfo::Credential { id: "cred_1".into(), label: "l".into(), method: "key".into(), status: None, experimental: None }.key(), "credential:cred_1");
 }
 
 #[test]

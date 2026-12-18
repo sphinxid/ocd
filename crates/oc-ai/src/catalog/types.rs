@@ -298,6 +298,17 @@ pub struct ProviderInfo {
     pub headers: Option<HeaderMap>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<Object>,
+    /// `Provider.Info.experimental` (2.5.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experimental: Option<ProviderExperimental>,
+}
+
+/// `Provider.Info.experimental` (2.5.1).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProviderExperimental {
+    /// The identity whose token this provider sends instead of a configured key (the `identities` flag).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
 }
 
 impl ProviderInfo {
@@ -314,6 +325,7 @@ impl ProviderInfo {
             settings: None,
             headers: None,
             body: None,
+            experimental: None,
         }
     }
 

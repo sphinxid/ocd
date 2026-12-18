@@ -265,6 +265,10 @@ pub enum ModelError {
     /// Copilot Auto with a tier the account lacks (2.5.1).
     #[error("{0}")]
     Hook(String),
+    /// `Integration.AuthorizationError`: the identity a provider uses has no token (2.5.1), so the session error is
+    /// `provider.auth` with the identity's message.
+    #[error("{0}")]
+    Authorization(String),
 }
 
 impl ModelError {
@@ -272,6 +276,7 @@ impl ModelError {
     pub fn session_error_type(error: &anyhow::Error) -> &'static str {
         match error.downcast_ref::<ModelError>() {
             Some(ModelError::Hook(_)) => "unknown",
+            Some(ModelError::Authorization(_)) => "provider.auth",
             _ => "provider.no-route",
         }
     }
@@ -299,11 +304,27 @@ struct LocationIntegrations {
     /// The available providers the location's Provider State last announced, with the catalog build they were
     /// computed from (`provider.ts` `published`).
     announced: parking_lot::Mutex<Option<(usize, Vec<String>)>>,
+    /// The location's identities (2.5.1), read from the config each catalog build.
+    identities: Arc<crate::identity::Identities>,
+    /// What `opencode.config.identity` and the configured-provider plugin registered last build, so a sign-in or a
+    /// key method config no longer asks for goes away (upstream rebuilds the registry on every reload).
+    identity_registrations: parking_lot::Mutex<IdentityRegistrations>,
+}
+
+/// See [`LocationIntegrations::identity_registrations`].
+#[derive(Default)]
+struct IdentityRegistrations {
+    /// Each identity sign-in registered: its integration, method, and whether the sign-in created the integration.
+    sign_ins: Vec<(String, Method, bool)>,
+    /// Integrations the configured-provider plugin gave a "Manually enter API Key" method.
+    config_keys: HashSet<String>,
 }
 
 impl LocationIntegrations {
     fn new(integrations: Arc<Integrations>) -> Arc<Self> {
         Arc::new(LocationIntegrations {
+            identities: crate::identity::Identities::new(integrations.clone()),
+            identity_registrations: parking_lot::Mutex::new(IdentityRegistrations::default()),
             integrations,
             oauth: std::sync::Once::new(),
             catalog: parking_lot::Mutex::new(None),
@@ -396,6 +417,66 @@ fn method(m: &IntegrationMethod) -> Method {
     match m {
         IntegrationMethod::Key { label } => Method::Key { label: label.clone(), form: None },
         IntegrationMethod::Env { names } => Method::Env { names: names.clone() },
+    }
+}
+
+/// `opencode.config.identity`: a provider that uses an OpenID Connect identity offers "Sign in with <identity>" first
+/// among its own sign-in methods, under its own name. The credential is the identity's, so one sign-in connects every
+/// provider and MCP server that uses it. Command identities need no sign-in. The identity has no entry of its own.
+///
+/// Also undoes what config no longer asks for: a sign-in from the last build, and, for a provider that now names an
+/// identity, the key method the configured-provider plugin gave it before (upstream rebuilds the registry instead).
+fn register_identity_sign_ins(state: &LocationIntegrations, entries: &[Entry], enabled: bool, identities_on: bool) {
+    use oc_ai::credentials::OAuthMethod;
+    let integrations = &state.integrations;
+    let configured = crate::identity::configured(entries);
+    let providers = crate::identity::providers(entries);
+    let mut wanted: Vec<(String, Option<String>, String, oc_config::schema::IdentityOidc)> = vec![];
+    if enabled {
+        for (provider_id, (identity, name)) in &providers {
+            if let Some(oc_config::schema::Identity::Oidc(oidc)) = configured.get(identity) {
+                wanted.push((provider_id.clone(), name.clone(), identity.clone(), oidc.clone()));
+            }
+        }
+    }
+    let mut registrations = state.identity_registrations.lock();
+    let previous = std::mem::take(&mut registrations.sign_ins);
+    let method_id = |id: &str| crate::identity::SignIn::method_id(id);
+    for (integration_id, method, created) in &previous {
+        let still = wanted.iter().any(|(p, _, id, _)| p == integration_id && Some(method_id(id).as_str()) == method.id());
+        if still {
+            continue;
+        }
+        integrations.remove_method(integration_id, method);
+        if *created && integrations.methods(integration_id).is_empty() {
+            integrations.remove(integration_id);
+        }
+    }
+    // A provider that names an identity gets no key method from config: the sign-in is the identity's.
+    if identities_on {
+        for provider_id in providers.keys() {
+            if registrations.config_keys.remove(provider_id) {
+                integrations.remove_method(provider_id, &Method::Key { label: Some("Manually enter API Key".into()), form: None });
+                if integrations.methods(provider_id).is_empty() {
+                    integrations.remove(provider_id);
+                }
+            }
+        }
+    }
+    for (provider_id, name, id, identity) in wanted {
+        let existed = integrations.refs().iter().any(|r| r.id == provider_id);
+        let created = previous
+            .iter()
+            .find(|(p, m, _)| *p == provider_id && m.id() == Some(method_id(&id).as_str()))
+            .map(|(_, _, created)| *created)
+            .unwrap_or(!existed);
+        if let Some(name) = name.filter(|n| !n.is_empty()) {
+            integrations.update(&provider_id, |r| r.name = name);
+        }
+        let sign_in = crate::identity::SignIn::new(provider_id.clone(), id, identity);
+        let method = sign_in.info().method();
+        integrations.register_oauth_with(Arc::new(sign_in), true);
+        registrations.sign_ins.push((provider_id, method, created));
     }
 }
 
@@ -729,6 +810,7 @@ impl Models {
             model: m.model.clone(),
             variant: m.variant.clone(),
         });
+        let identities_on = oc_config::flag::enabled(entries, "identities");
         let mut fingerprint = std::collections::hash_map::DefaultHasher::new();
         {
             use std::hash::Hash;
@@ -738,8 +820,10 @@ impl Models {
             }
             format!("{integration_documents:?}").hash(&mut fingerprint);
             format!("{default_model:?}").hash(&mut fingerprint);
+            // The `identities` flag decides which providers send an identity's token (`experimental.identity`).
+            identities_on.hash(&mut fingerprint);
         }
-        let config = ConfigProviders::from_documents(&sections).with_default_model(default_model);
+        let config = ConfigProviders::from_documents(&sections).with_default_model(default_model).with_identities(identities_on);
         // Plugin order (core/src/plugin/internal.ts): models.dev, then the provider and web-search plugins, then
         // the configured-provider plugin.
         let dev_specs = catalog::models_dev::integrations(&snapshots);
@@ -749,6 +833,7 @@ impl Models {
         };
         // One build at a time per location; requests that waited find the result below.
         let _building = state.building.lock().await;
+        state.identities.configure(entries);
         // Taken before any plugin transform runs: a change during the build makes the next request
         // rebuild.
         let host = self.plugins.read().clone();
@@ -793,8 +878,23 @@ impl Models {
         if let (Some(host), Some(key)) = (&host, key) {
             host.integrations(key, integrations).await;
         }
+        // opencode.config.identity (a `post` plugin, before the configured-provider one).
+        let identity_plugin = match (&host, key) {
+            (Some(plugins), Some(key)) => plugins.builtin_enabled(key, crate::identity::PLUGIN_ID),
+            _ => true,
+        };
+        register_identity_sign_ins(&state, entries, identities_on && identity_plugin, identities_on);
         let known: HashSet<String> = integrations.refs().into_iter().map(|r| r.id).collect();
-        register_specs(&config.integrations(|id| known.contains(id)));
+        let config_specs = config.integrations(|id| known.contains(id));
+        {
+            let mut registrations = state.identity_registrations.lock();
+            for spec in &config_specs {
+                if spec.methods.iter().any(|m| matches!(m, IntegrationMethod::Key { .. })) {
+                    registrations.config_keys.insert(spec.id.clone());
+                }
+            }
+        }
+        register_specs(&config_specs);
         let mut access = Access::new();
         for info in integrations.list().await.map_err(|e| anyhow::anyhow!("{e}"))? {
             let keys: Vec<String> = info.connections.iter().map(|c| c.key()).collect();
@@ -1016,6 +1116,68 @@ impl Models {
         integrations.resolve(&connection).await.ok().flatten()
     }
 
+    /// The identities of location `key` (`None`: the location-less one).
+    pub fn identities(&self, key: Option<&str>) -> Arc<crate::identity::Identities> {
+        match key {
+            Some(key) => self.location_integrations(key).identities.clone(),
+            None => self.default_location.identities.clone(),
+        }
+    }
+
+    /// `ModelResolver.prepare`: what a resolve of `provider_id/model_id` sends. A provider that names an identity
+    /// sends its token (read on every resolve, so each request carries the current one) instead of its connection's
+    /// credential; with the `identities` flag on, every `{identity:<id>}` in the model's headers is replaced. Only an
+    /// identity the provider names explicitly is used; one it doesn't define fails rather than falling back.
+    pub async fn prepare(
+        &self,
+        key: Option<&str>,
+        catalog: &Catalog,
+        provider_id: &str,
+        model_id: &str,
+        variant: Option<&str>,
+    ) -> Result<Prepared, ModelError> {
+        let identities = self.identities(key);
+        let authorized = |error: crate::identity::IdentityError| ModelError::Authorization(error.to_string());
+        let named = catalog.provider(provider_id).and_then(|p| p.experimental.as_ref()).and_then(|e| e.identity.clone());
+        let token = match &named {
+            Some(named) => Some(identities.token(named).await.map_err(authorized)?),
+            None => None,
+        };
+        let credential = match token {
+            Some(_) => None,
+            None => self.credential(key, catalog, provider_id).await,
+        };
+        let mut options = self.resolve_options(key);
+        if identities.enabled() || token.is_some() {
+            let selected = catalog.model(provider_id, model_id).and_then(|m| catalog::resolve::with_variant(m, variant).ok());
+            let configured = selected.and_then(|m| m.headers);
+            let headers = identities.headers(configured.as_ref()).await.map_err(authorized)?;
+            let headers = match (&token, &named) {
+                // A header that already carries the identity's token replaces the bearer header.
+                (Some(token), Some(named)) if !crate::identity::referenced(configured.as_ref()).contains(named) => {
+                    Some(crate::identity::bearer(headers.as_ref(), token))
+                }
+                _ => headers,
+            };
+            options.identity = Some(catalog::resolve::IdentityAuth { headers, replaces_key: token.is_some() });
+        }
+        Ok(Prepared { credential, options })
+    }
+
+    /// [`Models::resolve_model`] with what [`Models::prepare`] gave.
+    pub async fn resolve_prepared(
+        &self,
+        catalog: &Catalog,
+        provider_id: &str,
+        model_id: &str,
+        variant: Option<&str>,
+        prepared: &Prepared,
+    ) -> Result<ResolvedModel, catalog::resolve::ResolveError> {
+        let resolved = catalog.resolve_with(provider_id, model_id, variant, prepared.credential.as_ref(), &prepared.options)?;
+        resolved.initialize().await?;
+        Ok(resolved)
+    }
+
     /// Resolution dependencies for location `key` (upstream `ModelResolver` is a location node):
     /// `aisdk:` packages run through the AI SDK bridge in the plugin sidecar.
     pub fn resolve_options(&self, key: Option<&str>) -> catalog::resolve::ResolveOptions {
@@ -1090,10 +1252,10 @@ impl Models {
         if r != selected && (r.provider_id != selected.provider_id || catalog.model(&r.provider_id, &r.id).is_none()) {
             return Err(ModelError::Unavailable(r.provider_id.clone(), r.id.clone()).into());
         }
-        let credential = self.credential(key, catalog, &r.provider_id).await;
+        let prepared = self.prepare(key, catalog, &r.provider_id, &r.id, r.variant.as_deref()).await?;
         // The requested variant stays in the resolved ref (`"default"` included, as a switched session
         // model carries it); `withVariant` treats `"default"` as no overlay.
-        self.resolve_model(key, catalog, &r.provider_id, &r.id, r.variant.as_deref(), credential.as_ref())
+        self.resolve_prepared(catalog, &r.provider_id, &r.id, r.variant.as_deref(), &prepared)
             .await
             .map_err(|e| ModelError::Resolve(e.to_string()).into())
     }
@@ -1124,6 +1286,14 @@ pub fn selected_model(catalog: &Catalog, session_model: Option<&ModelRef>, confi
         ),
         _ => available.into_iter().find(|m| m.has_package() && m.supports_text()).map(reference),
     }
+}
+
+/// What [`Models::prepare`] gives a resolve: the connection's credential, and the resolution dependencies with the
+/// identity's part.
+#[derive(Clone, Default)]
+pub struct Prepared {
+    pub credential: Option<CredentialValue>,
+    pub options: catalog::resolve::ResolveOptions,
 }
 
 /// What [`selected_model`] falls back on for a session without a model of its own.

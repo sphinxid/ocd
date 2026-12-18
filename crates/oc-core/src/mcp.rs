@@ -70,10 +70,48 @@ pub fn sections(location: &Location) -> Vec<oc_mcp::config::McpSection> {
 }
 
 /// The location's MCP servers: configuration (`opencode.config.mcp`, a `pre` plugin), then plugin
-/// transforms.
+/// transforms. A remote server signs in with the identity it names only while the `identities` flag is on
+/// (`identityOf`), so with the flag off the name is left out, and turning the flag on or off replaces the server.
 pub async fn servers(plugins: &crate::plugins::Plugins, location: &Location) -> indexmap::IndexMap<String, oc_mcp::config::ServerConfig> {
     let s = sections(location);
-    plugins.mcp_servers(location, oc_mcp::config::merge_documents(s.iter())).await
+    let mut servers = plugins.mcp_servers(location, oc_mcp::config::merge_documents(s.iter())).await;
+    without_identities_unless_enabled(&location.entries, &mut servers);
+    servers
+}
+
+/// Leaves out the identity each remote server names unless the `identities` flag is on in `entries`.
+pub fn without_identities_unless_enabled(
+    entries: &[oc_config::schema::Entry],
+    servers: &mut indexmap::IndexMap<String, oc_mcp::config::ServerConfig>,
+) {
+    if oc_config::flag::enabled(entries, "identities") {
+        return;
+    }
+    for config in servers.values_mut() {
+        if let oc_mcp::config::ServerConfig::Remote(remote) = config {
+            remote.identity = None;
+        }
+    }
+}
+
+/// The Location's identities as MCP servers use them (`McpOAuth.identityProvider`): a token the identity can't give
+/// for want of a sign-in leaves the server needing one; any other failure fails its start.
+#[async_trait]
+impl oc_mcp::oauth::McpIdentities for crate::identity::Identities {
+    fn oidc(&self, id: &str) -> bool {
+        matches!(self.get(id), Some(oc_config::schema::Identity::Oidc(_)))
+    }
+
+    fn name(&self, id: &str) -> Option<String> {
+        self.get(id).map(|identity| identity.name().to_string())
+    }
+
+    async fn token(&self, id: &str) -> Result<String, oc_mcp::oauth::IdentityFailure> {
+        crate::identity::Identities::token(self, id).await.map_err(|error| match error {
+            crate::identity::IdentityError::SignInRequired { .. } => oc_mcp::oauth::IdentityFailure::SignIn(error.to_string()),
+            _ => oc_mcp::oauth::IdentityFailure::Other(error.to_string()),
+        })
+    }
 }
 
 /// Saved MCP listings in the database's `kv` table (`McpResilience` over `KV.Service`). A failed read or write only
@@ -118,8 +156,11 @@ pub async fn manager(
     saved: Option<Arc<dyn oc_mcp::resilience::SavedStore>>,
     skills: bool,
     sink: oc_mcp::manager::EventSink,
+    identities: Arc<crate::identity::Identities>,
 ) -> Arc<McpManager> {
+    identities.configure(&location.entries);
     let manager = Arc::new(McpManager::new(ManagerOptions {
+        identities: Some(identities),
         skills,
         // `mcp_apps` is read once, when the Location's MCP service starts, as upstream's layers do.
         apps: oc_config::flag::enabled(&location.entries, "mcp_apps"),
@@ -196,8 +237,15 @@ impl oc_ai::credentials::integration::OAuthMethod for McpOAuthMethod {
 /// Registers every remote OAuth-capable server of `manager` as an integration (`mcp_<hash>`, named
 /// after the server, `metadata.source: "mcp"`, one `oauth` method labelled with the server name),
 /// and drops MCP integrations whose server is gone. Unchanged registrations are left alone.
-pub fn register_integrations(integrations: &oc_ai::credentials::integration::Integrations, manager: &Arc<McpManager>) {
-    use oc_ai::credentials::integration::Method;
+///
+/// A server that uses an OpenID Connect identity (2.5.1) offers the identity's sign-in instead of its own OAuth: one
+/// sign-in for every provider and server that uses it.
+pub fn register_integrations(
+    integrations: &oc_ai::credentials::integration::Integrations,
+    manager: &Arc<McpManager>,
+    identities: &crate::identity::Identities,
+) {
+    use oc_ai::credentials::integration::OAuthMethod;
     let is_mcp = |metadata: &Option<oc_ai::credentials::Metadata>| metadata.as_ref().and_then(|m| m.get("source")).and_then(Value::as_str) == Some("mcp");
     let servers: Vec<(String, String)> = manager.servers().into_iter().filter_map(|s| s.integration_id.map(|id| (id, s.name))).collect();
     let refs = integrations.refs();
@@ -207,8 +255,22 @@ pub fn register_integrations(integrations: &oc_ai::credentials::integration::Int
         }
     }
     for (id, name) in servers {
+        let identity = manager.identity(&name).and_then(|identity| match identities.get(&identity) {
+            Some(oc_config::schema::Identity::Oidc(oidc)) => Some((identity, oidc)),
+            _ => None,
+        });
+        // An identity's sign-in is registered again each time: its definition may have changed under the same name.
+        let shared = identity.is_some();
+        let implementation: Arc<dyn OAuthMethod> = match identity {
+            Some((identity, oidc)) => Arc::new(crate::identity::SignIn::new(id.clone(), identity, oidc)),
+            None => Arc::new(McpOAuthMethod { integration_id: id.clone(), name: name.clone(), manager: manager.clone() }),
+        };
+        let method = implementation.info().method();
+        let methods = integrations.methods(&id);
         let registered = refs.iter().any(|r| r.id == id && r.name == name && is_mcp(&r.metadata))
-            && integrations.methods(&id).iter().any(|m| matches!(m, Method::Oauth { id: mid, label, .. } if *mid == id && *label == name));
+            && methods.len() == 1
+            && methods[0] == method
+            && !shared;
         if registered {
             continue;
         }
@@ -216,7 +278,11 @@ pub fn register_integrations(integrations: &oc_ai::credentials::integration::Int
             r.name = name.clone();
             r.metadata = Some(serde_json::Map::from_iter([("source".to_string(), Value::String("mcp".into()))]));
         });
-        integrations.register_oauth(Arc::new(McpOAuthMethod { integration_id: id, name, manager: manager.clone() }));
+        // Turning the identities flag on or off switches the server between its own OAuth and the identity's sign-in.
+        for stale in methods.iter().filter(|m| !m.same_slot(&method)) {
+            integrations.remove_method(&id, stale);
+        }
+        integrations.register_oauth(implementation);
     }
 }
 
@@ -431,6 +497,7 @@ mod elicitation_tests {
             ..Default::default()
         }));
         let servers = |v: serde_json::Value| serde_json::from_value::<indexmap::IndexMap<String, oc_mcp::config::ServerConfig>>(v).unwrap();
+        let identities = crate::identity::Identities::new(integrations.clone());
         manager
             .set_servers(servers(json!({
                 "alpha": {"type": "remote", "url": "http://127.0.0.1:9/alpha", "disabled": true},
@@ -438,7 +505,7 @@ mod elicitation_tests {
                 "local": {"type": "local", "command": ["true"], "disabled": true},
             })))
             .await;
-        register_integrations(&integrations, &manager);
+        register_integrations(&integrations, &manager, &identities);
         let list = integrations.list().await.unwrap();
         let mcp: Vec<serde_json::Value> = list.iter().filter(|i| i.id.starts_with("mcp_")).map(|i| serde_json::to_value(i).unwrap()).collect();
         assert_eq!(
@@ -446,10 +513,10 @@ mod elicitation_tests {
             vec![json!({"id": "mcp_ad7fcff5e94db8a6", "name": "alpha", "metadata": {"source": "mcp"}, "methods": [{"id": "mcp_ad7fcff5e94db8a6", "type": "oauth", "label": "alpha"}], "connections": []})]
         );
         let revision = integrations.revision();
-        register_integrations(&integrations, &manager);
+        register_integrations(&integrations, &manager, &identities);
         assert_eq!(integrations.revision(), revision, "unchanged registrations are not re-published");
         manager.set_servers(servers(json!({}))).await;
-        register_integrations(&integrations, &manager);
+        register_integrations(&integrations, &manager, &identities);
         assert!(!integrations.list().await.unwrap().iter().any(|i| i.id.starts_with("mcp_")));
     }
 

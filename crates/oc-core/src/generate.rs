@@ -42,6 +42,13 @@ fn generation_models(catalog: &oc_ai::catalog::Catalog) -> Vec<&oc_ai::catalog::
 }
 
 /// `missing`: a ref no model of this type has: another type's model (422) or no model at all (404).
+
+/// `Integration.AuthorizationError` while preparing a model (an identity without a token, 2.5.1): the generation
+/// service reports its credentials as unavailable.
+fn credentials_unavailable() -> GenerateError {
+    GenerateError::Unavailable { message: "Generation credentials are unavailable".into(), service: None }
+}
+
 fn missing(catalog: &oc_ai::catalog::Catalog, model: &ModelRef, kind: &str) -> GenerateError {
     let other = generation_models(catalog).into_iter().find(|m| m.provider_id == model.provider_id && m.id == model.id);
     match other {
@@ -299,8 +306,12 @@ impl Engine {
                 None => GenerateError::Unavailable { message: "No model specified and no supported model is available".into(), service: None },
             });
         };
-        let cred = self.models.credential(Some(&location.key), &catalog, &r.provider_id).await;
-        let resolved = self.models.resolve_model(Some(&location.key), &catalog, &r.provider_id, &r.id, r.variant.as_deref(), cred.as_ref()).await.map_err(|e| {
+        let prepared = self
+            .models
+            .prepare(Some(&location.key), &catalog, &r.provider_id, &r.id, r.variant.as_deref())
+            .await
+            .map_err(|_| credentials_unavailable())?;
+        let resolved = self.models.resolve_prepared(&catalog, &r.provider_id, &r.id, r.variant.as_deref(), &prepared).await.map_err(|e| {
             match &model {
                 Some(m) => resolution_error(m, "chat", &e),
                 None => GenerateError::Unavailable { message: e.to_string(), service: Some(r.provider_id.clone()) },
@@ -335,14 +346,18 @@ impl Engine {
         else {
             return Err(missing(&catalog, model, kind.as_str()));
         };
-        let credential = self.models.credential(Some(&location.key), &catalog, &selected.provider_id).await;
+        let prepared = self
+            .models
+            .prepare(Some(&location.key), &catalog, &selected.provider_id, &selected.id, model.variant.as_deref())
+            .await
+            .map_err(|_| credentials_unavailable())?;
         oc_ai::catalog::resolve::resolve_media(
             catalog.provider(&selected.provider_id),
             &selected,
             kind,
             model.variant.as_deref(),
-            credential.as_ref(),
-            &self.models.resolve_options(Some(&location.key)),
+            prepared.credential.as_ref(),
+            &prepared.options,
         )
         .map_err(|e| resolution_error(model, kind.as_str(), &e))
     }

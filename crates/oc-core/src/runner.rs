@@ -202,6 +202,7 @@ impl Engine {
                     let key = location.directory.display().to_string();
                     let mcp = engine.mcps.lock().await.get(&key).cloned();
                     if let Some(mcp) = mcp {
+                        engine.models.identities(Some(&location.key)).configure(&location.entries);
                         mcp.set_servers(crate::mcp::servers(&engine.app.plugins, &location).await).await;
                     }
                 }
@@ -549,6 +550,7 @@ impl Engine {
         let key = next.directory.display().to_string();
         let mcp = self.mcps.lock().await.get(&key).cloned();
         if let Some(mcp) = mcp {
+            self.models.identities(Some(&next.key)).configure(&next.entries);
             mcp.set_servers(crate::mcp::servers(&self.app.plugins, &next).await).await;
         }
         self.app.bus.publish(
@@ -613,6 +615,7 @@ impl Engine {
             Some(Arc::new(crate::mcp::McpSaved(self.app.db.clone()))),
             skills,
             sink,
+            self.models.identities(Some(&location.key)),
         )
         .await;
         if skills {
@@ -654,7 +657,8 @@ impl Engine {
                 }
                 let Some(id) = event.data.get("integrationID").and_then(serde_json::Value::as_str) else { continue };
                 let Some(manager) = manager.upgrade() else { return };
-                if manager.servers().iter().any(|s| s.integration_id.as_deref() == Some(id)) {
+                // A server's own integration, or the identity it uses (2.5.1).
+                if manager.uses_credentials_of(id) {
                     manager.credential_switched(id).await;
                 }
             }

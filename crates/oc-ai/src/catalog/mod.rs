@@ -43,7 +43,7 @@ pub use registry::{Access, Catalog, CatalogPlugin, ModelEditor, ProviderEditor, 
 pub use resolve::{from_catalog_model, with_variant, PackageLoader, ResolveError, ResolveOptions, ResolvedModel};
 pub use types::{
     parse_model, parse_model_ref, Activation, Capabilities, Cost, CostCache, CostTier, HeaderMap, Limit, ModelInfo,
-    ModelStatus, ModelTime, ProviderInfo, Variant,
+    ModelStatus, ModelTime, ProviderExperimental, ProviderInfo, Variant,
 };
 
 use std::collections::HashSet;

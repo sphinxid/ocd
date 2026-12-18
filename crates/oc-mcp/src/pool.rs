@@ -755,7 +755,9 @@ impl ElicitationHandler for Cancel {
 pub fn pooled(config: &ServerConfig) -> bool {
     config.protocol() != Some(Protocol::Legacy)
         && match config {
-            ServerConfig::Remote(c) => c.pool != Some(false),
+            // A server that uses an identity is never shared: the same identity name can stand for another account
+            // elsewhere (2.5.1).
+            ServerConfig::Remote(c) => c.identity.is_none() && c.pool != Some(false),
             ServerConfig::Local(c) => c.pool == Some(true),
         }
 }

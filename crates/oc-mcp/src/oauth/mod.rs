@@ -22,7 +22,7 @@ use url::Url;
 use crate::config::RemoteConfig;
 use crate::error::McpError;
 pub use callback::{AuthorizeHandle, AuthorizeOptions, Submitter, authorize};
-pub use connect::{ConnectAuth, connect_provider};
+pub use connect::{ConnectAuth, IdentityFailure, McpIdentities, connect_provider};
 use discovery::{AuthServerMetadata, DiscoveryState, ResourceMetadata};
 use fetch::{Body, Fetcher, HttpRequest};
 
@@ -832,7 +832,7 @@ async fn auth_internal(provider: &Provider, options: &AuthOptions, fetch: &Fetch
             ("code_verifier".to_string(), verifier),
             ("redirect_uri".to_string(), provider.redirect_url()),
         ];
-        let mut tokens = token_request(fetch, &authorization_server_url, metadata.as_ref(), params, &client_info, &resource).await?;
+        let mut tokens = token_request(fetch, &authorization_server_url, metadata.as_ref(), params, &client_info, Some(&resource)).await?;
         tokens.issuer = Some(issuer.clone());
         provider.store.save_tokens(tokens).await?;
         return Ok(AuthResult::Authorized);
@@ -857,7 +857,7 @@ async fn auth_internal(provider: &Provider, options: &AuthOptions, fetch: &Fetch
                 ("grant_type".to_string(), "refresh_token".to_string()),
                 ("refresh_token".to_string(), refresh.clone()),
             ];
-            match token_request(fetch, &authorization_server_url, metadata.as_ref(), params, &client, &resource).await {
+            match token_request(fetch, &authorization_server_url, metadata.as_ref(), params, &client, Some(&resource)).await {
                 Ok(mut new_tokens) => {
                     if new_tokens.refresh_token.is_none() {
                         new_tokens.refresh_token = Some(refresh);
@@ -884,7 +884,7 @@ async fn auth_internal(provider: &Provider, options: &AuthOptions, fetch: &Fetch
         &provider.redirect_url(),
         scope.as_deref(),
         provider.state().as_deref(),
-        &resource,
+        Some(&resource),
     )?;
     provider.store.save_code_verifier(verifier).await?;
     provider.redirect_to_authorization(authorization_url)?;
@@ -946,7 +946,7 @@ pub fn start_authorization(
     redirect_url: &str,
     scope: Option<&str>,
     state: Option<&str>,
-    resource: &Url,
+    resource: Option<&Url>,
 ) -> Result<(Url, String), McpError> {
     let mut url = match metadata {
         Some(m) => {
@@ -976,7 +976,9 @@ pub fn start_authorization(
     if let Some(scope) = scope.filter(|s| !s.is_empty()) {
         set_param(&mut pairs, "scope", scope);
     }
-    set_param(&mut pairs, "resource", resource.as_str());
+    if let Some(resource) = resource {
+        set_param(&mut pairs, "resource", resource.as_str());
+    }
     url.set_query(Some(&fetch::encode_form(&pairs)));
     Ok((url, verifier))
 }
@@ -1012,7 +1014,7 @@ pub(crate) async fn token_request(
     metadata: Option<&AuthServerMetadata>,
     mut params: Vec<(String, String)>,
     client: &Map<String, Value>,
-    resource: &Url,
+    resource: Option<&Url>,
 ) -> Result<Tokens, McpError> {
     let token_url = match metadata {
         Some(m) => parse_url(m.token_endpoint())?,
@@ -1023,7 +1025,9 @@ pub(crate) async fn token_request(
             "Refusing to send credentials to non-https token endpoint '{token_url}'. OAuth token requests MUST use TLS (localhost / 127.0.0.1 / ::1 are exempt)."
         )));
     }
-    set_param(&mut params, "resource", resource.as_str());
+    if let Some(resource) = resource {
+        set_param(&mut params, "resource", resource.as_str());
+    }
     let mut request = HttpRequest {
         method: reqwest::Method::POST,
         url: token_url,
@@ -1068,6 +1072,56 @@ pub(crate) async fn token_request(
             }
         }
     }
+}
+
+/// `exchangeAuthorization` without a resource indicator (an OpenID Connect identity's sign-in, 2.5.1): checks the
+/// redirect's `iss` (RFC 9207), then trades the code for tokens.
+#[allow(clippy::too_many_arguments)]
+pub async fn exchange_authorization(
+    fetch: &Fetcher,
+    authorization_server_url: &str,
+    metadata: Option<&AuthServerMetadata>,
+    client: &Map<String, Value>,
+    code: &str,
+    iss: Option<&str>,
+    code_verifier: &str,
+    redirect_uri: &str,
+) -> Result<Tokens, McpError> {
+    validate_iss(iss, metadata)?;
+    let params = vec![
+        ("grant_type".to_string(), "authorization_code".to_string()),
+        ("code".to_string(), code.to_string()),
+        ("code_verifier".to_string(), code_verifier.to_string()),
+        ("redirect_uri".to_string(), redirect_uri.to_string()),
+    ];
+    token_request(fetch, authorization_server_url, metadata, params, client, None).await
+}
+
+/// `refreshAuthorization` without a resource indicator: the refresh token is kept when the answer has none, and the
+/// requested scope stands in for one the answer leaves out.
+pub async fn refresh_authorization(
+    fetch: &Fetcher,
+    authorization_server_url: &str,
+    metadata: Option<&AuthServerMetadata>,
+    client: &Map<String, Value>,
+    refresh_token: &str,
+    scope: Option<&str>,
+) -> Result<Tokens, McpError> {
+    let mut params = vec![
+        ("grant_type".to_string(), "refresh_token".to_string()),
+        ("refresh_token".to_string(), refresh_token.to_string()),
+    ];
+    if let Some(scope) = scope.filter(|s| !s.is_empty()) {
+        params.push(("scope".to_string(), scope.to_string()));
+    }
+    let mut tokens = token_request(fetch, authorization_server_url, metadata, params, client, None).await?;
+    if tokens.refresh_token.is_none() {
+        tokens.refresh_token = Some(refresh_token.to_string());
+    }
+    if tokens.scope.is_none() {
+        tokens.scope = scope.filter(|s| !s.is_empty()).map(String::from);
+    }
+    Ok(tokens)
 }
 
 /// `registerClient` (RFC 7591 dynamic client registration).
@@ -1236,7 +1290,7 @@ mod tests {
             "http://127.0.0.1:5555/callback",
             Some("a b"),
             Some("st"),
-            &Url::parse("https://x.test/mcp").unwrap(),
+            Some(&Url::parse("https://x.test/mcp").unwrap()),
         )
         .unwrap();
         let s = url.as_str();

@@ -137,6 +137,9 @@ pub struct ConfigProvider {
     pub body: Option<Object>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<IndexMap<String, ConfigModel>>,
+    /// The identity whose token the provider sends (2.5.1; read only while the `identities` flag is on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
 }
 
 /// Parse one `providers` config section; entries that do not decode are skipped.
@@ -198,6 +201,9 @@ struct Definition {
 #[derive(Debug, Clone, Default)]
 pub struct ConfigProviders {
     entries: Vec<(String, ConfigProvider)>,
+    /// The `identities` flag (2.5.1): a provider that names an identity sends its token, and its sign-in is the
+    /// identity's.
+    identities: bool,
     default_model: Option<ModelSelection>,
     sources: Vec<(usize, IndexMap<String, Definition>)>,
 }
@@ -263,6 +269,9 @@ fn overlay_provider(editor: &mut ProviderEditor, id: &str, item: &ConfigProvider
             }
             if source.body.is_some() {
                 provider.body = source.body;
+            }
+            if source.experimental.is_some() {
+                provider.experimental = source.experimental;
             }
             provider.id = own_id;
             provider.integration_id = own_integration;
@@ -389,6 +398,17 @@ impl ConfigProviders {
         self
     }
 
+    /// Whether the `identities` flag is on.
+    pub fn with_identities(mut self, enabled: bool) -> Self {
+        self.identities = enabled;
+        self
+    }
+
+    /// The identity a configured provider names, while the `identities` flag is on.
+    fn identity<'a>(&self, item: &'a ConfigProvider) -> Option<&'a str> {
+        if self.identities { item.identity.as_deref() } else { None }
+    }
+
     pub fn entries(&self) -> &[(String, ConfigProvider)] {
         &self.entries
     }
@@ -399,6 +419,11 @@ impl ConfigProviders {
         let mut known: Vec<String> = vec![];
         let mut out: Vec<IntegrationSpec> = vec![];
         for (id, provider) in &self.entries {
+            // A provider that names an identity signs in with the identity's sign-in (the identity plugin adds it),
+            // so it gets no key method, and no entry when it has no integration of its own.
+            if self.identity(provider).is_some() && !exists(id) && !known.contains(id) {
+                continue;
+            }
             let mut methods = vec![];
             if !exists(id) && !known.contains(id) {
                 methods.push(IntegrationMethod::Key { label: Some("Manually enter API Key".into()) });
@@ -419,6 +444,11 @@ impl CatalogPlugin for ConfigProviders {
         let mut next = vec![];
         for (index, (id, item)) in self.entries.iter().enumerate() {
             let Overlaid { current_exists, source_id, source_exists, changed } = overlay_provider(editor, id, item, None);
+            if let Some(named) = self.identity(item) {
+                editor.update(id, |provider| {
+                    provider.experimental.get_or_insert_with(Default::default).identity = Some(named.to_string());
+                });
+            }
             let mut definitions: IndexMap<String, Definition> = IndexMap::new();
             for (mid, config) in item.models.iter().flatten() {
                 let base = if source_exists {

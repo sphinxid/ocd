@@ -220,11 +220,22 @@ impl AisdkHttp for Recorder {
 
 /// A one-shot OpenAI-compatible SSE server; returns its base URL and the raw request.
 async fn sse_server(text: &'static str) -> (String, tokio::task::JoinHandle<String>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
-    let handle = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
+    (url, sse_on(listener, text))
+}
+
+/// Answers one request on `listener` with `text` as an OpenAI chat stream; yields the raw request.
+fn sse_on(listener: tokio::net::TcpListener, text: &'static str) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        sse_answer(socket, text).await
+    })
+}
+
+async fn sse_answer(mut socket: tokio::net::TcpStream, text: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    {
         let mut raw = vec![];
         let mut buf = [0u8; 8192];
         loop {
@@ -255,8 +266,7 @@ async fn sse_server(text: &'static str) -> (String, tokio::task::JoinHandle<Stri
         socket.write_all(response.as_bytes()).await.unwrap();
         socket.shutdown().await.ok();
         String::from_utf8_lossy(&raw).to_string()
-    });
-    (url, handle)
+    }
 }
 
 #[tokio::test]
@@ -331,4 +341,39 @@ async fn dropping_the_stream_cancels_it() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(s.host.is_running());
     accepted.abort();
+}
+
+/// `model-resolver.test.ts` (2.5.1, identities): a provider that sends an identity's token resolves an AI SDK package
+/// with a placeholder key and the token as its `authorization` header. The package puts the key where it sends its
+/// own (here `Authorization: Bearer <key>`); the transport removes it and sends the current token, which changes per
+/// request while the language model is cached.
+#[tokio::test]
+async fn sends_an_identity_token_as_an_ai_sdk_package_bearer_auth_not_where_the_package_puts_its_key() {
+    require_bun!();
+    let s = setup();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    // One base URL, so the cached language model serves both requests.
+    let server = tokio::spawn(async move {
+        let mut raw = vec![];
+        for text in ["one", "two"] {
+            let (socket, _) = listener.accept().await.unwrap();
+            raw.push(sse_answer(socket, text).await.to_ascii_lowercase());
+        }
+        raw
+    });
+    for token in ["token-1", "token-2"] {
+        let mut m = model("fx", &provider_url(), json!({ "baseURL": base, "apiKey": "opencode-identity-bearer" }));
+        m["headers"] = json!({ "authorization": format!("Bearer {token}"), "x-gateway": "kept" });
+        let (_, error) = collect(&s.host, stream_request(&s, m)).await;
+        assert_eq!(error, None);
+    }
+    let requests = server.await.unwrap();
+    for (raw, token) in requests.iter().zip(["token-1", "token-2"]) {
+        let head = raw.split("\r\n\r\n").next().unwrap();
+        let authorizations: Vec<&str> = head.lines().filter(|l| l.starts_with("authorization:")).collect();
+        assert_eq!(authorizations, [format!("authorization: bearer {token}").as_str()], "{head}");
+        assert!(head.contains("x-gateway: kept"), "{head}");
+        assert!(!raw.contains("opencode-identity-bearer"), "{raw}");
+    }
 }

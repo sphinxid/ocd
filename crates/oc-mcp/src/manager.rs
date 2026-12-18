@@ -218,6 +218,9 @@ pub struct ManagerOptions {
     /// Declares MCP Apps (`mcp_apps`), so servers attach their views to their tools. Read once, when the Location's
     /// MCP service starts.
     pub apps: bool,
+    /// The Location's identities (2.5.1): a remote server whose config names one in `identity` sends its token instead
+    /// of signing in itself. Without them such a server has no token to send.
+    pub identities: Option<Arc<dyn oauth::McpIdentities>>,
 }
 
 #[derive(Default)]
@@ -327,7 +330,12 @@ impl Conn {
 
 struct Entry {
     config: ServerConfig,
+    /// Set when a remote server is registered as an OAuth integration; for a server that uses an identity, only an
+    /// OpenID Connect identity's sign-in registers one, and its credential lives under the identity's integration
+    /// (see [`Entry::credentials_of`]).
     integration_id: Option<String>,
+    /// The identity whose token this server is sent instead of its own OAuth (2.5.1).
+    identity: Option<String>,
     /// Why the config can't be used as written (`MCP.InvalidConfigError`).
     invalid: Option<String>,
     phase: Mutex<Phase>,
@@ -344,18 +352,23 @@ struct Entry {
 }
 
 impl Entry {
-    fn new(name: &str, config: ServerConfig, started: tokio::time::Instant) -> Arc<Self> {
+    fn new(name: &str, config: ServerConfig, started: tokio::time::Instant, identities: Option<&Arc<dyn oauth::McpIdentities>>) -> Arc<Self> {
         // Only a remote server whose config parsed can sign in.
         let invalid = crate::config::invalid_reason(&config);
+        let identity = config.as_remote().and_then(|remote| remote.identity.clone());
         let integration_id = match &config {
-            ServerConfig::Remote(remote) if !remote.oauth_disabled() && invalid.is_none() => {
-                Some(oauth::integration_id(name, &remote.url))
-            }
+            // A server that uses an identity signs in only through it: an OpenID Connect identity's shared sign-in, or
+            // none for a command identity, which needs no sign-in.
+            ServerConfig::Remote(remote) if invalid.is_none() => match &identity {
+                Some(id) => identities.filter(|i| i.oidc(id)).map(|_| oauth::integration_id(name, &remote.url)),
+                None => (!remote.oauth_disabled()).then(|| oauth::integration_id(name, &remote.url)),
+            },
             _ => None,
         };
         Arc::new(Self {
             config,
             integration_id,
+            identity,
             invalid,
             phase: Mutex::new(Phase::Starting(Starting::new(started))),
             startup: watch::channel(false).0,
@@ -429,6 +442,14 @@ impl Entry {
 
     fn credential_id(&self) -> Option<String> {
         self.credential.lock().clone().flatten()
+    }
+
+    /// Where the server's credentials live: its identity's for a server that uses one, otherwise its own integration's.
+    fn credentials_of(&self) -> Option<String> {
+        match &self.identity {
+            Some(identity) => Some(format!("identity:{identity}")),
+            None => self.integration_id.clone(),
+        }
     }
 
     /// The tools a request may call: the connection's, or the ones the server kept from its last listing while it is
@@ -628,6 +649,22 @@ fn changed(kind: Kind, server: &str) -> McpEvent {
 /// Connection callbacks run here (`callbacks`): once the Location is closing, in-flight callbacks are dropped and
 /// later ones never start, so connections closing with the Location publish nothing. Clients re-fetch on MCP events,
 /// which would boot the Location straight back up.
+/// No identities configured: a server that names one has no token, as when no config defines it.
+struct NoIdentities;
+
+#[async_trait::async_trait]
+impl oauth::McpIdentities for NoIdentities {
+    fn oidc(&self, _id: &str) -> bool {
+        false
+    }
+    fn name(&self, _id: &str) -> Option<String> {
+        None
+    }
+    async fn token(&self, id: &str) -> Result<String, oauth::IdentityFailure> {
+        Err(oauth::IdentityFailure::Other(format!("Identity \"{id}\" isn't defined. Add it to \"identities\" in your config.")))
+    }
+}
+
 struct Callbacks(Weak<Inner>);
 
 impl Runner for Callbacks {
@@ -964,7 +1001,7 @@ impl McpManager {
 
     /// `makeEntry`: the server's entry with its connection, pooled when its config asks for that.
     fn make_entry(&self, name: &str, config: ServerConfig, started: tokio::time::Instant) -> Arc<Entry> {
-        let entry = Entry::new(name, config, started);
+        let entry = Entry::new(name, config, started, self.inner.options.identities.as_ref());
         let options = &self.inner.options;
         let weak_entry = Arc::downgrade(&entry);
         let credentials = options.credentials.clone();
@@ -981,8 +1018,13 @@ impl McpManager {
         };
         let provider = {
             let (weak, credentials, server) = (weak_entry.clone(), credentials.clone(), name.to_string());
+            let identities = options.identities.clone();
             move |credential: Option<crate::oauth::StoredCredential>| -> Option<Arc<crate::oauth::ConnectAuth>> {
                 let entry = weak.upgrade()?;
+                if let (ServerConfig::Remote(_), Some(identity)) = (&entry.config, &entry.identity) {
+                    let identities = identities.clone().unwrap_or_else(|| Arc::new(NoIdentities));
+                    return Some(Arc::new(crate::oauth::ConnectAuth::identity(&server, identity, identities)));
+                }
                 let (ServerConfig::Remote(remote), Some(_)) = (&entry.config, &entry.integration_id) else { return None };
                 Some(Arc::new(oauth::connect_provider(
                     remote,
@@ -1081,7 +1123,8 @@ impl McpManager {
         entry: &Entry,
         clear: bool,
     ) -> Result<Option<crate::oauth::StoredCredential>, String> {
-        let (ServerConfig::Remote(_), Some(integration_id)) = (&entry.config, &entry.integration_id) else {
+        let owner = entry.credentials_of();
+        let (ServerConfig::Remote(_), Some(integration_id)) = (&entry.config, owner.as_ref()) else {
             return Ok(None);
         };
         let credential = match &self.inner.options.credentials {
@@ -1113,7 +1156,8 @@ impl McpManager {
     /// `readSaved`: the listing a server saved under its current credential, if any.
     async fn read_saved(&self, name: &str, entry: &Entry) -> Option<Retained> {
         let store = self.inner.options.saved.clone()?;
-        if entry.config.disabled() {
+        // A server that uses an identity keeps no listing across restarts: another account (or none) could load it.
+        if entry.config.disabled() || entry.identity.is_some() {
             return None;
         }
         let credential = self.select_credential(name, entry, false).await.ok().flatten();
@@ -1142,6 +1186,9 @@ impl McpManager {
     /// one connection's tools under another connection's key.
     fn save(&self, entry: &Entry) {
         let Some(store) = self.inner.options.saved.clone() else { return };
+        if entry.identity.is_some() {
+            return;
+        }
         let Some(tools) = entry.conn.get().and_then(Conn::tools) else { return };
         let instructions = entry.connection().and_then(|c| c.instructions());
         let skills = entry
@@ -2065,20 +2112,35 @@ impl McpManager {
     /// `Credential.Event.Switched` for an integration this registry owns: restart the server
     /// (unless disabled) so a login takes effect without a restart.
     pub async fn credential_switched(&self, integration_id: &str) {
-        let name = self
+        // Every server that uses one identity follows its sign-in.
+        let names: Vec<String> = self
             .inner
             .entries
             .lock()
             .iter()
-            .find(|(_, e)| e.integration_id.as_deref() == Some(integration_id))
-            .map(|(n, _)| n.clone());
-        let Some(name) = name else { return };
-        let _guard = self.inner.locks.lock(&name).await;
-        let Some(entry) = self.entry(&name) else { return };
-        if entry.integration_id.as_deref() != Some(integration_id) || entry.disabled() {
-            return;
+            .filter(|(_, e)| e.credentials_of().as_deref() == Some(integration_id))
+            .map(|(n, _)| n.clone())
+            .collect();
+        for name in names {
+            let _guard = self.inner.locks.lock(&name).await;
+            // add() or remove() may have replaced or deleted the entry while we waited for the lock.
+            let Some(entry) = self.entry(&name) else { continue };
+            if entry.credentials_of().as_deref() != Some(integration_id) || entry.disabled() {
+                continue;
+            }
+            self.switch_credential(&name, &entry).await;
         }
-        self.switch_credential(&name, &entry).await;
+    }
+
+    /// Whether a server of this registry keeps its credentials under `integration_id` (its own integration, or the
+    /// identity it uses), so a `credential.switched` for it concerns the registry.
+    pub fn uses_credentials_of(&self, integration_id: &str) -> bool {
+        self.inner.entries.lock().values().any(|e| e.credentials_of().as_deref() == Some(integration_id))
+    }
+
+    /// The identity a server uses, for a server that names one (2.5.1).
+    pub fn identity(&self, server: &str) -> Option<String> {
+        self.entry(server).and_then(|e| e.identity.clone())
     }
 
     /// Stops every server (Location disposal), publishing nothing. Servers stop in parallel, so one slow server's stop grace does not delay

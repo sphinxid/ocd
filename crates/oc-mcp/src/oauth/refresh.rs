@@ -249,7 +249,7 @@ pub async fn exchange(
     if let Some(scope) = scope.as_ref().filter(|s| !s.is_empty()) {
         params.push(("scope".to_string(), scope.clone()));
     }
-    let mut tokens = token_request(fetch, &authorization_server_url, metadata.as_ref(), params, &client, &resource_url)
+    let mut tokens = token_request(fetch, &authorization_server_url, metadata.as_ref(), params, &client, Some(&resource_url))
         .await
         .map_err(classify)?;
     if tokens.refresh_token.is_none() {

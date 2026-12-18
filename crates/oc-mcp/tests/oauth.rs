@@ -148,6 +148,7 @@ fn remote_with(url: &str, oauth: Option<OAuthSetting>) -> RemoteConfig {
         url: url.to_string(),
         headers: None,
         oauth,
+        identity: None,
         disabled: None,
         codemode: None,
         timeout: Some(TimeoutConfig { startup: Some(10_000), catalog: None, execution: None }),

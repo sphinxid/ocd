@@ -23,6 +23,36 @@ use crate::error::McpError;
 /// A connection's `AuthProvider`.
 pub struct ConnectAuth {
     credential: Option<Credentialed>,
+    identity: Option<IdentityAuth>,
+}
+
+/// Why an identity has no token for a server (`Identity.Error`, 2.5.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdentityFailure {
+    /// `Identity.SignInRequired`: only signing in to the identity helps, so the server waits in needs_auth.
+    SignIn(String),
+    /// `Identity.NotFound` or `Identity.Token`: the start fails.
+    Other(String),
+}
+
+/// The Location's identities (`Identity.Service`), for servers that name one in `identity` instead of signing in
+/// themselves (2.5.1, the `identities` flag).
+#[async_trait::async_trait]
+pub trait McpIdentities: Send + Sync {
+    /// Whether `id` is an OpenID Connect identity, the kind with a sign-in a server offers. A command identity needs
+    /// none, and an identity no config defines offers none.
+    fn oidc(&self, id: &str) -> bool;
+    /// The identity's name, as messages show it.
+    fn name(&self, id: &str) -> Option<String>;
+    /// A current token, renewed when it is about to expire. Asked again for every request.
+    async fn token(&self, id: &str) -> Result<String, IdentityFailure>;
+}
+
+/// `identityProvider`: bearer tokens from an identity, read per request.
+struct IdentityAuth {
+    server: String,
+    id: String,
+    identities: Arc<dyn McpIdentities>,
 }
 
 struct Credentialed {
@@ -55,6 +85,7 @@ pub fn connect_provider(
 ) -> ConnectAuth {
     let selected = credential.filter(|c| is_oauth(&c.value)).zip(credentials.cloned());
     ConnectAuth {
+        identity: None,
         credential: selected.map(|(found, credentials)| Credentialed {
             config: config.clone(),
             credentials,
@@ -69,12 +100,19 @@ pub fn connect_provider(
 impl ConnectAuth {
     /// A provider without a credential: no token, and a 401 ends in `UnauthorizedError`.
     pub fn anonymous() -> Self {
-        Self { credential: None }
+        Self { credential: None, identity: None }
     }
 
-    /// Whether the provider has `onUnauthorized` (only one made with an OAuth credential does).
+    /// `identityProvider` (2.5.1): bearer tokens from identity `id` for a server that names it instead of its own
+    /// OAuth. Every request asks the identity for its current token; without one the server ends in needs_auth with
+    /// the identity's sign-in message.
+    pub fn identity(server: &str, id: &str, identities: Arc<dyn McpIdentities>) -> Self {
+        Self { credential: None, identity: Some(IdentityAuth { server: server.to_string(), id: id.to_string(), identities }) }
+    }
+
+    /// Whether the provider has `onUnauthorized` (one made with an OAuth credential or an identity does).
     pub fn handles_unauthorized(&self) -> bool {
-        self.credential.is_some()
+        self.credential.is_some() || self.identity.is_some()
     }
 
     /// `token()`: the stored access token. Refreshing ahead needs the discovery the login saved: a token that expires
@@ -82,6 +120,13 @@ impl ConnectAuth {
     /// refresh after a 401 signs out: one ahead of expiry that is rejected keeps the credential, and its refresh
     /// token is not tried ahead again.
     pub async fn token(&self) -> Result<Option<String>, McpError> {
+        if let Some(identity) = &self.identity {
+            return match identity.identities.token(&identity.id).await {
+                Ok(token) => Ok(Some(token)),
+                Err(IdentityFailure::SignIn(message)) => Err(McpError::Unauthorized(message)),
+                Err(IdentityFailure::Other(message)) => Err(McpError::other(message)),
+            };
+        }
         let Some(credential) = &self.credential else { return Ok(None) };
         let current = credential.read().await?;
         let spent = credential.spent.lock().clone();
@@ -116,6 +161,13 @@ impl ConnectAuth {
     /// `UnauthorizedError` (needs_auth); anything else fails this attempt with `temporarily_unavailable` and keeps the
     /// credential for the next one.
     pub async fn on_unauthorized(&self, headers: &HeaderMap) -> Result<(), McpError> {
+        if let Some(identity) = &self.identity {
+            let name = identity.identities.name(&identity.id).unwrap_or_else(|| identity.id.clone());
+            return Err(McpError::Unauthorized(format!(
+                "MCP server \"{}\" refused the {name} token. Sign in to {name} again in /connect.",
+                identity.server
+            )));
+        }
         let Some(credential) = &self.credential else { return Err(McpError::Unauthorized("Unauthorized".into())) };
         let refused =
             || McpError::Unauthorized(format!("MCP server \"{}\" requires user authorization", credential.config.url));

@@ -2711,7 +2711,7 @@ impl Engine {
         }
         // The MCP layer registers every remote server as an OAuth integration.
         if let Some(mcp) = self.mcp(&loc).await {
-            oc_core::mcp::register_integrations(&integrations, &mcp);
+            oc_core::mcp::register_integrations(&integrations, &mcp, &self.models().identities(Some(&loc.key)));
         }
         Ok(integrations)
     }

@@ -197,6 +197,15 @@ impl ConnectionStatus {
     }
 }
 
+/// `Connection.CredentialInfo.experimental` (2.5.1).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ConnectionExperimental {
+    /// The identity this sign-in belongs to, shared by every provider and MCP server that uses it, so removing it
+    /// signs all of them out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+}
+
 /// `Connection.Info`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -208,6 +217,9 @@ pub enum ConnectionInfo {
         method: String,
         #[serde(default)]
         status: Option<ConnectionStatus>,
+        /// Set for a shared identity's sign-in (2.5.1).
+        #[serde(default)]
+        experimental: Option<ConnectionExperimental>,
     },
     Env {
         name: String,
@@ -227,31 +239,38 @@ impl ConnectionInfo {
 
     fn without_status(&self) -> Self {
         match self {
-            Self::Credential { id, label, method, .. } => {
-                Self::Credential { id: id.clone(), label: label.clone(), method: method.clone(), status: None }
-            }
+            Self::Credential { id, label, method, experimental, .. } => Self::Credential {
+                id: id.clone(),
+                label: label.clone(),
+                method: method.clone(),
+                status: None,
+                experimental: experimental.clone(),
+            },
             Self::Env { name, .. } => Self::Env { name: name.clone(), status: None },
         }
     }
 
     pub fn to_json(&self) -> Value {
         let mut out = Map::new();
-        let status = match self {
-            Self::Credential { id, label, method, status } => {
+        let (status, experimental) = match self {
+            Self::Credential { id, label, method, status, experimental } => {
                 out.insert("type".into(), json!("credential"));
                 out.insert("id".into(), json!(id));
                 out.insert("label".into(), json!(label));
                 out.insert("method".into(), json!(method));
-                status
+                (status, experimental.as_ref())
             }
             Self::Env { name, status } => {
                 out.insert("type".into(), json!("env"));
                 out.insert("name".into(), json!(name));
-                status
+                (status, None)
             }
         };
         if let Some(status) = status {
             out.insert("status".into(), serde_json::to_value(status).unwrap_or(Value::Null));
+        }
+        if let Some(experimental) = experimental {
+            out.insert("experimental".into(), serde_json::to_value(experimental).unwrap_or(Value::Null));
         }
         Value::Object(out)
     }
@@ -368,11 +387,29 @@ impl std::fmt::Debug for AuthorizeResult {
     }
 }
 
+/// The status a shared sign-in reports for one of its saved credentials (a problem such as one the identity provider
+/// refused), or `None` when it is usable.
+pub type SharedStatus = Arc<dyn Fn(&CredentialValue) -> Option<ConnectionStatus> + Send + Sync>;
+
+/// `OAuthImplementation.identity` (2.5.1): a sign-in shared with other integrations, such as a company identity
+/// several providers use. Its credentials are stored once under `integration_id` here, and every integration offering
+/// it lists them as its connections.
+#[derive(Clone)]
+pub struct SharedSignIn {
+    pub integration_id: String,
+    pub name: String,
+    pub status: Option<SharedStatus>,
+}
+
 /// `OAuthImplementation`: one OAuth method of an integration.
 #[async_trait]
 pub trait OAuthMethod: Send + Sync + 'static {
     fn integration_id(&self) -> String;
     fn info(&self) -> OAuthMethodInfo;
+    /// The shared sign-in this method offers, if any (`identity`).
+    fn shared(&self) -> Option<SharedSignIn> {
+        None
+    }
     /// Starts an authorization. Resources (loopback servers) must stop when `scope` is cancelled.
     async fn authorize(&self, answer: FormAnswer, scope: CancellationToken) -> FlowResult<AuthorizeResult>;
     /// Whether [`OAuthMethod::refresh`] is implemented.
@@ -740,6 +777,12 @@ impl Integrations {
 
     /// Registers (or replaces) an OAuth method with its implementation.
     pub fn register_oauth(&self, implementation: Arc<dyn OAuthMethod>) {
+        self.register_oauth_with(implementation, false)
+    }
+
+    /// Registers (or replaces) an OAuth method; `first` puts a new one ahead of the integration's other methods
+    /// (`method.update(implementation, {first})`).
+    pub fn register_oauth_with(&self, implementation: Arc<dyn OAuthMethod>, first: bool) {
         let integration_id = implementation.integration_id();
         let info = implementation.info();
         let method = info.method();
@@ -748,6 +791,7 @@ impl Integrations {
             let entry = registry.entry(integration_id.clone()).or_insert_with(|| Entry::new(&integration_id));
             match entry.methods.iter().position(|m| m.same_slot(&method)) {
                 Some(index) => entry.methods[index] = method,
+                None if first => entry.methods.insert(0, method),
                 None => entry.methods.push(method),
             }
             entry.oauth.insert(info.id, implementation);
@@ -773,20 +817,68 @@ impl Integrations {
         self.registry.read().get(integration_id).and_then(|e| e.oauth.get(method_id).cloned())
     }
 
+    /// `implementationFor`: the method that made a credential: its own integration's, or the shared sign-in whose
+    /// credentials live there.
+    fn implementation_for(&self, integration_id: &str, method_id: &str) -> Option<Arc<dyn OAuthMethod>> {
+        self.implementation(integration_id, method_id).or_else(|| {
+            self.registry
+                .read()
+                .values()
+                .flat_map(|e| e.oauth.values())
+                .find(|i| i.shared().is_some_and(|shared| shared.integration_id == integration_id))
+                .cloned()
+        })
+    }
+
+    /// `sharedSignIns`: the shared sign-ins an integration's methods offer, in method order.
+    fn shared_sign_ins(&self, id: &str) -> Vec<SharedSignIn> {
+        let registry = self.registry.read();
+        let Some(entry) = registry.get(id) else { return vec![] };
+        let mut out: Vec<SharedSignIn> = vec![];
+        for method in &entry.methods {
+            let Some(shared) = method.id().and_then(|mid| entry.oauth.get(mid)).and_then(|i| i.shared()) else { continue };
+            if !out.iter().any(|s| s.integration_id == shared.integration_id) {
+                out.push(shared);
+            }
+        }
+        out
+    }
+
+    /// `savedFor`: an integration's own credentials and those of the shared sign-ins it offers.
+    async fn saved_for(&self, id: &str) -> Result<(Vec<Credential>, Vec<(SharedSignIn, Vec<Credential>)>), IntegrationError> {
+        let own = self.store.list(id).await.map_err(defect)?;
+        let mut shared = vec![];
+        for sign_in in self.shared_sign_ins(id) {
+            let saved = self.store.list(&sign_in.integration_id).await.map_err(defect)?;
+            shared.push((sign_in, saved));
+        }
+        Ok((own, shared))
+    }
+
     // ---- projection ------------------------------------------------------------------------
 
-    /// Stored credentials (newest selection first) then env connections whose variable is set.
-    fn resolve_connections(&self, methods: &[Method], saved: &[Credential]) -> Vec<ConnectionInfo> {
-        let mut out: Vec<ConnectionInfo> = saved
+    /// Stored credentials (newest selection first) then env connections whose variable is set. A shared sign-in's
+    /// credentials come first: whoever uses it signs in through it.
+    fn resolve_connections(&self, methods: &[Method], saved: &[Credential], shared: &[(SharedSignIn, Vec<Credential>)]) -> Vec<ConnectionInfo> {
+        let mut out: Vec<ConnectionInfo> = shared
             .iter()
-            .rev()
-            .map(|c| ConnectionInfo::Credential {
-                id: c.id.clone(),
-                label: c.label.clone(),
-                method: c.value.kind().into(),
-                status: None,
+            .flat_map(|(sign_in, saved)| {
+                saved.iter().rev().map(move |c| ConnectionInfo::Credential {
+                    id: c.id.clone(),
+                    label: c.label.clone(),
+                    method: c.value.kind().into(),
+                    status: sign_in.status.as_ref().and_then(|status| status(&c.value)),
+                    experimental: Some(ConnectionExperimental { identity: Some(sign_in.name.clone()) }),
+                })
             })
             .collect();
+        out.extend(saved.iter().rev().map(|c| ConnectionInfo::Credential {
+            id: c.id.clone(),
+            label: c.label.clone(),
+            method: c.value.kind().into(),
+            status: None,
+            experimental: None,
+        }));
         for method in methods {
             if let Method::Env { names } = method {
                 for name in names {
@@ -816,8 +908,8 @@ impl Integrations {
                     match statuses.get(&Self::status_key(&reference.id, &connection)).cloned() {
                         None => connection,
                         Some(status) => match connection {
-                            ConnectionInfo::Credential { id, label, method, .. } => {
-                                ConnectionInfo::Credential { id, label, method, status: Some(status) }
+                            ConnectionInfo::Credential { id, label, method, experimental, .. } => {
+                                ConnectionInfo::Credential { id, label, method, status: Some(status), experimental }
                             }
                             ConnectionInfo::Env { name, .. } => ConnectionInfo::Env { name, status: Some(status) },
                         },
@@ -834,8 +926,8 @@ impl Integrations {
         else {
             return Ok(None);
         };
-        let saved = self.store.list(id).await.map_err(defect)?;
-        let connections = self.resolve_connections(&methods, &saved);
+        let (saved, shared) = self.saved_for(id).await?;
+        let connections = self.resolve_connections(&methods, &saved, &shared);
         Ok(Some(self.project(&reference, methods, connections)))
     }
 
@@ -849,7 +941,15 @@ impl Integrations {
             .map(|(reference, methods)| {
                 let saved: Vec<Credential> =
                     all.iter().filter(|c| c.integration_id == reference.id).cloned().collect();
-                let connections = self.resolve_connections(&methods, &saved);
+                let shared: Vec<(SharedSignIn, Vec<Credential>)> = self
+                    .shared_sign_ins(&reference.id)
+                    .into_iter()
+                    .map(|sign_in| {
+                        let saved = all.iter().filter(|c| c.integration_id == sign_in.integration_id).cloned().collect();
+                        (sign_in, saved)
+                    })
+                    .collect();
+                let connections = self.resolve_connections(&methods, &saved, &shared);
                 self.project(&reference, methods, connections)
             })
             .collect();
@@ -862,8 +962,8 @@ impl Integrations {
     /// The active connection: stored credentials (selected first, then newest) beat env connections.
     pub async fn active(&self, id: &str) -> Result<Option<ConnectionInfo>, IntegrationError> {
         let methods = self.methods(id);
-        let saved = self.store.list(id).await.map_err(defect)?;
-        Ok(self.resolve_connections(&methods, &saved).into_iter().next())
+        let (saved, shared) = self.saved_for(id).await?;
+        Ok(self.resolve_connections(&methods, &saved, &shared).into_iter().next())
     }
 
     /// The active connection's **stored** credential, without resolving it (nothing is refreshed), or `None`
@@ -885,7 +985,7 @@ impl Integrations {
         };
         let Some(credential) = self.store.get(id).await.map_err(defect)? else { return Ok(None) };
         let Some(oauth) = credential.value.as_oauth() else { return Ok(Some(credential.value)) };
-        let Some(implementation) = self.implementation(&credential.integration_id, &oauth.method_id) else {
+        let Some(implementation) = self.implementation_for(&credential.integration_id, &oauth.method_id) else {
             return Ok(Some(credential.value));
         };
         if !implementation.can_refresh() {
@@ -903,10 +1003,16 @@ impl Integrations {
     pub async fn refresh_credential(&self, credential_id: &str, stale: Stale) -> Result<Option<CredentialValue>, String> {
         let Some(credential) = self.store.get(credential_id).await.map_err(|e| e.to_string())? else { return Ok(None) };
         let Some(oauth) = credential.value.as_oauth() else { return Ok(None) };
-        let Some(implementation) = self.implementation(&credential.integration_id, &oauth.method_id).filter(|i| i.can_refresh()) else {
+        let Some(implementation) = self.implementation_for(&credential.integration_id, &oauth.method_id).filter(|i| i.can_refresh()) else {
             return Ok(None);
         };
         self.refresh_locked(&credential.id, implementation, stale).await
+    }
+
+    /// `Credential.refresh(id, {stale, refresh})` with a refresh of the caller's own (an identity renewing its
+    /// sign-in, 2.5.1), under the same lock, sharing and discard rules as [`Integrations::refresh_credential`].
+    pub async fn refresh_with(&self, credential_id: &str, implementation: Arc<dyn OAuthMethod>, stale: Stale) -> Result<Option<CredentialValue>, String> {
+        self.refresh_locked(credential_id, implementation, stale).await
     }
 
     /// `Credential.refresh(id, {stale: expiring, refresh})`: concurrent callers for the same credential share the
@@ -1045,7 +1151,7 @@ impl Integrations {
         let credential = self.store.get(credential_id).await.map_err(defect)?;
         if let Some(credential) = credential
             && let CredentialValue::Oauth { method_id, refresh, access, expires, metadata } = &credential.value
-            && let Some(implementation) = self.implementation(&credential.integration_id, method_id).filter(|i| i.can_revoke())
+            && let Some(implementation) = self.implementation_for(&credential.integration_id, method_id).filter(|i| i.can_revoke())
         {
             let value = OAuthValue {
                 method_id: method_id.clone(),
@@ -1173,10 +1279,24 @@ impl Integrations {
         };
         let (integration_id, method_id, label, scope, time) = claimed;
         let value = result.expect("checked above");
-        let label = label.or_else(|| self.implementation(&integration_id, &method_id).and_then(|i| i.label(&value)));
-        let mut input = CreateCredential::new(&integration_id, value.into_value());
-        input.label = label;
-        let persistence = self.create_credential(input).await;
+        let implementation = self.implementation(&integration_id, &method_id);
+        let label = label.or_else(|| implementation.as_ref().and_then(|i| i.label(&value)));
+        // A shared sign-in has one account: signing in again replaces it.
+        let shared = implementation.and_then(|i| i.shared()).map(|s| s.integration_id);
+        let persistence = async {
+            let previous = match &shared {
+                Some(shared) => self.store.list(shared).await.map_err(defect)?,
+                None => vec![],
+            };
+            let mut input = CreateCredential::new(shared.as_deref().unwrap_or(&integration_id), value.into_value());
+            input.label = label;
+            let created = self.create_credential(input).await?;
+            for credential in previous.into_iter().filter(|c| c.id != created.id) {
+                self.store.remove(&credential.id).await.map_err(defect)?;
+            }
+            Ok::<_, IntegrationError>(created)
+        }
+        .await;
         let settled = self.now();
         let terminal = Terminal {
             status: if persistence.is_ok() { TerminalStatus::Complete } else { TerminalStatus::Failed },

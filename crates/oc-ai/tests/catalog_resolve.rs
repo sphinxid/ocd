@@ -82,6 +82,7 @@ fn options(loader: &Arc<FakeLoader>) -> ResolveOptions {
         })),
         native_compaction: None,
         aisdk: None,
+        identity: None,
     }
 }
 
