@@ -400,3 +400,33 @@ harness still forces `machines` off.
   queued prompt back in the composer on both. The first run differed in the warning toast's width; a wrapped toast now
   takes its max width. Left: `rich_media` (the media viewer and video prompt media) is not ported; ocd re-reads a
   reverted session with its 100-message page where 2.5.1 asks for 20.
+- **S11** (done): write-only environment secrets follow 2.5.1 (#68325), opt-in only: `env_secrets` has to be named,
+  and `all` leaves it off. The store (`EnvSecrets`, owned by the plugins) keeps values as plain text in the
+  `env_secret` table, as 2.5.1 does, with no keychain. Secrets are global or per project; setting one again rotates it
+  under the same ID, and a project's secrets go with the project. It refuses the 15 reserved names, a project secret
+  without its project, a global one with a project, an unknown project and a value containing NUL, each as
+  `InvalidError` naming its field. `experimental.secret.list/set/remove` answer through it: list filters by scope and
+  project ID as 2.5.1 does, summaries never carry a value, refusals are a 400 `env_secret_invalid` with `field`, and
+  remove is a 204 even when nothing was there. Every change publishes `env_secret.updated` (`{name, scope,
+  projectID?}`, without a location), and removing nothing publishes nothing. The built-in `opencode.tool.env-secret`
+  plugin (listed after `opencode.tool.edit`) does three things while the flag is on and the plugin isn't removed. It
+  injects the location's secrets into shell commands, project values over global ones. It offers `request_secret`:
+  permission `request_secret` on the name (save `*`), `already_set` when the secret is set, otherwise an `env-secret`
+  form (Done or Not now, plus a scope) and a second read of the store, failing on cancel, skip or no value with
+  2.5.1's texts. The name's pattern is checked but, as in 2.5.1, not in the schema the model sees. And it scrubs tool
+  results and failures (content, output, metadata and message; a changed failure loses its cause). The new `oc-tools`
+  `redact` module is 2.5.1's redactor: the raw, trimmed, base64, base64url, base64-with-newline, JSON-escaped,
+  URL-encoded and lower-hex forms of each value, retired values kept for the server's life, longest match first, and
+  needles under six UTF-16 units skipped. Shell output is scrubbed on the flag alone: the tool's result, with a cut
+  result's ends windowed with the bytes past the cut; `shell.output` pages, which hold back the longest needle while
+  the command runs; and the user's `!` shell and reattached commands. `core/secrets` lists the secret names after the
+  cwd instructions, sends an update notice when they change, and sends a removal when none is left. With the flag off
+  nothing changes, and S0's 403s stay. Tests: upstream's two redactor tests plus empty and short values; a cut capture
+  scrubbing both ends; the route CRUD test (`server/test/env-secret.test.ts`), with the flag turned on and off through
+  `PATCH`; and a session test against a mock provider covering the store (rotation keeping the ID, retired values
+  scrubbed, the event without value or location, every refusal, the project cascade), injection and scrubbing of the
+  shell tool (POSIX only), a read and a failed read, 12-byte pages and the whole capture, the five `request_secret`
+  outcomes and their forms, the instructions and their update notice, and flag off (no tool, no block, nothing
+  injected or scrubbed). The workspace suite passes. Side by side with the 2.5.1 binary, the new `secrets251` group is
+  6 of 6 identical, as are `foundation251` and `config251`. `plugin_inventory`, `plugin_live_changes` and
+  `readonly_server` now list the plugin as 2.5.1 does, and differ only in what S14 and S15 bring. Left: nothing.
