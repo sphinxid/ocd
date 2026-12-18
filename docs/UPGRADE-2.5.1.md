@@ -430,3 +430,27 @@ harness still forces `machines` off.
   injected or scrubbed). The workspace suite passes. Side by side with the 2.5.1 binary, the new `secrets251` group is
   6 of 6 identical, as are `foundation251` and `config251`. `plugin_inventory`, `plugin_live_changes` and
   `readonly_server` now list the plugin as 2.5.1 does, and differ only in what S14 and S15 bring. Left: nothing.
+- **S12** (done): the opt-in `model_speeds` (server side) and `model_promotions` flags follow 2.5.1 (#69456). The
+  models.dev plugin builds a location's catalog from the view its flags pick (`ModelsDev::get_view(speeds,
+  promotions)`, each view its own memoized copy of the one cached catalog): with `model_speeds`, opt-in only and so
+  off   under `all` and `all_flags`, each service tier is a model of its own marked as a speed of its model, priced by
+  its   tier and asking for the tier with the request (`serviceTier` on Chat Completions and Responses, `speed:
+  "fast"` on   Messages); with `model_promotions`, on under `all`, a model carries what models.dev charges it at for a
+  while and   until when. A flag change while running (a config reload whose `model_speeds` or `model_promotions`
+  differs) rebuilds   the catalog from the other view and announces `provider.updated` and `model.updated` once more,
+  as 2.5.1's   `flags.changes()` filter does; the ChatGPT and Codex plan lists are read from the same view (their
+  content doesn't   depend on it, so they never reload on a flag change). A speed is disabled with its base again
+  (`materialize`, in list   order). The TUI's `/speed` and `/fast` stay gone. With both flags off nothing changes.
+  Tests: model-free.test's   speeds case (`catalog_registry`); the catalog views by flag (off, promotions,
+  `all_flags`, speeds with their tier   price and `serviceTier`, a disabled base, a flag change rebuilding the catalog
+  and the same entries reusing it;   `oc-core/tests/catalog_flags.rs`); the reload notifications when either flag
+  changes and when neither does   (`oc-backend/tests/notify.rs`). The workspace suite passes (4,583 passed, 14
+  ignored; `oc-backend` `local_providers` and the TUI frame-cost check failed once under load, while an accidental
+  second suite run overlapped, and passed alone). Side by side with the 2.5.1 binary, the   new `speeds251` group is 4
+  of 4 identical (`/api/model` on the bundled catalog, and `/api/model` and `/api/provider`   on a mock models.dev
+  catalog, each under flags off, `model_promotions`, `model_speeds` named, `all` and `all` with   `model_speeds`
+  named, `machines` off throughout; a project config edited while running through speeds on,   promotions instead and
+  both off, with each change's `*.updated` events; a Chat Completions speed sending   `service_tier: "priority"` and a
+  Messages speed sending `speed: "fast"` through the mock provider, each message   costed at its tier's price), and
+  `catalog251` stays 2 of 2. The first run differed only in the flag change's extra
+  `provider.updated`/`model.updated` pair (fixed). Left: nothing.
