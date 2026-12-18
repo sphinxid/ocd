@@ -278,6 +278,10 @@ def isolated_env(state_root, extra=None):
     # Scenarios may extend NO_PROXY but not point the proxy anywhere else.
     env.update({key: DEAD_PROXY for key in PROXY_KEYS})
     env.update({"NO_PROXY": "127.0.0.1,localhost,::1", "no_proxy": "127.0.0.1,localhost,::1"})
+    # `PARITY_FLAGS` runs every scenario with `OPENCODE_FLAGS` set to it (e.g. `identities`); a scenario's own setting
+    # wins.
+    if os.environ.get("PARITY_FLAGS"):
+        env["OPENCODE_FLAGS"] = os.environ["PARITY_FLAGS"]
     env.update(extra or {})
     no_machine_flags(env)
     for key in PROXY_KEYS:
