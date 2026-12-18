@@ -1299,3 +1299,29 @@ impl ExecuteTool {
         self.durable_run(durable, run_id, state.input, ctx, path, repl, journal).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A journaled call answers its re-run with the metadata it ran with, so the resumed script's row carries the same
+    /// metadata (a read's `truncated`) as the row the first server showed (2.5.1, #69288).
+    #[test]
+    fn a_journaled_call_keeps_its_metadata_for_the_rerun() {
+        let mut metadata = Metadata::new();
+        metadata.insert("truncated".into(), json!(true));
+        let result = ToolResult { output: Some(json!("body")), content: vec![ToolContent::Text { text: "body".into() }], metadata: Some(metadata.clone()) };
+        let outcome = journaled("read", &json!({ "filePath": "a.txt" }), &Ok(result));
+        // As the saved run's file keeps it.
+        let outcome: Value = serde_json::from_str(&outcome.to_string()).unwrap();
+        let (name, called, executed) = rejournaled(&outcome).unwrap();
+        assert_eq!(name, "read");
+        assert_eq!(called, json!({ "filePath": "a.txt" }));
+        assert_eq!(executed.metadata, Some(metadata));
+        assert_eq!(executed.output, Some(json!("body")));
+        // A call without metadata replays without any, and a failure as the failure.
+        let bare = journaled("read", &Value::Null, &Ok(ToolResult { output: None, content: Vec::new(), metadata: None }));
+        assert_eq!(rejournaled(&bare).unwrap().2.metadata, None);
+        assert_eq!(rejournaled(&journaled("read", &Value::Null, &Err("boom".into()))).unwrap_err(), "boom");
+    }
+}
