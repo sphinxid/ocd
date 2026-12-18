@@ -811,10 +811,22 @@ impl Engine {
             }
         }
         // `beforeRestore` (2.4.6): the session's background Code Mode REPL scripts are cancelled and its REPL forgotten
-        // before any file is captured or restored.
+        // before any file is captured or restored. Besides the runs the REPL knows went to the background, a running
+        // background `codemode` job of this session that is a live REPL run counts too, however it got there (2.5.1,
+        // #69185).
         let repl = oc_core::codemode_repl::global();
-        for run in repl.background_runs(id) {
-            self.app.jobs.cancel(&run);
+        let active: std::collections::HashSet<String> = repl.active_runs(id, None).into_iter().collect();
+        let mut runs: IndexMap<String, ()> = repl.background_runs(id).into_iter().map(|run| (run, ())).collect();
+        for recovery in self.app.jobs.running_background() {
+            if let oc_tools::host::JobRecovery::Codemode { session_id, job_id } = recovery
+                && session_id == id
+                && active.contains(&job_id)
+            {
+                runs.insert(job_id, ());
+            }
+        }
+        for run in runs.keys() {
+            self.app.jobs.cancel(run);
         }
         repl.forget(id);
         let original = match session.revert.as_ref().and_then(|r| r.snapshot.clone()) {
@@ -1197,6 +1209,15 @@ impl Engine {
         let jobs = self.app.jobs.background_all(id, None);
         if jobs.is_empty() {
             return Ok(());
+        }
+        // A backgrounded script that is a live REPL run is marked at once, before any waiter handles the move, so a
+        // revert cancels it (2.5.1, #69185).
+        let repl = oc_core::codemode_repl::global();
+        let active: std::collections::HashSet<String> = repl.active_runs(id, None).into_iter().collect();
+        for job in &jobs {
+            if job.kind == oc_core::codemode_job::KIND && active.contains(&job.id) {
+                repl.mark_background(id, &job.id);
+            }
         }
         let mut lines = vec![
             "User requested that active blocking work be moved to the background.".to_string(),

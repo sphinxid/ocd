@@ -90,3 +90,129 @@ async fn cancels_jobs_and_publishes_their_updates() {
     start("job_last", false, Box::pin(async { Ok(String::new()) }));
     subset(&next_update(&mut rx).await, json!({"id": "job_last", "status": "completed"}));
 }
+
+/// A Code Mode host whose every tool call reports its name and then waits for good.
+struct Waiting(tokio::sync::mpsc::UnboundedSender<String>);
+
+impl oc_codemode::host::Host for Waiting {
+    fn call(
+        &self,
+        path: &str,
+        _input: Option<oc_codemode::host::Json>,
+    ) -> futures::future::BoxFuture<'static, Result<Option<oc_codemode::host::Json>, oc_codemode::host::ToolCallError>> {
+        let _ = self.0.send(path.to_string());
+        Box::pin(futures::future::pending())
+    }
+}
+
+// session-revert.test.ts (2.5.1, #69185) "cancels user-backgrounded and directly backgrounded REPL jobs on revert
+// without touching non-REPL jobs": a REPL script the session's background request moved is marked at once; one whose
+// job went to the background by itself is found among the running background jobs; a script job that isn't a live
+// REPL run is left running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_staged_revert_cancels_backgrounded_repl_jobs_but_not_other_scripts() {
+    let h = harness();
+    let session = h.session().await;
+    let r = h.post(&format!("/api/session/{session}/prompt"), json!({ "text": "seed", "resume": false })).await;
+    assert_eq!(r.status, 200, "{:?}", String::from_utf8_lossy(&r.body));
+    h.promote(&session).await;
+    let prompt = h
+        .app
+        .db
+        .session_messages(&session)
+        .unwrap()
+        .into_iter()
+        .find_map(|(_, m)| match m {
+            oc_schema::Message::User { id, .. } => Some(id),
+            _ => None,
+        })
+        .expect("the prompt");
+    let repl = oc_core::codemode_repl::global();
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    // One tool inventory for both cells, as one runtime serves them upstream.
+    let start_cell = |id: &str, tool: &str| {
+        let entries = ["waitUser", "waitDirect"]
+            .into_iter()
+            .map(|path| {
+                oc_codemode::tool_runtime::ToolEntry::Tool(oc_codemode::tool_runtime::ToolDef {
+                    path: path.into(),
+                    description: "wait".into(),
+                    input: oc_codemode::tool_schema::ToolSchema::Json(json!({ "type": "object", "properties": {} })),
+                    freeform: false,
+                    output: None,
+                })
+            })
+            .collect();
+        let runtime = oc_core::codemode_repl::Runtime::new(
+            entries,
+            oc_codemode::codemode::ExecutionLimits::default(),
+            std::sync::Arc::new(Waiting(started_tx.clone())),
+            Vec::new(),
+        );
+        let cell = oc_core::codemode_repl::Cell {
+            db: Some(h.app.db.clone()),
+            session_id: session.clone(),
+            message_id: Some(prompt.clone()),
+            run_id: id.into(),
+            runtime,
+            mode_key: "full:plain".into(),
+            location: None,
+            subagent: None,
+            code: format!("await tools.{tool}({{}})"),
+            bindings: Vec::new(),
+            on_parse_error: None,
+            journal: None,
+        };
+        let repl = repl.clone();
+        h.app.jobs.start_input(StartInput {
+            id: id.into(),
+            kind: "codemode".into(),
+            title: Some("Code Mode script".into()),
+            metadata_session: None,
+            recovery: Some(JobRecovery::Codemode { session_id: session.clone(), job_id: id.into() }),
+            notification_id: None,
+            background: false,
+            run: Box::pin(async move {
+                repl.run(cell).await;
+                Ok(String::new())
+            }),
+        });
+    };
+    let (user, direct, plain) = ("cm_user_bg", "cm_direct_bg", "cm_plain_bg");
+
+    start_cell(user, "waitUser");
+    let mut blocker = Box::pin(h.app.jobs.block(user, &session));
+    assert!(futures::poll!(&mut blocker).is_pending());
+    assert_eq!(tokio::time::timeout(Duration::from_secs(30), started.recv()).await.unwrap().as_deref(), Some("waitUser"));
+    // The session's background request marks the live REPL run at once, before any waiter handles the move.
+    assert_eq!(h.post(&format!("/api/session/{session}/background"), json!({})).await.status.as_u16(), 204);
+    assert!(repl.background_runs(&session).contains(&user.to_string()));
+    assert!(matches!(blocker.await, Some(oc_tools::host::JobBlockResult::Backgrounded(_))));
+
+    start_cell(direct, "waitDirect");
+    assert_eq!(tokio::time::timeout(Duration::from_secs(30), started.recv()).await.unwrap().as_deref(), Some("waitDirect"));
+    // Moved to the background without the REPL being told.
+    h.app.jobs.background(direct);
+    assert!(!repl.background_runs(&session).contains(&direct.to_string()));
+
+    h.app.jobs.start_input(StartInput {
+        id: plain.into(),
+        kind: "codemode".into(),
+        title: Some("Code Mode script".into()),
+        metadata_session: None,
+        recovery: Some(JobRecovery::Codemode { session_id: session.clone(), job_id: plain.into() }),
+        notification_id: None,
+        background: true,
+        run: Box::pin(futures::future::pending()),
+    });
+
+    let staged = h.post(&format!("/api/session/{session}/revert/stage"), json!({ "messageID": prompt, "files": false })).await;
+    assert_eq!(staged.status.as_u16(), 200, "{:?}", String::from_utf8_lossy(&staged.body));
+    assert_eq!(h.app.jobs.get(user).map(|job| job.status), Some(oc_tools::host::JobStatus::Cancelled));
+    assert_eq!(h.app.jobs.get(direct).map(|job| job.status), Some(oc_tools::host::JobStatus::Cancelled));
+    assert_eq!(h.app.jobs.get(plain).map(|job| job.status), Some(oc_tools::host::JobStatus::Running));
+    for id in [user, direct, plain] {
+        h.app.jobs.cancel(id);
+    }
+    repl.forget(&session);
+}

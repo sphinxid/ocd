@@ -53,3 +53,4 @@ tokio-util.workspace = true
 sha2.workspace = true
 hex.workspace = true
 oc-machine = { path = "../oc-machine", features = ["worker"] }
+oc-codemode = { path = "../oc-codemode" }

@@ -2588,6 +2588,7 @@ dependencies = [
  "mime_guess",
  "notify",
  "oc-ai",
+ "oc-codemode",
  "oc-config",
  "oc-core",
  "oc-git",
