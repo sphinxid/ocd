@@ -1,6 +1,7 @@
-//! The Code Mode REPL host (`codemode_repl`), ported from upstream 2.4.6 `test/codemode/repl.test.ts`. Its suspend
+//! The Code Mode REPL host (`codemode_repl`), ported from upstream 2.5.1 `test/codemode/repl.test.ts`. Its suspend
 //! and resume cases (a cell suspended across a handoff, multi-cell siblings dropped on resume, `globalThis` across a
-//! suspend) belong to resume by replay: ocd refuses every suspend (see `oc_core::codemode_runs`).
+//! suspend, a failed flush after a suspend, two suspended cells handed off) belong to resume by replay: ocd refuses
+//! every suspend (see `oc_core::codemode_runs`).
 
 use std::sync::Arc;
 
@@ -9,11 +10,13 @@ use oc_codemode::codemode::{ExecResult, ExecutionLimits};
 use oc_codemode::host::{Host, Json, ToolCallError};
 use oc_codemode::tool_runtime::{ToolDef, ToolEntry};
 use oc_codemode::tool_schema::ToolSchema;
-use oc_core::codemode_repl::{self as repl_mod, Cell, ManualClock, Repl, Runtime, UNLOAD_AFTER_CELLS, UNLOAD_IMMEDIATE_SIZE_HINT};
+use oc_core::codemode_repl::{self as repl_mod, Cell, ManualClock, Repl, Runtime};
 use oc_storage::Database;
 use serde_json::{json, Value};
 
 const NOW: i64 = 1_796_731_200_000;
+/// Over `session.trim()`'s 16 KiB minimum, so a binding this big unloads after the next cell that doesn't use it.
+const BIG: usize = 64 * 1024;
 
 fn setup() -> Database {
     let db = Database::memory().unwrap();
@@ -177,8 +180,8 @@ async fn persists_bindings_unloads_cold_vars_to_blobs_and_lazily_restores_after_
         .await;
     assert_eq!(result(&c1), ok(json!(20000)));
 
-    // Past UNLOAD_AFTER_CELLS, `old` and `fn` spill into codemode_repl_blob.
-    for i in 2..=UNLOAD_AFTER_CELLS + 2 {
+    // The next cells leave `old` and `fn` idle, so they spill into codemode_repl_blob.
+    for i in 2..=3 {
         let res = repl.run(at.cell(&format!("r{i}"), &format!("const v{i} = {i}; v{i}"), rt())).await;
         assert_eq!(result(&res), ok(json!(i)));
     }
@@ -389,65 +392,6 @@ async fn keeps_is_empty_read_only_on_a_mode_mismatch_and_ignores_background_mark
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn spills_oversized_bindings_at_once_and_keeps_small_ones_until_unload_after_cells() {
-    let db = setup();
-    let (repl, _) = new_repl();
-    let sid = "ses_repl_immediate_spill";
-    insert_session(&db, sid);
-    insert_message(&db, sid, "msg_spill_1", 1);
-    let mut at = Run::new(&db, sid);
-    at.message = Some("msg_spill_1");
-    let size = UNLOAD_IMMEDIATE_SIZE_HINT as usize;
-    let rt = || runtime(Vec::new());
-
-    // The saved snapshot's bindings, read back without touching the store.
-    let saved = |db: &Database| {
-        let row = row(db, sid).expect("a saved row");
-        let raw = zstd::stream::decode_all(&row.root_blob[..]).unwrap();
-        let restored = oc_codemode::codemode::CodeMode::new(Vec::new(), Arc::new(Tools { gate: None }), Vec::new(), ExecutionLimits::default())
-            .unwrap()
-            .restore_session(&raw, Default::default())
-            .unwrap();
-        let bindings: std::collections::HashMap<String, oc_codemode::session::BindingInfo> =
-            restored.bindings().into_iter().map(|b| (b.name.clone(), b)).collect();
-        (row, bindings)
-    };
-
-    let c1 = repl
-        .run(at.cell("r1", &format!("const big = \"a\" + \"x\".repeat({}) + \"z\"; const small = \"warm\"; big.length", size - 2), rt()))
-        .await;
-    assert_eq!(result(&c1), ok(json!(size)));
-    let (row1, after1) = saved(&db);
-    assert!(!after1["big"].loaded);
-    assert!(after1["big"].store_key.is_some());
-    assert!(after1["small"].loaded);
-    assert!((row1.bytes as usize) < size);
-    assert_eq!(count(&db, "SELECT count(*) FROM codemode_repl_blob"), 1);
-    assert_eq!(refs(&db, sid), vec![after1["big"].store_key.clone().unwrap()]);
-
-    // Cell 2 loads the spilled binding back with its exact value; spilling it again shares the blob.
-    let c2 = repl.run(at.cell("r2", &format!("big === (\"a\" + \"x\".repeat({}) + \"z\")", size - 2), rt())).await;
-    assert_eq!(result(&c2), ok(json!(true)));
-    let (_, after2) = saved(&db);
-    assert!(!after2["big"].loaded);
-    assert_eq!(after2["big"].store_key, after1["big"].store_key);
-    assert!(after2["small"].loaded);
-    assert_eq!(count(&db, "SELECT count(*) FROM codemode_repl_blob"), 1);
-
-    // The small binding stays loaded through cell UNLOAD_AFTER_CELLS, then spills on the next.
-    for i in 3..=UNLOAD_AFTER_CELLS {
-        let res = repl.run(at.cell(&format!("r{i}"), &format!("const v{i} = {i}; v{i}"), rt())).await;
-        assert_eq!(result(&res), ok(json!(i)));
-    }
-    assert!(saved(&db).1["small"].loaded);
-    let spill = UNLOAD_AFTER_CELLS + 1;
-    let res = repl.run(at.cell(&format!("r{spill}"), &format!("const v{spill} = {spill}; v{spill}"), rt())).await;
-    assert_eq!(result(&res), ok(json!(spill)));
-    assert!(!saved(&db).1["small"].loaded);
-    repl.forget(sid);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gives_each_session_an_empty_global_this_that_persists_across_cells_and_a_restore() {
     let db = setup();
     let (repl, _) = new_repl();
@@ -485,12 +429,10 @@ async fn gives_each_session_an_empty_global_this_that_persists_across_cells_and_
     assert!(!repl.is_empty(&db, b, "full:plain"));
     assert_eq!(run(b, "b3", "[globalThis.x, globalThis.fn(10), Object.keys(globalThis)]").await, ok(json!([42, 20, ["x", "fn"]])));
 
-    // Left untouched for UNLOAD_AFTER_CELLS cells it spills to a blob, and loads back.
-    let cells: Vec<(String, String)> = (1..=UNLOAD_AFTER_CELLS + 1).map(|i| (format!("b_idle_{i}"), format!("const k{i} = {i}; k{i}"))).collect();
-    for (i, (id, code)) in cells.iter().enumerate() {
-        let outcome = repl.run(Run::new(&db, b).cell(id, code, runtime(Vec::new()))).await;
-        assert_eq!(result(&outcome), ok(json!(i + 1)));
-    }
+    // A big globalThis spills to the blob store once a cell leaves it idle, and loads back.
+    let pad = format!("globalThis.pad = \"g\".repeat({BIG})");
+    repl.run(Run::new(&db, b).cell("b_pad", &pad, runtime(Vec::new()))).await;
+    repl.run(Run::new(&db, b).cell("b_idle", "1", runtime(Vec::new()))).await;
     assert!(!refs(&db, b).is_empty());
     repl.forget(b);
     assert_eq!(run(b, "b_fault", "[globalThis.x, globalThis.fn(5)]").await, ok(json!([42, 10])));
@@ -556,9 +498,9 @@ async fn a_missing_blob_resets_the_repl() {
     let (repl, _) = new_repl();
     let sid = "ses_missing_blob";
     insert_session(&db, sid);
-    let size = UNLOAD_IMMEDIATE_SIZE_HINT as usize;
-    let code = format!("const big = 'y'.repeat({size}); const small = 1; small");
+    let code = format!("const big = 'y'.repeat({BIG}); const small = 1; small");
     repl.run(Run::new(&db, sid).cell("m1", &code, runtime(Vec::new()))).await;
+    repl.run(Run::new(&db, sid).cell("m_idle", "small", runtime(Vec::new()))).await;
     assert_eq!(count(&db, "SELECT count(*) FROM codemode_repl_blob"), 1);
     db.with(|c| c.execute("DELETE FROM codemode_repl_blob", [])).unwrap();
     repl.forget(sid);
@@ -606,5 +548,260 @@ async fn concurrent_cells_share_the_interpreter_and_save_once_both_end() {
     repl.forget(sid);
     let both = repl.run(Run::new(&db, sid).cell("after", "[slow, quick]", runtime(Vec::new()))).await;
     assert_eq!(result(&both), ok(json!(["done", 1])));
+    repl.forget(sid);
+}
+
+// 2.5.1 (#69036, #69186, #69309): parse errors, read errors, failed saves, forks onto a session, warm-empty sessions
+// and older rows.
+
+/// Makes every REPL save fail (upstream's `setFailTx`): the row's write aborts, which rolls the save back.
+fn fail_saves(db: &Database, on: bool) {
+    db.with(|c| {
+        if on {
+            c.execute_batch(
+                "CREATE TRIGGER fail_repl_insert BEFORE INSERT ON codemode_repl_session BEGIN SELECT RAISE(ABORT, 'SQLITE_BUSY'); END;
+                 CREATE TRIGGER fail_repl_update BEFORE UPDATE ON codemode_repl_session BEGIN SELECT RAISE(ABORT, 'SQLITE_BUSY'); END;",
+            )
+        } else {
+            c.execute_batch("DROP TRIGGER fail_repl_insert; DROP TRIGGER fail_repl_update;")
+        }
+    })
+    .unwrap();
+}
+
+/// Makes reading a blob fail (upstream's `setFailSql` on the blob SELECT): the table is out of the way for a while.
+fn fail_blob_reads(db: &Database, on: bool) {
+    let sql = if on {
+        "ALTER TABLE codemode_repl_blob RENAME TO codemode_repl_blob_away"
+    } else {
+        "ALTER TABLE codemode_repl_blob_away RENAME TO codemode_repl_blob"
+    };
+    db.with(|c| c.execute_batch(sql)).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skips_rewriting_the_saved_snapshot_on_a_parse_error_without_dropping_prior_state() {
+    let db = setup();
+    let (repl, _) = new_repl();
+    let (sid, fresh) = ("ses_repl_parse_skip", "ses_repl_parse_fresh");
+    insert_session(&db, sid);
+    insert_session(&db, fresh);
+    insert_message(&db, sid, "msg_parse_1", 1);
+    insert_message(&db, sid, "msg_parse_2", 2);
+    let kind = |outcome: &ExecResult| match outcome {
+        ExecResult::Failure { error, .. } => error.kind.as_str(),
+        ExecResult::Success { .. } => "ok",
+    };
+
+    let broken = repl.run(Run::new(&db, fresh).cell("f1", "const broken = (", runtime(Vec::new()))).await;
+    assert_eq!(kind(&broken), "ParseError");
+    assert!(row(&db, fresh).is_none());
+
+    let mut first = Run::new(&db, sid);
+    first.message = Some("msg_parse_1");
+    assert_eq!(result(&repl.run(first.cell("r1", "let x = 1; x", runtime(Vec::new()))).await), ok(json!(1)));
+    let before = row(&db, sid).unwrap();
+    assert_eq!(before.visible_seq, 1);
+
+    // A later clock would show in `time_updated` had the row been written again.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let mut second = Run::new(&db, sid);
+    second.message = Some("msg_parse_2");
+    let failed = repl.run(second.cell("r2", "x = 99; const broken = (", runtime(Vec::new()))).await;
+    assert_eq!(kind(&failed), "ParseError");
+    assert_eq!(row(&db, sid).unwrap(), before);
+
+    repl.forget(sid);
+    assert_eq!(result(&repl.run(first.cell("r3", "x", runtime(Vec::new()))).await), ok(json!(1)));
+    repl.forget(sid);
+    repl.forget(fresh);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn still_saves_what_a_cell_changed_before_a_runtime_syntax_error() {
+    let db = setup();
+    let (repl, _) = new_repl();
+    let sid = "ses_repl_runtime_syntax";
+    insert_session(&db, sid);
+    insert_message(&db, sid, "msg_rt_syntax_1", 1);
+    insert_message(&db, sid, "msg_rt_syntax_2", 2);
+    let mut first = Run::new(&db, sid);
+    first.message = Some("msg_rt_syntax_1");
+    let mut second = Run::new(&db, sid);
+    second.message = Some("msg_rt_syntax_2");
+    assert_eq!(result(&repl.run(first.cell("r1", "let x = 1; x", runtime(Vec::new()))).await), ok(json!(1)));
+    let failed = repl.run(second.cell("r2", "x = 2; JSON.parse(\"{\")", runtime(Vec::new()))).await;
+    match &failed {
+        ExecResult::Failure { error, .. } => assert_eq!(error.kind.as_str(), "ExecutionFailure"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(row(&db, sid).unwrap().visible_seq, 2);
+    repl.forget(sid);
+    assert_eq!(result(&repl.run(second.cell("r3", "x", runtime(Vec::new()))).await), ok(json!(2)));
+    repl.forget(sid);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keeps_the_saved_state_when_reading_a_blob_fails() {
+    let db = setup();
+    let (repl, _) = new_repl();
+    let sid = "ses_repl_transient_read";
+    insert_session(&db, sid);
+    let at = Run::new(&db, sid);
+    let seed = format!("const big = \"x\".repeat({BIG}); const keep = 99; keep");
+    repl.run(at.cell("seed", &seed, runtime(Vec::new()))).await;
+    repl.run(at.cell("idle", "keep", runtime(Vec::new()))).await;
+    assert_eq!(count(&db, "SELECT count(*) FROM codemode_repl_blob"), 1);
+    repl.forget(sid);
+
+    fail_blob_reads(&db, true);
+    let failed = repl.run(at.cell("fault_fail", "big.length", runtime(Vec::new()))).await;
+    fail_blob_reads(&db, false);
+    assert_eq!(result(&failed)["ok"], json!(false));
+    assert!(row(&db, sid).is_some());
+    assert_eq!(count(&db, "SELECT count(*) FROM codemode_repl_blob"), 1);
+    assert_eq!(refs(&db, sid).len(), 1);
+    assert_eq!(result(&repl.run(at.cell("fault_ok", "[keep, big.length]", runtime(Vec::new()))).await), ok(json!([99, BIG])));
+    repl.forget(sid);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keeps_its_changes_dirty_when_a_save_fails_and_saves_them_with_the_next_cell() {
+    let db = setup();
+    let (repl, _) = new_repl();
+    let sid = "ses_repl_batch_limit";
+    let count_of = 105;
+    insert_session(&db, sid);
+    for i in 1..=count_of {
+        insert_message(&db, sid, &format!("msg_batch_{i}"), i);
+    }
+    repl.run(Run::new(&db, sid).cell("seed", "let n = 0; n", runtime(Vec::new()))).await;
+    // Refs a crash left behind, which the next save prunes with their blobs.
+    let stale = zstd::bulk::compress(b"x", 1).unwrap();
+    db.with(|c| {
+        for i in 0..count_of {
+            c.execute("INSERT INTO codemode_repl_blob (hash, bytes, data) VALUES (?, 1, ?)", rusqlite::params![format!("stale_{i}"), stale])?;
+            c.execute("INSERT INTO codemode_repl_blob_ref (session_id, hash) VALUES (?, ?)", rusqlite::params![sid, format!("stale_{i}")])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    repl.forget(sid);
+
+    fail_saves(&db, true);
+    for i in 1..=count_of {
+        let mut at = Run::new(&db, sid);
+        let message = format!("msg_batch_{i}");
+        at.message = Some(&message);
+        assert_eq!(result(&repl.run(at.cell(&format!("b_{i}"), "++n", runtime(Vec::new()))).await), ok(json!(i)));
+    }
+    fail_saves(&db, false);
+    assert_eq!(row(&db, sid).unwrap().visible_seq, 0);
+
+    // A parse error marks nothing dirty: the commit after it saves only because the failed saves left the entry
+    // dirty with its messages.
+    repl.run(Run::new(&db, sid).cell("flush", "const broken = (", runtime(Vec::new()))).await;
+    assert_eq!(row(&db, sid).unwrap().visible_seq, count_of);
+    assert_eq!(count(&db, "SELECT count(*) FROM codemode_repl_blob"), 0);
+    repl.forget(sid);
+    assert_eq!(result(&repl.run(Run::new(&db, sid).cell("after", "n", runtime(Vec::new()))).await), ok(json!(count_of)));
+    repl.forget(sid);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_onto_a_session_drops_its_old_refs_and_a_warm_session_without_bindings_is_empty() {
+    let db = setup();
+    let (repl, _) = new_repl();
+    let (src, dst, empty) = ("ses_fork_a", "ses_fork_b", "ses_empty");
+    for id in [src, dst, empty] {
+        insert_session(&db, id);
+    }
+    repl.run(Run::new(&db, src).cell("s1", &format!("const s = \"a\".repeat({BIG})"), runtime(Vec::new()))).await;
+    repl.run(Run::new(&db, src).cell("s2", "1", runtime(Vec::new()))).await;
+    repl.run(Run::new(&db, dst).cell("d1", &format!("const d = \"b\".repeat({BIG})"), runtime(Vec::new()))).await;
+    repl.run(Run::new(&db, dst).cell("d2", "1", runtime(Vec::new()))).await;
+    assert_eq!(count(&db, "SELECT count(*) FROM codemode_repl_blob"), 2);
+    db.immediate(|c| Ok(repl.fork(c, src, dst, Some(0))?)).unwrap();
+    db.immediate(|c| Ok(repl.fork(c, src, src, Some(0))?)).unwrap();
+    assert_eq!(count(&db, "SELECT count(*) FROM codemode_repl_blob"), 1);
+    assert_eq!(refs(&db, dst), refs(&db, src));
+    assert_eq!(result(&repl.run(Run::new(&db, dst).cell("d3", "[s.length, typeof d]", runtime(Vec::new()))).await), ok(json!([BIG, "undefined"])));
+    assert_eq!(result(&repl.run(Run::new(&db, src).cell("s3", "s.length", runtime(Vec::new()))).await), ok(json!(BIG)));
+
+    // A warm interpreter that only ran a cell declaring nothing holds nothing: the REPL reads as empty.
+    repl.run(Run::new(&db, empty).cell("e1", "1 + 1", runtime(Vec::new()))).await;
+    assert!(repl.is_warm(empty));
+    assert!(repl.is_empty(&db, empty, "full:plain"));
+    // Once a cell declares something, it isn't.
+    repl.run(Run::new(&db, empty).cell("e2", "const kept = 1", runtime(Vec::new()))).await;
+    assert!(!repl.is_empty(&db, empty, "full:plain"));
+    for id in [src, dst, empty] {
+        repl.forget(id);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keeps_the_saved_refs_when_a_save_fails_and_adds_the_new_ones_on_the_retry() {
+    let db = setup();
+    let (repl, _) = new_repl();
+    let sid = "ses_repl_publish_retry";
+    insert_session(&db, sid);
+    let at = Run::new(&db, sid);
+    repl.run(at.cell("a", &format!("const a = \"a\".repeat({BIG})"), runtime(Vec::new()))).await;
+    repl.run(at.cell("b", &format!("const b = \"b\".repeat({BIG})"), runtime(Vec::new()))).await;
+    let saved = refs(&db, sid);
+    assert_eq!(saved.len(), 1);
+    // This cell leaves `b` idle too, but the save that would add its ref fails.
+    fail_saves(&db, true);
+    repl.run(at.cell("n", "const n = 1", runtime(Vec::new()))).await;
+    fail_saves(&db, false);
+    assert_eq!(refs(&db, sid), saved);
+    repl.run(at.cell("retry", "n", runtime(Vec::new()))).await;
+    let retried = refs(&db, sid);
+    assert_eq!(retried.len(), 2);
+    assert!(saved.iter().all(|hash| retried.contains(hash)));
+    repl.forget(sid);
+    assert_eq!(result(&repl.run(at.cell("after", "[a.length, b.length, n]", runtime(Vec::new()))).await), ok(json!([BIG, BIG, 1])));
+    repl.forget(sid);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn starts_empty_once_over_a_row_an_earlier_release_saved() {
+    let db = setup();
+    let (repl, _) = new_repl();
+    let sid = "ses_repl_old_build";
+    insert_session(&db, sid);
+    db.with(|c| {
+        c.execute(
+            "INSERT INTO codemode_repl_session (session_id, visible_seq, root_blob, bytes, metadata, time_updated) VALUES (?, 1, ?, 2, ?, ?)",
+            rusqlite::params![sid, zstd::bulk::compress(b"{}", 1).unwrap(), oc_storage::codemode_repl::metadata_json("full:plain", "0.15.0+0123456789abcdef"), NOW],
+        )
+    })
+    .unwrap();
+    assert!(repl.is_empty(&db, sid, "full:plain"));
+    let fresh = repl.run(Run::new(&db, sid).cell("fresh", "const fresh = 1; typeof prior", runtime(Vec::new()))).await;
+    assert_eq!(result(&fresh), ok(json!("undefined")));
+    repl.forget(sid);
+    assert!(!repl.is_empty(&db, sid, "full:plain"));
+}
+
+// The saved refs are the store keys the snapshot names (2.5.1, #69309): a redeclared binding that was unloaded is
+// loaded back first, so the closure still reading the old value keeps it after its blob goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redeclared_unloaded_binding_survives_its_pruned_blob() {
+    let db = setup();
+    let (repl, _) = new_repl();
+    let sid = "ses_repl_redeclared";
+    insert_session(&db, sid);
+    let at = Run::new(&db, sid);
+    repl.run(at.cell("r1", &format!("let r = \"o\".repeat({BIG}); const readR = () => r.length; 0"), runtime(Vec::new()))).await;
+    repl.run(at.cell("r2", "1", runtime(Vec::new()))).await;
+    assert_eq!(refs(&db, sid).len(), 1);
+    assert_eq!(result(&repl.run(at.cell("r3", "let r = 2; readR()", runtime(Vec::new()))).await), ok(json!(BIG)));
+    repl.forget(sid);
+    assert_eq!(result(&repl.run(at.cell("r4", "[r, readR()]", runtime(Vec::new()))).await), ok(json!([2, BIG])));
+    let keys = refs(&db, sid);
+    let blobs: i64 = count(&db, "SELECT count(*) FROM codemode_repl_blob");
+    assert_eq!(blobs as usize, keys.len());
     repl.forget(sid);
 }

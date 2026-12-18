@@ -115,13 +115,15 @@ pub fn release_from(c: &Connection, session: &str, seq: i64) -> rusqlite::Result
 }
 
 /// `fork`'s SQL: a fork through `through_seq` shares the parent's snapshot and blobs when the parent's latest cell
-/// is among the copied messages; otherwise (or with nothing copied) the fork starts empty.
+/// is among the copied messages; otherwise (or with nothing copied) the fork starts empty. The target's own state is
+/// dropped first, so none of its old refs stay behind, and a session forked onto itself is left alone (2.5.1, #69186).
 pub fn fork(c: &Connection, source: &str, target: &str, through_seq: Option<i64>) -> rusqlite::Result<()> {
     let Some(through) = through_seq else { return Ok(()) };
     let Some(row) = row(c, source)? else { return Ok(()) };
-    if row.visible_seq > through {
+    if row.visible_seq > through || source == target {
         return Ok(());
     }
+    release_session(c, target)?;
     c.execute(
         "INSERT INTO codemode_repl_session (session_id, visible_seq, root_blob, bytes, metadata, time_updated) VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(session_id) DO UPDATE SET visible_seq = excluded.visible_seq, root_blob = excluded.root_blob, bytes = excluded.bytes, metadata = excluded.metadata, time_updated = excluded.time_updated",

@@ -5,12 +5,12 @@
 //!
 //! Up to [`MAX_WARM_SESSIONS`] interpreters stay warm in memory (within [`MAX_WARM_BYTES`]); one idle for
 //! [`IDLE_TTL_MS`] ([`SUBAGENT_IDLE_TTL_MS`] for a subagent) is evicted, as are the idle ones of a location that
-//! closes. After each cell, bindings untouched for [`UNLOAD_AFTER_CELLS`] cells or as large as
-//! [`UNLOAD_IMMEDIATE_SIZE_HINT`] are unloaded to the blob store, and the root snapshot is saved to
-//! `codemode_repl_session` (`oc_storage::codemode_repl`), so an evicted or restarted session restores from SQLite and
-//! loads unloaded bindings back as a cell reads them. A row whose mode or build differs reads as empty: ocd saves its
-//! own format, so a row upstream wrote starts the REPL afresh. A fork shares the parent's state, a revert past its
-//! latest cell drops it, and removing the session forgets it.
+//! closes. After each cell the interpreter trims itself (`Session::trim`, 2.5.1): groups of bindings the cell didn't
+//! use and big enough to be worth a blob are unloaded to the blob store. The root snapshot is then saved to
+//! `codemode_repl_session` (`oc_storage::codemode_repl`) with refs to every blob it names, so an evicted or restarted
+//! session restores from SQLite and loads unloaded bindings back as a cell reads them. A row whose mode or build
+//! differs reads as empty: ocd saves its own format, so a row upstream wrote starts the REPL afresh. A fork shares the
+//! parent's state, a revert past its latest cell drops it, and removing the session forgets it.
 //!
 //! A session's interpreter is built over a [`Router`]: each cell registers its own host and extensions (the execute
 //! call's permissions, progress rows and files) under its run ID, and the interpreter's tool calls, hooks and
@@ -32,18 +32,15 @@ use oc_codemode::host::{
     CallResult, Extension, ExtensionInvocation, Host, HostCall, HostFunction, HostValue, Json, ToolCallError, ToolInvocation,
 };
 use oc_codemode::interp::errors::{Diagnostic, DiagnosticKind};
-use oc_codemode::session::{BindingInfo, CellOptions, Session, SessionOptions, SessionStore};
+use oc_codemode::session::{BindingInfo, CellOptions, Session, SessionOptions, SessionStore, TrimOptions};
 use oc_codemode::tool_runtime::ToolEntry;
 use oc_schema::message::{AssistantContent, CompactionStatus, ToolState};
 use oc_schema::Message;
 use oc_storage::Database;
 use parking_lot::Mutex;
+use rusqlite::OptionalExtension;
 use sha2::Digest;
 
-/// Unload top-level bindings untouched for more than this many cells so live RAM stays bounded.
-pub const UNLOAD_AFTER_CELLS: u32 = 5;
-/// Unload top-level bindings whose shallow `sizeHint` reaches this right after each cell.
-pub const UNLOAD_IMMEDIATE_SIZE_HINT: f64 = 512.0 * 1024.0;
 /// Live session interpreters kept warm in memory across the process.
 pub const MAX_WARM_SESSIONS: usize = 64;
 /// Soft byte budget (estimated interpreter baseline plus latest root snapshot size) for warm interpreters.
@@ -149,8 +146,11 @@ struct Store {
     pending: Mutex<IndexMap<String, (i64, Vec<u8>)>>,
     /// The refs the session's row has, when known.
     committed: Mutex<Option<HashSet<String>>>,
-    /// A blob a cell needed could not be read from SQLite: the REPL's state is gone.
+    /// A blob a cell needed is missing or unreadable: the REPL's state is gone.
     failed: Mutex<Option<String>>,
+    /// Reading a blob from SQLite failed (`readError`, 2.5.1): unlike a missing blob, the saved state may still be
+    /// whole, so it is kept and the cell (or the restore) fails.
+    read_error: Mutex<Option<String>>,
 }
 
 impl Store {
@@ -161,6 +161,7 @@ impl Store {
             pending: Default::default(),
             committed: Mutex::new(committed),
             failed: Default::default(),
+            read_error: Default::default(),
         })
     }
 
@@ -190,10 +191,14 @@ impl Store {
                 .and_then(|data| decompress(data))
                 .ok_or_else(|| format!("Missing REPL blob {hash}."));
         };
-        let found = db.with(|c| oc_storage::codemode_repl::blob(c, hash)).ok().flatten();
-        let result = match found {
-            None => Err(format!("Missing REPL blob {hash}.")),
-            Some(data) => decompress(&data).ok_or_else(|| format!("Unreadable REPL blob {hash}.")),
+        let result = match db.with(|c| oc_storage::codemode_repl::blob(c, hash)) {
+            Err(error) => {
+                let message = format!("{error:#}");
+                self.read_error.lock().get_or_insert_with(|| message.clone());
+                Err(message)
+            }
+            Ok(None) => Err(format!("Missing REPL blob {hash}.")),
+            Ok(Some(data)) => decompress(&data).ok_or_else(|| format!("Unreadable REPL blob {hash}.")),
         };
         if let Err(message) = &result {
             self.failed.lock().get_or_insert_with(|| message.clone());
@@ -580,6 +585,12 @@ fn is_untouched_global_this(item: &BindingInfo) -> bool {
     item.name == GLOBAL_THIS && item.cell_id == "cell-1" && item.last_cell == 1 && item.size_hint == 0.0
 }
 
+/// `hasNoUserBindings`: nothing but the seeded, untouched `globalThis`.
+fn has_no_user_bindings(session: &Session) -> bool {
+    let bindings = session.bindings();
+    bindings.is_empty() || (bindings.len() == 1 && is_untouched_global_this(&bindings[0]))
+}
+
 fn max_last_cell(bindings: &[BindingInfo]) -> u32 {
     bindings.iter().map(|b| b.last_cell).max().unwrap_or(0)
 }
@@ -942,7 +953,8 @@ impl Repl {
         inner.warm.contains_key(session) || inner.locks.contains_key(session)
     }
 
-    /// `isEmpty`: read-only; whether `session` has no live or restorable REPL state for `mode_key`.
+    /// `isEmpty`: read-only; whether `session` has no live or restorable REPL state for `mode_key`: no saved row in
+    /// that mode and build, or a warm interpreter that never saved and holds no bindings.
     pub fn is_empty(&self, db: &Database, session: &str, mode_key: &str) -> bool {
         {
             let inner = self.inner.lock();
@@ -953,8 +965,14 @@ impl Repl {
                 }
             }
             if let Some(cached) = inner.warm.get(session) {
-                if cached.busy() || cached.mode_key == mode_key {
+                if cached.busy() {
                     return false;
+                }
+                // A warm interpreter in this mode that never ran a cell worth saving and holds nothing is empty
+                // (2.5.1, #69186).
+                if cached.mode_key == mode_key {
+                    let state = cached.state.lock();
+                    return state.cell_counter == 0 && !state.persisted && has_no_user_bindings(&cached.session);
                 }
             }
         }
@@ -1072,17 +1090,26 @@ impl Repl {
         let outcome = match blob_failed {
             Some(message) => {
                 guard.blob_failed = true;
-                self.invalidate(&lock, &entry, &session_id, cell.db.as_ref()).await;
+                // A blob SQLite failed to read may still be there: the saved state stays (2.5.1, #69186).
+                let keep_rows = entry.store.read_error.lock().is_some();
+                self.invalidate(&lock, &entry, &session_id, cell.db.as_ref().filter(|_| !keep_rows)).await;
                 failure(message)
             }
             None => {
+                // A cell that failed to parse stopped before any of it ran or any binding changed, so there is
+                // nothing new to save; a SyntaxError the program raised as it ran still saves (2.5.1, #69036).
+                let failed_before_run = matches!(
+                    &raw,
+                    ExecResult::Failure { error, logs: None, tool_calls, .. }
+                        if error.kind == DiagnosticKind::ParseError && tool_calls.is_empty()
+                );
                 let outcome = match (raw, &cell.on_parse_error) {
                     (ExecResult::Failure { error, logs, truncated, tool_calls }, Some(explain)) => {
                         ExecResult::Failure { error: explain(error), logs, truncated, tool_calls }
                     }
                     (raw, _) => raw,
                 };
-                if lock.epoch() == entry.epoch {
+                if !failed_before_run && lock.epoch() == entry.epoch {
                     let mut state = entry.state.lock();
                     state.dirty = true;
                     if let Some(message) = &cell.message_id {
@@ -1093,7 +1120,11 @@ impl Repl {
             }
         };
         guard.done = true;
-        self.clone().release(lock, entry, session_id, run_id, guard.blob_failed).await;
+        // The release runs to its end whatever becomes of this future, as upstream's runs uninterruptibly: a call
+        // stopped while it commits must not leave the run counted on its interpreter, or the session would look busy
+        // (never empty, no saved base) for as long as this process lives.
+        let release = self.clone().release(lock, entry, session_id, run_id, guard.blob_failed);
+        let _ = tokio::spawn(release).await;
         outcome
     }
 
@@ -1195,13 +1226,11 @@ impl Repl {
         if !self.is_current(lock, session, entry) {
             return;
         }
-        let bindings = entry.session.bindings();
-        let no_user_bindings = bindings.is_empty() || (bindings.len() == 1 && is_untouched_global_this(&bindings[0]));
         let fresh = {
             let state = entry.state.lock();
             !state.persisted && state.cell_counter == 0
         };
-        if fresh && no_user_bindings {
+        if fresh && has_no_user_bindings(&entry.session) {
             {
                 let mut state = entry.state.lock();
                 state.dirty = false;
@@ -1213,63 +1242,81 @@ impl Repl {
             self.evict_if_needed(session);
             return;
         }
-        self.unload_cold(entry).await;
+        // Without a database nothing is unloaded: the blobs would only move within memory (2.5.1).
+        if entry.db.is_some() {
+            self.unload_cold(session, entry).await;
+            if !self.is_current(lock, session, entry) {
+                return;
+            }
+        }
+        let saved = entry.session.save_snapshot(None).await;
         if !self.is_current(lock, session, entry) {
             return;
         }
-        let saved = entry.session.save(None).await;
-        if !self.is_current(lock, session, entry) {
-            return;
-        }
-        match saved {
+        // A failed save or write leaves the entry dirty with its pending messages, so the next commit tries again
+        // (2.5.1, #69186).
+        let saved = match saved {
+            Ok(saved) => saved,
             Err(error) => {
                 tracing::warn!(sessionID = session, cause = %error, "failed to capture Code Mode REPL snapshot");
+                self.touch(session, entry);
+                self.evict_if_needed(session);
+                return;
             }
-            Ok(raw) => match &entry.db {
-                None => entry.state.lock().bytes = WARM_SESSION_OVERHEAD_BYTES + raw.len() as u64,
-                Some(db) => {
-                    let (mut visible, ids) = {
-                        let state = entry.state.lock();
-                        (state.max_visible_seq, state.pending_messages.iter().cloned().collect::<Vec<_>>())
-                    };
-                    if !ids.is_empty() {
-                        let seqs = db
-                            .with(|c| {
-                                let mut statement = c.prepare("SELECT seq FROM session_message WHERE session_id = ? AND id = ?")?;
-                                let mut out = Vec::new();
-                                for id in &ids {
-                                    if let Some(seq) = statement.query_row(rusqlite::params![session, id], |r| r.get::<_, i64>(0)).ok() {
-                                        out.push(seq);
-                                    }
-                                }
-                                Ok(out)
-                            })
-                            .unwrap_or_default();
-                        for seq in seqs {
-                            visible = visible.max(seq);
-                        }
-                    }
-                    if !self.is_current(lock, session, entry) {
-                        return;
-                    }
-                    entry.state.lock().max_visible_seq = visible;
-                    match self.save_row(db, session, entry, visible, &raw) {
-                        Ok(()) => {
-                            let mut state = entry.state.lock();
-                            state.bytes = WARM_SESSION_OVERHEAD_BYTES + raw.len() as u64;
-                            state.persisted = true;
-                        }
-                        Err(error) => {
-                            tracing::warn!(sessionID = session, bytes = raw.len(), cause = %error, "failed to persist Code Mode REPL snapshot");
-                        }
+        };
+        let Some(db) = &entry.db else {
+            {
+                let mut state = entry.state.lock();
+                state.bytes = WARM_SESSION_OVERHEAD_BYTES + saved.bytes.len() as u64;
+                state.dirty = false;
+                state.pending_messages.clear();
+            }
+            self.touch(session, entry);
+            self.evict_if_needed(session);
+            return;
+        };
+        let (mut visible, ids) = {
+            let state = entry.state.lock();
+            (state.max_visible_seq, state.pending_messages.iter().cloned().collect::<Vec<_>>())
+        };
+        let seqs = if ids.is_empty() {
+            Ok(Vec::new())
+        } else {
+            db.with(|c| {
+                let mut statement = c.prepare("SELECT seq FROM session_message WHERE session_id = ? AND id = ?")?;
+                let mut out = Vec::new();
+                for id in &ids {
+                    if let Some(seq) = statement.query_row(rusqlite::params![session, id], |r| r.get::<_, i64>(0)).optional()? {
+                        out.push(seq);
                     }
                 }
-            },
-        }
-        {
-            let mut state = entry.state.lock();
-            state.dirty = false;
-            state.pending_messages.clear();
+                Ok(out)
+            })
+        };
+        let persisted = match seqs {
+            Err(error) => Err(error),
+            Ok(seqs) => {
+                for seq in seqs {
+                    visible = visible.max(seq);
+                }
+                if !self.is_current(lock, session, entry) {
+                    return;
+                }
+                self.save_row(db, session, entry, visible, &saved)
+            }
+        };
+        match persisted {
+            Ok(()) => {
+                let mut state = entry.state.lock();
+                state.max_visible_seq = visible;
+                state.bytes = WARM_SESSION_OVERHEAD_BYTES + saved.bytes.len() as u64;
+                state.persisted = true;
+                state.dirty = false;
+                state.pending_messages.clear();
+            }
+            Err(error) => {
+                tracing::warn!(sessionID = session, bytes = saved.bytes.len(), cause = %error, "failed to persist Code Mode REPL snapshot");
+            }
         }
         if self.is_current(lock, session, entry) {
             self.touch(session, entry);
@@ -1277,36 +1324,39 @@ impl Repl {
         self.evict_if_needed(session);
     }
 
-    /// `unloadCold`: bindings untouched for [`UNLOAD_AFTER_CELLS`] cells, or as large as
-    /// [`UNLOAD_IMMEDIATE_SIZE_HINT`], go to the store.
-    async fn unload_cold(&self, entry: &Arc<Entry>) {
-        let items = entry.session.bindings();
-        let counter = {
-            let mut state = entry.state.lock();
-            state.cell_counter = (state.cell_counter + 1).max(max_last_cell(&items));
-            state.cell_counter
-        };
-        let cutoff = counter as i64 - UNLOAD_AFTER_CELLS as i64;
-        let stale: Vec<String> = items
-            .iter()
-            .filter(|item| {
-                item.loaded
-                    && !is_untouched_global_this(item)
-                    && (item.size_hint >= UNLOAD_IMMEDIATE_SIZE_HINT
-                        || (counter > UNLOAD_AFTER_CELLS && item.last_cell as i64 <= cutoff))
-            })
-            .map(|item| item.name.clone())
-            .collect();
-        if !stale.is_empty() {
-            let _ = entry.session.unload(Some(stale)).await;
+    /// `unloadCold`: the interpreter picks what to unload (`session.trim()`, 2.5.1): groups no binding of which the
+    /// latest cell used, estimated big enough to be worth a blob; groups sharing state with bindings in use stay.
+    async fn unload_cold(&self, session: &str, entry: &Arc<Entry>) {
+        entry.state.lock().cell_counter += 1;
+        let Ok(trimmed) = entry.session.trim(TrimOptions::default()).await else { return };
+        if trimmed.unloaded.is_empty() && trimmed.skipped.is_empty() && trimmed.reloads == 0 {
+            return;
         }
+        tracing::debug!(
+            sessionID = session,
+            unloaded = trimmed.unloaded.len(),
+            unloadedBytes = trimmed.unloaded.iter().map(|group| group.bytes).sum::<usize>(),
+            skipped = trimmed.skipped.len(),
+            reloads = trimmed.reloads,
+            "trimmed Code Mode REPL"
+        );
     }
 
     /// `saveRow`.
-    fn save_row(&self, db: &Database, session: &str, entry: &Arc<Entry>, visible: i64, raw: &[u8]) -> anyhow::Result<()> {
+    /// The refs are the store keys the snapshot names (`header.session.storeKeys`, 2.5.1), islands only an orphaned or
+    /// redeclared cell still holds included, so no blob the snapshot needs is pruned.
+    fn save_row(
+        &self,
+        db: &Database,
+        session: &str,
+        entry: &Arc<Entry>,
+        visible: i64,
+        saved: &oc_codemode::session::SavedSession,
+    ) -> anyhow::Result<()> {
+        let raw = &saved.bytes;
         let compressed = compress(raw);
         let metadata = oc_storage::codemode_repl::metadata_json(&entry.mode_key, build_id());
-        let next: HashSet<String> = entry.session.bindings().into_iter().filter_map(|b| b.store_key).collect();
+        let next: HashSet<String> = saved.store_keys.iter().cloned().collect();
         let staged: Vec<oc_storage::codemode_repl::Staged> = entry
             .store
             .pending
@@ -1406,13 +1456,23 @@ impl Repl {
                 return Ok(cached);
             }
             if cached.mode_key == cell.mode_key {
-                // The tool inventory changed (an MCP server came or went): the state moves onto a new interpreter.
-                let _ = cached.session.unload(None).await;
+                // The tool inventory changed (an MCP server came or went): the state moves onto a new interpreter,
+                // every group that can go unloaded first (`trim({ all: true })`, 2.5.1).
+                let _ = cached.session.trim(TrimOptions { all: true, ..Default::default() }).await;
                 if let Ok(saved) = cached.session.save(None).await
                     && let Ok(interpreter) = cell.runtime.interpreter(&cached.router)
                 {
+                    cached.store.read_error.lock().take();
                     let options = SessionOptions { store: Some(Arc::new(StoreHandle(cached.store.clone()))), ..Default::default() };
-                    if let Ok(restored) = interpreter.restore_session(&saved, options) {
+                    let restored = interpreter.restore_session(&saved, options);
+                    // A blob SQLite failed to read fails the cell rather than start the REPL empty (2.5.1, #69186).
+                    if restored.is_err()
+                        && let Some(error) = cached.store.read_error.lock().clone()
+                    {
+                        tracing::warn!(sessionID = %session_id, cause = %error, "failed to read Code Mode REPL blob during runtime swap");
+                        return Err(error);
+                    }
+                    if let Ok(restored) = restored {
                         let state = cached.state.lock();
                         let next = self.make_entry(EntryInit {
                             session: restored,
@@ -1451,7 +1511,8 @@ impl Repl {
 
         let mut cleared = true;
         if let Some(db) = &cell.db {
-            let row = db.with(|c| oc_storage::codemode_repl::row(c, session_id)).ok().flatten();
+            // A row SQLite failed to read fails the cell: starting empty would overwrite it at the next save.
+            let row = db.with(|c| oc_storage::codemode_repl::row(c, session_id)).map_err(|error| format!("{error:#}"))?;
             if let Some(row) = row {
                 let store = Store::new(Some(db.clone()), None);
                 let (mode, build) = row.mode_and_build();
@@ -1468,6 +1529,12 @@ impl Repl {
                         }),
                     _ => None,
                 };
+                if restored.is_none()
+                    && let Some(error) = store.read_error.lock().clone()
+                {
+                    tracing::warn!(sessionID = %session_id, cause = %error, "failed to read Code Mode REPL blob during restore");
+                    return Err(error);
+                }
                 if let Some(session) = restored {
                     seed_global_this(&session).await;
                     let cell_counter = max_last_cell(&session.bindings());
