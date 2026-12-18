@@ -478,3 +478,28 @@ harness still forces `machines` off.
   both routes with every ask, refusal and error, the flag off, the flag from config, and pooling across two Locations
   with the flag on, off and differing. `mcp251`, `foundation251`, `codemode251`, `mcp243`, `mcp245`, `optmcp245` and
   `clientmcp231` stay identical. Left: nothing.
+- **S17** (done): the Code Mode REPL host as 2.5.1 runs it, opt-in through `codemode_repl` (which `all` turns on).
+  After each cell the REPL counts the cell and calls `trim()` with its defaults (a group no cell used in the latest
+  cell, estimated at 16 KiB or more, goes to the blob store), and a runtime swap trims everything first; this replaces
+  the five-cells / 512 KiB rule. The saved row's blob refs come from `save_snapshot`'s `store_keys`, so a redeclared
+  binding's blob is no longer pruned. A cell that fails to parse (`ParseError`, no logs, no tool calls) saves nothing;
+  a failed save keeps the REPL dirty with its pending messages for the next idle cell; a blob SQLite fails to read
+  keeps the saved rows, and a restore or swap that needs it fails the cell. A warm interpreter of the same mode that
+  never ran a cell and holds no bindings counts as empty and gets the empty-REPL notice. A fork onto a session drops
+  the target's state first and does nothing onto itself. A cell's release runs to its end in its own task. The
+  session's background request marks the REPL runs it moves, and a staged revert cancels those plus running background
+  Code Mode jobs that are live REPL runs of the session; other script jobs keep running (#69185). Resume by replay had
+  three races, all fixed: a saved cell's REPL session is forgotten before the run stops (as upstream detaches a
+  suspended interpreter), so the old server can no longer commit over the saved base; a saved run's own end is never
+  its result; and a resumed call is settled as still running before its notice can be delivered. Saved runs keep the
+  crate version in their fingerprint, as 2.5.1 keeps `app.version`. Tests: upstream's repl.test cases (parse error,
+  runtime SyntaxError, blob read error, failed save and its retry with stale refs, the fork that drops old refs,
+  starting empty over a released row, a redeclared unloaded binding surviving its pruned blob, the warm-empty
+  session), job.test's closed-worker notice, the agents end-to-end reminder-turn failure, session-revert.test's REPL
+  jobs case, and a journal round trip keeping row metadata. `codemode_resume` passed 48 of 48 under load (2 and 4
+  failures in 30 before the fix). The workspace suite passes (4,591 passed, 14 ignored; `account_models` and an
+  `oc-tunnel` renewal test failed once in the full run and pass alone). Side by side with the 2.5.1 binary, the new
+  `repl251` group is 2 of 2 identical (a 100 KB binding unloaded after an idle cell, read back and redeclared while
+  unloaded; a parse error leaving the saved row as it was), `repl246` is now 3 of 3, `fcm231_all_flags` differs only
+  in the already-listed `job.updated` ordering, and `codemode230/231/246/251`, `cma245`, `cma246`, `fcm231`, `fcm245`,
+  `fcm246` and `resume246` are as before. Left: nothing.
