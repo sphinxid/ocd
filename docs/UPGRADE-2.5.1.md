@@ -454,3 +454,27 @@ harness still forces `machines` off.
   Messages speed sending `speed: "fast"` through the mock provider, each message   costed at its tier's price), and
   `catalog251` stays 2 of 2. The first run differed only in the flag change's extra
   `provider.updated`/`model.updated` pair (fixed). Left: nothing.
+- **S13** (done): MCP Apps follow 2.5.1 behind the ordinary flag `mcp_apps` (`all` turns it on; it is in the flag
+  route's `ui` list), read once when a Location's MCP service starts, as 2.5.1's layers read it. With it on, the
+  client declares `io.modelcontextprotocol/ui` (`mimeTypes: ["text/html;profile=mcp-app"]`) in both eras' handshakes,
+  and the pool key carries `apps` next to `skills`, so Locations that differ in the flag never share a connection. A
+  tool whose `_meta.ui.visibility` leaves out `model` is not offered to the model, directly or in Code Mode's catalog.
+  A tool naming a `ui://` view in `_meta.ui.resourceUri` (or the deprecated `_meta["ui/resourceUri"]`) records
+  `metadata.mcpApp` on its results: server, view, the text, link and text-resource blocks as the server sent them (an
+  image or blob goes only to the model), the structured content and the result's `_meta`, with no `tool`. Code Mode
+  rows carry it within the rows' budget, and the model's copy never does. Call results keep the server's blocks and
+  `_meta` for this. `experimental.mcp.app.resource` reads a `ui://` view without asking and asks
+  `opencode_read_mcp_resource` (`server:uri`, saved as `server:*`) for any other resource. `experimental.mcp.app.call`
+  runs only tools the app may call and asks the tool's own permission with `{input, app: true}`. Refusals, declines
+  and corrections are 403s with 2.5.1's texts. An unknown server on a read is a 404 (after the ask when there is one),
+  a missing session a 404 once the request would ask, and a failed call a result with `isError` and the error's text.
+  The routes evaluate the ask against the request Location's agents. With the flag off nothing changes and S0's 403s
+  stay. Tests: `crates/oc-backend/tests/mcp_apps.rs` ports `app.test.ts`'s six tests and `mcp-route.test.ts`'s refusal
+  end to end (runner, mock provider, a stand-in MCP server offering an app tool, an app-only tool and the view) and
+  adds a deny rule, a failing call, unknown servers and missing sessions; plus unit tests for `appView`, the result's
+  blocks and `_meta`, and the pool key with `apps`. The workspace suite passes (4,618; 14 ignored; three load-timing
+  tests failed in the full run and pass alone). Side by side with the 2.5.1 binary, the new `mcpapps251` group is 9 of
+  9 identical: the declared extension, the tools the model is offered, `mcpApp` on direct results and Code Mode rows,
+  both routes with every ask, refusal and error, the flag off, the flag from config, and pooling across two Locations
+  with the flag on, off and differing. `mcp251`, `foundation251`, `codemode251`, `mcp243`, `mcp245`, `optmcp245` and
+  `clientmcp231` stay identical. Left: nothing.
