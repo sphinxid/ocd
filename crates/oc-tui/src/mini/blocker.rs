@@ -395,6 +395,9 @@ impl PermissionBody {
                 }
             } else if let Some(patch) = &info.patch {
                 blocks.push(Block { x: 0, rows: text_rows(patch, t.muted, content_w, WrapMode::Word), buf: None });
+            } else if info.lines.is_empty() {
+                // The lines' box is there when empty too: an empty child still takes its gap.
+                blocks.push(Block { x: 0, rows: vec![], buf: None });
             } else {
                 for line in &info.lines {
                     blocks.push(Block { x: 0, rows: text_rows(line, t.text, content_w, WrapMode::Word), buf: None });
