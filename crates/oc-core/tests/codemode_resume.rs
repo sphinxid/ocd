@@ -294,6 +294,14 @@ async fn a_saved_script_resumes_by_replay_after_a_restart() {
     assert!(matches!(tool_state(&app, &saved, "call_saved"), Some(ToolState::Running { .. })));
     assert!(store.read(&refused_run).is_none());
 
+    // This server stops its saved runs as a handoff leaves them: their jobs parked, the cell's interpreter left
+    // behind. Both servers share this process's REPLs and run registry, which separate processes never do, so the
+    // next one starts once this one is done.
+    wait_until("the first server to stop its saved runs", || {
+        oc_core::codemode_runs::parked(&run) && oc_core::codemode_runs::parked(&cell_run) && !oc_core::codemode_repl::global().knows(&cell)
+    })
+    .await;
+
     // The next server boots on the same database; this one's runs end with it.
     oc_core::codemode_runs::forget_saved();
     let global = oc_util::Global::acquire().unwrap();

@@ -182,6 +182,11 @@ pub fn suspend(run_id: &str) -> bool {
         cancel.cancel();
         return false;
     }
+    // A saved cell's interpreter is left behind, as upstream detaches a suspended one: what the stopped cell did here
+    // is never saved over the REPL state the next server re-runs it on.
+    if full.repl {
+        crate::codemode_repl::global().forget(&session_id);
+    }
     let (released, _) = tokio::sync::watch::channel(false);
     SAVED.lock().insert(run_id.to_string(), Saved { session_id, cache: full.cache.clone(), released });
     RUNS.lock().remove(run_id);
@@ -224,6 +229,13 @@ pub fn saved_run(run_id: &str) -> bool {
 pub async fn park_saved(run_id: &str) {
     let Some(mut released) = SAVED.lock().get(run_id).map(|saved| saved.released.subscribe()) else { return };
     let _ = released.wait_for(|released| *released).await;
+}
+
+/// Whether a saved run's job is parked, waiting for the handoff's outcome: for tests that play both servers in one
+/// process and must let the first finish stopping.
+#[doc(hidden)]
+pub fn parked(run_id: &str) -> bool {
+    SAVED.lock().get(run_id).is_some_and(|saved| saved.released.receiver_count() > 0)
 }
 
 /// `discardSaved`: cancels the runs a failed or abandoned handoff saved, removing their saved files so they end

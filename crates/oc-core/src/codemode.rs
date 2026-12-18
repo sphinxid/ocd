@@ -1255,6 +1255,11 @@ impl ExecuteTool {
         let agents = self.4.clone().map(|setup| (setup, Some(run_id.to_string())));
         let replaying = journal.recorder.replaying_now();
         let result = execute_run(&self.0, input, ctx, self.1.clone(), path, agents, repl, Some(journal.clone())).await;
+        // A run a handoff saved belongs to the next server, which re-runs it: however it ended here (a call in flight
+        // answering as it stopped), that isn't its result, and its job waits for the handoff's outcome.
+        if crate::codemode_runs::saved_run(run_id) {
+            return Err(ToolError::interrupted());
+        }
         if replaying && result.is_ok() {
             journal.check_spent();
         }

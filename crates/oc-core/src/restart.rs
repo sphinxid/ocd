@@ -479,16 +479,21 @@ impl Engine {
         }
     }
 
-    /// `CodeModeJob.resume`: starts a resumed script as a background job under its run's ID, then settles its call as
-    /// still running (`backgrounded`), so the session's continued turn sees it moved on.
+    /// `CodeModeJob.resume`: starts a resumed script as a background job under its run's ID and settles its call as
+    /// still running (`backgrounded`) before its result can be delivered, so the session's continued turn sees it
+    /// moved on rather than finding it still running and settling it interrupted.
     fn start_resumed(self: &Arc<Self>, script: ResumedScript) {
         let ResumedScript { session_id, call, notification_id, execute, output, worker } = script;
-        crate::codemode_job::resume(self.app.clone(), call.run_id.clone(), session_id.clone(), notification_id, output, execute, worker);
-        if call.running {
+        let this = self.clone();
+        let (run_id, session) = (call.run_id.clone(), session_id.clone());
+        let started = move || {
+            if !call.running {
+                return;
+            }
             let mut metadata = oc_schema::Metadata::new();
             metadata.insert("jobID".into(), json!(call.run_id));
             let settled = crate::bus::without_location(|| {
-                self.app.bus.commit_one(SessionEvent::ToolSuccess {
+                this.app.bus.commit_one(SessionEvent::ToolSuccess {
                     session_id: session_id.clone(),
                     assistant_message_id: call.message_id.clone(),
                     id: call.call_id.clone(),
@@ -501,7 +506,8 @@ impl Engine {
             if let Err(error) = settled {
                 tracing::warn!(sessionID = %session_id, callID = %call.call_id, error = %error, "failed to settle a resumed Code Mode call");
             }
-        }
+        };
+        crate::codemode_job::resume(self.app.clone(), run_id, session, notification_id, output, execute, worker, started);
     }
 
     /// `codeModeCallForRun`: the execute call of a run, by the run its running part saved or the job its completed

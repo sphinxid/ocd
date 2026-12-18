@@ -179,7 +179,10 @@ async fn finish(exit: Exit, run_id: &str, output: &Output, result_tx: &tokio::sy
 
 /// `CodeModeJob.resume` (2.4.6): a script a handoff saved runs again in this process as a background job under its
 /// run's ID (reusing `notification_id`, the row of a job that was already in the background). Its result arrives in
-/// the session as a notice; a worker's is admitted for its own turn and wakes nothing.
+/// the session as a notice; a worker's is admitted for its own turn and wakes nothing. `started` settles the call as
+/// moved to the background once the job runs and before any result can be delivered, so a script that ends at once
+/// can't wake its session while the call still looks interrupted.
+#[allow(clippy::too_many_arguments)]
 pub fn resume(
     app: Arc<App>,
     id: String,
@@ -188,6 +191,7 @@ pub fn resume(
     output: Output,
     execute: BoxFuture<'static, Exit>,
     worker: bool,
+    started: impl FnOnce(),
 ) {
     let (result_tx, result_rx) = tokio::sync::watch::channel::<Option<Exit>>(None);
     // A resumed REPL script is a background one: a revert cancels it (`markBackground`).
@@ -205,6 +209,7 @@ pub fn resume(
         background: true,
         run,
     });
+    started();
     let Some(notification_id) = info.notification_id else { return };
     let delivery = Delivery::register(&session_id);
     tokio::spawn(async move {
