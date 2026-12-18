@@ -503,3 +503,27 @@ harness still forces `machines` off.
   unloaded; a parse error leaving the saved row as it was), `repl246` is now 3 of 3, `fcm231_all_flags` differs only
   in the already-listed `job.updated` ordering, and `codemode230/231/246/251`, `cma245`, `cma246`, `fcm231`, `fcm245`,
   `fcm246` and `resume246` are as before. Left: nothing.
+- **S18** (done): the `machines` HTTP parts and the `artifacts` follow-ups follow 2.5.1. A `kill` the worker refuses
+  makes the driver attach again from what it delivered, so a lost exit arrives on the same connection (#69021). The
+  shell tool no longer stats a paired machine's working directory before starting a command there; the worker checks
+  it as it starts. Only a start that failed for another reason than an offline machine or a lost answer is followed by
+  a stat, which reports "Working directory does not exist on <machine>: …" or "…is not a directory: …" (#69227). A
+  copy or move from a machine reads ahead: the first read alone, then three at once within 3 MiB, so at most 1 MiB
+  each, each read capped at the transfer's chunk size as it is made. The destination gets a write and then appends of
+  at most 1 MiB, and copies from this server still read one chunk at a time. Wire bytes decode as
+  `Uint8Array.fromBase64` reads them (whitespace skipped, padding optional, unused trailing bits ignored), and
+  malformed base64 is still refused. With `artifacts` on, a provider that can't read an unpinned artifact back says it
+  "couldn't confirm" it there, and the `artifact_publish` prompt reads `Publish "<title>" to <destination>
+  (<visibility>)` with `↑` and no lines, in the session dock and in mini (#69153). Relay read gates, carrier framing
+  and the Cloudflare/Vercel retries stay excluded. Tests: machine.test's refused kill on the scripted worker;
+  machine-path's happy path with no stat and a non-directory or missing directory reported after the start fails, and
+  tool-machine's chunking, all through the loopback stand-in worker, which now checks a start's cwd and records what
+  it receives; read-ahead's three reads in flight and its per-read cap; machine-frames' base64 round trip, with Bun
+  1.4.4's answers for 24 loose and malformed inputs; the artifact wording on update and delete; the publish title in
+  both TUI presentations. The workspace suite passes (4,627; 14 ignored; a catalog load-timing test failed and the
+  `upstream_replay` binary crashed under load in the full run, and both pass alone). Side by side with the 2.5.1
+  binary, the new `artifact251` group is 2 of 2 identical: the "couldn't confirm" refusals and `mini --prompt`'s
+  publish prompt with its panel. The first run differed only in the panel: with no lines and no diff, mini was one gap
+  row short before "No diff provided" (fixed). `artifact246` is 5 of 5 identical against 2.5.1. The session dock's
+  title is checked against upstream's `permission.test`, and the `machines` work against upstream's code and tests,
+  since the harness refuses `machines`. Left: nothing.
