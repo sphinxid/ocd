@@ -2,9 +2,10 @@
 
 [← Compatibility](COMPATIBILITY.md)
 
-Status: planned (2026-12-16). ocd tracks opencode 2.4.6 ([UPGRADE-2.4.6.md](UPGRADE-2.4.6.md)) and was released as
-v0.5.6. Upstream released 2.5.0 (commit `e6b216f`) and 2.5.1 (commit `d98c6c1`) on Dec 9, 204 commits after 2.4.6;
-the target is 2.5.1.
+Status: done (2026-12-19); ocd now reports 2.5.1, and its releases, web UI and plugin helper are built from the
+`v2.5.1` tag (commit `d98c6c1`). Before, ocd tracked opencode 2.4.6 ([UPGRADE-2.4.6.md](UPGRADE-2.4.6.md)) and was
+released as v0.5.6. Upstream released 2.5.0 (commit `e6b216f`) and 2.5.1 (commit `d98c6c1`) on Dec 9, 204 commits
+after 2.4.6; the target is 2.5.1.
 
 How it was planned: six read-only reviews of the tree diff `v2.4.6..v2.5.1`, one each for core, Code Mode, the Code
 Mode language (psychoscript 0.15.0 → 0.16.0, read from the npm packages), providers and MCP, the TUI and CLI, and the
@@ -573,3 +574,63 @@ harness still forces `machines` off.
   proxy sign-in with its registration, code exchange, label, catalog, a prompt with the issued key and the revoke on
   removal), and `plugin_inventory`, `plugin_live_changes` and `readonly_server` are identical with
   `PARITY_FLAGS=litellm`, with `identities,litellm` and with no flags. Left: nothing.
+- **S19** (done): ocd reports 2.5.1 (`--version`, the service registration, the User-Agent, and `ocd-2.5.1` as the
+  models.dev cache's version, so its `v7` rows are fenced from 2.5.1's own); the release workflows, the web UI build
+  and `host.js` use the `v2.5.1` tag (2.5.1 still pins bun 1.4.4, in `packageManager`, which its `setup-bun` action
+  reads for every release build). The plugin helper bundles 2.5.1's plugin package, which only adds three GUI icon
+  names, and its schemas (a model's speed and promotion, the identities on providers and remote MCP servers, resource
+  parts' `_meta`); the tool runtime's one import of core's own modules is still `permission.js`, so the shim stays,
+  and S14's identity transport is kept. `host.js` is 2.6 MiB (2,769,723 bytes, sha256 `017372f1…40daee92`) and the
+  same on three rebuilds. The web UI is built from v2.5.1 with the release's version, and ocd serves the same pages as
+  the 2.5.1 binary (`errors_not_found`). Side by side with the 2.5.1 binary, a release build of ocd, every group (502
+  scenarios, `machines` forced off), two shards and then every difference rerun alone: **476 of 502 identical**, and
+  nothing ocd had to follow (`console_artifacts` and `cli_inventory` differed only in the loaded shard run). Left, 26,
+  recorded in [PARITY.md](PARITY.md): the order of a foreground job's `experimental.job.updated` against the step's
+  usage update (13, as with 2.4.6); `seq` numbers one lower after a planned restart
+  (`fcm246_restart_foreground_script` and three `resume246` scenarios); the completion order of parallel tool results
+  (two `media246` scenarios); the unawaited `llm()` of `cma245_script_end`; timing (`stop_retry_exhausted`,
+  `stop_shell_keeps_output`, and `fcm246_restart_background_script`, whose interrupted notice the release build posts
+  before the harness listens, identical with a debug build); tied fuzzy matches (`readonly_fs`); the renames
+  (`cli_help`); and the random push key (`push243_devices`). The batches' open items: `local_config_reload`'s extra
+  `integration.updated` (S2) and `mcp227_slow_server_misses_the_first_step`'s slow server read `connected` (S6) are
+  identical in five runs each, so both were timing under load with a debug build; the MCP startup test
+  (`model_calls_wait_two_seconds_for_servers_still_connecting`) starts its clock before `set_servers`, as the two
+  seconds run from the servers' start; the `upstream_replay` crash (S18) didn't come back in 42 copies run six at a
+  time next to the side-by-side shards, its deepest recursion takes about 66 MB of the interpreter thread's 1 GiB
+  stack and oc-codemode has no unsafe code but its libm calls, so no cause was found, but the runs showed its 20 s
+  guard timing out a 2,000,000-step loop under load (18 of 18), now 120 s (24 of 24 pass). The other tests known to
+  fail under load (`codemode_225`'s throttle, the TUI frame cost, `local_providers`, `goal_plugin`, oc-backend's
+  `plugins`) passed in this batch's suite run and are left as they are, since none has a fix that keeps what it checks
+  without loosening it. Fenced workspace suite: 4,692 passed, 14 ignored, none failed.
+
+## Left after the catch-up
+
+- **Not ported (decided):** `rich_media` (the media viewer keys of #69107 and #69212, and the video half of prompt
+  media; prompt images are ported); upstream's own Rust client (`packages/cli-rs`), which isn't the `opencode` of a
+  release.
+- **Opt-in, ported differently:** Code Mode resume replays a script from its journal instead of restoring an
+  interpreter snapshot (S16 of 2.4.6, with the refusals listed in
+  [UPGRADE-2.4.6.md](UPGRADE-2.4.6.md#left-after-the-catch-up)), so psychoscript's snapshot format 5 and the REPL
+  suspend changes don't apply; the REPL keeps ocd's own saved format (`ocd-codemode session-2`).
+- **Opt-in in a release build, left from 2.4.5:** Code Mode's `Bun` file and glob API and image or video references on
+  a machine path, video-generate's chunked machine input (#68810), the shell's `retain`/`release` around a durable
+  call, and the compaction collect step for `agent()` marker children. `opencode_api` is never on in a release build.
+- **Excluded:** iroh relays (`machine_relays`, relay throttling, invite relay URLs, 2.5.1's relay read gates #69227)
+  and peer links between machines, workerd's resumable link state, worker pull mode and self-update, the S3,
+  Cloudflare and Vercel artifact publishers (and 2.5.1's retries for the last two, #69154), OpenTunnel's public relay,
+  real push relays, and workspace provider alarms.
+- **Not compared side by side:** machines (2.5.1 runs them only with `machines` on, which the machines rule forbids
+  outside tests; the ported tests stand in), sending push notifications (a local mock relay stands in), the Google AI
+  plan's code exchange, refresh and revoke (2.5.1's token and revoke URLs are fixed; a mock Google stands in), a
+  `COPILOT_GITHUB_TOKEN` connection (its account lookup needs api.github.com), managed config from the machine on
+  Windows and macOS (tests stand in), and the TUI changes (compared in a pty instead).
+- **Small known differences:** a chat model whose package is a speech or transcription entry point fails as "not
+  installed" (S3); a reverted session is read again with a 100-message page where 2.5.1 asks for 20 (S9); on Windows
+  only `cmd.exe` is killed when a `.cmd`-launched MCP server closes, upstream's Microsoft Store app-alias lookup isn't
+  ported, and a bare name found nowhere fails as not found instead of `cmd.exe`'s message (S10); when a sibling's
+  failure stops full Code Mode shells, 2.5.1 publishes their jobs as cancelled from its durable `cancel` phase, which
+  ocd's journal has no counterpart for (S8); and, from 2.4.6, the Code Mode number formats of `es-AR`, `es-419`,
+  `ar-EG`, `hi-IN` and `tr-TR`, upstream's lazy read of an iterator's `next`, three of upstream's `parity.test.ts`
+  entries skipped in the replay, an `llm()` call a script returns before awaiting is never sent, the order of
+  description matches in slash autocomplete, the unreachable-host wording of `--server`, and the event-order and
+  timing differences in [PARITY.md](PARITY.md).
