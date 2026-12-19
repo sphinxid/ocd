@@ -527,3 +527,31 @@ harness still forces `machines` off.
   row short before "No diff provided" (fixed). `artifact246` is 5 of 5 identical against 2.5.1. The session dock's
   title is checked against upstream's `permission.test`, and the `machines` work against upstream's code and tests,
   since the harness refuses `machines`. Left: nothing.
+- **S14** (done): the opt-in `identities` (#68709, #69406). A config defines OpenID Connect and command identities
+  under `identities`; a provider or remote MCP server names one in `identity`, and header values reference one as
+  `{identity:<id>}`; all of it only while the flag is on. `oc_core::identity` is the Location's identity service. An
+  `oidc` identity signs in once: discovery, PKCE, a loopback listener, the `redirect_uri` checks, no `resource`,
+  `access_type=offline` for Google. Its credential is stored under `identity:<id>`, bound to issuer and client. It
+  renews 30 s before expiry (by the JWT's `exp`, or hourly when there is no lifetime). It keeps the ID token while
+  valid, and a refused refresh invalidates only that version. A `command` identity's token is kept until 30 s before
+  its `expires_at`, or for 5 minutes without one. The command has a 60 s timeout and a 1 MiB output cap. The
+  `opencode.config.identity` built-in plugin puts "Sign in with <name>" first under every provider that names the
+  identity, with no entry for the identity and no key method for the provider. Integrations list a shared sign-in's
+  credentials under each integration that offers it, with `experimental.identity` and `needs_auth` for a refused or
+  foreign one. Signing in again replaces it, and removing it signs everyone out. Model resolution reads the token on
+  every resolve and sends it as the bearer, or only in a header that references it, never the configured key. Failures
+  are `provider.auth` with the identity's message, and `generate` reports "Generation credentials are unavailable".
+  Native packages get no key; AI SDK packages get `IDENTITY_KEY`, which the plugin host's transport swaps for the
+  bearer header (host bundle rebuilt). An MCP server with an identity sends its token and registers the identity's
+  sign-in only for an OIDC identity. It keeps no saved listing and is never pooled. A sign-in or sign-out reconnects
+  every server using it, and turning the flag off or on switches the server's sign-in. The TUI account dialog offers
+  no other account or rename for an identity sign-in and says "Signed out of <identity> everywhere". Bedrock and
+  Vertex keep their own request signing under an identity (an ocd adaptation). Tests port `identity.test.ts` (15
+  cases, plus a flag-toggle case), `mcp/identity.test.ts` (7), the 5 identity cases of `model-resolver.test.ts` (the
+  AI SDK one against the Bun sidecar) and the two dialog cases, all against stand-ins on 127.0.0.1. The workspace
+  suite passes (`codemode_225`'s timing test failed under load and passes alone). Side by side with the 2.5.1 binary,
+  the new `identities251` group is 4 of 4 identical (a command identity on providers and in headers, an OIDC sign-in
+  through a provider, MCP servers with identities including a sign-in through the server's integration, the flag off).
+  With `PARITY_FLAGS=identities` (a new harness option), `plugin_inventory`, `plugin_live_changes` and
+  `readonly_server` differ only in `opencode.provider.litellm` (S15). Left: the litellm sign-in (S15); Windows
+  command-identity tests use `.cmd` scripts and haven't run on Windows here.
