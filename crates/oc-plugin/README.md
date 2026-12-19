@@ -565,7 +565,7 @@ BUN=/path/to/bun-1.4.4 scripts/build-plugin-host.sh /path/to/opencode-checkout
 ```
 
 The checkout must be at the pinned upstream commit (`UPSTREAM_COMMIT` in `.github/workflows/release.yml`, now the
-`v2.4.6` tag), with `bun install` run at its root (the committed bundle was built that way with Bun 1.4.4, the
+`v2.5.1` tag), with `bun install` run at its root (the committed bundle was built that way with Bun 1.4.4, the
 version the sidecar runs on). `host/build.ts` bundles `host/src/main.ts` with `Bun.build` into `host/dist/host.js`
 (about 2.6 MiB):
 
@@ -575,7 +575,8 @@ version the sidecar runs on). `host/build.ts` bundles `host/src/main.ts` with `B
 - `runtime-modules.ts` is replaced with the static specifier map, without `@opencode/plugin/tui*` (2.2's
   discovery already skips the desktop-only `gui/` SDK);
 - the HttpApi Scalar/Swagger assets are stubbed, as in upstream's build;
-- the tool runtime's import of core's `permission.js` (2.4.5) resolves to `host/src/permission.ts`, which has the
+- the tool runtime's import of core's `permission.js` (2.4.5; still its one import from core's own modules in
+  2.5.1, which dropped its `@opencode/ai/internal` one) resolves to `host/src/permission.ts`, which has the
   two error classes the runtime checks for, so core's config, machines and database layer stay out of the bundle
   (their import cycles made bun 1.4.4's output differ from run to run);
 - `host/src/location.ts` imports core's `session/hook-message.ts` (types only otherwise) for the hook chain's
