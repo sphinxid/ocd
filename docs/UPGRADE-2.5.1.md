@@ -555,3 +555,21 @@ harness still forces `machines` off.
   With `PARITY_FLAGS=identities` (a new harness option), `plugin_inventory`, `plugin_live_changes` and
   `readonly_server` differ only in `opencode.provider.litellm` (S15). Left: the litellm sign-in (S15); Windows
   command-identity tests use `.cmd` scripts and haven't run on Windows here.
+- **S15** (done): the opt-in `litellm` flag (#68347). `opencode.provider.litellm` now sits between Kilo and LLM
+  Gateway in the built-in list, which is always listed, and `POST_START` moved to 87 so `opencode.warming` stays the
+  last `pre` plugin. While the flag is on, /connect offers LiteLLM with "Sign in with LiteLLM", "LiteLLM API key" and
+  the `LITELLM_API_KEY`/`LITELLM_PROXY_API_KEY` env method. Both ask for the proxy URL unless config
+  `settings.baseURL` or `LITELLM_BASE_URL`/`LITELLM_PROXY_URL` names it, and toggling the flag swaps config's key
+  method with the plugin's. The sign-in follows the `/.well-known/litellm-cli-auth` contract (v1, same origin, S256):
+  client registration, PKCE on a 127.0.0.1 listener with `resource`, posts that don't follow redirects, a "user ·
+  team" label from `/team/info`, a refused renewal turning into `needs_auth` with LiteLLM's reason, and a
+  refresh-token revoke on removal. Models come from `/v1/model/info`, falling back to `/v1/models`, grouped by
+  deployment with the smallest limits, tools/image/pdf, prices per million, reasoning variants and the Messages API
+  cache format. Discovery runs in the background, refreshes every 10 minutes and on a credential switch, keeps the
+  last list on failure, and authenticates as chat does (identity, headers, env key, `apiKey`, connection). Tests port
+  `provider-litellm.test.ts` (9, plus an env-variable binary) against a loopback stand-in proxy with the LiteLLM
+  1.112.1 capture. The workspace suite passes (4,692 passed, 14 ignored, nothing rerun). Side by side with the 2.5.1
+  binary, the new `litellm251` group is 4 of 4 identical (the flag off, an env key, a key through /connect, and the
+  proxy sign-in with its registration, code exchange, label, catalog, a prompt with the issued key and the revoke on
+  removal), and `plugin_inventory`, `plugin_live_changes` and `readonly_server` are identical with
+  `PARITY_FLAGS=litellm`, with `identities,litellm` and with no flags. Left: nothing.
