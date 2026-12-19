@@ -471,8 +471,10 @@ async fn model_calls_wait_two_seconds_for_servers_still_connecting() {
     let mut servers = IndexMap::new();
     servers.insert("quick".to_string(), server_config(&[], None));
     servers.insert("slow".to_string(), server_config(&[("FAKE_START_DELAY_MS", "4000")], None));
-    manager.set_servers(servers).await;
+    // The window starts when `set_servers` starts the servers, so the clock starts before it: under load starting
+    // them can take a while, and the flush waits only for what is left of the window.
     let started = std::time::Instant::now();
+    manager.set_servers(servers).await;
     manager.flush().await;
     let waited = started.elapsed();
     assert!(waited >= Duration::from_millis(1_900) && waited < Duration::from_millis(3_500), "{waited:?}");

@@ -53,7 +53,9 @@ pub async fn replay(record: &Json) -> Option<String> {
         Err(e) => return Some(format!("make failed: {e}")),
     };
     let code = record["code"].as_str().unwrap_or("");
-    let ours = match tokio::time::timeout(std::time::Duration::from_secs(20), runtime.execute(code)).await {
+    // Only a guard against a hang: the longest record (a 2,000,000-step loop in suspend.test.ts) takes about 10 s of
+    // CPU in a debug build, and over 20 s with other test binaries and builds sharing the machine.
+    let ours = match tokio::time::timeout(std::time::Duration::from_secs(120), runtime.execute(code)).await {
         Ok(result) => result.to_json(),
         Err(_) => return Some("replay timed out".into()),
     };
