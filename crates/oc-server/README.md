@@ -1,7 +1,7 @@
 # oc-server
 
 The opencode v2 HTTP API server, wire-compatible with `assets/openapi.json` (OpenAPI 3.1,
-207 operations, 598 component schemas; v2.4.6's document) so the upstream TypeScript client/SDK/TUI and the Rust
+212 operations, 612 component schemas; v2.5.1's document) so the upstream TypeScript client/SDK/TUI and the Rust
 TUI work unchanged. Behaviour follows `docs/spec/06-http-api.md`.
 
 The engine is **not** a dependency: everything it must do is expressed by the generated
@@ -20,7 +20,7 @@ let server = serve(Arc::new(MyEngine::new()) as Arc<dyn Backend>, ServerOptions 
     port: None,                     // None: try 4096 and count up while busy; Some(0): ephemeral
     password: Some(pw),             // None/empty: unauthenticated mode
     cors: vec![],                   // extra allowed origins (`--cors`)
-    version: "2.4.6".into(),        // /api/info version ("unknown" if empty)
+    version: "2.5.1".into(),        // /api/info version ("unknown" if empty)
     tmp_dir: "/tmp/opencode".into(),// /api/info paths.tmp
     cwd: None,                      // default location (process cwd)
     web_ui: None,                   // Some(WebUiSource): SPA on non-API paths (see "Web UI")
@@ -56,8 +56,8 @@ server.shutdown().await;            // or server.wait().await
 
 Generated in `src/generated.rs`: **one async method per operationId** (snake_case of the dotted
 id, e.g. `session.revert.stage` → `session_revert_stage`,
-`experimental.persistentPty.read` → `experimental_persistent_pty_read`), 199 in
-total (205 operations minus 6 the server owns: `server.pair`, `server.connect`,
+`experimental.persistentPty.read` → `experimental_persistent_pty_read`), 206 in
+total (212 operations minus 6 the server owns: `server.pair`, `server.connect`,
 `pty.connect.token`, `experimental.persistentPty.connectToken`, `experimental.mcp.client.token`,
 `experimental.browser.tunnel`).
 

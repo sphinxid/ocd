@@ -1,13 +1,13 @@
 # ocd (CLI binary)
 
-`ocd` is the Rust port of upstream `packages/cli` (opencode v2, `@opencode/cli` 2.4.6), built as if
+`ocd` is the Rust port of upstream `packages/cli` (opencode v2, `@opencode/cli` 2.5.1), built as if
 upstream's `OPENCODE_CLI_NAME` build constant were `ocd`. Spec: `docs/spec/01-cli-config-service.md`
 §0–§5, §7–§16. Build/test: `cargo build -p ocd`, `cargo test -p ocd`.
 
 ## Identity vs. compatibility
 
 The program identity is `ocd`: root command name in help/usage/errors (`ocd <subcommand>`,
-`Unrecognized flag: --x in command ocd run`), `--version` (`ocd v2.4.6`), completion scripts
+`Unrecognized flag: --x in command ocd run`), `--version` (`ocd v2.5.1`), completion scripts
 (`###-begin-ocd-completions-###`), the root description (`ocd command line interface`), and every
 message naming the executable (`Usage: ocd service ...`, `` run `ocd service unset disabled` ``,
 `ocd acp: ...`, `ocd mini requires a TTY stdout`, `ocd upgrade` retries, `ocd stats` card heading,
@@ -131,7 +131,7 @@ build` of `packages/app` with `OPENCODE_CHANNEL`, `VITE_OPENCODE_SERVER_MODE=ori
 git-ignored `packages/app/dist`, as upstream's build does), every file but source maps
 brotli-compressed at quality 11, sorted, in `app-archive.ts`'s format. The result is
 byte-identical to the archive upstream's `script/build.ts` embeds for the same channel and
-version (the 2.4.6 release serves the same index page, which names the hashed assets); the script
+version (the 2.5.1 release serves the same index page, which names the hashed assets); the script
 refuses output that mentions the checkout, the repo or `$HOME`. `build.rs` embeds
 `OCD_WEB_UI_ARCHIVE` (build-time env) or `crates/ocd/web-ui/app-archive.bin` with
 `include_bytes!` after checking that its index decodes (a bad file is skipped with a cargo
