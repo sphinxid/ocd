@@ -869,7 +869,7 @@ fn lists_non_chat_models_only_by_type_so_sessions_never_see_them() {
         environment: vec![],
         subscriptions: None,
         speeds: None,
-        models: vec![model("gpt-5.5", None), model("gpt-audio", Some("chat")), model("jev-1.13", Some("decision")), model("gpt-image-2", Some("image"))],
+        models: vec![model("gpt-5.5", None), model("gpt-audio", Some("chat")), model("jev-1.13", Some("decision")), model("gpt-image-2", Some("image"))].into(),
     };
     let mut plugins: Vec<Box<dyn CatalogPlugin>> = vec![Box::new(ModelsDevPlugin::new(&[snapshot])), Box::new(Activate)];
     let catalog = Catalog::build(&mut plugins, &Access::new());
@@ -1070,7 +1070,7 @@ fn bundled_snapshot_normalizes() {
     assert_eq!(openrouter.info.package, "@opencode/ai/providers/openrouter");
     assert!(anthropic.models.iter().any(|m| !m.variants.is_empty()));
     for snapshot in data.iter() {
-        for model in &snapshot.models {
+        for model in snapshot.models.iter() {
             assert_eq!(model.provider_id, snapshot.info.id);
             assert!(!model.cost.is_empty());
         }
@@ -1090,7 +1090,7 @@ fn bundled_snapshot_normalizes() {
     // Serialization round-trips.
     let encoded = serde_json::to_string(&anthropic.models).unwrap();
     let decoded: Vec<oc_ai::catalog::ModelInfo> = serde_json::from_str(&encoded).unwrap();
-    assert_eq!(&decoded, &anthropic.models);
+    assert_eq!(&decoded, anthropic.models.as_ref());
 }
 
 /// Polls of a task running beside `work` on a single-threaded runtime, i.e. how often `work` let the runtime run
@@ -1732,8 +1732,11 @@ fn lists_each_service_tier_as_a_model_of_its_own_marked_as_a_speed_of_the_model(
     assert_eq!(old["body"], json!({"service_tier": "priority"}));
     assert_eq!(old["headers"], json!({"x-old": "1"}));
     // The second list is kept beside the first; a read sees one of them.
-    assert_eq!(plain.speeds.as_ref().map(Vec::len), Some(14));
+    assert_eq!(plain.speeds.as_ref().map(|s| s.len()), Some(14));
     assert!(view(&snapshots, true, false)[0].speeds.is_none());
+    // A view shares the catalog's lists rather than copying them.
+    assert!(Arc::ptr_eq(&view(&snapshots, false, false)[0].models, &plain.models));
+    assert!(Arc::ptr_eq(&view(&snapshots, true, false)[0].models, plain.speeds.as_ref().unwrap()));
 }
 
 /// `compileModelsSnapshot(text)`: the compiled snapshot a release build bundles.
@@ -1833,4 +1836,10 @@ fn the_bundled_catalog_carries_the_speeds_list_and_promotions() {
     assert!(plain.iter().all(|s| s.speeds.is_none()
         && s.models.iter().all(|m| m.experimental.is_none())));
     assert_eq!(plain.iter().map(|s| s.models.len()).sum::<usize>(), 10_639);
+    // Decoded once and shared, with no spare capacity left in the lists: the catalog is tens of megabytes.
+    assert!(Arc::ptr_eq(&data, &bundled()));
+    assert!(data.iter().all(|s| s.models.capacity() == s.models.len()));
+    // A view copies only a list it takes a dated promotion off.
+    let on_offer = |s: &&Snapshot| s.models.iter().any(|m| m.experimental.as_ref().is_some_and(|e| e.promotion.is_some()));
+    assert!(plain.iter().zip(data.iter()).all(|(v, s)| on_offer(&s) != Arc::ptr_eq(&v.models, &s.models)));
 }

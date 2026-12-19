@@ -129,7 +129,7 @@ impl CatalogPlugin for ModelsDevPlugin {
         for provider in &self.data {
             let mut info = provider.info.clone();
             info.integration_id = Some(provider.info.id.clone());
-            editor.add(info, provider.models.clone(), None);
+            editor.add(info, provider.models.as_ref().clone(), None);
         }
     }
 }

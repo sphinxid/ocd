@@ -47,10 +47,11 @@ pub const COMPILED: &str = include_str!("../../../../assets/models-dev/compiled.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
     pub info: ProviderInfo,
-    pub models: Vec<ModelInfo>,
+    /// Shared, so the memoized catalog, its views and the bundled one hold one copy of each list.
+    pub models: Arc<Vec<ModelInfo>>,
     /// The models when service tiers are offered as speeds of a model ("gpt-5.5-fast" marked as a speed of
     /// "gpt-5.5"), when that differs from `models` (2.5.1, #69456). Read through [`view`] with `speeds`.
-    pub speeds: Option<Vec<ModelInfo>>,
+    pub speeds: Option<Arc<Vec<ModelInfo>>>,
     pub environment: Vec<String>,
     /// On `openai` only: the model IDs (modes included) each ChatGPT subscription sign-in can use; see
     /// [`OPENAI_SUBSCRIPTIONS`].
@@ -1378,6 +1379,7 @@ fn normalize_at(input: &Object, today: &str, mut date_costs: Option<&mut Vec<Dat
         // Only providers with a model served at other speeds carry the second list.
         let speeds = speeds.iter().any(|m| m.experimental.as_ref().is_some_and(|e| e.speed.is_some())).then_some(speeds);
         let subscriptions = (provider_id == "openai" && !subscriptions.is_empty()).then(|| subscriptions.clone());
+        let (models, speeds) = (Arc::new(models), speeds.map(Arc::new));
         snapshots.push(Snapshot { info, models, speeds, environment: item.env.clone(), subscriptions });
     }
     if !failed.is_empty() {
@@ -1478,16 +1480,19 @@ pub fn filter_snapshots(data: &[Snapshot]) -> Vec<Snapshot> {
             subscriptions: p.subscriptions.clone(),
             // Read through [`view`] first, which leaves no second list.
             speeds: None,
-            models: p
-                .models
-                .iter()
-                .filter(|m| {
+            models: {
+                let keep = |m: &ModelInfo| {
                     m.status != ModelStatus::Deprecated
                         && (m.kind.as_deref().unwrap_or("chat") != "chat" || supports_text(&m.capabilities))
                         && !(p.info.id == "amazon-bedrock" && BEDROCK_PROFILE_ONLY_IDS.contains(&m.model_id.as_str()))
-                })
-                .cloned()
-                .collect(),
+                };
+                // A list that loses nothing is shared rather than copied.
+                if p.models.iter().all(keep) {
+                    p.models.clone()
+                } else {
+                    Arc::new(p.models.iter().filter(|m| keep(m)).cloned().collect())
+                }
+            },
         })
         .collect()
 }
@@ -1551,9 +1556,9 @@ impl DateRange {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SnapshotJson {
     info: ProviderInfo,
-    models: Vec<ModelInfo>,
+    models: Arc<Vec<ModelInfo>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    speeds: Option<Vec<ModelInfo>>,
+    speeds: Option<Arc<Vec<ModelInfo>>>,
     environment: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     subscriptions: Option<IndexMap<String, Vec<String>>>,
@@ -1594,12 +1599,24 @@ pub fn gunzip_snapshots(input: &str) -> Result<Vec<Snapshot>, String> {
         .into_iter()
         .map(|s| Snapshot {
             info: s.info,
-            models: s.models,
-            speeds: s.speeds,
+            models: compact(s.models),
+            speeds: s.speeds.map(compact),
             environment: s.environment,
             subscriptions: s.subscriptions,
         })
         .collect())
+}
+
+/// A decoded list without the spare capacity JSON decoding leaves in it, which is a large part of the catalog.
+fn compact(mut models: Arc<Vec<ModelInfo>>) -> Arc<Vec<ModelInfo>> {
+    if let Some(list) = Arc::get_mut(&mut models) {
+        list.shrink_to_fit();
+        for model in list.iter_mut() {
+            model.variants.shrink_to_fit();
+            model.cost.shrink_to_fit();
+        }
+    }
+    models
 }
 
 /// `promoted(experimental, promotion)`: the day's promotion, if any, in place of the one a model had.
@@ -1626,9 +1643,9 @@ pub fn apply_date_costs(mut snapshots: Vec<Snapshot>, overrides: &[DateCost], to
                 }
             }
         };
-        priced(&mut snapshot.models);
+        priced(Arc::make_mut(&mut snapshot.models));
         if let Some(speeds) = snapshot.speeds.as_mut() {
-            priced(speeds);
+            priced(Arc::make_mut(speeds));
         }
     }
     snapshots
@@ -1645,16 +1662,24 @@ pub fn view(snapshots: &[Snapshot], speeds: bool, promotions: bool) -> Vec<Snaps
                 (Some(models), true) => models,
                 _ => &snapshot.models,
             };
-            let models = listed
-                .iter()
-                .map(|model| {
-                    let mut model = model.clone();
-                    if !promotions && model.experimental.as_ref().is_some_and(|e| e.promotion.is_some()) {
-                        model.experimental = promoted(model.experimental.take(), None);
-                    }
-                    model
-                })
-                .collect();
+            let on_offer = |model: &ModelInfo| model.experimental.as_ref().is_some_and(|e| e.promotion.is_some());
+            // The view shares the catalog's list unless a promotion has to be taken off a model.
+            let models = if promotions || !listed.iter().any(on_offer) {
+                listed.clone()
+            } else {
+                Arc::new(
+                    listed
+                        .iter()
+                        .map(|model| {
+                            let mut model = model.clone();
+                            if on_offer(&model) {
+                                model.experimental = promoted(model.experimental.take(), None);
+                            }
+                            model
+                        })
+                        .collect(),
+                )
+            };
             Snapshot {
                 info: snapshot.info.clone(),
                 models,
@@ -1682,15 +1707,14 @@ static BUNDLED: std::sync::Mutex<Option<(String, Arc<Vec<Snapshot>>)>> = std::sy
 /// The bundled catalog ([`COMPILED`]), decoded once per UTC day (`bundledSnapshot`).
 pub fn bundled() -> Arc<Vec<Snapshot>> {
     let day = utc_day();
+    // Decoded under the lock: callers that race wait for the one decode rather than each holding a copy of the
+    // catalog. Callers are on the blocking pool ([`off_worker`]).
+    let mut cache = BUNDLED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_day, value)) = cache.as_ref()
+        && *cached_day == day
     {
-        let cache = BUNDLED.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((cached_day, value)) = cache.as_ref()
-            && *cached_day == day
-        {
-            return value.clone();
-        }
+        return value.clone();
     }
-    // Decoded outside the lock: two callers racing both decode, and the second result is kept.
     let decoded = Arc::new(
         serde_json::from_str::<CompiledSnapshot>(COMPILED)
             .map_err(|e| e.to_string())
@@ -1700,7 +1724,7 @@ pub fn bundled() -> Arc<Vec<Snapshot>> {
                 vec![]
             }),
     );
-    *BUNDLED.lock().unwrap_or_else(|e| e.into_inner()) = Some((day, decoded.clone()));
+    *cache = Some((day, decoded.clone()));
     decoded
 }
 
@@ -2162,48 +2186,49 @@ impl ModelsDev {
         };
     }
 
-    async fn populate(&self) -> Result<Vec<Snapshot>, ModelsDevError> {
+    async fn populate(&self) -> Result<Arc<Vec<Snapshot>>, ModelsDevError> {
         if let Some(file) = &self.options.file {
             if let Ok(text) = tokio::fs::read_to_string(file).await {
                 if let Some(Ok(snapshots)) = off_worker(move || decode_snapshot(&text)).await {
-                    return Ok(snapshots);
+                    return Ok(Arc::new(snapshots));
                 }
             }
         }
         let use_kv = self.options.file.is_none();
         if use_kv {
             if let Some(pending) = self.consume_pending() {
-                return Ok(pending);
+                return Ok(Arc::new(pending));
             }
             if let Some(cached) = self.load_from_cache().await {
-                return Ok(cached);
+                return Ok(Arc::new(cached));
             }
         }
         if self.options.snapshot {
-            return off_worker(|| bundled().as_ref().clone()).await.ok_or_else(|| ModelsDevError(CANCELLED.into()));
+            // Shared with the bundled catalog's own cache rather than copied.
+            return off_worker(bundled).await.ok_or_else(|| ModelsDevError(CANCELLED.into()));
         }
         if !self.options.fetch {
-            return Ok(vec![]);
+            return Ok(Arc::new(vec![]));
         }
         let _guard = self.lock.lock().await;
         if use_kv {
             if let Some(stored) = self.consume_pending() {
-                return Ok(stored);
+                return Ok(Arc::new(stored));
             }
             if let Some(stored) = self.load_from_cache().await {
-                return Ok(stored);
+                return Ok(Arc::new(stored));
             }
         }
         let response = self.fetch_api(None).await?;
         let catalog = decode_off_worker(response.body.clone()).await?;
         // 2.4.5 (#67387): an empty catalog is never cached.
         if catalog.is_empty() {
-            return Ok(vec![]);
+            return Ok(Arc::new(vec![]));
         }
         let digest = body_digest(&response.body);
         let (snapshots, date_costs, base) = compile_off_worker(catalog).await?;
         self.write_cache(base, &date_costs, response.etag.as_deref(), &digest).await;
-        Ok(apply_date_costs(snapshots, &date_costs, &utc_day()))
+        Ok(Arc::new(apply_date_costs(snapshots, &date_costs, &utc_day())))
     }
 
     /// The catalog as a release shows it (`get()`): without speeds or promotions.
@@ -2243,7 +2268,7 @@ impl ModelsDev {
                 return Ok(value);
             }
             let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
-            let value = Arc::new(self.populate().await?);
+            let value = self.populate().await?;
             let mut memo = self.memo.lock();
             if self.generation.load(std::sync::atomic::Ordering::SeqCst) == generation {
                 *memo = Some(value.clone());
