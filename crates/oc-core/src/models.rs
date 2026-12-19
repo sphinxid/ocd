@@ -309,6 +309,8 @@ struct LocationIntegrations {
     /// What `opencode.config.identity` and the configured-provider plugin registered last build, so a sign-in or a
     /// key method config no longer asks for goes away (upstream rebuilds the registry on every reload).
     identity_registrations: parking_lot::Mutex<IdentityRegistrations>,
+    /// `opencode.provider.litellm` registered its integration's methods last build (the `litellm` flag, 2.5.1).
+    litellm: std::sync::atomic::AtomicBool,
 }
 
 /// See [`LocationIntegrations::identity_registrations`].
@@ -325,6 +327,7 @@ impl LocationIntegrations {
         Arc::new(LocationIntegrations {
             identities: crate::identity::Identities::new(integrations.clone()),
             identity_registrations: parking_lot::Mutex::new(IdentityRegistrations::default()),
+            litellm: std::sync::atomic::AtomicBool::new(false),
             integrations,
             oauth: std::sync::Once::new(),
             catalog: parking_lot::Mutex::new(None),
@@ -854,6 +857,23 @@ impl Models {
         };
         register_specs(&dev_specs);
         self.register_builtin_integrations(&state, &snapshots, &sections);
+        // opencode.provider.litellm (2.5.1): its integration while the `litellm` flag is on.
+        let litellm_on = oc_config::flag::enabled(entries, "litellm")
+            && match (&host, key) {
+                (Some(plugins), Some(key)) => plugins.builtin_enabled(key, crate::litellm::PLUGIN_ID),
+                _ => true,
+            };
+        crate::litellm::register(
+            integrations,
+            oc_ai::credentials::http::FlowContext::new(self.user_agent.clone()),
+            oc_ai::credentials::process_env(),
+            catalog::config::fold_settings(&sections, crate::litellm::PROVIDER_ID, None).and_then(|s| s.get("baseURL").cloned()),
+            &state.litellm,
+            litellm_on,
+        );
+        if litellm_on {
+            state.identity_registrations.lock().config_keys.remove(crate::litellm::INTEGRATION_ID);
+        }
         // opencode.provider.claude-agent: its integration, saved catalog and login check start with the location.
         let claude = match (&host, key) {
             (Some(plugins), Some(key)) if plugins.builtin_enabled(key, crate::claude_agent::PLUGIN_ID) => {
@@ -958,6 +978,21 @@ impl Models {
             ),
             _ => (None, None),
         };
+        // opencode.provider.litellm: the models the proxy allows, loading in the background from the first build.
+        let litellm = match (&host, key) {
+            (Some(plugins), Some(key)) if litellm_on => {
+                let previous = plugins.catalog(key);
+                let provider = previous.as_ref().and_then(|c| c.provider(crate::litellm::PROVIDER_ID));
+                let env = |name: &str| std::env::var(name).ok();
+                let inputs = crate::litellm::Inputs::read(entries, provider, identities_on, &env);
+                plugins.litellm.discovery(key, integrations, &state.identities, inputs).await
+            }
+            (Some(plugins), Some(key)) => {
+                plugins.litellm.close(key);
+                None
+            }
+            _ => None,
+        };
         let copilot_login = catalog::copilot::GithubCopilot::login_base_url(integrations.stored(catalog::copilot::PROVIDER_ID).await.as_ref());
         {
             use std::hash::Hash;
@@ -969,6 +1004,7 @@ impl Models {
             copilot_login.hash(&mut fingerprint);
             account.as_deref().hash(&mut fingerprint);
             openrouter_models.as_deref().hash(&mut fingerprint);
+            (litellm_on, format!("{litellm:?}")).hash(&mut fingerprint);
             plugin_state.hash(&mut fingerprint);
             serde_json::to_string(&claude.as_ref().map(|c| &c.catalog)).unwrap_or_default().hash(&mut fingerprint);
             (&sign_in, chatgpt_on, openai_on, caps_on, google_ai_plan_on).hash(&mut fingerprint);
@@ -1033,6 +1069,10 @@ impl Models {
             // opencode.provider.google-ai-plan: the plan's provider over Google's models.
             if google_ai_plan_on {
                 plugins.push(Box::new(catalog::google_ai_plan::GoogleAiPlan));
+            }
+            // opencode.provider.litellm (after Kilo, before LLM Gateway and LM Studio).
+            if litellm_on {
+                plugins.push(Box::new(catalog::litellm::LiteLlmProviders { discovery: litellm.clone() }));
             }
             // opencode.provider.lmstudio and opencode.provider.ollama (before the OpenCode plugin).
             let (early, late): (Vec<_>, Vec<_>) = local.iter().cloned().partition(|d| d.kind != catalog::local::Kind::Vllm);

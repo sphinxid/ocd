@@ -37,7 +37,7 @@ use crate::location::Location;
 
 /// Built-in (internal) plugin ids in activation order (`core/src/plugin/internal.ts` `pre`, the
 /// provider and web-search plugins, `post`), as `plugin.list` reports them.
-pub const BUILTIN_PLUGINS: [&str; 107] = [
+pub const BUILTIN_PLUGINS: [&str; 108] = [
     "opencode.tool.input.repair",
     "opencode.config.worktree",
     "opencode.config.mcp",
@@ -68,6 +68,7 @@ pub const BUILTIN_PLUGINS: [&str; 107] = [
     "opencode.provider.google-ai-plan",
     "opencode.provider.google.vertex",
     "opencode.provider.kilo",
+    "opencode.provider.litellm",
     "opencode.provider.llmgateway",
     "opencode.provider.lmstudio",
     "opencode.provider.modal",
@@ -162,7 +163,7 @@ pub const BUILTIN_PLUGINS: [&str; 107] = [
 ];
 
 /// Index of the first `post` internal plugin in [`BUILTIN_PLUGINS`].
-const POST_START: usize = 86;
+const POST_START: usize = 87;
 
 /// The ocd-native internal plugins in upstream order.
 pub fn internal_plugins() -> InternalPlugins {
@@ -421,6 +422,8 @@ pub struct Plugins {
     pub claude: Arc<crate::claude_agent::ClaudeAgent>,
     /// The built-in LM Studio, Ollama and vLLM discovery plugins.
     pub local: Arc<crate::local_providers::LocalProviders>,
+    /// The built-in LiteLLM provider plugin's discovery (`litellm` flag, 2.5.1).
+    pub litellm: Arc<crate::litellm::LiteLlm>,
     /// Each location's latest model catalog, for built-in hooks that look up the request's model
     /// (`Model.Service.get` in upstream's plugins).
     catalogs: Mutex<HashMap<String, oc_ai::catalog::Catalog>>,
@@ -485,6 +488,7 @@ impl Plugins {
             db,
             copilot: crate::copilot::Copilot::new(bus.clone(), version),
             account_models: crate::account_models::AccountModels::new(bus.clone(), version),
+            litellm: crate::litellm::LiteLlm::new(bus.clone(), version),
             openai: Arc::new(crate::openai::OpenAi::new()),
             azure: Arc::default(),
             google_ai_plan: Arc::default(),
@@ -1245,6 +1249,7 @@ impl Plugins {
         self.browsers.close_location(key);
         self.copilot.close(key);
         self.account_models.close(key);
+        self.litellm.close(key);
         // The Claude Agent plugin's scope ends; live `claude` processes are handed over to the next owner.
         self.claude.close(key);
         self.local.close(key);
@@ -3186,6 +3191,9 @@ mod tests {
         assert_eq!(after(&ids.pre, "opencode.provider.gitlab"), "opencode.provider.google-ai-plan");
         assert_eq!(after(&ids.pre, "opencode.provider.google-ai-plan"), "opencode.provider.google.vertex");
         assert_eq!(after(&ids.pre, "opencode.tool.cd"), "opencode.tool.machine");
+        // 2.5.1: `opencode.provider.litellm` between Kilo and LLM Gateway.
+        assert_eq!(after(&ids.pre, "opencode.provider.kilo"), "opencode.provider.litellm");
+        assert_eq!(after(&ids.pre, "opencode.provider.litellm"), "opencode.provider.llmgateway");
         assert_eq!(after(&ids.pre, "opencode.tool.subagent"), "opencode.tool.codemode-agents");
         assert_eq!(after(&ids.post, "opencode.config.skill"), "opencode.mcp.skill");
         assert_eq!(after(&ids.post, "opencode.mcp.skill"), "opencode.config.identity");

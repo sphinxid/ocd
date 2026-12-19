@@ -7,6 +7,7 @@
 //! * [`registry`]: provider/model folds, availability, effective models, default and small model.
 //! * [`config`]: custom providers from config and the v1 `provider` migration.
 //! * [`plugins`]: data-only effects of core provider plugins.
+//! * [`litellm`]: the models a LiteLLM proxy serves and their provider transform (`litellm` flag).
 //! * [`local`]: the provider transform of the LM Studio, Ollama and vLLM discovery plugins.
 //! * [`google_ai_plan`]: the Google AI plan provider over Google's models.
 //! * [`openai`]: the Codex, ChatGPT token-sharing and ChatGPT input-cap effects of the OpenAI sign-ins.
@@ -24,6 +25,7 @@
 pub mod config;
 pub mod copilot;
 pub mod google_ai_plan;
+pub mod litellm;
 pub mod local;
 pub mod models_dev;
 pub mod models_dev_v1;

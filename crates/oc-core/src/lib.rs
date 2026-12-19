@@ -48,6 +48,7 @@ pub mod identity;
 pub mod hook_message;
 pub mod host;
 pub mod inbox;
+pub mod litellm;
 pub mod local_providers;
 pub mod live_text;
 pub mod live_tool_metadata;
