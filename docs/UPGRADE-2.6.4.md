@@ -291,3 +291,36 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   queue/step decoding and cancel, and   #72418's OpenAI Chat media half for S5/S6; #70299 (no retry of paid queued
   image jobs) has nothing to guard until   an image route polls (S6); the "worker went offline" capture text with
   machines.
+- **S16** (done): the TUI follows 2.6.4. `--continue` (and `--session --fork`) resolves before Home or its prompt
+  mounts ("Loading session…" after 0.5 s, then "Finishing startup…"); with nothing to continue, or on an error (a
+  toast), Home opens with `--prompt` in the editor, unsent, and `--session` naming an ID the server lacks starts the
+  first new session under that ID (#71300). `--server` other than the managed service stores tabs and the terminal
+  selection under `sha256(origin+path)` (`ocd::service::storage_key`, #70886). The prompt stash is one file shared by
+  every terminal, edited under a blocking lease in `<state>/locks` (`oc_util::flock::acquire_blocking`), last 50,
+  another terminal's change showing within a second, the stash list included; its options carry the entry (#70890).
+  Pins are global: a pin elsewhere lists and keeps its slot (read by ID with tabs off), an archived one drops out
+  (#71012). Cache telemetry (#71264): the footer shows `N% cache` and `$x sub` (shed first when narrow), the sidebar
+  `N% cached` / `cold start · 0% cached` and `$x subagents`, a turn's line counts new tokens as total less cache read
+  with the hit, subagent rows and composer rows show their cost, Mini shows the hit with its cost following
+  `session.usage.updated`; in oc-core a model switch starts the cache afresh (context usage, the compaction precompute
+  anchor) and session import keeps the fork boundary. The composer's Jobs tab (#71648) lists scripts and image and
+  video jobs ("Scripts" when only scripts run, kind column when mixed, file, model, progress, run time, ctrl+d
+  cancels; `composer.script.*` keybinds), and the footer counts images and videos. Collapsed execute calls keep URL
+  hosts (#71333). The timeline reads all older history while open, with "Loading session history…" and "No matches
+  yet…", keeping the selection (#71385; the transcript already scrolls from the bottom, so it holds still). The
+  background hint shows for scripts running as jobs and is clickable (#69714, #71399). `@alias/…` completes files
+  inside references with the server's path flavour and escaped `file://` URLs (#71305). Clipped skill descriptions
+  show below the list; options can be marked current themselves (#71404). New default keys: palette
+  `ctrl+p,ctrl+shift+p,super+k`, user messages `super+alt+]`/`super+alt+[`. The system theme's paste chip picks a
+  readable text colour by WCAG contrast (#70223). OSC 7501 reports the viewed session and visited tabs, and Mini
+  reports its session and clears on exit (#71420/#71421). The `"dummy"` route is gone. Tests:
+  `app/catchup264_tests.rs`   (continue, storage key, stash, pins, OSC 7501, cache telemetry, Jobs tab, execute
+  summaries, timeline, background   hint, nested references, skill detail, keybinds, paste chip, Mini usage),
+  `util/reference_completion.rs`   (reference-completion.test.ts), `oc-util` flock, `ocd` storage key, oc-core
+  `a_model_switch_starts_the_cache_afresh`;   existing busy-tab, stash, keybind-count and paste-chip tests updated.
+  Side by side in a pty (`tui_capture.py`, new `--arg`) against the 2.6.4 binary: `--continue` with and without a
+  session and with `--prompt`, and `--session` with a new ID, all the same but for the logo, version, tab dot and
+  timings (docs/PARITY.md). Left: OSC 7501 done/error states and `terminal-results` (S26), the   connect dialog's
+  local agent CLI row that first uses per-option `current` and sign-in/Go items (S17), the turn token   dialog's step
+  table with its "Hit" column (an older gap), refreshing other dialogs' options live, OpenAI Chat   `systemUpdates`
+  and the SSE fast path from #71264 (provider side, not TUI).
