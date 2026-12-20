@@ -144,3 +144,27 @@ async fn key_sign_in_and_other_providers_are_untouched() {
     assert!(plugin_request::ws_hooks(&env.plugins, KEY, Kind::Primary, "ses_1", "build", &model("openai")).is_none());
     assert!(plugin_request::http_hooks(&env.plugins, KEY, Kind::Primary, "ses_1", "build", &model("openai")).is_none());
 }
+
+struct NamesIdentity;
+
+impl oc_ai::catalog::CatalogPlugin for NamesIdentity {
+    fn providers(&mut self, editor: &mut oc_ai::catalog::ProviderEditor) {
+        editor.update("azure", |provider| {
+            provider.experimental = Some(oc_ai::catalog::types::ProviderExperimental { identity: Some("corp".into()), ..Default::default() });
+        });
+    }
+    fn models(&mut self, _: &mut oc_ai::catalog::ModelEditor<'_>) {}
+}
+
+/// 2.6.4: a provider that names an identity sends that identity's token, even with an Azure CLI connection.
+#[tokio::test]
+async fn an_identity_the_provider_names_keeps_its_token() {
+    let env = setup();
+    sign_in(&env, azure_cli()).await;
+    let mut plugins: Vec<Box<dyn oc_ai::catalog::CatalogPlugin>> = vec![Box::new(NamesIdentity)];
+    let catalog = oc_ai::catalog::Catalog::build(&mut plugins, &oc_ai::catalog::Access::new());
+    env.plugins.set_catalog(KEY, Some(catalog));
+    assert!(plugin_request::http_hooks(&env.plugins, KEY, Kind::Primary, "ses_1", "build", &model("azure")).is_none());
+    assert!(plugin_request::ws_hooks(&env.plugins, KEY, Kind::Primary, "ses_1", "build", &model("azure")).is_none());
+    assert!(env.az.calls.lock().is_empty());
+}

@@ -707,7 +707,7 @@ fn responses_websocket_transport_defaults() {
 #[test]
 fn a_models_speeds_are_offered_only_while_the_model_is() {
     use oc_ai::catalog::types::{ModelExperimental, ModelSpeed};
-    let speed = |base: &str| Some(ModelExperimental { speed: Some(ModelSpeed { base: base.into(), id: "fast".into(), faster: true }), promotion: None });
+    let speed = |base: &str| Some(Box::new(ModelExperimental { speed: Some(ModelSpeed { base: base.into(), id: "fast".into(), faster: true }), promotion: None, default_variant: None }));
     let seed = |e: &mut ProviderEditor| {
         e.update("other", |_| {});
         e.update_model("other", "base", |_| {});

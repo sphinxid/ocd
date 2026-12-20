@@ -52,6 +52,8 @@ pub const BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 pub const MODEL_PACKAGE: &str = "@opencode/ai/providers/google/interactions";
 /// Google sends a refresh token only with fresh consent, so a sign-in that got none asks for consent next time.
 pub const RECONSENT_KEY: &str = "google-ai-plan-reconsent";
+/// Shown while signing in (2.6.4, #69536): the plan's requests follow Google's Unpaid Services Terms.
+pub const NOTICE: &str = "Requests on your Google AI Ultra plan follow Google's Unpaid Services Terms: Google logs prompts, code and responses to improve its models, including through human review. https://ai.google.dev/gemini-api/terms#unpaid-services";
 pub const INSTRUCTIONS: &str = "Complete Google sign-in in your browser.";
 /// The release models with Google's official names, Google's default first. Other IDs fail on the per-user quota
 /// endpoint.
@@ -528,7 +530,7 @@ impl OAuthMethod for GoogleAiPlan {
             Received::<()>::respond(responder, page);
             result
         };
-        Ok(AuthorizeResult::auto(url, INSTRUCTIONS, callback).with_submit(submit))
+        Ok(AuthorizeResult::auto(url, INSTRUCTIONS, callback).with_submit(submit).with_notice(NOTICE))
     }
 
     fn can_refresh(&self) -> bool {

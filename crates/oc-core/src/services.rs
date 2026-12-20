@@ -38,7 +38,17 @@ impl oc_tools::websearch::WebSearchStore for WebSearchKv {
             })
             .ok()
             .flatten();
-        let v: Value = serde_json::from_str(&row?).ok()?;
+        // `connection.active`: a saved credential comes first, then the integration's set environment variables.
+        let Some(row) = row else {
+            let names = oc_tools::websearch::integrations().into_iter().find(|i| i.id == integration_id)?.methods;
+            return names.into_iter().find_map(|method| match method {
+                oc_tools::websearch::IntegrationMethod::Env { names } => {
+                    names.iter().find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
+                }
+                _ => None,
+            });
+        };
+        let v: Value = serde_json::from_str(&row).ok()?;
         (v["type"] == "key").then(|| v["key"].as_str().map(str::to_string)).flatten()
     }
 }

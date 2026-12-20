@@ -8,7 +8,7 @@ use oc_ai::catalog::openai::{
 };
 use oc_ai::catalog::plugins::ResponsesWebSockets;
 use oc_ai::catalog::registry::{Access, Catalog, CatalogPlugin, ModelEditor, ProviderEditor};
-use oc_ai::catalog::types::{Cost, CostCache, Limit, Variant};
+use oc_ai::catalog::types::{Cost, CostCache, CostTier, Limit, Variant};
 use oc_ai::credentials::CredentialValue;
 use oc_ai::json::Object;
 use oc_ai::testing::compile_body;
@@ -211,6 +211,8 @@ fn sharing_setup<'a>() -> Box<dyn CatalogPlugin + 'a> {
             "gpt-6.2-astra",
             "gpt-6.2-astra-fast",
             "gpt-6.2-sol-fast",
+            "gpt-6.3-astra",
+            "gpt-6.3-astra-fast",
         ] {
             e.update_model("openai", id, |_| {});
         }
@@ -261,7 +263,7 @@ fn offers_the_catalogs_sign_in_with_chatgpt_list_instead_of_the_built_in_one() {
             e.update_model("openai", id, |_| {});
         }
     });
-    let plan = Some(vec!["gpt-6-sol".to_string(), "gpt-7".to_string()]);
+    let plan = Some(["gpt-6-sol", "gpt-7"].map(plan_model).to_vec());
     let mut plugins: Vec<Box<dyn CatalogPlugin>> = vec![setup, Box::new(ChatGpt { sign_in: sharing(), sections: vec![], plan, account: None })];
     let catalog = Catalog::build(&mut plugins, &Access::new().integration("openai", vec![CONNECTION.into()]));
     let mut available: Vec<String> =
@@ -285,7 +287,7 @@ fn offers_only_the_catalogs_codex_list_under_a_chatgpt_connection() {
         })
     };
     let build = |plan: &[&str]| {
-        let plan = Some(plan.iter().map(|s| s.to_string()).collect());
+        let plan = Some(plan.iter().copied().map(plan_model).collect());
         let mut plugins: Vec<Box<dyn CatalogPlugin>> = vec![setup(), Box::new(OpenAi { sign_in: codex(), sections: vec![], plan })];
         Catalog::build(&mut plugins, &Access::new().integration("openai", vec!["credential:crd_codex".into()]))
     };
@@ -335,16 +337,57 @@ fn a_configured_base_url_keeps_requests_uncompressed() {
     assert_eq!(catalog.provider("openai").unwrap().settings.as_ref().unwrap()["encoding"], "gzip");
 }
 
+fn base_cost() -> Cost {
+    Cost { tier: None, input: 2.0, output: 10.0, cache: CostCache { read: 0.1, write: 0.0 } }
+}
+
+fn tier(size: i64, input: f64, output: f64) -> Cost {
+    Cost { tier: Some(CostTier { kind: "context".into(), size }), input, output, ..base_cost() }
+}
+
+/// The context tiers of provider-openai-context-caps.test.ts: the first price increase is at 272k (the 128k tier is
+/// cheaper, the 500k one costs more but comes later).
+fn tiered() -> Vec<Cost> {
+    vec![base_cost(), tier(500_000, 6.0, 10.0), tier(272_000, 4.0, 10.0), tier(128_000, 1.0, 10.0)]
+}
+
 fn caps_setup<'a>() -> Box<dyn CatalogPlugin + 'a> {
     providers(|e| {
-        for id in ["gpt-5.5", "gpt-5.6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-7", "gpt-7-astra"] {
-            e.update_model("openai", id, |m| m.limit = FULL);
+        for id in [
+            "gpt-5.5", "gpt-5.6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.2-astra",
+            "gpt-7", "gpt-7-astra",
+        ] {
+            e.update_model("openai", id, |m| {
+                m.limit = FULL;
+                m.cost = tiered();
+            });
         }
         e.update_model("openai", "gpt-6.1-sol-fast", |m| {
             m.model_id = "gpt-6.1-sol".into();
+            m.cost = vec![];
             m.limit = FULL;
         });
-        e.update_model("openai", "gpt-6.2-mini", |m| m.limit = Limit { context: 400_000, input: Some(272_000), output: 128_000 });
+        for (provider, id) in [("openai", "gpt-4.1"), ("openrouter", "openai/gpt-4.1-mini")] {
+            e.update_model(provider, id, |m| {
+                m.cost = vec![base_cost()];
+                m.limit = FULL;
+            });
+        }
+        e.update_model("azure", "deployment", |m| {
+            m.family = Some("gpt-sol".into());
+            m.limit = FULL;
+            m.cost = vec![base_cost(), tier(300_000, 2.0, 15.0)];
+        });
+        for (provider, id) in [("opencode", "gpt-6.3-astra"), ("openrouter", "openai/gpt-6.2-sol"), ("opencode", "grok-4.6")] {
+            e.update_model(provider, id, |m| {
+                m.limit = FULL;
+                m.cost = tiered();
+            });
+        }
+        e.update_model("openai", "gpt-6.2-mini", |m| {
+            m.cost = tiered();
+            m.limit = Limit { context: 400_000, input: Some(272_000), output: 128_000 };
+        });
     })
 }
 
@@ -364,28 +407,81 @@ fn caps_openai_models_under_every_chatgpt_method() {
         assert!(sign_in.chatgpt(), "{method}");
         let mut plugins: Vec<Box<dyn CatalogPlugin>> = vec![caps_setup(), Box::new(OpenAiContextCaps { sign_in })];
         let catalog = Catalog::build(&mut plugins, &Access::new());
-        let limit = |id: &str| catalog.model("openai", id).unwrap().limit;
-        assert_eq!(limit("gpt-5.5"), legacy, "{method}");
-        assert_eq!(limit("gpt-5.6-sol"), legacy, "{method}");
-        assert_eq!(limit("gpt-6-luna"), legacy, "{method}");
-        assert_eq!(limit("gpt-6.1-sol"), current, "{method}");
-        assert_eq!(limit("gpt-6.1-sol-fast"), current, "{method}");
-        assert_eq!(limit("gpt-7"), current, "{method}");
-        assert_eq!(limit("gpt-6.2-astra"), legacy, "{method}");
-        assert_eq!(limit("gpt-7-astra"), legacy, "{method}");
-        assert_eq!(limit("gpt-6.2-mini"), legacy, "{method}");
+        let limit = |provider: &str, id: &str| catalog.model(provider, id).unwrap().limit;
+        assert_eq!(limit("openrouter", "openai/gpt-6.2-sol"), legacy, "{method}");
+        assert_eq!(limit("openai", "gpt-5.5"), legacy, "{method}");
+        assert_eq!(limit("openai", "gpt-5.6-sol"), legacy, "{method}");
+        assert_eq!(limit("openai", "gpt-6-luna"), legacy, "{method}");
+        assert_eq!(limit("openai", "gpt-6.1-sol"), current, "{method}");
+        assert_eq!(limit("openai", "gpt-6.1-sol-fast"), current, "{method}");
+        assert_eq!(limit("openai", "gpt-6.1-terra"), current, "{method}");
+        assert_eq!(limit("openai", "gpt-6.2-sol"), current, "{method}");
+        assert_eq!(limit("openai", "gpt-6.3-astra"), legacy, "{method}");
+        assert_eq!(limit("openrouter", "openai/gpt-4.1-mini"), FULL, "{method}");
+        assert_eq!(limit("openai", "gpt-7"), current, "{method}");
+        assert_eq!(limit("openai", "gpt-6.2-astra"), legacy, "{method}");
+        assert_eq!(limit("openai", "gpt-7-astra"), legacy, "{method}");
+        assert_eq!(limit("openai", "gpt-6.2-mini"), legacy, "{method}");
     }
 }
 
+/// "matches Codex for direct Sol and Terra API keys and respects third-party pricing" (2.6.4)
 #[test]
-fn keeps_catalog_limits_under_an_api_key() {
+fn matches_codex_for_direct_sol_and_terra_api_keys_and_respects_third_party_pricing() {
     let key = CredentialValue::key("sk-test");
     let sign_in = SignIn::from_connection(Some("credential:crd_key"), Some(&key));
     assert_eq!(sign_in, SignIn::None);
     let mut plugins: Vec<Box<dyn CatalogPlugin>> = vec![caps_setup(), Box::new(OpenAiContextCaps { sign_in })];
     let catalog = Catalog::build(&mut plugins, &Access::new());
-    assert_eq!(catalog.model("openai", "gpt-5.6-sol").unwrap().limit, FULL);
-    assert_eq!(catalog.model("openai", "gpt-6.1-sol").unwrap().limit, FULL);
+    let limit = |provider: &str, id: &str| catalog.model(provider, id).unwrap().limit;
+    let capped = Limit { context: 400_000, input: Some(272_000), output: 128_000 };
+    let current = Limit { context: 628_000, input: Some(500_000), output: 128_000 };
+    assert_eq!(limit("openai", "gpt-6.3-astra"), capped);
+    assert_eq!(limit("openai", "gpt-5.6-sol"), capped);
+    assert_eq!(limit("openai", "gpt-4.1"), FULL);
+    assert_eq!(limit("openrouter", "openai/gpt-4.1-mini"), FULL);
+    assert_eq!(limit("openai", "gpt-6.2-sol"), current);
+    assert_eq!(limit("openai", "gpt-6.1-terra"), current);
+    assert_eq!(limit("openai", "gpt-6.1-sol"), current);
+    assert_eq!(limit("opencode", "gpt-6.3-astra"), capped);
+    assert_eq!(limit("openrouter", "openai/gpt-6.2-sol"), capped);
+    assert_eq!(limit("azure", "deployment"), Limit { context: 428_000, input: Some(300_000), output: 128_000 });
+    assert_eq!(limit("opencode", "grok-4.6"), FULL);
+    assert_eq!(limit("openai", "gpt-6.1-sol-fast"), current);
+}
+
+/// "caps 1M Claude models from any provider and leaves smaller windows alone" (2.6.4)
+#[test]
+fn caps_1m_claude_models_from_any_provider_and_leaves_smaller_windows_alone() {
+    let models: [(&str, &str, &str, i64, Option<i64>); 5] = [
+        ("anthropic", "claude-opus-5-5", "claude-opus", 1_000_000, None),
+        ("openrouter", "anthropic/claude-sonnet-5", "claude-sonnet", 1_000_000, None),
+        ("anthropic", "claude-haiku-5", "claude-haiku", 200_000, None),
+        ("anthropic", "claude-sonnet-5", "claude-sonnet", 1_000_000, Some(400_000)),
+        ("openrouter", "google/gemini-4-neon", "gemini", 1_000_000, None),
+    ];
+    let setup = providers(move |e| {
+        for (provider, id, family, context, input) in models {
+            e.update_model(provider, id, |m| {
+                m.family = Some(family.into());
+                m.limit = Limit { context, input, output: 64_000 };
+            });
+        }
+    });
+    let mut plugins: Vec<Box<dyn CatalogPlugin>> = vec![setup, Box::new(oc_ai::catalog::openai::ClaudeContextCaps)];
+    let catalog = Catalog::build(&mut plugins, &Access::new());
+    let limits: Vec<Limit> = models.iter().map(|(provider, id, ..)| catalog.model(provider, id).unwrap().limit).collect();
+    let capped = Limit { context: 432_000, input: None, output: 64_000 };
+    assert_eq!(
+        limits,
+        [
+            capped,
+            capped,
+            Limit { context: 200_000, input: None, output: 64_000 },
+            Limit { context: 1_000_000, input: Some(400_000), output: 64_000 },
+            Limit { context: 1_000_000, input: None, output: 64_000 },
+        ]
+    );
 }
 
 #[test]
@@ -609,4 +705,8 @@ async fn offers_gpt_image_2_after_a_codex_sign_in() {
     assert_eq!(call.headers["authorization"], "Bearer codex-token");
     assert_eq!(call.headers["originator"], "opencode");
     assert_eq!(call.headers["chatgpt-account-id"], "acct_123");
+}
+
+fn plan_model(id: &str) -> oc_ai::catalog::models_dev::SubscriptionModel {
+    oc_ai::catalog::models_dev::SubscriptionModel { id: id.into(), modalities: None }
 }

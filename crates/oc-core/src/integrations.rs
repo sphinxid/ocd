@@ -272,11 +272,12 @@ pub fn register(integrations: &Integrations, environment: &Environment) {
     integrations.update("xai", |r| r.name = "xAI".into());
     integrations.register_method("xai", key(Some("Manually enter API Key"), None));
 
-    // opencode.websearch.* (websearch/{exa,firecrawl,parallel,tavily,tinyfish}.ts), `WebSearchPlugins` order.
+    // opencode.websearch.* (websearch/{exa,firecrawl,parallel,perplexity,tavily,tinyfish}.ts), `WebSearchPlugins` order.
     for (id, name, var) in [
         ("exa", "Exa", "EXA_API_KEY"),
         ("firecrawl", "Firecrawl", "FIRECRAWL_API_KEY"),
         ("parallel", "Parallel", "PARALLEL_API_KEY"),
+        ("perplexity", "Perplexity", "PERPLEXITY_API_KEY"),
         ("tavily", "Tavily", "TAVILY_API_KEY"),
         ("tinyfish", "TinyFish", "TINYFISH_API_KEY"),
     ] {

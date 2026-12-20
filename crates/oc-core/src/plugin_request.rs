@@ -345,7 +345,9 @@ pub fn http_hooks(plugins: &Arc<Plugins>, key: &str, kind: Kind, session_id: &st
     let azure = plugins.azure_hooks(key, &model.provider_id).then(|| crate::copilot::user_agent(plugins.version()));
     // The Google AI plan plugin's `http.request` and `http.response` for its provider.
     let google_ai_plan = plugins.google_ai_plan_hooks(key, &model.provider_id).then(|| plugins.version().to_string());
-    if !request && !response && copilot.is_none() && azure.is_none() && google_ai_plan.is_none() {
+    // The OpenCode Console plugin's `http.response` for its providers while signed in (2.6.4: a Go-active refusal).
+    let console = plugins.console_hooks(key, &model.provider_id);
+    if !request && !response && copilot.is_none() && azure.is_none() && google_ai_plan.is_none() && !console {
         return None;
     }
     let mut scope = Map::new();
@@ -353,7 +355,17 @@ pub fn http_hooks(plugins: &Arc<Plugins>, key: &str, kind: Kind, session_id: &st
     scope.insert("agent".into(), json!(agent));
     scope.insert("model".into(), model_json(model));
     scope.insert("kind".into(), json!(kind.as_str()));
-    Some(Arc::new(PluginHttp { plugins: plugins.clone(), key: key.to_string(), scope, request, response, copilot, azure, google_ai_plan }))
+    Some(Arc::new(PluginHttp {
+        plugins: plugins.clone(),
+        key: key.to_string(),
+        scope,
+        request,
+        response,
+        copilot,
+        azure,
+        google_ai_plan,
+        console,
+    }))
 }
 
 struct PluginHttp {
@@ -368,6 +380,8 @@ struct PluginHttp {
     azure: Option<String>,
     /// The server version, when the Google AI plan hooks apply.
     google_ai_plan: Option<String>,
+    /// The OpenCode Console hook applies.
+    console: bool,
 }
 
 fn headers_json(headers: &indexmap::IndexMap<String, String>) -> Value {
@@ -431,6 +445,11 @@ impl HttpHook for PluginHttp {
             Some(Some(rewritten)) => rewritten,
             _ => response,
         };
+        // Refresh now even when the poll cached a config moments ago: this refusal can arrive before the purchase's
+        // config did. The response itself is left as it is.
+        if self.console && go_active_refusal_of(&response) {
+            self.plugins.go_refusal(&self.key).await;
+        }
         if !self.response {
             return Ok(response);
         }
@@ -460,8 +479,15 @@ impl HttpHook for PluginHttp {
     }
 
     fn wants_response_for(&self, status: u16) -> bool {
-        self.response || (self.google_ai_plan.is_some() && oc_ai::credentials::flows::google_ai_plan::rewrites(status))
+        self.response
+            || (self.google_ai_plan.is_some() && oc_ai::credentials::flows::google_ai_plan::rewrites(status))
+            || (self.console && status == 429)
     }
+}
+
+/// A free-limit refusal that names OpenCode Go.
+fn go_active_refusal_of(response: &WireResponse) -> bool {
+    crate::console_config::go_active_refusal(response.status, response.body.as_deref())
 }
 
 const WS_HOOKS: [&str; 3] = ["session.experimental.ws.handshake", "session.experimental.ws.send", "session.experimental.ws.receive"];

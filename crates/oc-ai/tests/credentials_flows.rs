@@ -674,6 +674,37 @@ async fn console_device_flow_and_refresh() {
     assert_eq!(flow.authorize(answer, CancellationToken::new()).await.unwrap_err().message, "Invalid OpenCode server URL: expected HTTP(S)");
 }
 
+/// 2.6.4: removing a Console sign-in revokes its refresh token, which ends the sessions issued from it.
+#[tokio::test]
+async fn console_sign_in_revokes_its_refresh_token() {
+    let server = mock(|request, _| match request.path.as_str() {
+        "/console/auth/oauth/revoke" => json_response(200, json!({})),
+        _ => Response::not_found("nope"),
+    })
+    .await;
+    let flow = ConsoleDevice::new(ctx());
+    assert!(flow.can_revoke());
+    let metadata = json!({"server": format!("{}/console", server.base)});
+    let value = OAuthValue {
+        method_id: "device".into(),
+        refresh: "r1".into(),
+        access: "a1".into(),
+        expires: 0,
+        metadata: serde_json::from_value(metadata).unwrap(),
+    };
+    flow.revoke(value.clone()).await.unwrap();
+    let revoke = &server.requests_to("/console/auth/oauth/revoke")[0];
+    assert_eq!(
+        body_pairs(revoke),
+        [("token", "r1"), ("token_type_hint", "refresh_token"), ("client_id", "opencode-cli")]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+    );
+    assert_eq!(header(revoke, "content-type"), Some("application/x-www-form-urlencoded"));
+    // A refusal fails the revocation (removal still goes on).
+    let refused = OAuthValue { metadata: serde_json::from_value(json!({"server": format!("{}/other", server.base)})).unwrap(), ..value };
+    assert!(flow.revoke(refused).await.is_err());
+}
+
 #[tokio::test]
 async fn xai_device_flow() {
     let access = fake_jwt(json!({"exp": 4_000_000_000u64}));

@@ -338,6 +338,8 @@ pub struct AuthorizeResult {
     pub callback: OAuthCallback,
     /// `auto` only: the attempt also accepts the pasted redirect URL as its `code` (`paste: true`).
     pub submit: Option<SubmitFn>,
+    /// A note the provider wants shown while the user signs in, such as terms that apply (2.6.4, #69536).
+    pub notice: Option<String>,
 }
 
 impl AuthorizeResult {
@@ -351,12 +353,19 @@ impl AuthorizeResult {
             expires_at: None,
             callback: OAuthCallback::Auto(Box::pin(callback)),
             submit: None,
+            notice: None,
         }
     }
 
     /// An `auto` authorization that also accepts the redirect URL pasted from the browser.
     pub fn with_submit(mut self, submit: SubmitFn) -> Self {
         self.submit = Some(submit);
+        self
+    }
+
+    /// An authorization with a note to show while the user signs in.
+    pub fn with_notice(mut self, notice: impl Into<String>) -> Self {
+        self.notice = Some(notice.into());
         self
     }
 
@@ -454,6 +463,9 @@ pub struct Attempt {
     /// An `auto` attempt also accepts the redirect URL pasted from the browser as its `code`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paste: Option<bool>,
+    /// A note the provider wants shown while the user signs in, such as terms that apply (2.6.4).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
     pub time: AttemptTime,
 }
 
@@ -1211,6 +1223,7 @@ impl Integrations {
         let mode = authorization.mode();
         let submit = authorization.submit.filter(|_| mode == AttemptMode::Auto);
         let paste = submit.is_some().then_some(true);
+        let notice = authorization.notice;
         let (auto, code_callback) = match authorization.callback {
             OAuthCallback::Auto(future) => (Some(future), None),
             OAuthCallback::Code(callback) => (None, Some(callback)),
@@ -1241,7 +1254,7 @@ impl Integrations {
                 let _ = this.settle(&attempt_id, result).await;
             });
         }
-        Ok(Attempt { attempt_id: id, url: authorization.url, instructions: authorization.instructions, mode, paste, time })
+        Ok(Attempt { attempt_id: id, url: authorization.url, instructions: authorization.instructions, mode, paste, notice, time })
     }
 
     /// Settles a pending attempt with the callback's result; on success persists the credential.

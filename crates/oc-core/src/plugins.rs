@@ -37,7 +37,7 @@ use crate::location::Location;
 
 /// Built-in (internal) plugin ids in activation order (`core/src/plugin/internal.ts` `pre`, the
 /// provider and web-search plugins, `post`), as `plugin.list` reports them.
-pub const BUILTIN_PLUGINS: [&str; 108] = [
+pub const BUILTIN_PLUGINS: [&str; 110] = [
     "opencode.tool.input.repair",
     "opencode.config.worktree",
     "opencode.config.mcp",
@@ -86,10 +86,13 @@ pub const BUILTIN_PLUGINS: [&str; 108] = [
     "opencode.provider.vllm",
     "opencode.provider.xai",
     "opencode.provider.zenmux",
+    // 2.6.4: caps Claude models at 432k context.
+    "opencode.provider.claude-context-caps",
     "opencode.provider.claude-agent",
     "opencode.websearch.exa",
     "opencode.websearch.firecrawl",
     "opencode.websearch.parallel",
+    "opencode.websearch.perplexity",
     "opencode.websearch.tavily",
     "opencode.websearch.tinyfish",
     "opencode.tool.patch",
@@ -163,7 +166,7 @@ pub const BUILTIN_PLUGINS: [&str; 108] = [
 ];
 
 /// Index of the first `post` internal plugin in [`BUILTIN_PLUGINS`].
-const POST_START: usize = 87;
+const POST_START: usize = 89;
 
 /// The ocd-native internal plugins in upstream order.
 pub fn internal_plugins() -> InternalPlugins {
@@ -383,6 +386,9 @@ impl Drop for PendingActivation {
 }
 
 /// A native function the core exposes to plugins through `{"$fn": "rs:..."}` handles.
+/// Re-checks a location's Console config after a Go-active refusal ([`Plugins::set_go_refusal`]).
+pub type GoRefusalFn = Arc<dyn Fn(String) -> BoxFuture<'static, ()> + Send + Sync>;
+
 pub type NativeFn = Arc<dyn Fn(Vec<Value>) -> BoxFuture<'static, Result<Value, ApiError>> + Send + Sync>;
 
 /// Supplies the current tool domain value of a location (`tool.list`).
@@ -436,6 +442,8 @@ pub struct Plugins {
     /// In-flight tool calls (call id → context) for native executors invoked by plugins.
     inflight: Mutex<HashMap<String, ToolContext>>,
     tool_source: RwLock<Option<Arc<dyn ToolSource>>>,
+    /// Re-checks a location's Console config after a Go-active refusal (set by the engine).
+    go_refusal: RwLock<Option<GoRefusalFn>>,
     changes: broadcast::Sender<DomainChange>,
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
     /// The location-less web search service with the built-in providers (the template every
@@ -505,6 +513,7 @@ impl Plugins {
             natives: Mutex::new(HashMap::new()),
             inflight: Mutex::new(HashMap::new()),
             tool_source: RwLock::new(None),
+            go_refusal: RwLock::new(None),
             changes,
             watcher: Mutex::new(None),
             websearch: RwLock::new(None),
@@ -645,6 +654,31 @@ impl Plugins {
 
     pub fn set_tool_source(&self, source: Arc<dyn ToolSource>) {
         *self.tool_source.write() = Some(source);
+    }
+
+    /// What a Go-active refusal runs for location `key` (the engine's Console refresh).
+    pub fn set_go_refusal(&self, refresh: GoRefusalFn) {
+        *self.go_refusal.write() = Some(refresh);
+    }
+
+    /// Re-checks location `key`'s Console config after a Go-active refusal (nothing without an engine).
+    pub async fn go_refusal(&self, key: &str) {
+        let refresh = self.go_refusal.read().clone();
+        if let Some(refresh) = refresh {
+            refresh(key.to_string()).await;
+        }
+    }
+
+    /// Whether the OpenCode Console plugin's `http.response` hook applies to `provider_id` at location `key`: while
+    /// signed in, for `opencode` and the providers the Console config lists.
+    pub fn console_hooks(&self, key: &str, provider_id: &str) -> bool {
+        if !self.builtin_enabled(key, crate::console_config::PLUGIN_ID) {
+            return false;
+        }
+        let snapshot = crate::console_config::snapshot(key);
+        snapshot.connection.is_some()
+            && (provider_id == crate::console_config::INTEGRATION_ID
+                || snapshot.remote.as_ref().and_then(|r| r.providers.as_ref()).is_some_and(|p| p.contains_key(provider_id)))
     }
 
     /// The built-in web search service locations fork their registries from (the first one wins).
@@ -1327,6 +1361,17 @@ impl Plugins {
         self.catalogs.lock().get(key).cloned()
     }
 
+    /// Whether `provider_id` names an identity in location `key`'s latest catalog (its requests send the identity's
+    /// token).
+    pub fn names_identity(&self, key: &str, provider_id: &str) -> bool {
+        self.catalogs
+            .lock()
+            .get(key)
+            .and_then(|c| c.provider(provider_id))
+            .and_then(|p| p.experimental.as_ref())
+            .is_some_and(|e| e.identity.is_some())
+    }
+
     /// The configuration entries of location `key`'s latest activation.
     pub fn entries(&self, key: &str) -> Option<Vec<oc_config::schema::Entry>> {
         self.locations.lock().get(key)?.location.as_ref().map(|l| l.entries.clone())
@@ -1338,8 +1383,11 @@ impl Plugins {
     }
 
     /// Whether the built-in Azure plugin's Entra hooks apply to `provider_id`'s requests at the location.
+    /// A provider that names an identity sends that identity's token instead, even with an Azure CLI connection (2.6.4).
     pub fn azure_hooks(&self, key: &str, provider_id: &str) -> bool {
-        provider_id == crate::azure::PROVIDER_ID && self.builtin_enabled(key, crate::azure::PLUGIN_ID)
+        provider_id == crate::azure::PROVIDER_ID
+            && self.builtin_enabled(key, crate::azure::PLUGIN_ID)
+            && !self.names_identity(key, provider_id)
     }
 
     /// Whether the built-in Google AI plan plugin's session hooks apply to `provider_id`'s requests at the location.
@@ -3091,7 +3139,9 @@ impl oc_ai::credentials::OAuthMethod for PluginOAuth {
                 oauth_value(host.invoke(&location, &callback, vec![], Some(&attempt)).await.map_err(flow_error)?)
             }))
         };
-        Ok(oc_ai::credentials::AuthorizeResult { url, instructions, expires_at, callback, submit })
+        // A note to show while signing in (2.6.4): an empty one is none.
+        let notice = out.get("notice").and_then(Value::as_str).filter(|n| !n.is_empty()).map(String::from);
+        Ok(oc_ai::credentials::AuthorizeResult { url, instructions, expires_at, callback, submit, notice })
     }
 
     fn can_refresh(&self) -> bool {

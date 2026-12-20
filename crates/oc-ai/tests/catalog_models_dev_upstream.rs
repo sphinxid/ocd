@@ -1,5 +1,5 @@
 //! Cross-checks ocd's models.dev normalization against upstream's `ModelsDev.decodeSnapshot`, run with
-//! Bun on the upstream checkout. Needs `OCD_SCRATCH` (with `src/opencode-2.5.1`, dependencies installed)
+//! Bun on the upstream checkout. Needs `OCD_SCRATCH` (with `src/opencode-2.6.4`, dependencies installed)
 //! and `OCD_BUN_PATH`; skipped otherwise.
 
 #![recursion_limit = "256"]
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 fn upstream_core() -> Option<(PathBuf, PathBuf)> {
     let scratch = std::env::var("OCD_SCRATCH").ok()?;
     let bun = PathBuf::from(std::env::var("OCD_BUN_PATH").ok()?);
-    let core = PathBuf::from(scratch).join("src/opencode-2.5.1/packages/core/src");
+    let core = PathBuf::from(scratch).join("src/opencode-2.6.4/packages/core/src");
     (core.join("models-dev.ts").is_file() && bun.is_file()).then_some((core, bun))
 }
 
@@ -77,7 +77,7 @@ fn ours(data: &[Snapshot]) -> Value {
 
 fn compare(catalog: &str) {
     let Some((core, bun)) = upstream_core() else {
-        eprintln!("upstream 2.5.1 checkout or bun not found (set OCD_SCRATCH and OCD_BUN_PATH); skipping");
+        eprintln!("upstream 2.6.4 checkout or bun not found (set OCD_SCRATCH and OCD_BUN_PATH); skipping");
         return;
     };
     let expected = numbers(upstream_normalize(&core, &bun, catalog, false));
@@ -154,14 +154,14 @@ writeFileSync(process.argv[3], JSON.stringify(result))
     serde_json::from_slice(&std::fs::read(dir.path().join("out.json")).unwrap()).unwrap()
 }
 
-/// The bundled catalog is the compiled snapshot the 2.5.1 release binary embeds (#67369, one flat `dateCosts` list
+/// The bundled catalog is the compiled snapshot the 2.6.4 release binary embeds (#67369, one flat `dateCosts` list
 /// since #68766, each provider's speeds list and the promotions since #69456): ocd decodes it and applies the dated
 /// prices and promotions exactly as upstream's `decodeCompiledSnapshot`, on a day before and a day after an
 /// introductory price ends, and on one before a promotion that has already ended.
 #[test]
 fn bundled_compiled_snapshot_decodes_like_upstream() {
     let Some((core, bun)) = upstream_core() else {
-        eprintln!("upstream 2.5.1 checkout or bun not found (set OCD_SCRATCH and OCD_BUN_PATH); skipping");
+        eprintln!("upstream 2.6.4 checkout or bun not found (set OCD_SCRATCH and OCD_BUN_PATH); skipping");
         return;
     };
     let compiled: CompiledSnapshot = serde_json::from_str(COMPILED).unwrap();
@@ -422,4 +422,100 @@ fn promotions_normalize_like_upstream() {
         }},
     });
     compare(&catalog.to_string());
+}
+
+/// 2.6.4's models.dev v9 cases (models.test.ts): subscription lists with modalities, declared default variants (also
+/// on speeds), interactions-images routing, transcription entrypoints, a v1 provider beside v2 ones and promotion
+/// dates that aren't days.
+#[test]
+fn v9_cases_normalize_like_upstream() {
+    let model = |id: &str, extra: Value| {
+        let mut m = json!({
+            "id": id, "type": "chat", "name": id, "release_date": "2026-01-01",
+            "modalities": {"input": ["text"], "output": ["text"]},
+            "capabilities": {"tools": {"supported": true}, "reasoning": {"supported": false}},
+            "limit": {"context": 128000, "output": 8192},
+            "api": {"chat-completions": {"base_url": "https://api.acme.test/v1", "sdk": {"opencodeai": "@opencode/ai/providers/openai-compatible"}}}
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            m[k] = v.clone();
+        }
+        m
+    };
+    let api = |protocol: &str, base: &str, package: &str| json!({protocol: {"base_url": base, "sdk": {"opencodeai": package}}});
+    let reasoning = |extra: Value| {
+        let mut r = json!({"supported": true});
+        for (k, v) in extra.as_object().unwrap() {
+            r[k] = v.clone();
+        }
+        json!({"tools": {"supported": true}, "reasoning": r, "service_tier": ["priority"]})
+    };
+    let effort = json!(["low", "medium", "high"]);
+    let image = |extra: Value| {
+        let mut m = json!({"type": "image", "modalities": {"input": ["text", "image/png"], "output": ["image/png"]}});
+        for (k, v) in extra.as_object().unwrap() {
+            m[k] = v.clone();
+        }
+        m
+    };
+    let google = "https://generativelanguage.googleapis.com/v1beta";
+    let priced = |id: &str, lte: &str| {
+        model(id, json!({"cost": {"text": {"input": {"price": 2}, "output": {"price": 10}}, "multipliers": [{"when": {"date": {"lte": lte}}, "factor": 0.5}]}}))
+    };
+    let list = |id: &str, models: Value| json!({"id": id, "name": id, "env": ["CHATGPT_ACCESS_TOKEN"], "models": models});
+    let catalog = json!({
+        "acme": {"id": "acme", "name": "Acme", "env": ["ACME_KEY"], "models": {
+            "precise": model("precise", json!({"capabilities": reasoning(json!({"effort": effort, "default": {"type": "effort", "value": "high"}}))})),
+            "toggle": model("toggle", json!({
+                "capabilities": reasoning(json!({"toggle": true, "default": {"type": "toggle", "value": false}})),
+                "api": api("chat-completions", "https://api.acme.test/v1", "@opencode/ai/providers/deepseek")
+            })),
+            "unavailable": model("unavailable", json!({"capabilities": reasoning(json!({"effort": effort, "default": {"type": "effort", "value": "max"}}))})),
+            "unknown": model("unknown", json!({"capabilities": reasoning(json!({"effort": effort}))})),
+            "embed": model("embed", json!({"type": "embedding", "api": api("embeddings", "https://api.acme.test/v1", "@opencode/ai/providers/openai-compatible/embeddings")})),
+            "transcribe": model("transcribe", json!({"type": "transcription", "modalities": {"input": ["audio/wav"], "output": ["text"]},
+                "api": api("transcriptions", "https://api.acme.test/v1", "@opencode/ai/providers/openai-compatible/transcriptions")})),
+            "transcribe-chat": model("transcribe-chat", json!({"type": "transcription", "modalities": {"input": ["audio/wav"], "output": ["text"]},
+                "api": api("chat-completions", "https://api.acme.test/v1", "@opencode/ai/providers/alibaba/chat")})),
+            "transcribe-both": model("transcribe-both", json!({"type": "transcription", "api": {
+                "chat-completions": {"base_url": "https://api.acme.test/v1", "sdk": {"opencodeai": "@opencode/ai/providers/openai-compatible"}},
+                "transcriptions": {"base_url": "https://api.acme.test/v1", "sdk": {"opencodeai": "@opencode/ai/providers/openai/transcriptions"}}
+            }})),
+            "transcribe-realtime": model("transcribe-realtime", json!({"type": "transcription",
+                "api": api("realtime", "wss://api.acme.test/v1", "@opencode/ai/providers/openai/transcriptions")})),
+            "transcribe-unloadable": model("transcribe-unloadable", json!({"type": "transcription",
+                "api": api("transcriptions", "https://api.acme.test/v1", "@opencode/ai/providers/elevenlabs")})),
+            "speak": model("speak", json!({"type": "speech", "modalities": {"input": ["text"], "output": ["audio/mpeg"]},
+                "api": api("speech", "https://api.acme.test/v1", "@opencode/ai/providers/openai-compatible/speech")})),
+            "invalid": priced("invalid", "not-a-date"),
+            "overflow": priced("overflow", "+275760-09-13"),
+            "free": priced("free", "2998-12-31")
+        }},
+        "legacy": {"id": "legacy", "name": "Legacy", "env": ["LEGACY_API_KEY"], "npm": "@ai-sdk/openai-compatible", "api": "https://api.legacy.test/v1",
+            "models": {"legacy-1": {"id": "legacy-1", "name": "Legacy One", "release_date": "2026-01-01", "tool_call": true}}},
+        "google": {"id": "google", "name": "Google", "doc": "https://ai.google.dev", "env": ["GEMINI_API_KEY"], "models": {
+            "paper-volcano-eap": model("paper-volcano-eap", image(json!({"api": api("interactions", google, "@opencode/ai/providers/google/interactions-images")}))),
+            "gemini-nano-banana-3": model("gemini-nano-banana-3", image(json!({"api": {
+                "images": {"base_url": google, "sdk": {"opencodeai": "@opencode/ai/providers/google/images"}},
+                "interactions": {"base_url": google, "sdk": {"opencodeai": "@opencode/ai/providers/google/interactions-images"}}
+            }}))),
+            "gemini-nano-banana-explicit": model("gemini-nano-banana-explicit", image(json!({"recommended_api": "interactions", "api": {
+                "images": {"base_url": google, "sdk": {"opencodeai": "@opencode/ai/providers/google/images"}},
+                "interactions": {"base_url": google, "sdk": {"opencodeai": "@opencode/ai/providers/google/interactions-images"}}
+            }})))
+        }},
+        "google-vertex": {"id": "google-vertex", "name": "Vertex", "doc": "https://cloud.google.com/vertex-ai", "env": ["GOOGLE_VERTEX_PROJECT"], "models": {
+            "paper-volcano-eap": model("paper-volcano-eap", image(json!({"api": api("interactions",
+                "https://${GOOGLE_VERTEX_ENDPOINT}/v1beta1/projects/${GOOGLE_VERTEX_PROJECT}/locations/${GOOGLE_VERTEX_LOCATION}",
+                "@opencode/ai/providers/google-vertex/interactions-images")})))
+        }},
+        "openai": {"id": "openai", "name": "OpenAI", "env": ["OPENAI_API_KEY"], "models": {"gpt-6": model("gpt-6", json!({}))}},
+        "openai-codex": list("openai-codex", json!({"gpt-6": model("gpt-6", json!({
+            "modalities": {"input": ["text", "audio/wav", "audio/mpeg"], "output": ["text"]},
+            "experimental": {"modes": {"fast": {}}}
+        }))})),
+        "openai-chatgpt": list("openai-chatgpt", json!({"gpt-6": model("gpt-6", json!({}))}))
+    })
+    .to_string();
+    compare(&catalog);
 }

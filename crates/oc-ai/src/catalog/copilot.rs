@@ -13,7 +13,9 @@ use indexmap::IndexMap;
 use serde_json::{json, Value};
 
 use super::registry::{CatalogPlugin, ModelEditor, ProviderEditor};
-use super::types::{merge_overlay, Capabilities, Cost, CostCache, Limit, ModelInfo, ModelStatus, ModelTime, Variant};
+use super::types::{
+    merge_headers, merge_overlay, Capabilities, Cost, CostCache, HeaderMap, Limit, ModelInfo, ModelStatus, ModelTime, Variant,
+};
 use crate::json::Object;
 
 pub const PROVIDER_ID: &str = "github-copilot";
@@ -54,6 +56,9 @@ pub struct RemoteModel {
     /// `billing.auto_discount`: the model is in the account's Auto pool.
     pub auto_discount: Option<f64>,
     pub prices: Option<Prices>,
+    /// `capabilities.type` (2.6.4, #72762): `image` for an image model, which Copilot serves on
+    /// `/v1/images/generations`.
+    pub kind: Option<String>,
     pub family: String,
     pub max_context_window_tokens: Option<f64>,
     pub max_output_tokens: Option<f64>,
@@ -127,6 +132,7 @@ pub fn decode_model(value: &Value) -> Option<RemoteModel> {
         None => (None, None),
     };
     let capabilities = object(raw.get("capabilities")?)?;
+    let kind = optional(capabilities, "type", string)?;
     let family = string(capabilities.get("family")?)?;
     let mut model = RemoteModel {
         model_picker_enabled: boolean(raw.get("model_picker_enabled")?)?,
@@ -139,6 +145,7 @@ pub fn decode_model(value: &Value) -> Option<RemoteModel> {
         policy_state,
         auto_discount,
         prices,
+        kind,
         family,
         max_context_window_tokens: None,
         max_output_tokens: None,
@@ -172,12 +179,30 @@ pub fn decode_model(value: &Value) -> Option<RemoteModel> {
     Some(model)
 }
 
-/// `usable`: not disabled by policy, with output and prompt limits and a tool-call flag.
-pub fn usable(model: &RemoteModel) -> bool {
+/// `isChat`: anything but an image model.
+pub fn is_chat(model: &RemoteModel) -> bool {
+    model.kind.as_deref() != Some("image")
+}
+
+/// `usableImage`: an image model, not disabled by policy, that Copilot serves on `/v1/images/generations` (2.6.4).
+fn usable_image(model: &RemoteModel) -> bool {
     model.policy_state.as_deref() != Some("disabled")
+        && !is_chat(model)
+        && model.supported_endpoints.as_ref().is_some_and(|e| e.iter().any(|x| x == "/v1/images/generations"))
+}
+
+/// `usableChat`: a chat model not disabled by policy, with output and prompt limits and a tool-call flag.
+fn usable_chat(model: &RemoteModel) -> bool {
+    model.policy_state.as_deref() != Some("disabled")
+        && is_chat(model)
         && model.max_output_tokens.is_some()
         && model.max_prompt_tokens.is_some()
         && model.tool_calls.is_some()
+}
+
+/// `usable`: a usable image or chat model.
+pub fn usable(model: &RemoteModel) -> bool {
+    usable_image(model) || usable_chat(model)
 }
 
 /// `load`'s decoding of a `/models` answer: `{data: unknown[]}` (else an error), keeping usable entries.
@@ -243,10 +268,12 @@ fn variants(remote: &RemoteModel, messages: bool) -> Vec<Variant> {
             .collect();
     }
     let Some(max) = remote.max_thinking_budget else { return vec![] };
-    vec![
-        variant("max", json!({"thinking": {"type": "enabled", "budgetTokens": crate::json::num(max - 1.0)}})),
-        variant("high", json!({"thinking": {"type": "enabled", "budgetTokens": crate::json::num((max / 2.0).floor())}})),
-    ]
+    // Only Messages takes a thinking budget. Chat and Responses models keep the variants so a saved selection still
+    // resolves, but they send nothing (2.6.4).
+    let budget = |tokens: f64| {
+        if messages { json!({"thinking": {"type": "enabled", "budgetTokens": crate::json::num(tokens)}}) } else { json!({}) }
+    };
+    vec![variant("max", budget(max - 1.0)), variant("high", budget((max / 2.0).floor()))]
 }
 
 /// The Copilot API that serves a model.
@@ -255,6 +282,8 @@ pub enum Endpoint {
     Messages,
     Responses,
     Chat,
+    /// OpenAI Images (`/v1/images/generations`), for image models (2.6.4).
+    Images,
 }
 
 /// `routeFor`: the endpoint, native package and base URL for the Copilot API that serves a model.
@@ -265,16 +294,18 @@ pub struct Route {
     pub base_url: String,
 }
 
-/// `routeFor(modelID, advertised, root)`: Copilot serves Anthropic Messages under `/v1` and its OpenAI APIs at
-/// the root.
+/// `routeFor(modelID, advertised, root)`: Copilot serves Anthropic Messages and OpenAI Images under `/v1`, and its
+/// other OpenAI APIs at the root.
 pub fn route_for(model_id: &str, advertised: Option<Endpoint>, root: &str) -> Route {
     let endpoint = advertised.unwrap_or_else(|| fallback_endpoint(model_id));
     let package = match endpoint {
         Endpoint::Messages => "@opencode/ai/providers/anthropic",
         Endpoint::Responses => "@opencode/ai/providers/openai-compatible-responses",
         Endpoint::Chat => "@opencode/ai/providers/openai-compatible",
+        Endpoint::Images => "@opencode/ai/providers/openai-compatible/images",
     };
-    let base_url = if endpoint == Endpoint::Messages { format!("{root}/v1") } else { root.to_string() };
+    let base_url =
+        if matches!(endpoint, Endpoint::Messages | Endpoint::Images) { format!("{root}/v1") } else { root.to_string() };
     Route { endpoint, package, base_url }
 }
 
@@ -312,7 +343,8 @@ fn fallback_endpoint(model_id: &str) -> Endpoint {
 /// `billing.auto_discount`), with the account's Auto tiers as its variants. Any pool model may serve a session, so
 /// it shows the smallest window.
 pub fn auto_model(base_url: &str, remote: &Snapshot, tiers: &[String]) -> Option<ModelInfo> {
-    let pool: Vec<&RemoteModel> = remote.values().filter(|m| m.auto == Some(true) || m.auto_discount.is_some()).collect();
+    let pool: Vec<&RemoteModel> =
+        remote.values().filter(|m| is_chat(m)).filter(|m| m.auto == Some(true) || m.auto_discount.is_some()).collect();
     if pool.is_empty() {
         return None;
     }
@@ -334,6 +366,9 @@ pub fn auto_model(base_url: &str, remote: &Snapshot, tiers: &[String]) -> Option
 
 /// `build`: a catalog model from a remote entry, keeping a source template's identity and overlays.
 pub fn build(id: &str, remote: &RemoteModel, base_url: &str, previous: Option<&ModelInfo>) -> ModelInfo {
+    if !is_chat(remote) {
+        return build_image(id, remote, base_url, previous);
+    }
     let route = route_for(&remote.id, advertised(remote.supported_endpoints.as_deref()), base_url);
     let messages = route.endpoint == Endpoint::Messages;
     let vision = remote.vision.unwrap_or(false);
@@ -351,6 +386,26 @@ pub fn build(id: &str, remote: &RemoteModel, base_url: &str, previous: Option<&M
     if pdf {
         input.push("pdf".into());
     }
+    let mut overlay = Object::new();
+    overlay.insert("baseURL".into(), json!(route.base_url));
+    let mut model = base_model(id, remote, previous);
+    model.package = Some(route.package.into());
+    model.settings = merge_overlay(previous.and_then(|p| p.settings.as_ref()), Some(&overlay));
+    model.capabilities = Capabilities { tools: remote.tool_calls.unwrap_or(false), freeform: None, input, output: vec!["text".into()], temperature: None };
+    model.variants = variants(remote, messages);
+    model.enabled = remote.model_picker_enabled;
+    let prompt = remote.max_prompt_tokens.unwrap_or_default();
+    model.limit = Limit {
+        context: remote.max_context_window_tokens.unwrap_or(prompt) as i64,
+        input: Some(prompt as i64),
+        output: remote.max_output_tokens.unwrap_or_default() as i64,
+    };
+    model
+}
+
+/// The fields every Copilot model takes from its remote entry and template: identity, overlays, release date and
+/// prices.
+fn base_model(id: &str, remote: &RemoteModel, previous: Option<&ModelInfo>) -> ModelInfo {
     let prices = remote.prices.as_ref();
     // Copilot reports AIC per billing batch; the catalog stores USD per million tokens.
     let usd_per_million = match prices {
@@ -361,22 +416,14 @@ pub fn build(id: &str, remote: &RemoteModel, base_url: &str, previous: Option<&M
     let version = remote.version.strip_prefix(&prefix).unwrap_or(&remote.version);
     let previous_released = previous.map(|p| p.time.released).filter(|r| *r != 0.0 && !r.is_nan());
     let released = previous_released.or_else(|| crate::js_date::parse(version)).unwrap_or(0.0);
-    let mut overlay = Object::new();
-    overlay.insert("baseURL".into(), json!(route.base_url));
     let mut model = ModelInfo::default_for(PROVIDER_ID, id);
-    model.id = id.to_string();
     model.model_id = remote.id.clone();
-    model.provider_id = PROVIDER_ID.to_string();
     model.family = Some(previous.and_then(|p| p.family.clone()).unwrap_or_else(|| remote.family.clone()));
     model.name = previous.map(|p| p.name.clone()).unwrap_or_else(|| remote.name.clone());
-    model.package = Some(route.package.into());
-    model.settings = merge_overlay(previous.and_then(|p| p.settings.as_ref()), Some(&overlay));
     model.headers = previous.and_then(|p| p.headers.clone());
     model.body = previous.and_then(|p| p.body.clone());
     // Copilot's list has no field for mid-conversation effort changes, so the models.dev model's flags are kept.
     model.compatibility = previous.and_then(|p| p.compatibility.clone());
-    model.capabilities = Capabilities { tools: remote.tool_calls.unwrap_or(false), freeform: None, input, output: vec!["text".into()], temperature: None };
-    model.variants = variants(remote, messages);
     model.time = ModelTime { released: if released.is_finite() { released } else { 0.0 } };
     model.cost = vec![Cost {
         tier: None,
@@ -388,14 +435,46 @@ pub fn build(id: &str, remote: &RemoteModel, base_url: &str, previous: Option<&M
         },
     }];
     model.status = ModelStatus::Active;
-    model.enabled = remote.model_picker_enabled;
-    let prompt = remote.max_prompt_tokens.unwrap_or_default();
+    model
+}
+
+/// `build` of an image model (2.6.4, #72762): served on OpenAI Images, editing images when Copilot also serves
+/// `/v1/images/edits`. Copilot keeps image models out of its own chat picker; here they are listed by type, so they
+/// stay enabled.
+fn build_image(id: &str, remote: &RemoteModel, base_url: &str, previous: Option<&ModelInfo>) -> ModelInfo {
+    let route = route_for(&remote.id, Some(Endpoint::Images), base_url);
+    let edits = remote.supported_endpoints.as_ref().is_some_and(|e| e.iter().any(|x| x == "/v1/images/edits"));
+    let mut overlay = Object::new();
+    overlay.insert("baseURL".into(), json!(route.base_url));
+    let mut model = base_model(id, remote, previous);
+    model.kind = Some("image".into());
+    model.package = Some(route.package.into());
+    model.settings = merge_overlay(previous.and_then(|p| p.settings.as_ref()), Some(&overlay));
+    model.capabilities = Capabilities {
+        tools: false,
+        freeform: None,
+        input: if edits { vec!["text".into(), "image".into()] } else { vec!["text".into()] },
+        output: vec!["image".into()],
+        temperature: None,
+    };
+    model.variants = vec![];
+    model.enabled = true;
+    let prompt = remote.max_prompt_tokens;
     model.limit = Limit {
-        context: remote.max_context_window_tokens.unwrap_or(prompt) as i64,
-        input: Some(prompt as i64),
-        output: remote.max_output_tokens.unwrap_or_default() as i64,
+        context: remote.max_context_window_tokens.or(prompt).unwrap_or(0.0) as i64,
+        input: prompt.map(|p| p as i64),
+        output: remote.max_output_tokens.unwrap_or(0.0) as i64,
     };
     model
+}
+
+/// Generating images runs outside a session and skips the request hook, so image models carry the Copilot client and
+/// API-version headers themselves; the bearer token comes with the credential.
+pub fn image_headers(user_agent: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("User-Agent".into(), user_agent.into());
+    headers.insert("X-GitHub-Api-Version".into(), API_VERSION.into());
+    headers
 }
 
 /// `derive`: remote facts over the source templates. Templates whose API model is gone are dropped,
@@ -454,6 +533,8 @@ pub struct GithubCopilot {
     /// first refresh reads the account's current one, so an Enterprise login doesn't send its token to the public
     /// host while that refresh is still running (2.3.0, #63146).
     pub login: Option<String>,
+    /// `App.useragent(ctx.app)`, sent by image models ([`image_headers`]).
+    pub user_agent: String,
 }
 
 impl GithubCopilot {
@@ -474,19 +555,26 @@ impl CatalogPlugin for GithubCopilot {
         let base_url = self.state.base_url.clone().or_else(|| self.login.clone()).unwrap_or_else(|| DEFAULT_BASE_URL.into());
         if let Some(models) = &self.state.models {
             let existing: Vec<ModelInfo> = record.models.values().cloned().collect();
+            let images = image_headers(&self.user_agent);
             let mut derived = derive(&base_url, models, &existing);
+            for model in derived.iter_mut().filter(|m| m.kind.as_deref() == Some("image")) {
+                model.headers = merge_headers(Some(&images), model.headers.as_ref());
+            }
             // Until the account's tiers are known, offer the standard ones and let Copilot's router check them.
             let standard: Vec<String> = STANDARD_TIERS.iter().map(|t| t.to_string()).collect();
             derived.extend(auto_model(&base_url, models, self.state.tiers.as_deref().unwrap_or(&standard)));
             editor.add(record.provider.clone(), derived, self.state.connection.clone());
             return;
         }
-        // Without the live model list, the models.dev package says which Copilot API serves each model:
-        // Anthropic means Messages, OpenAI means Responses, and anything else falls back to the model ID.
+        // Without the live model list, the models.dev type and package say which Copilot API serves each model:
+        // image means Images, Anthropic means Messages, OpenAI means Responses, and anything else falls back to the
+        // model ID.
         let ids: Vec<String> = record.models.keys().cloned().collect();
+        let images = image_headers(&self.user_agent);
         for id in ids {
             editor.update_model(PROVIDER_ID, &id, |model| {
                 let advertised = match model.package.as_deref() {
+                    _ if model.kind.as_deref() == Some("image") => Some(Endpoint::Images),
                     Some("@opencode/ai/providers/anthropic") => Some(Endpoint::Messages),
                     Some("@opencode/ai/providers/openai") => Some(Endpoint::Responses),
                     _ => None,
@@ -496,6 +584,9 @@ impl CatalogPlugin for GithubCopilot {
                 let mut overlay = Object::new();
                 overlay.insert("baseURL".into(), json!(route.base_url));
                 model.settings = merge_overlay(model.settings.as_ref(), Some(&overlay));
+                if route.endpoint == Endpoint::Images {
+                    model.headers = merge_headers(Some(&images), model.headers.as_ref());
+                }
                 // models.dev lists PDF input for Gemini, which Copilot serves only on /chat/completions, and that API
                 // rejects PDF parts (2.5.1, #69148).
                 if route.endpoint == Endpoint::Chat {
@@ -568,8 +659,12 @@ mod tests {
         // No advertised endpoint: by model id (`haiku` → Chat Completions).
         assert_eq!(model.package.as_deref(), Some("@opencode/ai/providers/openai-compatible"));
         assert_eq!(serde_json::to_value(&model.settings).unwrap(), json!({"baseURL": "http://x"}));
+        // 2.6.4: only Messages takes a thinking budget; other routes keep the variants and send nothing.
+        assert_eq!(serde_json::to_value(&model.variants).unwrap(), json!([{"id": "max", "settings": {}}, {"id": "high", "settings": {}}]));
+        let budget = decode_model(&remote("haiku", json!({"supported_endpoints": ["/v1/messages"],
+            "capabilities": {"supports": {"max_thinking_budget": 32000}}}))).unwrap();
         assert_eq!(
-            serde_json::to_value(&model.variants).unwrap(),
+            serde_json::to_value(&build("haiku", &budget, "http://x", None).variants).unwrap(),
             json!([{"id": "max", "settings": {"thinking": {"type": "enabled", "budgetTokens": 31999}}},
                    {"id": "high", "settings": {"thinking": {"type": "enabled", "budgetTokens": 16000}}}])
         );
@@ -592,6 +687,73 @@ mod tests {
         );
         assert_eq!(model.package.as_deref(), Some("@opencode/ai/providers/openai-compatible-responses"));
         assert_eq!(model.variants[0].settings, json!({"reasoningEffort": "low", "reasoningSummary": "auto", "include": ["reasoning.encrypted_content"]}).as_object().cloned());
+    }
+
+    /// provider-github-copilot.test.ts "exposes discovered Copilot image models, sends /v1 image requests with Copilot
+    /// headers, and keeps Auto on chat" (2.6.4, #72762).
+    #[test]
+    fn builds_image_models_on_the_images_api_and_keeps_auto_on_chat() {
+        let image = json!({
+            "model_picker_enabled": false, "auto": true, "id": "gpt-image-2.5-flare", "name": "GPT Image 2.5 Flare",
+            "version": "gpt-image-2.5-flare", "supported_endpoints": ["/v1/images/generations", "/v1/images/edits"],
+            "billing": {"auto_discount": 0.1},
+            "capabilities": {"type": "image", "family": "gpt-image-2.5-flare", "limits": {"max_prompt_tokens": 32000}, "supports": {}},
+        });
+        let mut generations = image.clone();
+        generations["id"] = json!("gpt-image-gen");
+        generations["supported_endpoints"] = json!(["/v1/images/generations"]);
+        let mut unserved = image.clone();
+        unserved["id"] = json!("gpt-image-unserved");
+        unserved["supported_endpoints"] = json!(["/chat/completions"]);
+        let chat = remote("gpt-5", json!({"is_chat_fallback": true, "supported_endpoints": ["/responses"], "capabilities": {"type": "chat"}}));
+        let snapshot = decode_snapshot(&json!({"data": [image, generations, unserved, chat]})).unwrap();
+        // An image model Copilot doesn't serve on /v1/images/generations is not usable.
+        assert_eq!(snapshot.keys().collect::<Vec<_>>(), ["gpt-image-2.5-flare", "gpt-image-gen", "gpt-5"]);
+        let model = build("gpt-image-2.5-flare", &snapshot["gpt-image-2.5-flare"], "https://api.business.githubcopilot.com", None);
+        assert_eq!(model.kind.as_deref(), Some("image"));
+        assert_eq!(model.package.as_deref(), Some("@opencode/ai/providers/openai-compatible/images"));
+        assert_eq!(serde_json::to_value(&model.settings).unwrap(), json!({"baseURL": "https://api.business.githubcopilot.com/v1"}));
+        assert_eq!(model.capabilities.input, ["text", "image"]);
+        assert_eq!(model.capabilities.output, ["image"]);
+        assert!(!model.capabilities.tools);
+        assert!(model.variants.is_empty());
+        // Copilot keeps image models out of its chat picker; they are listed by type, so they stay enabled.
+        assert!(model.enabled);
+        assert_eq!(model.limit, Limit { context: 32000, input: Some(32000), output: 0 });
+        let generations = build("gpt-image-gen", &snapshot["gpt-image-gen"], "http://x", None);
+        assert_eq!(generations.capabilities.input, ["text"]);
+        // Auto pools chat models only.
+        let auto = auto_model("http://x", &snapshot, &[]);
+        assert!(auto.is_none());
+        assert!(!is_chat(&snapshot["gpt-image-2.5-flare"]));
+        assert!(is_chat(&snapshot["gpt-5"]));
+
+        // The plugin gives image models the Copilot client and API-version headers; a configured header wins.
+        let mut editor = ProviderEditor::new();
+        let mut info = super::super::types::ProviderInfo::empty(PROVIDER_ID);
+        info.package = "@opencode/ai/providers/openai-compatible".into();
+        let mut configured = ModelInfo::default_for(PROVIDER_ID, "gpt-image-gen");
+        configured.kind = Some("image".into());
+        configured.headers = Some([("X-GitHub-Api-Version".to_string(), "2026-09-01".to_string())].into_iter().collect());
+        editor.add(info, vec![configured], None);
+        let state = State {
+            base_url: Some("http://x".into()),
+            token: Some("t".into()),
+            models: Some(Arc::new(snapshot)),
+            tiers: None,
+            connection: Some("credential:c".into()),
+        };
+        GithubCopilot { state, login: None, user_agent: "opencode/test/1.0.0/cli".into() }.providers(&mut editor);
+        let record = editor.get(PROVIDER_ID).unwrap();
+        assert_eq!(
+            serde_json::to_value(&record.models["gpt-image-2.5-flare"].headers).unwrap(),
+            json!({"User-Agent": "opencode/test/1.0.0/cli", "X-GitHub-Api-Version": API_VERSION})
+        );
+        assert_eq!(
+            serde_json::to_value(&record.models["gpt-image-gen"].headers).unwrap(),
+            json!({"User-Agent": "opencode/test/1.0.0/cli", "X-GitHub-Api-Version": "2026-09-01"})
+        );
+        assert_eq!(record.models["gpt-5"].headers, None);
     }
 
     fn copilot_editor() -> ProviderEditor {
@@ -621,7 +783,7 @@ mod tests {
         };
         let route = |credential: Option<crate::credentials::CredentialValue>| {
             let mut editor = copilot_editor();
-            GithubCopilot { state: State::default(), login: GithubCopilot::login_base_url(credential.as_ref()) }.providers(&mut editor);
+            GithubCopilot { state: State::default(), login: GithubCopilot::login_base_url(credential.as_ref()), user_agent: String::new() }.providers(&mut editor);
             let settings = editor.get(PROVIDER_ID).unwrap().models["gpt-5.4"].settings.clone();
             serde_json::to_value(settings).unwrap()["baseURL"].clone()
         };
@@ -635,7 +797,7 @@ mod tests {
         // The loaded endpoint wins once the first refresh read it.
         let mut editor = copilot_editor();
         let state = State { base_url: Some("https://loaded.test".into()), ..State::default() };
-        GithubCopilot { state, login: Some("https://login.test".into()) }.providers(&mut editor);
+        GithubCopilot { state, login: Some("https://login.test".into()), user_agent: String::new() }.providers(&mut editor);
         assert_eq!(serde_json::to_value(&editor.get(PROVIDER_ID).unwrap().models["gpt-5.4"].settings).unwrap()["baseURL"], json!("https://loaded.test"));
     }
 
@@ -643,7 +805,7 @@ mod tests {
     fn without_a_list_models_follow_their_models_dev_package() {
         // No connection: the default API base. Anthropic means Messages, OpenAI Responses, else by model id.
         let mut editor = copilot_editor();
-        GithubCopilot { state: State::default(), login: None }.providers(&mut editor);
+        GithubCopilot { state: State::default(), login: None, user_agent: String::new() }.providers(&mut editor);
         let record = editor.get(PROVIDER_ID).unwrap();
         let claude = &record.models["claude-sonnet-4.6"];
         assert_eq!(claude.package.as_deref(), Some("@opencode/ai/providers/anthropic"));
@@ -655,7 +817,7 @@ mod tests {
         // A connection whose model sync failed: its API base for every model (`/v1` for Messages).
         let mut editor = copilot_editor();
         let state = State { base_url: Some("http://x".into()), token: Some("t".into()), models: None, tiers: None, connection: Some("credential:c".into()) };
-        GithubCopilot { state, login: None }.providers(&mut editor);
+        GithubCopilot { state, login: None, user_agent: String::new() }.providers(&mut editor);
         let record = editor.get(PROVIDER_ID).unwrap();
         assert_eq!(serde_json::to_value(&record.models["claude-sonnet-4.6"].settings).unwrap(), json!({"baseURL": "http://x/v1"}));
         assert_eq!(serde_json::to_value(&record.models["gpt-5.4"].settings).unwrap(), json!({"baseURL": "http://x"}));
@@ -712,7 +874,7 @@ mod tests {
         // The synced catalog lists it after the derived models.
         let mut editor = copilot_editor();
         let state = State { base_url: Some("http://x".into()), token: None, models: Some(Arc::new(snapshot)), tiers: None, connection: None };
-        GithubCopilot { state, login: None }.providers(&mut editor);
+        GithubCopilot { state, login: None, user_agent: String::new() }.providers(&mut editor);
         let record = editor.get(PROVIDER_ID).unwrap();
         assert_eq!(record.models.keys().collect::<Vec<_>>(), vec!["routed", "other", "fallback", "auto"]);
         // Until the account's tiers are known, the standard ones are offered (2.5.1, #63093).
@@ -735,7 +897,7 @@ mod tests {
         assert_eq!(auto.variants.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), ["efficiency", "intelligence"]);
         let mut editor = copilot_editor();
         let state = State { base_url: Some("http://x".into()), models: Some(Arc::new(snapshot)), tiers: Some(tiers), ..State::default() };
-        GithubCopilot { state, login: None }.providers(&mut editor);
+        GithubCopilot { state, login: None, user_agent: String::new() }.providers(&mut editor);
         let record = editor.get(PROVIDER_ID).unwrap();
         let variants: Vec<&str> = record.models["auto"].variants.iter().map(|v| v.id.as_str()).collect();
         assert_eq!(variants, ["efficiency", "intelligence"]);
@@ -787,7 +949,7 @@ mod tests {
             model.capabilities.input = vec!["text".into(), "image".into(), "pdf".into()];
         }
         editor.add(record.provider.clone(), models, None);
-        GithubCopilot { state: State::default(), login: None }.providers(&mut editor);
+        GithubCopilot { state: State::default(), login: None, user_agent: String::new() }.providers(&mut editor);
         let record = editor.get(PROVIDER_ID).unwrap();
         assert_eq!(record.models["gemini-3.8-flash"].package.as_deref(), Some("@opencode/ai/providers/openai-compatible"));
         assert_eq!(record.models["gemini-3.8-flash"].capabilities.input, ["text", "image"]);
@@ -800,7 +962,7 @@ mod tests {
         let mut editor = copilot_editor();
         let snapshot = decode_snapshot(&json!({"data": [remote("gpt-5.4", json!({"supported_endpoints": ["/responses"]})), remote("new", json!({}))]})).unwrap();
         let state = State { base_url: Some("http://x".into()), token: None, models: Some(Arc::new(snapshot)), tiers: None, connection: Some("credential:c".into()) };
-        GithubCopilot { state, login: None }.providers(&mut editor);
+        GithubCopilot { state, login: None, user_agent: String::new() }.providers(&mut editor);
         let record = editor.get(PROVIDER_ID).unwrap();
         assert_eq!(record.models.keys().collect::<Vec<_>>(), vec!["gpt-5.4", "new"]);
         assert_eq!(record.source_connection.as_deref(), Some("credential:c"));

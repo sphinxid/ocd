@@ -491,13 +491,15 @@ fn take(fake: Arc<Fake>) -> Fake {
 #[test]
 fn integrations_match_upstream() {
     let list = integrations();
-    assert_eq!(list.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["exa", "firecrawl", "parallel", "tavily", "tinyfish"]);
+    assert_eq!(list.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["exa", "firecrawl", "parallel", "perplexity", "tavily", "tinyfish"]);
     assert_eq!(list[1].name, "Firecrawl");
+    assert_eq!(list[3].name, "Perplexity");
+    assert_eq!(list[3].methods, vec![IntegrationMethod::Key, IntegrationMethod::Env { names: vec!["PERPLEXITY_API_KEY".into()] }]);
     assert_eq!(
         list[1].methods,
         vec![IntegrationMethod::Key, IntegrationMethod::Env { names: vec!["FIRECRAWL_API_KEY".into()] }]
     );
-    assert_eq!(list[4].name, "TinyFish");
+    assert_eq!(list[5].name, "TinyFish");
 }
 
 #[test]
@@ -575,6 +577,18 @@ fn mcp_parse_response_variants() {
     assert_eq!(parse_response("data: {\"error\":1}", decode).unwrap(), None);
     assert_eq!(parse_response(r#"{"jsonrpc":"2.0","id":1,"error":{}}"#, decode).unwrap_err(), "MCP request failed");
     assert_eq!(parse_response(r#"{"jsonrpc":"2.0","id":1}"#, decode).unwrap(), None);
+}
+
+/// websearch.test.ts "reads compact and multiline SSE data fields as complete MCP responses" (2.6.4).
+#[test]
+fn mcp_parse_response_reads_complete_sse_events() {
+    let decode = |v: &Value| v.get("value").and_then(Value::as_str).map(String::from).ok_or_else(|| "[\"value\"]\n  Missing key".to_string());
+    let compact = "data:{\"id\":1,\"result\":{\"value\":\"compact\"}}\n\n";
+    let multiline = "event: message\r\ndata: {\"id\":1,\r\ndata:\"result\":{\"value\":\"split\"}}\r\n\r\n";
+    assert_eq!(parse_response(compact, decode).unwrap(), Some("compact".to_string()));
+    assert_eq!(parse_response(multiline, decode).unwrap(), Some("split".to_string()));
+    assert_eq!(parse_response(compact.trim_end(), decode).unwrap(), Some("compact".to_string()));
+    assert_eq!(http::sse_events("data: a\ndata: b\n\nevent: x\n\ndata\n\n: comment\ndata: c"), ["a\nb", ""].map(String::from));
 }
 
 /// websearch.test.ts "skips notifications and requests sent ahead of the response (#61887)".
@@ -1166,7 +1180,70 @@ async fn console_provider_request_and_mismatch() {
 async fn service_registers_builtins_in_plugin_order() {
     let service = WebSearch::new(Arc::new(FakeStore::default()), reqwest::Client::new());
     let ids: Vec<_> = service.data.read().providers.iter().map(|p| p.info().id).collect();
-    assert_eq!(ids, vec!["exa", "firecrawl", "parallel", "tavily", "tinyfish"]);
+    assert_eq!(ids, vec!["exa", "firecrawl", "parallel", "perplexity", "tavily", "tinyfish"]);
+    // Perplexity is listed only while a key is connected.
     let names: Vec<_> = service.providers().await.into_iter().map(|p| p.name).collect();
     assert_eq!(names, vec!["Exa", "Firecrawl", "Parallel", "Tavily", "TinyFish"]);
+}
+
+/// websearch.test.ts "offers Perplexity web search only while a key is connected" (2.6.4).
+#[tokio::test]
+async fn perplexity_is_offered_only_while_a_key_is_connected() {
+    let body = serde_json::json!({"id": "search_1", "results": [
+        {"url": "https://effect.website", "title": "Effect", "snippet": "Effect documentation", "date": "2026-07-25", "last_updated": "2026-07-26"},
+        {"url": "https://effect.website/docs", "title": "Effect Docs", "snippet": "Getting started", "last_updated": "2026-07-26"},
+    ]});
+    let server = mock(200, body.to_string(), "content-type: application/json\r\n").await;
+    let store = Arc::new(FakeStore::default());
+    let service = WebSearch::empty(store.clone());
+    service.add_provider(Arc::new(
+        PerplexityProvider::new(reqwest::Client::new(), store.clone(), ua()).with_endpoint(format!("{}/search", server.url)),
+    ));
+    assert!(service.providers().await.is_empty());
+    assert_eq!(
+        service.query("effect typescript", Some("perplexity"), None, &|_| {}).await.unwrap_err(),
+        WebSearchError::ProviderNotFound("perplexity".into())
+    );
+    // An empty key is no key.
+    store.keys.lock().insert("perplexity".into(), String::new());
+    assert!(service.providers().await.is_empty());
+
+    store.keys.lock().insert("perplexity".into(), "perplexity-secret".into());
+    assert_eq!(service.providers().await, vec![ProviderInfo { id: "perplexity".into(), name: "Perplexity".into() }]);
+    let output = service.query("effect typescript", Some("perplexity"), None, &|_| {}).await.unwrap();
+    assert_eq!(output.provider_id, "perplexity");
+    assert_eq!(
+        output.results,
+        vec![
+            SearchResult {
+                url: "https://effect.website".into(),
+                title: Some("Effect".into()),
+                content: Some("Effect documentation".into()),
+                published: js_date_parse("2026-07-25"),
+            },
+            SearchResult {
+                url: "https://effect.website/docs".into(),
+                title: Some("Effect Docs".into()),
+                content: Some("Getting started".into()),
+                published: None,
+            },
+        ]
+    );
+    let requests = server.requests.lock().clone();
+    assert_eq!(requests[0].path, "/search");
+    assert_eq!(requests[0].headers["authorization"], "Bearer perplexity-secret");
+    assert_eq!(requests[0].headers["x-pplx-integration"], "opencode/1.0");
+    assert_eq!(requests[0].body, serde_json::json!({"query": "effect typescript", "max_results": 8}));
+
+    // A key removed while the search starts fails it before a request is sent, and the provider leaves the list.
+    let removing = store.clone();
+    let error = service
+        .query("after disconnect", Some("perplexity"), None, &move |_| {
+            removing.keys.lock().remove("perplexity");
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(request_provider(&error), "perplexity");
+    assert_eq!(server.requests.lock().len(), 1);
+    assert!(service.providers().await.is_empty());
 }

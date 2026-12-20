@@ -260,12 +260,13 @@ Each provider is normalized into two lists (2.5.1, #69456): its models as a rele
 models has service tiers, the list where each tier is a model of its own marked as a speed of it (`model_speeds`).
 A price for a while below the price on the day it ends is a promotion (`model_promotions`); `view` picks the list and
 drops the promotions as the flags ask. The catalog a fresh install boots from is `assets/models-dev/compiled.json`, the
-compiled snapshot the 2.5.1 release binary embeds (#67369: the catalog its build fetched, normalized and gzipped, with
-the dated prices and promotions applied for the current UTC day); `assets/models-dev/snapshot.txt`, 2.4.6's raw
-catalog (#68583, unchanged in 2.5.1), stays as the normalization tests' input. `tests/catalog_models_dev_upstream.rs`
-compares the normalization of that snapshot, the v1 fixture and edge cases (both lists) with upstream's own
-`decodeSnapshot` and `decodeSnapshotForCompile`, and the decoding of the compiled catalog with its
-`decodeCompiledSnapshot` (run with Bun on the 2.5.1 checkout).
+compiled snapshot the 2.6.4 release binary embeds (#67369: the catalog its build fetched, normalized and gzipped, with
+the dated prices and promotions applied for the current UTC day); `assets/models-dev/snapshot.txt`, 2.6.4's raw
+catalog (#68583), stays as the normalization tests' input. 2.6.4's v9 shape adds the ChatGPT plan lists' modalities,
+`experimental.defaultVariant`, `speech` models and `realtime`. `tests/catalog_models_dev_upstream.rs` compares the
+normalization of that snapshot, the v1 fixture and edge cases (both lists) with upstream's own `decodeSnapshot` and
+`decodeSnapshotForCompile`, and the decoding of the compiled catalog with its `decodeCompiledSnapshot` (run with Bun
+on the 2.6.4 checkout).
 
 `catalog::transforms::ProviderTransforms` holds the provider transforms of the Amazon Bedrock (ambient AWS
 configuration enables the provider; `region` and `endpoint`), Google Vertex (project, location, `${GOOGLE_VERTEX_*}`

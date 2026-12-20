@@ -283,6 +283,11 @@ fn decode_provider(value: &Value) -> Result<Provider<'_>, ()> {
 pub fn to_v2(catalog: &Object) -> Object {
     let mut out = Object::new();
     for (key, value) in catalog {
+        // A catalog mixing both shapes keeps its v2 providers as they are (2.6.4).
+        if !matches!(value.get("npm"), Some(Value::String(_))) {
+            out.insert(key.clone(), value.clone());
+            continue;
+        }
         let Ok(provider) = decode_provider(value) else { continue };
         let mut models = Object::new();
         for (id, value) in provider.models {

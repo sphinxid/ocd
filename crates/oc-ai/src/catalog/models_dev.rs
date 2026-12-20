@@ -25,20 +25,19 @@ use std::time::Duration;
 pub const DEFAULT_SOURCE: &str = "https://models.opencode.ai";
 /// KV key for the default source. Versioned so an entry cached for another catalog query or format is never read: v1
 /// was the v1 API, v2 had no realtime models, v3 no embedding or transcription models, v4 stored raw JSON bodies, v5 had
-/// no speeds, v6 no promotions, v7 only stored subscription model IDs, v8 omitted declared effort defaults. (2.6.4's v8
-/// and v9 catalog shapes come with S8 of the 2.6.4 catch-up; the key moves with S0.)
+/// no speeds, v6 no promotions, v7 only stored subscription model IDs, v8 omitted declared effort defaults.
 pub const DEFAULT_CACHE_KEY: &str = "models-dev:v9:catalog";
 /// Cache freshness and refresh interval.
 pub const TTL: Duration = Duration::from_secs(5 * 60);
 /// Fetch timeout (covers retries).
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A raw snapshot of the catalog at [`CATALOG_PATH`] (2.4.6's `models-dev/snapshot.txt`, #68583), the input of the
+/// A raw snapshot of the catalog at [`CATALOG_PATH`] (2.6.4's `models-dev/snapshot.txt`, #70566), the input of the
 /// normalization tests and parity scenarios. Upstream keeps such a text in its tree for development and tests too
 /// (`models-dev/snapshot.txt`); the catalog ocd boots from is [`COMPILED`].
 pub const SNAPSHOT: &str = include_str!("../../../../assets/models-dev/snapshot.txt");
 
-/// The bundled catalog: the `ModelsDev.CompiledSnapshot` the 2.5.1 release binary embeds (#67369), as JSON. A release
+/// The bundled catalog: the `ModelsDev.CompiledSnapshot` the 2.6.4 release binary embeds (#67369), as JSON. A release
 /// build fetches models.dev, normalizes it and gzips the result, so boot skips normalization: `base` is the base64 of
 /// the gzipped snapshots (each provider's models, and with #69456 its `speeds` list when it has one), and `dateCosts`
 /// the dated prices and promotions, applied for the current UTC day.
@@ -54,17 +53,33 @@ pub struct Snapshot {
     /// "gpt-5.5"), when that differs from `models` (2.5.1, #69456). Read through [`view`] with `speeds`.
     pub speeds: Option<Arc<Vec<ModelInfo>>>,
     pub environment: Vec<String>,
-    /// On `openai` only: the model IDs (modes included) each ChatGPT subscription sign-in can use; see
-    /// [`OPENAI_SUBSCRIPTIONS`].
-    pub subscriptions: Option<IndexMap<String, Vec<String>>>,
+    /// On `openai` only: models and modes for each ChatGPT subscription sign-in (2.6.4, #70811: with their
+    /// modalities); see [`OPENAI_SUBSCRIPTIONS`].
+    pub subscriptions: Option<IndexMap<String, Vec<SubscriptionModel>>>,
+}
+
+/// One model (or mode, `<id>-<mode>`) of a ChatGPT subscription sign-in (`SubscriptionModel`, 2.6.4).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SubscriptionModel {
+    pub id: String,
+    /// The modalities the sign-in serves the model with, as broad kinds; unset when models.dev lists none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modalities: Option<Modalities>,
+}
+
+/// `Pick<Model.Capabilities, "input" | "output">`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Modalities {
+    pub input: Vec<String>,
+    pub output: Vec<String>,
 }
 
 impl Snapshot {
-    /// The model IDs models.dev lists for one OpenAI subscription sign-in (`openai-codex`, `openai-chatgpt`) in a
+    /// The models models.dev lists for one OpenAI subscription sign-in (`openai-codex`, `openai-chatgpt`) in a
     /// catalog. `None` when the catalog has no list for it (a cache or bundled snapshot from before it was added, or
     /// a custom mirror) or the list is empty, so callers fall back to their own rules: an empty list is treated as
     /// missing, so a bad catalog edit can't hide every model (`OpenAISubscriptionModels.track`).
-    pub fn subscription(data: &[Snapshot], list: &str) -> Option<Vec<String>> {
+    pub fn subscription(data: &[Snapshot], list: &str) -> Option<Vec<SubscriptionModel>> {
         data.iter()
             .find(|s| s.info.id == "openai")
             .and_then(|s| s.subscriptions.as_ref())
@@ -103,7 +118,7 @@ pub fn body_digest(text: &str) -> String {
 
 /// The model types opencode keeps (`TYPES`). Only chat models are offered for sessions; the others
 /// are listed by type, realtime ones that answer in speech also as voice models.
-pub const TYPES: &[&str] = &["chat", "decision", "image", "video", "realtime", "embedding", "transcription"];
+pub const TYPES: &[&str] = &["chat", "decision", "image", "video", "realtime", "embedding", "transcription", "speech"];
 
 /// Temporary stopgap until the official v2 models.dev API, which returns these by default: the ChatGPT subscription
 /// sign-ins (Codex, Sign in with ChatGPT) serve a subset of OpenAI's models. models.dev lists each as a provider it
@@ -113,7 +128,7 @@ pub const OPENAI_SUBSCRIPTIONS: &[&str] = &["openai-codex", "openai-chatgpt"];
 
 /// `catalogPath`: the experimental v2 API, limited to the model types opencode keeps, with the hidden OpenAI
 /// subscription lists included.
-pub const CATALOG_PATH: &str = "/experimental/v2.0/api.json?type=chat,decision,image,video,realtime,embedding,transcription&include=openai-codex,openai-chatgpt";
+pub const CATALOG_PATH: &str = "/experimental/v2.0/api.json?type=chat,decision,image,video,realtime,embedding,transcription,speech&include=openai-codex,openai-chatgpt";
 
 type Decoded<T> = Result<T, String>;
 
@@ -406,6 +421,9 @@ struct SourceModel {
     output: Vec<String>,
     tools: bool,
     reasoning: ConfigReasoning,
+    /// `capabilities.reasoning.default` (2.6.4, #71509): the provider's default effort, read only when reasoning is
+    /// supported.
+    reasoning_default: Option<Value>,
     temperature: Option<bool>,
     /// `capabilities.service_tier`: the faster and slower ways the provider serves the model, such as "priority" or
     /// "flex". A value that isn't a list of strings fails the model, as upstream's schema does.
@@ -448,6 +466,11 @@ fn d_model(value: &Value) -> Decoded<SourceModel> {
         output: d_strings(modalities.get("output"), "[\"modalities\"][\"output\"]")?,
         tools: d_bool(tools.get("supported"), "[\"capabilities\"][\"tools\"][\"supported\"]")?,
         reasoning: d_reasoning(capabilities.get("reasoning"), "[\"capabilities\"][\"reasoning\"]")?,
+        reasoning_default: capabilities
+            .get("reasoning")
+            .filter(|r| r.get("supported") == Some(&Value::Bool(true)))
+            .and_then(|r| r.get("default"))
+            .cloned(),
         temperature: d_opt_bool(capabilities.get("temperature"), "[\"capabilities\"][\"temperature\"]")?,
         service_tier: match capabilities.get("service_tier") {
             None => None,
@@ -576,11 +599,16 @@ pub const BUILDS_OWN_URL: &[&str] = &[
     "@opencode/ai/providers/cloudflare-workers-ai/images",
     "@opencode/ai/providers/google-vertex/gemini",
     "@opencode/ai/providers/google-vertex/images",
+    "@opencode/ai/providers/google-vertex/interactions-images",
     "@opencode/ai/providers/google-vertex/messages",
     "aisdk:@jerome-benoit/sap-ai-provider-v2",
     "aisdk:@jerome-benoit/sap-ai-provider",
     "aisdk:watsonx-ai-provider",
 ];
+
+/// The Interactions image entrypoints (2.6.4, #69944): an image model may name them instead of `…/images`.
+const INTERACTIONS_IMAGE_PACKAGES: &[&str] =
+    &["@opencode/ai/providers/google/interactions-images", "@opencode/ai/providers/google-vertex/interactions-images"];
 
 /// Compatible packages are told the real host, so requests and saved provider state carry its ID.
 const COMPATIBLE: &[&str] = &["@opencode/ai/providers/openai-compatible", "@opencode/ai/providers/anthropic-compatible"];
@@ -603,9 +631,10 @@ fn truthy(value: &Option<String>) -> bool {
 
 /// `route(providerID, model)`: a chat model uses its `recommended_api` when that API is usable (2.4.5; never on
 /// `google-vertex`, whose Gemini models stay on generate-content), else its first API with a package. Other types
-/// (image, decision…) only run through the opencode entrypoint for their type (`providers/<P>/images`) that this
-/// build can load, and are skipped without one. A realtime model keeps its first API with no package, and a
-/// transcription model its `transcriptions` API's protocol entrypoint.
+/// (image, decision…) only run through the opencode entrypoint for their type (`providers/<P>/images`, or for speech
+/// `providers/<P>/speech`) that this build can load, and are skipped without one; an image model may also name an
+/// Interactions image entrypoint (2.6.4). A realtime model keeps its first API with no package. A transcription model
+/// prefers its `transcriptions` API's entrypoint and otherwise runs through a `chat-completions` one (2.6.4, #72688).
 fn route(provider_id: &str, model: &SourceModel, unknown: &mut IndexSet<String>) -> Option<Route> {
     let apis: Vec<(String, SourceApi, Option<String>)> = model
         .api
@@ -616,30 +645,50 @@ fn route(provider_id: &str, model: &SourceModel, unknown: &mut IndexSet<String>)
             (protocol, api, opencodeai)
         })
         .collect();
-    let bare = |protocol: &str, package: Option<String>, api: &SourceApi| Route {
-        protocol: protocol.to_string(),
-        package,
-        freeform: None,
-        base_url: api.base_url.clone().filter(|u| !u.is_empty()),
-        compatibility: None,
+    // An empty base_url is how models.dev says it has no URL for the API.
+    let url = |package: &str, api: &SourceApi| {
+        if BUILDS_OWN_URL.contains(&package) { None } else { api.base_url.clone().filter(|u| !u.is_empty()) }
     };
     // A voice session starts through the model's first API, by the API's name, with no package.
     if model.kind == "realtime" {
         let (protocol, api, _) = apis.first()?;
-        return Some(bare(protocol, None, api));
+        return Some(Route {
+            protocol: protocol.clone(),
+            package: None,
+            freeform: None,
+            base_url: api.base_url.clone().filter(|u| !u.is_empty()),
+            compatibility: None,
+        });
     }
-    // A transcription model names the transcription protocol of its `transcriptions` API
-    // (`protocols/openai-transcription`), which isn't a provider package: it's kept for the model's caller to load.
     if model.kind == "transcription" {
-        let (_, api, _) = apis.iter().find(|(protocol, api, _)| protocol == "transcriptions" && truthy(&api.opencodeai))?;
-        return Some(bare("transcriptions", api.opencodeai.clone(), api));
+        if let Some((_, api, Some(package))) = apis.iter().find(|(protocol, _, o)| protocol == "transcriptions" && truthy(o)) {
+            return Some(Route {
+                protocol: "transcriptions".into(),
+                package: Some(package.clone()),
+                freeform: None,
+                base_url: api.base_url.clone().filter(|u| !u.is_empty()),
+                compatibility: None,
+            });
+        }
+        let (_, api, package) = apis.iter().find(|(protocol, _, o)| protocol == "chat-completions" && truthy(o))?;
+        let package = package.clone()?;
+        return Some(Route {
+            protocol: "chat-completions".into(),
+            base_url: url(&package, api),
+            package: Some(package),
+            freeform: None,
+            compatibility: route_compatibility(api),
+        });
     }
-    let suffix = format!("/{}s", model.kind);
+    // An entrypoint is named for its type's plural, but speech is its own plural (`providers/<P>/speech`).
+    let suffix = if model.kind == "speech" { "/speech".to_string() } else { format!("/{}s", model.kind) };
     let eligible = |(_, api, opencodeai): &(String, SourceApi, Option<String>)| {
         if model.kind == "chat" {
             truthy(opencodeai) || truthy(&api.aisdk)
         } else {
-            opencodeai.as_deref().is_some_and(|o| o.ends_with(&suffix))
+            opencodeai.as_deref().is_some_and(|o| {
+                o.ends_with(&suffix) || (model.kind == "image" && INTERACTIONS_IMAGE_PACKAGES.contains(&o))
+            })
         }
     };
     // 2.4.5 (#67250): the model's `recommended_api` wins when eligible. Vertex needs separate handling for location
@@ -664,6 +713,12 @@ fn route(provider_id: &str, model: &SourceModel, unknown: &mut IndexSet<String>)
     if package.is_empty() {
         return None;
     }
+    let freeform = api.freeform.as_ref().map(|names| names.iter().filter_map(|name| FreeformFormat::parse(name)).collect());
+    Some(Route { base_url: url(&package, &api), compatibility: route_compatibility(&api), protocol, package: Some(package), freeform })
+}
+
+/// `routeCompatibility(api)`: what an API's `compatibility` and `capabilities` say about requests, when anything.
+fn route_compatibility(api: &SourceApi) -> Option<Compatibility> {
     let compatibility = Compatibility {
         reasoning_field: api.reasoning_field.clone().filter(|f| !f.is_empty()),
         max_tokens_field: api
@@ -677,15 +732,12 @@ fn route(provider_id: &str, model: &SourceModel, unknown: &mut IndexSet<String>)
         supports_system_updates: (api.system_updates == Some(true)).then_some(true),
         ..Default::default()
     };
-    let has_compatibility = compatibility.reasoning_field.is_some()
+    let any = compatibility.reasoning_field.is_some()
         || compatibility.max_tokens_field.is_some()
         || compatibility.media_input.is_some()
         || compatibility.supports_effort_updates.is_some()
         || compatibility.supports_system_updates.is_some();
-    // An empty base_url is how models.dev says it has no URL for the API.
-    let base_url = if BUILDS_OWN_URL.contains(&package.as_str()) { None } else { api.base_url.clone().filter(|u| !u.is_empty()) };
-    let freeform = api.freeform.as_ref().map(|names| names.iter().filter_map(|name| FreeformFormat::parse(name)).collect());
-    Some(Route { protocol, package: Some(package), freeform, base_url, compatibility: has_compatibility.then_some(compatibility) })
+    any.then_some(compatibility)
 }
 
 /// `mostCommon(values)`: the most frequent value, the first seen on ties.
@@ -1069,6 +1121,11 @@ fn modality(value: &str) -> String {
     if matches!(kind, "text" | "image" | "audio" | "video") { kind.into() } else { value.into() }
 }
 
+/// `modelModalities(values)`: both lists as broad kinds.
+fn model_modalities(input: &[String], output: &[String]) -> Modalities {
+    Modalities { input: modalities(input), output: modalities(output) }
+}
+
 fn modalities(values: &[String]) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for value in values.iter().map(|v| modality(v)) {
@@ -1097,6 +1154,23 @@ struct ModelInput {
     promotion: Option<ModelPromotion>,
 }
 
+/// `defaultVariant(reasoning, variants)` (2.6.4, #71509): a catalog can declare a default the selected API doesn't
+/// expose, so only a variant the model offers is advertised. An effort default names its variant; a toggle default is
+/// `thinking` or `none`.
+fn default_variant(model: &SourceModel, variants: &[Variant]) -> Option<String> {
+    if !model.reasoning.supported {
+        return None;
+    }
+    let default = model.reasoning_default.as_ref()?.as_object()?;
+    let id = match (default.get("type").and_then(Value::as_str)?, default.get("value")?) {
+        ("effort", Value::String(value)) => value.as_str(),
+        ("toggle", Value::Bool(true)) => "thinking",
+        ("toggle", Value::Bool(false)) => "none",
+        _ => return None,
+    };
+    variants.iter().find(|variant| variant.id == id).map(|variant| variant.id.clone())
+}
+
 fn model_info(provider_id: &str, provider: &ProviderDefaults<'_>, id: String, model: &SourceModel, route: &Route, input: ModelInput) -> ModelInfo {
     // Per model, so it never merges into a model that overrides to a different package.
     let mut settings = Object::new();
@@ -1111,10 +1185,8 @@ fn model_info(provider_id: &str, provider: &ProviderDefaults<'_>, id: String, mo
     for (key, value) in input.settings.into_iter().flatten() {
         settings.insert(key, value);
     }
-    let experimental = (input.speed.is_some() || input.promotion.is_some())
-        .then(|| ModelExperimental { speed: input.speed, promotion: input.promotion });
     let limit = model.limit.as_ref();
-    ModelInfo {
+    let mut info = ModelInfo {
         id,
         model_id: model.id.clone(),
         provider_id: provider_id.to_string(),
@@ -1124,6 +1196,7 @@ fn model_info(provider_id: &str, provider: &ProviderDefaults<'_>, id: String, mo
         name: input.name.unwrap_or_else(|| model.name.clone()),
         compatibility: route.compatibility.clone(),
         package: route.package.clone().filter(|p| p != provider.package),
+        realtime: None,
         settings: if settings.is_empty() { None } else { Some(settings) },
         headers: input.headers,
         body: input.body,
@@ -1134,8 +1207,8 @@ fn model_info(provider_id: &str, provider: &ProviderDefaults<'_>, id: String, mo
             output: modalities(&model.output),
             temperature: model.temperature,
         },
-        variants: input.variants.unwrap_or_default(),
-        experimental,
+        variants: vec![],
+        experimental: None,
         time: ModelTime { released: released(&model.release_date) },
         cost: input.cost.unwrap_or_else(|| cost(model.cost.as_ref())),
         status: match model.status.as_deref() {
@@ -1150,7 +1223,28 @@ fn model_info(provider_id: &str, provider: &ProviderDefaults<'_>, id: String, mo
             input: limit.and_then(|l| l.input).map(|v| v as i64),
             output: limit.and_then(|l| l.output).unwrap_or(0.0) as i64,
         },
-    }
+    };
+    let experimental = |default_variant| {
+        let experimental = ModelExperimental { speed: input.speed, promotion: input.promotion, default_variant };
+        (!experimental.is_empty()).then(|| Box::new(experimental))
+    };
+    let Some(package) = &route.package else {
+        info.experimental = experimental(None);
+        return info;
+    };
+    // A model with a package has variants: the ones it was given (a speed or mode takes its base model's), else those
+    // its reasoning resolves to for that package.
+    info.variants = match input.variants {
+        Some(variants) => variants,
+        None => {
+            let own = std::mem::replace(&mut info.package, Some(package.clone()));
+            let variants = variant::resolve(&info, &variant::supports(&model.reasoning));
+            info.package = own;
+            variants
+        }
+    };
+    info.experimental = experimental(default_variant(model, &info.variants));
+    info
 }
 
 fn capitalized(text: &str) -> String {
@@ -1207,7 +1301,7 @@ fn build_models(context: &BuildContext<'_>, speeds: bool, mut date_costs: Option
         } else {
             base_promotion(provider_id, &model.id, model, &base_cost, today, date_costs.as_deref_mut())
         };
-        let mut base = model_info(
+        let base = model_info(
             provider_id,
             defaults,
             model.id.clone(),
@@ -1215,14 +1309,11 @@ fn build_models(context: &BuildContext<'_>, speeds: bool, mut date_costs: Option
             route,
             ModelInput { cost: Some(base_cost.clone()), promotion, ..Default::default() },
         );
-        let Some(route_package) = route.package.clone() else {
+        if route.package.is_none() {
             models.push(base);
             continue;
-        };
-        let mut probe = base.clone();
-        probe.package = Some(route_package);
-        let variants = variant::resolve(&probe, &variant::supports(&model.reasoning));
-        base.variants = variants.clone();
+        }
+        let variants = base.variants.clone();
         models.push(base);
         let modes: Vec<(&String, SourceMode)> =
             model.modes.iter().flatten().filter_map(|(k, v)| d_mode(v).map(|m| (k, m))).collect();
@@ -1318,9 +1409,9 @@ fn normalize_at(input: &Object, today: &str, mut date_costs: Option<&mut Vec<Dat
     let mut failed: Vec<(String, String)> = vec![];
     let mut unknown: IndexSet<String> = IndexSet::new();
     let mut snapshots = vec![];
-    let subscriptions: IndexMap<String, Vec<String>> = OPENAI_SUBSCRIPTIONS
+    let subscriptions: IndexMap<String, Vec<SubscriptionModel>> = OPENAI_SUBSCRIPTIONS
         .iter()
-        .filter_map(|id| catalog.get(*id).and_then(subscription_ids).map(|ids| (id.to_string(), ids)))
+        .filter_map(|id| catalog.get(*id).and_then(subscription_models).map(|models| (id.to_string(), models)))
         .collect();
     for value in catalog.values() {
         let Some(item) = d_provider(value) else { continue };
@@ -1393,11 +1484,11 @@ fn normalize_at(input: &Object, today: &str, mut date_costs: Option<&mut Vec<Dat
     snapshots
 }
 
-/// One hidden subscription provider's model IDs (`Subscription`): each listed model's `id`, then `<id>-<mode>` for its
-/// modes. `None` when the list doesn't decode.
-fn subscription_ids(value: &Value) -> Option<Vec<String>> {
+/// One hidden subscription provider's models (`Subscription`): each listed model, then `<id>-<mode>` for its modes,
+/// each with the model's modalities when they decode (2.6.4, #70811). `None` when the list doesn't decode.
+fn subscription_models(value: &Value) -> Option<Vec<SubscriptionModel>> {
     let models = value.as_object()?.get("models")?.as_object()?;
-    let mut ids = vec![];
+    let mut out = vec![];
     for model in models.values() {
         let model = model.as_object()?;
         let id = model.get("id")?.as_str()?;
@@ -1410,10 +1501,19 @@ fn subscription_ids(value: &Value) -> Option<Vec<String>> {
             },
             Some(_) => return None,
         };
-        ids.push(id.to_string());
-        ids.extend(modes.into_iter().flat_map(|m| m.keys()).map(|mode| format!("{id}-{mode}")));
+        // `decodeModalities`: both lists of strings, else none.
+        let modalities = model.get("modalities").and_then(Value::as_object).and_then(|m| {
+            let list = |key: &str| -> Option<Vec<String>> {
+                m.get(key)?.as_array()?.iter().map(|v| v.as_str().map(String::from)).collect()
+            };
+            Some(model_modalities(&list("input")?, &list("output")?))
+        });
+        out.push(SubscriptionModel { id: id.to_string(), modalities: modalities.clone() });
+        out.extend(
+            modes.into_iter().flat_map(|m| m.keys()).map(|mode| SubscriptionModel { id: format!("{id}-{mode}"), modalities: modalities.clone() }),
+        );
     }
-    Some(ids)
+    Some(out)
 }
 
 /// Decode `api.json` text as a JSON record.
@@ -1562,7 +1662,7 @@ struct SnapshotJson {
     speeds: Option<Arc<Vec<ModelInfo>>>,
     environment: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    subscriptions: Option<IndexMap<String, Vec<String>>>,
+    subscriptions: Option<IndexMap<String, Vec<SubscriptionModel>>>,
 }
 
 /// `gzipJson(snapshots)`: the base64 of the gzipped JSON of normalized snapshots.
@@ -1621,9 +1721,10 @@ fn compact(mut models: Arc<Vec<ModelInfo>>) -> Arc<Vec<ModelInfo>> {
 }
 
 /// `promoted(experimental, promotion)`: the day's promotion, if any, in place of the one a model had.
-fn promoted(experimental: Option<ModelExperimental>, promotion: Option<ModelPromotion>) -> Option<ModelExperimental> {
-    let next = ModelExperimental { promotion, ..experimental.unwrap_or_default() };
-    (next.speed.is_some() || next.promotion.is_some()).then_some(next)
+fn promoted(experimental: Option<Box<ModelExperimental>>, promotion: Option<ModelPromotion>) -> Option<Box<ModelExperimental>> {
+    let mut next = experimental.unwrap_or_default();
+    next.promotion = promotion;
+    (!next.is_empty()).then_some(next)
 }
 
 /// `applyDateCosts(snapshots, overrides, today)`: each dated model's price and promotion for `today`, in both lists.
@@ -2013,6 +2114,11 @@ pub struct ModelsDev {
     /// Milliseconds added to the clock the cache's check times are read and written with (tests only, like upstream's
     /// `TestClock.adjust`).
     skew: std::sync::atomic::AtomicU64,
+    /// The service itself, once shared ([`ModelsDev::refresh_on_first_use`], [`ModelsDev::spawn_refresh_loop`]), so a
+    /// cache repair can start a refresh of its own.
+    this: parking_lot::Mutex<Option<std::sync::Weak<ModelsDev>>>,
+    /// A cache repair waiting for the read that found the malformed row to serve the bundled catalog first.
+    repair: std::sync::atomic::AtomicBool,
 }
 
 impl ModelsDev {
@@ -2037,6 +2143,8 @@ impl ModelsDev {
             events,
             lazy_refresh: parking_lot::Mutex::new(None),
             skew: std::sync::atomic::AtomicU64::new(0),
+            this: parking_lot::Mutex::new(None),
+            repair: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -2095,20 +2203,48 @@ impl ModelsDev {
     }
 
     /// `loadFromCache`: the cached snapshots priced for today. A row this version didn't write, or one that doesn't
-    /// decode, gunzip or hold snapshots, is evicted.
+    /// decode, gunzip or hold snapshots, is evicted. 2.6.4 (#70271): a row that isn't a catalog at all (missing or not
+    /// JSON) while check metadata is stored is evicted with that metadata, and a forced refresh repairs it while the
+    /// bundled catalog is served, since the startup refresh may already have trusted that metadata.
     async fn load_from_cache(&self) -> Option<Vec<Snapshot>> {
-        let value = self.cache.get(&self.key).await?;
+        enum Loaded {
+            Snapshots(Vec<Snapshot>),
+            /// Another version's row, or one whose snapshots don't gunzip or decode.
+            Stale,
+            /// No catalog row at all (missing, not JSON, not a cache row).
+            Invalid { present: bool },
+        }
+        let value = self.cache.get(&self.key).await;
         let version = self.options.version.clone();
         let loaded = off_worker(move || {
-            let row = decode_row(&value).filter(|row| row.version == version)?;
-            let snapshots = gunzip_snapshots(&row.base).ok()?;
-            Some(apply_date_costs(snapshots, &row.date_costs, &utc_day()))
+            let Some(row) = value.as_ref().and_then(decode_row) else { return Loaded::Invalid { present: value.is_some() } };
+            if row.version != version {
+                return Loaded::Stale;
+            }
+            match gunzip_snapshots(&row.base) {
+                Ok(snapshots) => Loaded::Snapshots(apply_date_costs(snapshots, &row.date_costs, &utc_day())),
+                Err(_) => Loaded::Stale,
+            }
         })
         .await?;
-        if loaded.is_none() {
-            self.evict().await;
+        match loaded {
+            Loaded::Snapshots(snapshots) => Some(snapshots),
+            Loaded::Stale => {
+                self.evict().await;
+                None
+            }
+            Loaded::Invalid { present } => {
+                let meta = self.cache.get(&self.meta_key).await;
+                if !present && meta.is_none() {
+                    return None;
+                }
+                self.evict().await;
+                if meta.is_some() && self.options.fetch && self.options.snapshot {
+                    self.repair.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                None
+            }
         }
-        loaded
     }
 
     /// `GET <source><path>`: 2 retries on transport errors / transient statuses (jittered exponential
@@ -2269,12 +2405,25 @@ impl ModelsDev {
                 return Ok(value);
             }
             let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
-            let value = self.populate().await?;
+            let value = self.populate().await;
+            // The repair's forced refresh starts once the bundled catalog serves (2.6.4, #70271).
+            let repair = self.repair.swap(false, std::sync::atomic::Ordering::SeqCst);
+            let value = match value {
+                Ok(value) => value,
+                Err(error) => {
+                    self.start_repair(repair);
+                    return Err(error);
+                }
+            };
             let mut memo = self.memo.lock();
             if self.generation.load(std::sync::atomic::Ordering::SeqCst) == generation {
                 *memo = Some(value.clone());
+                drop(memo);
+                self.start_repair(repair);
                 return Ok(value);
             }
+            drop(memo);
+            self.start_repair(repair);
             // A refresh replaced the catalog while this read decoded the previous one: read it again.
         }
     }
@@ -2372,6 +2521,20 @@ impl ModelsDev {
     /// layer, which forks its refresh when the first location needs the catalog.
     pub fn refresh_on_first_use(self: &Arc<Self>) {
         *self.lazy_refresh.lock() = Some(Arc::downgrade(self));
+        *self.this.lock() = Some(Arc::downgrade(self));
+    }
+
+    /// A malformed row's forced refresh (`repair`), once its read has served.
+    fn start_repair(&self, repair: bool) {
+        if !repair {
+            return;
+        }
+        let this = self.this.lock().as_ref().and_then(std::sync::Weak::upgrade);
+        if let Some(this) = this {
+            tokio::spawn(async move {
+                this.refresh(true).await;
+            });
+        }
     }
 
     /// Start the refresh loop set up by [`ModelsDev::refresh_on_first_use`], if it has not started yet.
@@ -2384,6 +2547,7 @@ impl ModelsDev {
 
     /// Start the refresh loop (immediately, then every 5 minutes) when fetching is enabled.
     pub fn spawn_refresh_loop(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<()>> {
+        *self.this.lock() = Some(Arc::downgrade(self));
         if !self.options.fetch {
             return None;
         }

@@ -7,8 +7,9 @@
 //! Each plugin reads the `openai` integration's active connection when it loads and again when the
 //! integration's credential switches; [`SignIn`] is that loaded state.
 
+use super::models_dev::SubscriptionModel;
 use super::registry::{CatalogPlugin, ModelEditor, ProviderEditor};
-use super::types::{HeaderMap, Limit, ModelInfo, merge_headers, merge_overlay};
+use super::types::{HeaderMap, Limit, ModelInfo, PartialCapabilities, Variant, merge_capabilities, merge_headers, merge_overlay};
 use crate::credentials::CredentialValue;
 use crate::credentials::flows::{chatgpt, codex};
 use crate::json::Object;
@@ -59,7 +60,45 @@ pub const FALLBACK_MODELS: &[&str] = &[
     "gpt-6.2-astra-fast",
     "gpt-6.2-sol",
     "gpt-6.2-sol-fast",
+    "gpt-6.3-astra",
+    "gpt-6.3-astra-fast",
 ];
+
+/// The model Persistent mode runs on (2.6.4, #70452): its `persistent` variant turns reasoning effort off.
+pub const PERSISTENT_MODEL: &str = "gpt-6.3-astra";
+/// The variant that turns Persistent mode on.
+pub const PERSISTENT_VARIANT: &str = "persistent";
+
+/// The `persistent` variant every `openai` provider's [`PERSISTENT_MODEL`] gets, whatever the sign-in.
+pub fn persistent_variant() -> Variant {
+    Variant {
+        id: PERSISTENT_VARIANT.into(),
+        settings: json!({
+            "reasoningEffort": "disabled",
+            "reasoningSummary": "auto",
+            "include": ["reasoning.encrypted_content"],
+        })
+        .as_object()
+        .cloned(),
+        headers: None,
+        body: None,
+    }
+}
+
+/// A plan's models by ID with their modalities (`OpenAISubscriptionModels.track`'s `current`, 2.6.4).
+fn plan_modalities<'a>(plan: &'a [SubscriptionModel], id: &str) -> Option<Option<&'a super::models_dev::Modalities>> {
+    plan.iter().find(|model| model.id == id).map(|model| model.modalities.as_ref())
+}
+
+/// `Model.mergeCapabilities(modalities, capabilities)`: the plan's input and output over the model's.
+fn with_modalities(model: &mut ModelInfo, modalities: &super::models_dev::Modalities) {
+    let partial = PartialCapabilities {
+        input: Some(modalities.input.clone()),
+        output: Some(modalities.output.clone()),
+        ..Default::default()
+    };
+    model.capabilities = merge_capabilities(&partial, Some(&model.capabilities));
+}
 
 /// The OAuth methods the context caps apply to.
 pub const CAPPED_METHODS: &[&str] = &[codex::BROWSER_METHOD_ID, codex::HEADLESS_METHOD_ID, chatgpt::METHOD_ID];
@@ -169,8 +208,9 @@ pub struct ChatGpt {
     pub sign_in: SignIn,
     /// Config documents' `providers` objects (for a configured base URL).
     pub sections: Vec<Value>,
-    /// The model IDs models.dev lists for the plan ([`CHATGPT_LIST`]); `None` falls back to [`FALLBACK_MODELS`].
-    pub plan: Option<Vec<String>>,
+    /// The models models.dev lists for the plan ([`CHATGPT_LIST`]) with their modalities; `None` falls back to
+    /// [`FALLBACK_MODELS`].
+    pub plan: Option<Vec<SubscriptionModel>>,
     /// The signed-in account's own models with the service tiers each offers (`OpenAISubscriptionModels.live`, 2.4.5):
     /// it decides once loaded; the plan's list, then the built-in one, stand in until then.
     pub account: Option<std::sync::Arc<std::collections::BTreeMap<String, Vec<String>>>>,
@@ -202,7 +242,7 @@ impl CatalogPlugin for ChatGpt {
         // until it loads.
         let listed = |model: &ModelInfo| match (&self.account, &self.plan) {
             (Some(account), _) => account_allows(account, &model.id, &model.model_id),
-            (None, Some(plan)) => plan.contains(&model.id),
+            (None, Some(plan)) => plan.iter().any(|listed| listed.id == model.id),
             (None, None) => FALLBACK_MODELS.contains(&model.id.as_str()),
         };
         let models: Vec<ModelInfo> = record.models.values().filter(|m| listed(m)).cloned().collect();
@@ -230,6 +270,15 @@ impl CatalogPlugin for ChatGpt {
         }
         for (pid, mid) in editor.list(Some(PROVIDER_ID)) {
             editor.update(&pid, &mid, |model| {
+                // The account can offer speeds absent from the plan list. They share the base model's modalities.
+                if let Some(plan) = &self.plan {
+                    let base = if model.model_id.is_empty() { model.id.as_str() } else { model.model_id.as_str() };
+                    let modalities =
+                        plan_modalities(plan, &model.id).flatten().or_else(|| plan_modalities(plan, base).flatten()).cloned();
+                    if let Some(modalities) = modalities {
+                        with_modalities(model, &modalities);
+                    }
+                }
                 let over = Compatibility { supports_effort_updates: Some(false), ..Default::default() };
                 model.compatibility = Some(model.compatibility.clone().unwrap_or_default().merged(&over));
                 // Token sharing does not support native /responses/compact.
@@ -252,9 +301,9 @@ pub struct OpenAi {
     pub sign_in: SignIn,
     /// Config documents' `providers` objects (for a configured base URL).
     pub sections: Vec<Value>,
-    /// The model IDs models.dev lists for the Codex plan ([`CODEX_LIST`]); `None` falls back to the eligibility
-    /// rules.
-    pub plan: Option<Vec<String>>,
+    /// The models models.dev lists for the Codex plan ([`CODEX_LIST`]) with their modalities; `None` falls back to
+    /// the eligibility rules.
+    pub plan: Option<Vec<SubscriptionModel>>,
 }
 
 impl CatalogPlugin for OpenAi {
@@ -284,18 +333,34 @@ impl CatalogPlugin for OpenAi {
     }
 
     fn models(&mut self, editor: &mut ModelEditor<'_>) {
-        if !matches!(self.sign_in, SignIn::Codex { .. }) {
-            return;
-        }
+        let codex = matches!(self.sign_in, SignIn::Codex { .. });
         // ChatGPT-plan tokens only authorize codex-eligible models, and the subscription covers
         // usage, so hide the rest and zero the cost.
         for (pid, mid) in editor.list(Some(PROVIDER_ID)) {
+            let persistent = editor.get(&pid, &mid).is_some_and(|model| {
+                let api_id = if model.model_id.is_empty() { &model.id } else { &model.model_id };
+                api_id == PERSISTENT_MODEL && !model.variants.iter().any(|v| v.id == PERSISTENT_VARIANT)
+            });
+            if !codex && !persistent {
+                continue;
+            }
             editor.update(&pid, &mid, |model| {
+                // Persistent mode (2.6.4): on any sign-in, the model it runs on offers it as a variant.
+                if persistent {
+                    model.variants.push(persistent_variant());
+                }
+                if !codex {
+                    return;
+                }
                 if let Some(plan) = &self.plan {
-                    if plan.iter().any(|id| *id == model.id) {
-                        model.cost = vec![];
-                    } else {
-                        model.enabled = false;
+                    match plan_modalities(plan, &model.id) {
+                        None => model.enabled = false,
+                        Some(modalities) => {
+                            if let Some(modalities) = modalities {
+                                with_modalities(model, modalities);
+                            }
+                            model.cost = vec![];
+                        }
                     }
                     return;
                 }
@@ -322,29 +387,101 @@ impl CatalogPlugin for OpenAi {
     }
 }
 
-/// `OpenAIContextCapsPlugin`: under a ChatGPT sign-in, OpenAI models take the plan's input window.
+/// `OpenAIContextCapsPlugin`: under a ChatGPT sign-in, OpenAI models take the plan's input window. Since 2.6.4
+/// (#70839, #72432) newer Sol and Terra models take it on direct API keys too, and any provider's metered GPT model is
+/// capped at its listing's first price increase.
 pub struct OpenAiContextCaps {
     pub sign_in: SignIn,
 }
 
-/// The capped limit of a model under a ChatGPT sign-in (`None`: unchanged).
-pub fn capped_limit(api_id: &str, limit: &Limit) -> Option<Limit> {
-    let input = input_cap(api_id);
-    let current = limit.input.filter(|i| *i != 0).unwrap_or(limit.context);
-    if current <= input {
+/// `SessionCompaction.inputWindow(limit)`: the largest prompt the model takes, or 0 when unknown. An input limit above
+/// the context window can't be used in full.
+pub fn input_window(limit: &Limit) -> i64 {
+    match limit.input.filter(|i| *i != 0) {
+        Some(input) if limit.context != 0 => input.min(limit.context),
+        Some(input) => input,
+        None => limit.context,
+    }
+}
+
+/// The capped limit of a model whose input is capped at `input` (`None`: unchanged). The context window keeps room for
+/// the reply, but never grows.
+pub fn capped_limit(input: i64, limit: &Limit) -> Option<Limit> {
+    if input_window(limit) <= input {
         return None;
     }
-    Some(Limit { input: Some(input), context: input + limit.output, output: limit.output })
+    let context = if limit.context == 0 { input + limit.output } else { limit.context.min(input + limit.output) };
+    Some(Limit { input: Some(input), context, output: limit.output })
+}
+
+/// `/^gpt-\d+(?:\.\d+)?-(sol|terra)\b/`: Codex also recommends 500k for newer Sol and Terra on direct API keys, past
+/// the 272k price increase.
+fn sol_or_terra(api_id: &str) -> bool {
+    static PATTERN: once_cell::sync::Lazy<regex::Regex> =
+        once_cell::sync::Lazy::new(|| regex::Regex::new(r"^gpt-\d+(?:\.\d+)?-(sol|terra)\b").unwrap());
+    PATTERN.is_match(api_id)
+}
+
+/// `standardInput(model)`: metered GPT models can be sold through any provider; the cap is that listing's first price
+/// increase (the smallest context tier that costs more than the base price).
+pub fn standard_input(model: &ModelInfo) -> Option<i64> {
+    static GPT: once_cell::sync::Lazy<regex::Regex> =
+        once_cell::sync::Lazy::new(|| regex::Regex::new(r"(^|[/.])gpt-").unwrap());
+    static FAMILY: once_cell::sync::Lazy<regex::Regex> =
+        once_cell::sync::Lazy::new(|| regex::Regex::new(r"^gpt(?:-|$)").unwrap());
+    if !FAMILY.is_match(model.family.as_deref().unwrap_or("")) && !GPT.is_match(&model.id) && !GPT.is_match(&model.model_id) {
+        return None;
+    }
+    let base = model.cost.iter().find(|cost| cost.tier.is_none())?;
+    model
+        .cost
+        .iter()
+        .filter_map(|cost| {
+            let tier = cost.tier.as_ref().filter(|t| t.size > 0)?;
+            let cheaper = cost.input <= base.input
+                && cost.output <= base.output
+                && cost.cache.read <= base.cache.read
+                && cost.cache.write <= base.cache.write;
+            (!cheaper).then_some(tier.size)
+        })
+        .min()
 }
 
 impl CatalogPlugin for OpenAiContextCaps {
     fn models(&mut self, editor: &mut ModelEditor<'_>) {
-        if !self.sign_in.chatgpt() {
-            return;
-        }
-        for (pid, mid) in editor.list(Some(PROVIDER_ID)) {
-            let Some(limit) = editor.get(&pid, &mid).and_then(|m| capped_limit(&m.model_id, &m.limit)) else { continue };
+        let signed_in = self.sign_in.chatgpt();
+        for (pid, mid) in editor.list(None) {
+            let Some(model) = editor.get(&pid, &mid) else { continue };
+            let api_id = if model.model_id.is_empty() { model.id.as_str() } else { model.model_id.as_str() };
+            let codex = pid == PROVIDER_ID && (signed_in || sol_or_terra(api_id));
+            let input = if codex { Some(input_cap(api_id)) } else { standard_input(model) };
+            let Some(limit) = input.and_then(|input| capped_limit(input, &model.limit)) else { continue };
             editor.update(&pid, &mid, |model| model.limit = limit);
+        }
+    }
+}
+
+/// `opencode.provider.claude-context-caps` (2.6.4, #69198).
+pub const CLAUDE_CONTEXT_CAPS_PLUGIN_ID: &str = "opencode.provider.claude-context-caps";
+/// The context window of Claude models with a larger one: Anthropic compacts these at 367k by default (a 400k working
+/// window, less 20k for the reply and a 13k buffer), and automatic compaction here keeps 15% free, so 432k starts it at
+/// 367.2k.
+pub const CLAUDE_CONTEXT: i64 = 432_000;
+
+/// `ClaudeContextCapsPlugin`: Claude models with a 1M window accept all of it, but every step resends the whole
+/// conversation and Anthropic bills every token of it, so any provider's `claude*` model is capped at
+/// [`CLAUDE_CONTEXT`].
+pub struct ClaudeContextCaps;
+
+impl CatalogPlugin for ClaudeContextCaps {
+    fn models(&mut self, editor: &mut ModelEditor<'_>) {
+        for (pid, mid) in editor.list(None) {
+            let capped = editor.get(&pid, &mid).is_some_and(|model| {
+                model.family.as_deref().is_some_and(|f| f.starts_with("claude")) && input_window(&model.limit) > CLAUDE_CONTEXT
+            });
+            if capped {
+                editor.update(&pid, &mid, |model| model.limit.context = CLAUDE_CONTEXT);
+            }
         }
     }
 }
@@ -451,11 +588,14 @@ mod tests {
         assert_eq!(input_cap("gpt-7"), CURRENT_INPUT);
         assert_eq!(input_cap("o3"), CURRENT_INPUT);
         let full = Limit { context: 1_050_000, input: Some(922_000), output: 128_000 };
-        assert_eq!(capped_limit("gpt-5.6-sol", &full), Some(Limit { context: 400_000, input: Some(272_000), output: 128_000 }));
+        assert_eq!(capped_limit(input_cap("gpt-5.6-sol"), &full), Some(Limit { context: 400_000, input: Some(272_000), output: 128_000 }));
         let small = Limit { context: 400_000, input: Some(272_000), output: 128_000 };
-        assert_eq!(capped_limit("gpt-6.2-mini", &small), None);
+        assert_eq!(capped_limit(input_cap("gpt-6.2-mini"), &small), None);
         let no_input = Limit { context: 300_000, input: None, output: 10_000 };
-        assert_eq!(capped_limit("gpt-5.6", &no_input), Some(Limit { context: 282_000, input: Some(272_000), output: 10_000 }));
+        assert_eq!(capped_limit(input_cap("gpt-5.6"), &no_input), Some(Limit { context: 282_000, input: Some(272_000), output: 10_000 }));
+        // 2.6.4: the context window never grows past its own size.
+        let tight = Limit { context: 300_000, input: Some(290_000), output: 128_000 };
+        assert_eq!(capped_limit(LEGACY_INPUT, &tight), Some(Limit { context: 300_000, input: Some(272_000), output: 128_000 }));
     }
 
     #[test]

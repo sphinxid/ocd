@@ -35,6 +35,17 @@ const MAX_MEDIA_RECOVERIES: u32 = 4;
 
 pub const CONTINUE_AFTER_OUTPUT_LIMIT: &str = "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.";
 
+/// The Go-active Console refreshes' state (2.6.4).
+#[derive(Default)]
+struct GoRefresh {
+    /// Locations whose forced Console refresh is running.
+    running: std::collections::HashSet<String>,
+    /// When each location's last Go-active refusal checked the Console config.
+    refused: HashMap<String, i64>,
+    /// When usage limits last reported Go for each workspace.
+    announced: HashMap<String, i64>,
+}
+
 pub struct Engine {
     pub app: Arc<App>,
     pub models: Models,
@@ -49,6 +60,8 @@ pub struct Engine {
     watches: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     /// OpenCode Console config task per location directory (polling and `credential.switched`).
     consoles: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    /// The Go-active Console refreshes (2.6.4): which locations run one, and when they last ran.
+    go_refresh: Mutex<GoRefresh>,
     /// The OpenCode Console skill download in flight per location.
     console_skill_downloads: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     /// The built-in `opencode.goal` plugin (`/goal`).
@@ -162,6 +175,7 @@ impl Engine {
             titles: Mutex::new(Default::default()),
             watches: Mutex::new(HashMap::new()),
             consoles: Mutex::new(HashMap::new()),
+            go_refresh: Mutex::new(GoRefresh::default()),
             console_skill_downloads: Mutex::new(HashMap::new()),
             goals: Default::default(),
             precomputed: Mutex::new(HashMap::new()),
@@ -184,6 +198,16 @@ impl Engine {
             self.app.plugins.warming.set_generator(Arc::new(crate::warming::EngineGenerator(Arc::downgrade(self))));
             self.app.plugins.warming.listen(self.app.bus.subscribe());
             self.app.plugins.set_tool_source(Arc::new(RunnerTools(Arc::downgrade(self))));
+            // A Go-active refusal re-checks the location's Console config (2.6.4).
+            let me = Arc::downgrade(self);
+            self.app.plugins.set_go_refusal(Arc::new(move |key: String| {
+                let me = me.clone();
+                Box::pin(async move {
+                    if let Some(engine) = me.upgrade() {
+                        engine.go_refusal(&key).await;
+                    }
+                })
+            }));
             // Plugin MCP transforms changed: reconcile the location's servers.
             let mut changes = self.app.plugins.subscribe_changes();
             let me = Arc::downgrade(self);
@@ -305,6 +329,80 @@ impl Engine {
             }
         }
         crate::console_config::publish(directory, next)
+    }
+
+    /// `refreshGoActive` (2.6.4): fetches the location's Console config again even when the poll cached one moments
+    /// ago, bounded to 8 seconds; a changed config reloads the location (that runs to completion). False when a
+    /// Go-active refresh of the location is already running: it applies the same config when it finishes.
+    pub async fn console_refresh_go_active(&self, directory: &str) -> bool {
+        if !self.go_refresh.lock().running.insert(directory.to_string()) {
+            return false;
+        }
+        let integrations = self.models.prepared_integrations(directory).await;
+        let previous = crate::console_config::snapshot(directory);
+        let user_agent = format!("opencode/{}/{}/{}", oc_util::version::CHANNEL, self.app.version, oc_util::version::ARTIFACT);
+        let http: Arc<dyn crate::usage_limits::Http> = Arc::new(crate::usage_limits::ReqwestHttp::default());
+        let load = crate::console_config::load_forced(&integrations, http, &user_agent, &previous);
+        match tokio::time::timeout(std::time::Duration::from_secs(8), load).await {
+            Ok(next) => {
+                if let Some(websearch) = self.app.plugins.websearch_for(directory) {
+                    match (&next.connection, next.offers_websearch()) {
+                        (Some(connection), true) => websearch
+                            .add_provider(crate::console_config::websearch_provider_for(integrations.clone(), connection.clone())),
+                        _ => websearch.remove_provider(crate::console_config::WEBSEARCH_ID),
+                    }
+                }
+                if crate::console_config::publish(directory, next) {
+                    if let Err(error) = self.reload_location(directory).await {
+                        tracing::error!(directory, error = %error, "failed to reload config");
+                    }
+                    self.console_skills(directory);
+                    self.console_features(directory, false).await;
+                }
+            }
+            Err(_) => tracing::warn!(cause = "TimeoutError", "failed to refresh Console config after a Go-active refusal"),
+        }
+        self.go_refresh.lock().running.remove(directory);
+        true
+    }
+
+    /// A free-limit refusal that names OpenCode Go (2.6.4): the client is still on a free model in a workspace with Go,
+    /// so the Console config is checked again now rather than at the next poll. Refusals within 30 seconds of the last
+    /// check reuse its answer.
+    pub async fn go_refusal(&self, directory: &str) {
+        let now = oc_schema::id::now_ms() as i64;
+        {
+            let mut state = self.go_refresh.lock();
+            if state.refused.get(directory).is_some_and(|last| now - last < 30_000) {
+                return;
+            }
+            state.refused.insert(directory.to_string(), now);
+        }
+        if !self.console_refresh_go_active(directory).await {
+            self.go_refresh.lock().refused.remove(directory);
+        }
+    }
+
+    /// Usage limits reported Go for `workspace_id` (2.6.4): a Console config fetched before the subscription still lacks
+    /// its provider, so the location's config reloads in the background. Once a minute per workspace keeps checkout
+    /// polling from re-fetching while Console still lags behind the purchase; a config that lists Go needs nothing.
+    pub fn usage_reports_go(&self, directory: &str, workspace_id: &str) {
+        let now = oc_schema::id::now_ms() as i64;
+        {
+            let mut state = self.go_refresh.lock();
+            if state.announced.get(workspace_id).is_some_and(|last| now - last < 60_000) {
+                return;
+            }
+            state.announced.insert(workspace_id.to_string(), now);
+        }
+        if crate::console_config::lists_go(&crate::console_config::snapshot(directory)) {
+            return;
+        }
+        let Some(engine) = self.me.upgrade() else { return };
+        let directory = directory.to_string();
+        tokio::spawn(async move {
+            engine.console_refresh_go_active(&directory).await;
+        });
     }
 
     /// `syncInstructionsAndSkills`: the workspace's skills download in the background, so startup and config

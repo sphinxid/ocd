@@ -301,7 +301,8 @@ async fn api_keys_keep_the_full_catalog_and_retries_but_drop_the_openai_output_l
     // 2.4.3's catalog marks gpt-4.1 deprecated, so an older model still listed stands in.
     assert!(catalog.model("openai", "gpt-5.4").unwrap().enabled);
     assert!(!catalog.model("openai", "gpt-5.5").unwrap().cost.is_empty());
-    assert_eq!(catalog.model("openai", "gpt-6.1-sol").unwrap().limit.input, Some(922_000));
+    // 2.6.4's OpenAI context caps: Codex's 500k for newer Sol and Terra on direct API keys too.
+    assert_eq!(catalog.model("openai", "gpt-6.1-sol").unwrap().limit.input, Some(500_000));
 
     for kind in [Kind::Primary, Kind::Compaction] {
         let req = request(&env, &config, "openai", "gpt-6.1-sol", kind).await;
@@ -399,8 +400,11 @@ async fn moves_only_token_sharing_credentials_to_the_new_method_id_and_caches_th
 #[test]
 fn registers_the_context_caps_plugin_after_the_openai_plugin() {
     let ids = oc_core::plugins::BUILTIN_PLUGINS;
-    assert_eq!(ids.len(), 108);
+    assert_eq!(ids.len(), 110);
     let openai = ids.iter().position(|id| *id == "opencode.provider.openai").unwrap();
     assert_eq!(ids[openai + 1], "opencode.provider.openai-context-caps");
     assert!(ids.iter().position(|id| *id == "opencode.provider.chatgpt").unwrap() < openai);
+    // 2.6.4: the Claude caps run after every other provider plugin but the local agent CLI group's.
+    let claude_caps = ids.iter().position(|id| *id == "opencode.provider.claude-context-caps").unwrap();
+    assert_eq!(ids[claude_caps - 1], "opencode.provider.zenmux");
 }

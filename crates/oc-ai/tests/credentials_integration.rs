@@ -87,6 +87,7 @@ impl OAuthMethod for CodeMethod {
             url: format!("https://acme.test/{region}"),
             instructions: "Paste the code".into(),
             expires_at: None,
+            notice: None,
             callback: OAuthCallback::Code(Box::new(|code: String| {
                 Box::pin(async move {
                     if code == "bad" {

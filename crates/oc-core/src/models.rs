@@ -241,7 +241,17 @@ pub struct KvCatalogCache(pub Database);
 #[async_trait]
 impl CatalogCache for KvCatalogCache {
     async fn get(&self, key: &str) -> Option<Value> {
-        self.0.kv_get(key).ok().flatten()
+        // `kv.get(key, {onInvalid: null})` (2.6.4, #70271): a row that isn't JSON reads as `null`, not as missing, so
+        // the catalog service evicts and repairs it.
+        let raw: Option<String> = self
+            .0
+            .with(|c| {
+                use rusqlite::OptionalExtension;
+                c.query_row("SELECT value FROM kv WHERE key = ?", [key], |r| r.get(0)).optional()
+            })
+            .ok()
+            .flatten();
+        raw.map(|text| serde_json::from_str(&text).unwrap_or(Value::Null))
     }
     async fn set(&self, key: &str, value: Value) -> Result<(), String> {
         self.0.kv_set(key, &value).map_err(|e| e.to_string())
@@ -381,6 +391,8 @@ pub struct Models {
     pub models_dev: Arc<ModelsDev>,
     db: Database,
     user_agent: String,
+    /// `App.useragent(ctx.app)`: the server's own user agent (the Copilot plugin's image model headers).
+    app_user_agent: String,
     /// Server plugins (`provider`/`model` transforms between the internal provider plugins and the
     /// configured-provider plugin).
     plugins: parking_lot::RwLock<Option<Arc<crate::plugins::Plugins>>>,
@@ -507,6 +519,7 @@ impl Models {
             )),
             db,
             user_agent: ua,
+            app_user_agent: oc_ai::credentials::user_agent(channel, version, oc_util::version::ARTIFACT),
             plugins: parking_lot::RwLock::new(None),
             chatgpt_migrated: tokio::sync::OnceCell::new(),
             lock_root: parking_lot::Mutex::new(None),
@@ -959,6 +972,7 @@ impl Models {
         // opencode.provider.chatgpt's account list and opencode.provider.openrouter's user models (2.4.5): each
         // starts loading with the location's first build; a changed list reloads the catalog.
         let openrouter_on = builtin(OPENROUTER_PLUGIN_ID);
+        let claude_caps_on = builtin(catalog::openai::CLAUDE_CONTEXT_CAPS_PLUGIN_ID);
         let google_ai_plan_on = builtin(oc_ai::credentials::flows::google_ai_plan::PLUGIN_ID);
         let (account, openrouter_models) = match (&host, key) {
             (Some(plugins), Some(key)) => (
@@ -1001,7 +1015,7 @@ impl Models {
             (litellm_on, format!("{litellm:?}")).hash(&mut fingerprint);
             plugin_state.hash(&mut fingerprint);
             serde_json::to_string(&claude.as_ref().map(|c| &c.catalog)).unwrap_or_default().hash(&mut fingerprint);
-            (&sign_in, chatgpt_on, openai_on, caps_on, google_ai_plan_on).hash(&mut fingerprint);
+            (&sign_in, chatgpt_on, openai_on, caps_on, google_ai_plan_on, claude_caps_on).hash(&mut fingerprint);
             serde_json::to_string(&policies).unwrap_or_default().hash(&mut fingerprint);
             accounts.hash(&mut fingerprint);
             format!("{local:?}").hash(&mut fingerprint);
@@ -1058,7 +1072,11 @@ impl Models {
             }
             // opencode.provider.github.copilot (github-copilot.ts:216-244) with the location's loaded state.
             if let Some(state) = copilot {
-                plugins.push(Box::new(catalog::copilot::GithubCopilot { state, login: copilot_login.clone() }));
+                plugins.push(Box::new(catalog::copilot::GithubCopilot {
+                    state,
+                    login: copilot_login.clone(),
+                    user_agent: self.app_user_agent.clone(),
+                }));
             }
             // opencode.provider.google-ai-plan: the plan's provider over Google's models.
             if google_ai_plan_on {
@@ -1093,6 +1111,10 @@ impl Models {
             }
             // opencode.provider.vllm.
             plugins.push(Box::new(catalog::local::LocalProviders { providers: late }));
+            // opencode.provider.claude-context-caps (2.6.4), just before the local agent CLI's plugin.
+            if claude_caps_on {
+                plugins.push(Box::new(catalog::openai::ClaudeContextCaps));
+            }
             // opencode.provider.claude-agent, the last provider plugin.
             if let Some(claude) = &claude {
                 plugins.push(Box::new(crate::claude_agent::ProviderPlugin { catalog: claude.catalog.clone() }));

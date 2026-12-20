@@ -10,6 +10,7 @@ mod exa;
 mod firecrawl;
 mod http;
 mod parallel;
+mod perplexity;
 mod tavily;
 mod tinyfish;
 
@@ -18,6 +19,7 @@ pub use exa::ExaProvider;
 pub use firecrawl::FirecrawlProvider;
 pub use http::{MAX_RESPONSE_BYTES, parse_response};
 pub use parallel::ParallelProvider;
+pub use perplexity::PerplexityProvider;
 pub use tavily::TavilyProvider;
 pub use tinyfish::TinyFishProvider;
 
@@ -173,6 +175,10 @@ impl std::error::Error for ProviderError {}
 pub trait SearchProvider: Send + Sync {
     fn info(&self) -> ProviderInfo;
     async fn execute(&self, query: &str) -> Result<Vec<SearchResult>, ProviderError>;
+    /// `requiresKey` (2.6.4): listed only while a non-empty API key resolves for the provider's integration.
+    fn requires_key(&self) -> bool {
+        false
+    }
 }
 
 /// Persistence and credentials the service needs from core.
@@ -237,6 +243,7 @@ pub fn integrations() -> Vec<IntegrationDescriptor> {
         ("exa", "Exa", "EXA_API_KEY"),
         ("firecrawl", "Firecrawl", "FIRECRAWL_API_KEY"),
         ("parallel", "Parallel", "PARALLEL_API_KEY"),
+        ("perplexity", "Perplexity", "PERPLEXITY_API_KEY"),
         ("tavily", "Tavily", "TAVILY_API_KEY"),
         ("tinyfish", "TinyFish", "TINYFISH_API_KEY"),
     ]
@@ -267,11 +274,17 @@ struct Data {
     selection: Option<Selection>,
     /// Providers this denies are left out of every read, as if removed by the last transform.
     deny: Option<DenyFn>,
+    /// Providers that need a key and have none (`requiresKey`), as of the last [`WebSearch::refresh_listed`].
+    unlisted: HashSet<String>,
 }
 
 impl Data {
-    fn visible(&self) -> impl Iterator<Item = &Arc<dyn SearchProvider>> {
+    fn allowed(&self) -> impl Iterator<Item = &Arc<dyn SearchProvider>> {
         self.providers.iter().filter(|p| self.deny.as_ref().is_none_or(|deny| !deny(&p.info().id)))
+    }
+
+    fn visible(&self) -> impl Iterator<Item = &Arc<dyn SearchProvider>> {
+        self.allowed().filter(|p| self.unlisted.is_empty() || !self.unlisted.contains(&p.info().id))
     }
 
     fn get(&self, id: &str) -> Option<Arc<dyn SearchProvider>> {
@@ -296,14 +309,15 @@ fn system_now() -> f64 {
 }
 
 impl WebSearch {
-    /// Service with the five built-in providers registered in upstream plugin order
-    /// (exa, firecrawl, parallel, tavily, tinyfish).
+    /// Service with the six built-in providers registered in upstream plugin order
+    /// (exa, firecrawl, parallel, perplexity, tavily, tinyfish).
     pub fn new(store: Arc<dyn WebSearchStore>, client: reqwest::Client) -> Self {
         let service = Self::empty(store.clone());
         let ua = service.user_agent.clone();
         service.add_provider(Arc::new(ExaProvider::new(client.clone(), store.clone())));
         service.add_provider(Arc::new(FirecrawlProvider::new(client.clone(), store.clone(), ua.clone())));
         service.add_provider(Arc::new(ParallelProvider::new(client.clone(), store.clone(), ua.clone())));
+        service.add_provider(Arc::new(PerplexityProvider::new(client.clone(), store.clone(), ua.clone())));
         service.add_provider(Arc::new(TavilyProvider::new(client.clone(), store.clone(), ua.clone())));
         service.add_provider(Arc::new(TinyFishProvider::new(client, store, ua)));
         service
@@ -313,7 +327,7 @@ impl WebSearch {
     pub fn empty(store: Arc<dyn WebSearchStore>) -> Self {
         WebSearch {
             store,
-            data: RwLock::new(Data { providers: Vec::new(), selection: None, deny: None }),
+            data: RwLock::new(Data { providers: Vec::new(), selection: None, deny: None, unlisted: HashSet::new() }),
             cooldowns: Mutex::new(HashMap::new()),
             preferred: Mutex::new(HashMap::new()),
             user_agent: Arc::new(RwLock::new(DEFAULT_USER_AGENT.to_string())),
@@ -351,9 +365,24 @@ impl WebSearch {
         }
     }
 
-    /// The registered providers in registration order (without the ones [`WebSearch::set_deny`] withholds).
+    /// The registered providers in registration order (without the ones [`WebSearch::set_deny`] withholds; a provider
+    /// waiting for a key stays registered).
     pub fn provider_list(&self) -> Vec<Arc<dyn SearchProvider>> {
-        self.data.read().visible().cloned().collect()
+        self.data.read().allowed().cloned().collect()
+    }
+
+    /// Lists a provider that needs a key only while a non-empty one resolves (2.6.4's `requiresKey`, which upstream
+    /// re-checks on `credential.switched`). Checked at every read, so a key connected or removed applies at once.
+    async fn refresh_listed(&self) {
+        let gated: Vec<String> =
+            self.data.read().providers.iter().filter(|p| p.requires_key()).map(|p| p.info().id).collect();
+        let mut unlisted = HashSet::new();
+        for id in gated {
+            if !self.store.api_key(&id).await.is_some_and(|key| !key.is_empty()) {
+                unlisted.insert(id);
+            }
+        }
+        self.data.write().unlisted = unlisted;
     }
 
     /// Withhold the providers `deny` returns true for from every read (`None` withholds nothing). The decision is
@@ -373,7 +402,12 @@ impl WebSearch {
     pub fn fork(&self) -> WebSearch {
         WebSearch {
             store: self.store.clone(),
-            data: RwLock::new(Data { providers: self.data.read().providers.clone(), selection: None, deny: None }),
+            data: RwLock::new(Data {
+                providers: self.data.read().providers.clone(),
+                selection: None,
+                deny: None,
+                unlisted: HashSet::new(),
+            }),
             cooldowns: Mutex::new(HashMap::new()),
             preferred: Mutex::new(HashMap::new()),
             user_agent: self.user_agent.clone(),
@@ -392,6 +426,7 @@ impl WebSearch {
 
     /// Providers sorted by display name (`localeCompare`).
     pub async fn providers(&self) -> Vec<ProviderInfo> {
+        self.refresh_listed().await;
         let mut list: Vec<ProviderInfo> = self.data.read().visible().map(|p| p.info()).collect();
         list.sort_by(|a, b| locale_compare(&a.name, &b.name));
         list
@@ -433,6 +468,7 @@ impl WebSearch {
 
     /// `WebSearch.default()`.
     pub async fn default_provider(&self) -> Result<Option<ProviderInfo>, WebSearchError> {
+        self.refresh_listed().await;
         let choice = self.selection().await;
         Ok(self.default_for(choice.as_ref())?.map(|p| p.info()))
     }
@@ -483,6 +519,7 @@ impl WebSearch {
         session_id: Option<&str>,
         on_provider: &(dyn Fn(&ProviderInfo) + Send + Sync),
     ) -> Result<Response, WebSearchError> {
+        self.refresh_listed().await;
         let choice = match provider_id {
             Some(_) => None,
             None => self.selection().await,

@@ -435,6 +435,7 @@ struct Workspace {
 async fn workspace(
     cache: &Arc<SharedCache>,
     max_age: Duration,
+    force: bool,
     http: Arc<dyn Http>,
     user_agent: &str,
     connection: &ConnectionInfo,
@@ -444,7 +445,7 @@ async fn workspace(
     let answer = {
         let (http, user_agent, credential) = (http.clone(), user_agent.to_string(), credential.clone());
         cache
-            .get(&format!("opencode-console:{workspace}"), max_age, false, move || {
+            .get(&format!("opencode-console:{workspace}"), max_age, force, move || {
                 let (http, user_agent, credential) = (http.clone(), user_agent.clone(), credential.clone());
                 async move {
                     match fetch_config(&*http, &user_agent, &credential).await {
@@ -635,6 +636,38 @@ pub async fn load_with(
     user_agent: &str,
     previous: &Snapshot,
 ) -> Snapshot {
+    load_inner(cache, max_age, false, integrations, http, user_agent, previous).await
+}
+
+/// How long a Go-active refusal's forced config fetch is shared with the refusals right after it (`load(30s, true)`).
+pub const GO_ACTIVE_MAX_AGE: Duration = Duration::from_secs(30);
+
+/// `load(Duration.seconds(30), true)` (2.6.4): fetches the config again even when the poll cached one moments ago,
+/// since a Go-active refusal or a Go usage report can arrive before the purchase's config did.
+pub async fn load_forced(integrations: &Integrations, http: Arc<dyn Http>, user_agent: &str, previous: &Snapshot) -> Snapshot {
+    load_inner(&shared_cache::GLOBAL, GO_ACTIVE_MAX_AGE, true, integrations, http, user_agent, previous).await
+}
+
+/// Whether a refused inference body is Console's free-limit refusal that names OpenCode Go: the client is still on a
+/// free model in a workspace with Go.
+pub fn go_active_refusal(status: u16, body: Option<&str>) -> bool {
+    status == 429 && body.is_some_and(|b| b.contains("FreeLimitGoActiveError"))
+}
+
+/// Whether the snapshot's Console config already lists the OpenCode Go provider.
+pub fn lists_go(snapshot: &Snapshot) -> bool {
+    snapshot.remote.as_ref().and_then(|r| r.providers.as_ref()).is_some_and(|p| p.contains_key("opencode-go"))
+}
+
+async fn load_inner(
+    cache: &Arc<SharedCache>,
+    max_age: Duration,
+    force: bool,
+    integrations: &Integrations,
+    http: Arc<dyn Http>,
+    user_agent: &str,
+    previous: &Snapshot,
+) -> Snapshot {
     let connection = integrations.active(INTEGRATION_ID).await.ok().flatten();
     let Some(connection) = connection else { return Snapshot::default() };
     let result: Result<Snapshot, LoadError> = async {
@@ -646,7 +679,7 @@ pub async fn load_with(
             None | Some(CredentialValue::External { .. }) => Ok(Snapshot { connection: Some(connection.clone()), ..Snapshot::default() }),
             Some(credential) => {
                 let Workspace { remote, instructions, skills, watches, artifacts } =
-                    workspace(cache, max_age, http, user_agent, &connection, &credential).await?;
+                    workspace(cache, max_age, force, http, user_agent, &connection, &credential).await?;
                 Ok(Snapshot {
                     remote,
                     instructions,

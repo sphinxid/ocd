@@ -503,8 +503,9 @@ impl Copilot {
         };
         let now = oc_schema::id::now_ms() as i64;
         let answered = picked.is_some();
+        // An image model is never a chat pick (2.6.4).
         if let Some((session_token, expires_at, selected)) = picked
-            && models.contains_key(&selected)
+            && models.get(&selected).is_some_and(oc_ai::catalog::copilot::is_chat)
         {
             // Route again before the token can expire mid-request.
             return Ok(Some(AutoRoute {
@@ -527,10 +528,10 @@ impl Copilot {
                 format!("Copilot Auto could not select tier '{tier}'")
             });
         }
-        let fallback = models
-            .values()
+        let chat = || models.values().filter(|m| oc_ai::catalog::copilot::is_chat(m));
+        let fallback = chat()
             .find(|m| m.is_chat_fallback == Some(true))
-            .or_else(|| models.values().find(|m| m.auto_discount.is_some_and(|d| d != 0.0 && !d.is_nan())));
+            .or_else(|| chat().find(|m| m.auto_discount.is_some_and(|d| d != 0.0 && !d.is_nan())));
         // An Auto-only model needs the session token from the router, not a direct request.
         let Some(fallback) = fallback else { return Err("Copilot Auto could not select a model".into()) };
         // Retry routing soon when the router fails or picks a model this client cannot serve.
@@ -705,7 +706,7 @@ impl Copilot {
         if agent_model {
             return None;
         }
-        let model = UTILITY_TITLE_MODELS.iter().find(|id| models.contains_key(**id))?;
+        let model = UTILITY_TITLE_MODELS.iter().find(|id| models.get(**id).is_some_and(oc_ai::catalog::copilot::is_chat))?;
         match self.send_utility_title(&base_url, &token, model, session_id, system, messages, max_tokens).await {
             Ok(title) => Some(title),
             Err(cause) => {

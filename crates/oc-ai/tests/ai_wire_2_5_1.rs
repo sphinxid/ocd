@@ -262,5 +262,5 @@ fn openai_decisions_entry_point() {
     ] {
         assert!(oc_ai::catalog::types::CATALOG_PACKAGES.contains(&package), "{package}");
     }
-    assert_eq!(oc_ai::catalog::types::CATALOG_PACKAGES.len(), 125);
+    assert_eq!(oc_ai::catalog::types::CATALOG_PACKAGES.len(), 132);
 }

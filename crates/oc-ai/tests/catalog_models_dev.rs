@@ -245,7 +245,7 @@ async fn cached(data: &Value) -> Vec<Snapshot> {
 fn cache_keys_and_dates() {
     assert_eq!(cache_key("https://models.opencode.ai"), "models-dev:v9:catalog");
     assert_eq!(cache_key("https://example.com"), format!("models-dev:v9:catalog:{}", oc_util::hash::fast("https://example.com")));
-    assert_eq!(CATALOG_PATH, "/experimental/v2.0/api.json?type=chat,decision,image,video,realtime,embedding,transcription&include=openai-codex,openai-chatgpt");
+    assert_eq!(CATALOG_PATH, "/experimental/v2.0/api.json?type=chat,decision,image,video,realtime,embedding,transcription,speech&include=openai-codex,openai-chatgpt");
     assert_eq!(released("2026-01-01"), 1767225600000.0);
     assert_eq!(released("2025-02"), 1738368000000.0);
     assert_eq!(released("bogus"), 0.0);
@@ -554,7 +554,7 @@ async fn falls_back_to_api_json_when_a_custom_mirror_has_no_v2_catalog() {
     let result = service.get().await.unwrap();
     assert_eq!(
         *http.0.lock(),
-        ["https://mirror.example/experimental/v2.0/api.json?type=chat,decision,image,video,realtime,embedding,transcription&include=openai-codex,openai-chatgpt", "https://mirror.example/api.json"]
+        ["https://mirror.example/experimental/v2.0/api.json?type=chat,decision,image,video,realtime,embedding,transcription,speech&include=openai-codex,openai-chatgpt", "https://mirror.example/api.json"]
     );
     assert_eq!(result[0].models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["beta-1"]);
 }
@@ -618,7 +618,7 @@ async fn uses_default_url_when_configured_url_is_empty() {
     opts.url = Some(String::new());
     let service = ModelsDev::new(opts, Arc::new(MemoryCache::default()), http.clone());
     service.get().await.unwrap();
-    assert_eq!(http.calls()[0].url, "https://models.opencode.ai/experimental/v2.0/api.json?type=chat,decision,image,video,realtime,embedding,transcription&include=openai-codex,openai-chatgpt");
+    assert_eq!(http.calls()[0].url, "https://models.opencode.ai/experimental/v2.0/api.json?type=chat,decision,image,video,realtime,embedding,transcription,speech&include=openai-codex,openai-chatgpt");
     assert_eq!(http.calls()[0].user_agent, "opencode/test/1.0.0/opencode");
 }
 
@@ -1062,17 +1062,21 @@ fn bundled_snapshot_normalizes() {
     let anthropic = data.iter().find(|s| s.info.id == "anthropic").unwrap();
     assert_eq!(anthropic.info.package, "@opencode/ai/providers/anthropic");
     assert_eq!(anthropic.info.base_url(), Some("https://api.anthropic.com/v1"));
-    // The compiled catalog the 2.5.1 release binary embeds (a release build fetches models.dev when it is built and
-    // normalizes it then); `bundled_compiled_snapshot_decodes_like_upstream` checks the decoding against the 2.5.1
+    // The compiled catalog the 2.6.4 release binary embeds (a release build fetches models.dev when it is built and
+    // normalizes it then); `bundled_compiled_snapshot_decodes_like_upstream` checks the decoding against the 2.6.4
     // source.
     assert_eq!(data.len(), 332);
-    assert_eq!(data.iter().map(|s| s.models.len()).sum::<usize>(), 10639);
+    assert_eq!(data.iter().map(|s| s.models.len()).sum::<usize>(), 11014);
     assert!(data.iter().all(|s| s.info.id != "openai-codex" && s.info.id != "openai-chatgpt"));
     let codex = Snapshot::subscription(&data, "openai-codex").unwrap();
-    assert_eq!(codex.len(), 21);
-    assert_eq!(codex[0], "gpt-6.1-terra");
-    assert!(codex.contains(&"gpt-image-2".to_string()));
-    assert_eq!(Snapshot::subscription(&data, "openai-chatgpt").unwrap().len(), 16);
+    assert_eq!(codex.len(), 23);
+    assert_eq!(codex[0].id, "gpt-6-astra");
+    // v9: each subscription model carries its modalities.
+    let modalities = codex[0].modalities.as_ref().unwrap();
+    assert_eq!(modalities.input, ["text", "image", "pdf"]);
+    assert_eq!(modalities.output, ["text"]);
+    assert!(codex.iter().any(|m| m.id == "gpt-image-2"));
+    assert_eq!(Snapshot::subscription(&data, "openai-chatgpt").unwrap().len(), 18);
     let deepseek = data.iter().find(|s| s.info.id == "deepseek").unwrap();
     assert_eq!(deepseek.info.package, "@opencode/ai/providers/deepseek");
     assert_eq!(deepseek.info.settings.as_ref().and_then(|s| s.get("baseURL")).and_then(Value::as_str), Some("https://api.deepseek.com"));
@@ -1213,11 +1217,17 @@ fn attaches_the_openai_subscription_lists_to_openai_instead_of_adding_them_as_pr
     });
     let snapshots = decode_snapshot(&catalog.to_string()).unwrap();
     assert_eq!(snapshots.iter().map(|s| s.info.id.as_str()).collect::<Vec<_>>(), ["openai"]);
+    // v9 (2.6.4): each listed model carries the modalities the subscription serves it with.
+    let text = json!({"input": ["text"], "output": ["text"]});
     assert_eq!(
         serde_json::to_value(&snapshots[0].subscriptions).unwrap(),
-        json!({"openai-codex": ["gpt-6", "gpt-6-fast"], "openai-chatgpt": ["gpt-5.5"]})
+        json!({
+            "openai-codex": [{"id": "gpt-6", "modalities": text}, {"id": "gpt-6-fast", "modalities": text}],
+            "openai-chatgpt": [{"id": "gpt-5.5", "modalities": text}],
+        })
     );
-    assert_eq!(Snapshot::subscription(&snapshots, "openai-codex").unwrap(), ["gpt-6", "gpt-6-fast"]);
+    let codex = Snapshot::subscription(&snapshots, "openai-codex").unwrap();
+    assert_eq!(codex.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["gpt-6", "gpt-6-fast"]);
     // The filtered snapshots keep them.
     assert_eq!(filter_snapshots(&snapshots)[0].subscriptions, snapshots[0].subscriptions);
     // A catalog without the lists, or with an empty one, has none.
@@ -1834,8 +1844,8 @@ async fn one_cached_catalog_serves_every_view() {
     assert!(Arc::ptr_eq(&plain, &cold.get().await.unwrap()));
 }
 
-/// The bundled catalog is 2.5.1's: its second list and its promotions are kept, and a read without the flags sees
-/// neither.
+/// The bundled catalog is 2.6.4's: its second list and its promotions are kept, and a read without the flags sees
+/// neither (a model's declared default variant stays).
 #[test]
 fn the_bundled_catalog_carries_the_speeds_list_and_promotions() {
     let data = bundled();
@@ -1846,12 +1856,106 @@ fn the_bundled_catalog_carries_the_speeds_list_and_promotions() {
     assert!(speeds.iter().any(|m| m.experimental.as_ref().and_then(|e| e.speed.as_ref()).is_some()));
     let plain = view(&data, false, false);
     assert!(plain.iter().all(|s| s.speeds.is_none()
-        && s.models.iter().all(|m| m.experimental.is_none())));
-    assert_eq!(plain.iter().map(|s| s.models.len()).sum::<usize>(), 10_639);
+        && s.models.iter().all(|m| m.experimental.as_ref().is_none_or(|e| e.speed.is_none() && e.promotion.is_none()))));
+    assert!(plain.iter().any(|s| s.models.iter().any(|m| m.experimental.as_ref().is_some_and(|e| e.default_variant.is_some()))));
+    assert_eq!(plain.iter().map(|s| s.models.len()).sum::<usize>(), 11_014);
     // Decoded once and shared, with no spare capacity left in the lists: the catalog is tens of megabytes.
     assert!(Arc::ptr_eq(&data, &bundled()));
     assert!(data.iter().all(|s| s.models.capacity() == s.models.len()));
     // A view copies only a list it takes a dated promotion off.
     let on_offer = |s: &&Snapshot| s.models.iter().any(|m| m.experimental.as_ref().is_some_and(|e| e.promotion.is_some()));
     assert!(plain.iter().zip(data.iter()).all(|(v, s)| on_offer(&s) != Arc::ptr_eq(&v.models, &s.models)));
+}
+
+/// "only advertises a declared default when the API offers that variant, including on speeds" (2.6.4)
+#[test]
+fn only_advertises_a_declared_default_when_the_api_offers_that_variant_including_on_speeds() {
+    let model = |id: &str, reasoning: Value| {
+        let mut r = json!({"supported": true});
+        for (k, v) in reasoning.as_object().unwrap() {
+            r[k] = v.clone();
+        }
+        source_model(id, json!({"capabilities": {"tools": {"supported": true}, "reasoning": r, "service_tier": ["priority"]}}))
+    };
+    let effort = json!(["low", "medium", "high"]);
+    let mut toggle = model("toggle", json!({"toggle": true, "default": {"type": "toggle", "value": false}}));
+    toggle["api"] = json!({"chat-completions": {"base_url": "https://api.acme.test/v1", "sdk": {"opencodeai": "@opencode/ai/providers/deepseek"}}});
+    let catalog = json!({"acme": {"id": "acme", "name": "Acme", "env": ["ACME_KEY"], "models": {
+        "precise": model("precise", json!({"effort": effort, "default": {"type": "effort", "value": "high"}})),
+        "toggle": toggle,
+        "unavailable": model("unavailable", json!({"effort": effort, "default": {"type": "effort", "value": "max"}})),
+        "unknown": model("unknown", json!({"effort": effort})),
+    }}});
+    let snapshots = decode_snapshot(&catalog.to_string()).unwrap();
+    let listed = view(&snapshots, true, false);
+    let default = |id: &str| {
+        listed[0].models.iter().find(|m| m.id == id).unwrap().experimental.as_ref().and_then(|e| e.default_variant.clone())
+    };
+    assert_eq!(default("precise").as_deref(), Some("high"));
+    assert_eq!(default("precise-fast").as_deref(), Some("high"));
+    assert_eq!(default("toggle").as_deref(), Some("none"));
+    assert_eq!(default("unavailable"), None);
+    assert_eq!(default("unknown"), None);
+}
+
+/// "keeps embedding and transcription models at their entrypoints and skips ones this build can't load" (2.6.4)
+#[test]
+fn keeps_transcription_models_at_a_loadable_entrypoint() {
+    let api = |protocol: &str, package: &str| json!({protocol: {"base_url": "https://api.acme.test/v1", "sdk": {"opencodeai": package}}});
+    let transcription = |id: &str, api: Value| source_model(id, json!({"type": "transcription", "api": api}));
+    let both = json!({
+        "chat-completions": {"base_url": "https://api.acme.test/v1", "sdk": {"opencodeai": "@opencode/ai/providers/openai-compatible"}},
+        "transcriptions": {"base_url": "https://api.acme.test/v1", "sdk": {"opencodeai": "@opencode/ai/providers/openai/transcriptions"}},
+    });
+    let catalog = json!({"acme": {"id": "acme", "name": "Acme", "env": ["ACME_KEY"], "models": {
+        "chat": source_model("chat", json!({})),
+        "embed": source_model("embed", json!({"type": "embedding", "api": api("embeddings", "@opencode/ai/providers/openai-compatible/embeddings")})),
+        "transcribe": transcription("transcribe", api("transcriptions", "@opencode/ai/providers/openai-compatible/transcriptions")),
+        "transcribe-chat": transcription("transcribe-chat", api("chat-completions", "@opencode/ai/providers/alibaba/chat")),
+        "transcribe-both": transcription("transcribe-both", both),
+        "transcribe-realtime": transcription("transcribe-realtime", api("realtime", "@opencode/ai/providers/openai/transcriptions")),
+        "transcribe-unloadable": transcription("transcribe-unloadable", api("transcriptions", "@opencode/ai/providers/elevenlabs")),
+        "transcribe-unknown": transcription("transcribe-unknown", json!({"transcriptions": {"base_url": "https://api.acme.test/v1", "sdk": {}}})),
+    }}});
+    let snapshots = decode_snapshot(&catalog.to_string()).unwrap();
+    assert_eq!(
+        snapshots[0].models.iter().map(|m| (m.id.as_str(), m.kind.as_deref(), m.package.as_deref())).collect::<Vec<_>>(),
+        [
+            ("chat", Some("chat"), None),
+            ("embed", Some("embedding"), Some("@opencode/ai/providers/openai-compatible/embeddings")),
+            ("transcribe", Some("transcription"), Some("@opencode/ai/providers/openai-compatible/transcriptions")),
+            ("transcribe-chat", Some("transcription"), Some("@opencode/ai/providers/alibaba/chat")),
+            ("transcribe-both", Some("transcription"), Some("@opencode/ai/providers/openai/transcriptions")),
+        ]
+    );
+}
+
+/// "serves the bundled catalog and repairs malformed JSON despite fresh metadata" (2.6.4): a catalog row that is no
+/// catalog (the KV cache reads malformed JSON as null) is evicted with its metadata, the bundled catalog serves, and a
+/// background refresh fetches the catalog again without revalidating.
+#[tokio::test]
+async fn serves_the_bundled_catalog_and_repairs_a_malformed_row_despite_fresh_metadata() {
+    for malformed in [Value::Null, json!({"digest": "&"})] {
+        let digest = body_digest(&fixture().to_string());
+        let cache = Arc::new(MemoryCache::default());
+        cache.set(DEFAULT_CACHE_KEY, malformed).await.unwrap();
+        cache.set(META_KEY, json!({"updatedAt": now(), "digest": digest, "version": "unknown", "etag": "old"})).await.unwrap();
+        let http = MockHttp::new(&fixture(), 200);
+        *http.etag.lock() = Some("new".into());
+        let service = Arc::new(ModelsDev::new(options(true, true), cache.clone(), http.clone()));
+        service.refresh_on_first_use();
+        let mut events = service.subscribe();
+        assert!(service.get().await.unwrap().len() > 1);
+        tokio::time::timeout(std::time::Duration::from_secs(10), events.recv()).await.unwrap().unwrap();
+        assert_eq!(to_json(&service.get().await.unwrap()), fixture_snapshot());
+        let calls = http.calls();
+        assert!(!calls.is_empty());
+        assert!(calls.iter().all(|c| c.if_none_match.is_none()), "{calls:?}");
+        let row = cache.get(DEFAULT_CACHE_KEY).await.unwrap();
+        assert_eq!(row["digest"], json!(digest));
+        assert!(row["base"].is_string());
+        let meta = cache.get(META_KEY).await.unwrap();
+        assert_eq!(meta["digest"], json!(digest));
+        assert_eq!(meta["etag"], "new");
+    }
 }

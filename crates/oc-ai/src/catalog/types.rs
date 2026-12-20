@@ -40,6 +40,12 @@ pub fn aisdk(value: &str) -> String {
     if value.starts_with(AISDK_PREFIX) { value.to_string() } else { format!("{AISDK_PREFIX}{value}") }
 }
 
+/// Legacy `@opencode/ai/providers/*` paths removed from `@opencode/ai` that existing user configs, Copilot routes and
+/// catalogs may still name, each with its replacement entrypoint (`ProviderPackages.aliases`, 2.6.4, #70101). The
+/// native packages also load each alias by its own name (`BUILTIN_PACKAGES`).
+pub const PACKAGE_ALIASES: &[(&str, &str)] =
+    &[("@opencode/ai/providers/openai-compatible-responses", "@opencode/ai/providers/openai-compatible/responses")];
+
 /// `Provider.packageName`: strip `aisdk:`, migrate the legacy `@opencode-ai/ai/` scope.
 pub fn package_name(value: &str) -> String {
     if value.starts_with("@opencode-ai/ai/") {
@@ -131,10 +137,10 @@ pub const BUILTIN_PACKAGES: &[&str] = &[
     "@opencode/ai/providers/zai-coding-plan/responses",
 ];
 
-/// Every `@opencode/ai/providers/*` entrypoint upstream's Core bundles (`Provider.builtinPackages`),
-/// including the image, decision, video and embedding entrypoints. The models.dev catalog keeps
-/// models whose API names one of these (`loadable`); a chat model whose package is missing from
-/// [`BUILTIN_PACKAGES`] fails to load.
+/// Every `@opencode/ai/providers/*` entrypoint upstream's Core bundles (`Provider.builtinPackages`, since 2.6.4
+/// `ProviderPackages.all`: the generated entrypoints and the legacy [`PACKAGE_ALIASES`]), including the image,
+/// decision, video, speech and embedding entrypoints. The models.dev catalog keeps models whose API names one of these
+/// (`loadable`); a chat model whose package is missing from [`BUILTIN_PACKAGES`] fails to load.
 pub const CATALOG_PACKAGES: &[&str] = &[
     "@opencode/ai/providers/alibaba",
     "@opencode/ai/providers/alibaba/chat",
@@ -170,6 +176,7 @@ pub const CATALOG_PACKAGES: &[&str] = &[
     "@opencode/ai/providers/deepgram/transcriptions",
     "@opencode/ai/providers/deepinfra",
     "@opencode/ai/providers/deepinfra/embeddings",
+    "@opencode/ai/providers/deepinfra/images",
     "@opencode/ai/providers/deepseek",
     "@opencode/ai/providers/digitalocean",
     "@opencode/ai/providers/digitalocean/decisions",
@@ -181,6 +188,7 @@ pub const CATALOG_PACKAGES: &[&str] = &[
     "@opencode/ai/providers/google",
     "@opencode/ai/providers/google/decisions",
     "@opencode/ai/providers/google/interactions",
+    "@opencode/ai/providers/google/interactions-images",
     "@opencode/ai/providers/google/images",
     "@opencode/ai/providers/google/speech",
     "@opencode/ai/providers/google/transcriptions",
@@ -190,6 +198,7 @@ pub const CATALOG_PACKAGES: &[&str] = &[
     "@opencode/ai/providers/google-vertex/chat",
     "@opencode/ai/providers/google-vertex/gemini",
     "@opencode/ai/providers/google-vertex/interactions",
+    "@opencode/ai/providers/google-vertex/interactions-images",
     "@opencode/ai/providers/google-vertex/messages",
     "@opencode/ai/providers/google-vertex/mistral",
     "@opencode/ai/providers/google-vertex/responses",
@@ -204,6 +213,7 @@ pub const CATALOG_PACKAGES: &[&str] = &[
     "@opencode/ai/providers/meta/images",
     "@opencode/ai/providers/meta/messages",
     "@opencode/ai/providers/meta/responses",
+    "@opencode/ai/providers/meta/videos",
     "@opencode/ai/providers/minimax",
     "@opencode/ai/providers/minimax/chat",
     "@opencode/ai/providers/minimax/images",
@@ -231,6 +241,8 @@ pub const CATALOG_PACKAGES: &[&str] = &[
     "@opencode/ai/providers/openai-compatible/speech",
     "@opencode/ai/providers/openai-compatible/transcriptions",
     "@opencode/ai/providers/openai-compatible-responses",
+    "@opencode/ai/providers/opencode",
+    "@opencode/ai/providers/opencode/speech",
     "@opencode/ai/providers/opencode/decisions",
     "@opencode/ai/providers/opencode/transcriptions",
     "@opencode/ai/providers/openrouter",
@@ -253,6 +265,7 @@ pub const CATALOG_PACKAGES: &[&str] = &[
     "@opencode/ai/providers/vercel-ai-gateway/embeddings",
     "@opencode/ai/providers/xai",
     "@opencode/ai/providers/xai/images",
+    "@opencode/ai/providers/xai/speech",
     "@opencode/ai/providers/xai/videos",
     "@opencode/ai/providers/zai",
     "@opencode/ai/providers/zai/chat",
@@ -516,6 +529,10 @@ pub struct ModelInfo {
     pub compatibility: Option<Compatibility>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,
+    /// `Model.Realtime` (2.6.4): how a realtime model is reached, from config only. Boxed, like `experimental`, so the
+    /// tens of thousands of catalog models that have neither pay one pointer for each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realtime: Option<Box<ModelRealtime>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<Object>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -526,7 +543,7 @@ pub struct ModelInfo {
     pub variants: Vec<Variant>,
     /// Experimental: may change without compatibility guarantees (`Model.Info.experimental`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub experimental: Option<ModelExperimental>,
+    pub experimental: Option<Box<ModelExperimental>>,
     pub time: ModelTime,
     pub cost: Vec<Cost>,
     pub status: ModelStatus,
@@ -541,6 +558,44 @@ pub struct ModelExperimental {
     pub speed: Option<ModelSpeed>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promotion: Option<ModelPromotion>,
+    /// The provider's default effort, when it names one of this model's variants (2.6.4, #71509).
+    #[serde(rename = "defaultVariant", default, skip_serializing_if = "Option::is_none")]
+    pub default_variant: Option<String>,
+}
+
+impl ModelExperimental {
+    /// Whether nothing is set, so the model carries no `experimental` at all.
+    pub fn is_empty(&self) -> bool {
+        self.speed.is_none() && self.promotion.is_none() && self.default_variant.is_none()
+    }
+}
+
+/// `Model.RealtimeAuth` (2.6.4): how a realtime model authenticates its WebSocket session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RealtimeAuth {
+    Ephemeral,
+    None,
+    Direct,
+}
+
+/// `Model.RealtimeTransport` values (`webrtc`, `websocket`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RealtimeTransport {
+    Webrtc,
+    Websocket,
+}
+
+/// `Model.Realtime` (2.6.4, #69771): a realtime model's voice protocol (`openai-realtime`, `openai-live`,
+/// `xai-realtime`, `gemini-live`), transports, and WebSocket auth mode.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelRealtime {
+    pub protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transports: Option<Vec<RealtimeTransport>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<RealtimeAuth>,
 }
 
 /// `Model.Speed`: set on a model that is another model served faster or slower, such as "gpt-5.5-fast" for
@@ -579,6 +634,7 @@ impl ModelInfo {
             name: id.into(),
             compatibility: None,
             package: None,
+            realtime: None,
             settings: None,
             headers: None,
             body: None,
@@ -610,6 +666,16 @@ impl ModelInfo {
     pub fn variant(&self, id: &str) -> Option<&Variant> {
         self.variants.iter().find(|v| v.id == id)
     }
+}
+
+/// `Model.supportsAudio` (2.6.4).
+pub fn supports_audio(capabilities: &Capabilities) -> bool {
+    capabilities.input.iter().any(|i| i.starts_with("audio"))
+}
+
+/// `Model.supportsImage` (2.6.4).
+pub fn supports_image(capabilities: &Capabilities) -> bool {
+    capabilities.input.iter().any(|i| i.starts_with("image"))
 }
 
 /// `Model.supportsText`: empty modality lists count as text.

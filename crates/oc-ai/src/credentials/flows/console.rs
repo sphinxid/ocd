@@ -206,8 +206,47 @@ impl OAuthMethod for ConsoleDevice {
         refresh(&self.ctx, value).await
     }
 
+    fn can_revoke(&self) -> bool {
+        true
+    }
+
+    async fn revoke(&self, value: OAuthValue) -> FlowResult<()> {
+        revoke(&self.ctx, &value).await
+    }
+
     fn label(&self, value: &OAuthValue) -> Option<String> {
         value.meta_str("orgName").map(String::from)
+    }
+}
+
+/// `revoke` (2.6.4): revoking the refresh token also ends the sessions issued from it. Removal waits on this, so it
+/// gives up after 5 seconds; an unrevoked token just expires unused.
+pub async fn revoke(ctx: &FlowContext, value: &OAuthValue) -> FlowResult<()> {
+    let server = server_url(&value.clone().into_value());
+    let url = format!("{server}/auth/oauth/revoke");
+    let body = crate::credentials::pkce::form_encode(&[
+        ("token", value.refresh.as_str()),
+        ("token_type_hint", "refresh_token"),
+        ("client_id", CLIENT_ID),
+    ]);
+    let send = async {
+        let response = ctx
+            .http
+            .post(&url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("User-Agent", ctx.user_agent.as_str())
+            .body(body)
+            .send()
+            .await
+            .map_err(transport)?;
+        if !response.status().is_success() {
+            return Err(status_error(response.status().as_u16(), "POST", &url));
+        }
+        Ok(())
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(5), send).await {
+        Ok(result) => result,
+        Err(_) => Err(FlowError::new("Revocation timed out")),
     }
 }
 

@@ -6,7 +6,7 @@ use super::models_dev::{IntegrationMethod, IntegrationSpec};
 use super::registry::{CatalogPlugin, ModelEditor, ProviderEditor};
 use super::types::{
     aisdk, catalog_compatibility, compatibility_from_interleaved, merge_capabilities, merge_headers, merge_overlay,
-    parse_model_ref, provider_compatibility, Cost, CostCache, CostTier, HeaderMap, ModelInfo, ModelTime,
+    parse_model_ref, provider_compatibility, Cost, CostCache, CostTier, HeaderMap, ModelInfo, ModelRealtime, ModelTime,
     PartialCapabilities, Variant,
 };
 use super::variant;
@@ -96,6 +96,9 @@ pub struct ConfigModel {
     pub compatibility: Option<Compatibility>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,
+    /// `Model.Realtime` (2.6.4, #69771): how a realtime model is reached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realtime: Option<ModelRealtime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<Object>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -223,7 +226,7 @@ fn assign_model(target: &mut ModelInfo, base: &ModelInfo) {
     macro_rules! opt {
         ($($f:ident),*) => { $( if b.$f.is_some() { target.$f = b.$f; } )* };
     }
-    opt!(canonical, family, compatibility, package, settings, headers, body);
+    opt!(canonical, family, compatibility, package, realtime, settings, headers, body, experimental);
 }
 
 /// What [`overlay_provider`] found before overlaying.
@@ -508,13 +511,18 @@ impl CatalogPlugin for ConfigProviders {
         if let Some(default) = &self.default_model {
             editor.set_default(&default.provider_id, &default.model);
         }
+        // The provider stage already seeded each alias from its base, so only start again from the base when an
+        // earlier transform removed the model, or when a later document resets a model an earlier one configured.
+        // Otherwise edits from external model transforms would be lost (2.6.4, #70313).
+        let mut configured: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
         for (index, definitions) in &self.sources {
             let (provider_id, item) = &self.entries[*index];
             for (mid, config) in item.models.iter().flatten() {
                 let source = definitions.get(mid);
                 let existing = editor.get(provider_id, mid);
                 let had_variants = existing.is_some_and(|m| !m.variants.is_empty());
-                let inherit = source.map(|s| s.inherit).unwrap_or(false) || existing.is_none();
+                let again = !configured.insert((provider_id.as_str(), mid.as_str()));
+                let inherit = existing.is_none() || (source.is_some_and(|s| s.inherit) && again);
                 let base = source.and_then(|s| s.base.as_ref());
                 editor.update(provider_id, mid, |model| {
                     if inherit {
@@ -600,6 +608,9 @@ pub fn apply_model_config(model: &mut ModelInfo, config: &ConfigModel) {
     }
     if let Some(package) = &config.package {
         model.package = Some(package.clone());
+    }
+    if let Some(realtime) = &config.realtime {
+        model.realtime = Some(Box::new(realtime.clone()));
     }
     if config.settings.is_some() {
         model.settings = merge_overlay(model.settings.as_ref(), config.settings.as_ref());

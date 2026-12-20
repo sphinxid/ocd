@@ -60,8 +60,8 @@ pub(crate) async fn collect_bounded(
     Ok(body)
 }
 
-/// `WebSearchMcp.parseResponse`: the body is a JSON-RPC response either directly or in an SSE
-/// `data: ` line. A server may send notifications and requests ahead of the response on the same stream, so only a
+/// `WebSearchMcp.parseResponse`: the body is a JSON-RPC response either directly or as the data of an SSE event
+/// (2.6.4: complete events, so data split across `data:` lines joins). A server may send notifications and requests ahead of the response on the same stream, so only a
 /// message with an `id` and no `method` answers the call: its `error` fails the call with the error's message, and its
 /// `result` must pass `decode`. Anything else is skipped. `Ok(None)` when nothing matched.
 pub fn parse_response<T>(body: &str, decode: impl Fn(&Value) -> Result<T, String>) -> Result<Option<T>, String> {
@@ -86,13 +86,47 @@ pub fn parse_response<T>(body: &str, decode: impl Fn(&Value) -> Result<T, String
     {
         return Ok(Some(direct));
     }
-    for line in body.split('\n') {
-        let Some(data) = line.strip_prefix("data: ") else { continue };
-        if let Some(found) = parse(data)? {
+    // Some providers close the body without the final event delimiter.
+    for data in sse_events(&format!("{body}\n\n")) {
+        if let Some(found) = parse(&data)? {
             return Ok(Some(found));
         }
     }
     Ok(None)
+}
+
+/// The data of each complete Server-Sent Event in `body` (Effect's `Sse.makeParser`, 2.6.4): lines end at CR, LF or
+/// CRLF; an event's `data` fields join with newlines (one space after the colon is dropped); a blank line ends the
+/// event, and an event without data is skipped.
+pub fn sse_events(body: &str) -> Vec<String> {
+    let body = body.strip_prefix('\u{feff}').unwrap_or(body);
+    let mut events = Vec::new();
+    let mut data = String::new();
+    let mut rest = body;
+    while let Some(end) = rest.find(['\r', '\n']) {
+        let line = &rest[..end];
+        let skip = if rest[end..].starts_with("\r\n") { 2 } else { 1 };
+        rest = &rest[end + skip..];
+        if line.is_empty() {
+            if !data.is_empty() {
+                data.pop();
+                events.push(std::mem::take(&mut data));
+            }
+            continue;
+        }
+        let (field, value) = match line.find(':') {
+            Some(colon) => {
+                let value = &line[colon + 1..];
+                (&line[..colon], value.strip_prefix(' ').unwrap_or(value))
+            }
+            None => (line, ""),
+        };
+        if field == "data" {
+            data.push_str(value);
+            data.push('\n');
+        }
+    }
+    events
 }
 
 /// `WebSearchMcp.call`.

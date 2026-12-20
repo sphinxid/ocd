@@ -2666,9 +2666,17 @@ impl Engine {
         self.catalog(&loc).await?;
         let integrations = self.models().integrations_for(Some(&loc.key));
         let user_agent = format!("opencode/{}/{}/{}", oc_util::version::CHANNEL, self.app.version, oc_util::version::ARTIFACT);
-        oc_core::usage_limits::get(&integrations, &oc_core::usage_limits::ReqwestHttp::default(), &user_agent)
+        let limits = oc_core::usage_limits::get(&integrations, &oc_core::usage_limits::ReqwestHttp::default(), &user_agent)
             .await
-            .map_err(|e| ApiError::service_unavailable(e.message, Some("opencode".into())))
+            .map_err(|e| ApiError::service_unavailable(e.message, Some("opencode".into())))?;
+        // 2.6.4: a report of Go asks the Console plugin to reload a config fetched before the subscription.
+        if let (Some(runner), Some(limits)) = (&self.runner, &limits)
+            && limits.get("go").is_some()
+            && let Some(workspace) = limits.pointer("/workspace/id").and_then(Value::as_str)
+        {
+            runner.usage_reports_go(&loc.key, workspace);
+        }
+        Ok(limits)
     }
 
     /// The location's web search service with its config `websearch` selection applied
