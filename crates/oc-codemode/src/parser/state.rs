@@ -37,11 +37,13 @@ pub(super) enum TokVal {
     InvalidTemplate(Rc<[u16]>),
 }
 
-/// Internal error: a syntax error, or acorn's `INVALID_TEMPLATE_ESCAPE_ERROR` sentinel.
+/// Internal error: a syntax error, acorn's `INVALID_TEMPLATE_ESCAPE_ERROR` sentinel, or (TypeScript mode) valid
+/// TypeScript that cannot be erased (psychoscript's `UnsupportedTsError`), which backtracking never swallows.
 #[derive(Debug)]
 pub(super) enum PErr {
     Syntax(Box<ParseError>),
     BadTemplateEscape,
+    Unsupported(Box<ParseError>),
 }
 
 pub(super) type R<T> = Result<T, PErr>;
@@ -57,6 +59,8 @@ pub(super) const SCOPE_SUPER: u32 = 64;
 pub(super) const SCOPE_DIRECT_SUPER: u32 = 128;
 pub(super) const SCOPE_CLASS_STATIC_BLOCK: u32 = 256;
 pub(super) const SCOPE_CLASS_FIELD_INIT: u32 = 512;
+/// A `switch` statement's cases (acorn 8.16), where a `using` declaration can't appear bare.
+pub(super) const SCOPE_SWITCH: u32 = 1024;
 pub(super) const SCOPE_VAR: u32 = SCOPE_TOP | SCOPE_FUNCTION | SCOPE_CLASS_STATIC_BLOCK;
 
 pub(super) fn function_flags(is_async: bool, generator: bool) -> u32 {
@@ -95,7 +99,7 @@ impl Label {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct Scope {
     pub flags: u32,
     pub var: Vec<Rc<str>>,
@@ -103,7 +107,7 @@ pub(super) struct Scope {
     pub functions: Vec<Rc<str>>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct PrivateNameScope {
     /// Name to acorn's conflict-tracking state (`"true"`, `"iget"`, `"iset"`, `"sget"`, `"sset"`).
     pub declared: HashMap<Rc<str>, &'static str>,
@@ -174,6 +178,10 @@ pub(super) struct Parser {
     pub classic: bool,
     /// The first BigInt literal past the size limit, which psychoscript 0.11.0 refuses when it compiles the program.
     pub oversized_bigint: Option<crate::ast::Loc>,
+    /// TypeScript mode (psychoscript 0.20.0's `typescript` option): type-only syntax is erased, and TypeScript that
+    /// has runtime meaning (`enum`, decorators, ...) is refused as unsupported. See `typescript.rs`.
+    pub typescript: bool,
+    pub ts: super::typescript::TsFlags,
 }
 
 /// Deepest nesting the parser allows before failing with "Maximum call stack size exceeded" (where acorn would run out
@@ -220,6 +228,8 @@ impl Parser {
             depth: 0,
             classic: false,
             oversized_bigint: None,
+            typescript: false,
+            ts: Default::default(),
         };
         p.strict = p.strict_directive(0);
         if p.input.len() >= 2 && p.input[0] == b'#' as u16 && p.input[1] == b'!' as u16 {
@@ -233,7 +243,7 @@ impl Parser {
         let result = self.next_token().and_then(|_| self.parse_top_level());
         match result {
             Ok(program) => Ok(program),
-            Err(PErr::Syntax(e)) => Err(*e),
+            Err(PErr::Syntax(e)) | Err(PErr::Unsupported(e)) => Err(*e),
             // Only reachable if a template escape error escaped template tokenizing, which acorn never lets happen.
             Err(PErr::BadTemplateEscape) => Err(*self.raise_err(self.pos, "Unexpected token")),
         }
@@ -249,6 +259,7 @@ impl Parser {
             line,
             column,
             depth: false,
+            unsupported: false,
         })
     }
 
@@ -454,36 +465,59 @@ impl Parser {
             return false;
         }
         let next = skip_white_space(&self.input, self.pos);
-        let mut next_ch = self.cc(next);
+        let next_ch = self.full_char_code_at(next);
         if next_ch == 91 || next_ch == 92 {
             return true;
         }
         if context.is_some() {
             return false;
         }
-        if next_ch == 123 || (next_ch > 0xd7ff && next_ch < 0xdc00) {
+        if next_ch == 123 {
             return true;
         }
         if is_identifier_start(next_ch, true) {
-            let mut pos = next + 1;
-            loop {
-                next_ch = self.cc(pos);
-                if !is_identifier_char(next_ch, true) {
-                    break;
-                }
-                pos += 1;
-            }
-            if next_ch == 92 || (next_ch > 0xd7ff && next_ch < 0xdc00) {
+            let (end, after) = self.identifier_end(next);
+            if after == 92 {
                 return true;
             }
-            let ident = &self.input[next..pos];
-            let is_rel = ident == [b'i' as u16, b'n' as u16]
-                || ident == "instanceof".encode_utf16().collect::<Vec<_>>().as_slice();
-            if !is_rel {
+            if !self.keyword_relational_operator(next, end) {
                 return true;
             }
         }
         false
+    }
+
+    /// acorn's `fullCharCodeAt(pos)` (8.16): the code point at `pos`.
+    pub(super) fn full_char_code_at(&self, pos: usize) -> u32 {
+        let code = self.cc(pos);
+        if code <= 0xd7ff || code >= 0xdc00 {
+            return code;
+        }
+        let next = self.cc(pos + 1);
+        if next <= 0xdbff || next >= 0xe000 {
+            return code;
+        }
+        (code << 10) + next - 0x35fdc00
+    }
+
+    /// Where the identifier starting at `start` ends, and the code point after it (acorn 8.16's scan in `isLet` and
+    /// `isUsingKeyword`).
+    fn identifier_end(&self, start: usize) -> (usize, u32) {
+        let mut next = start;
+        let mut ch = self.full_char_code_at(next);
+        loop {
+            next += if ch <= 0xffff { 1 } else { 2 };
+            ch = self.full_char_code_at(next);
+            if !is_identifier_char(ch, true) {
+                return (next, ch);
+            }
+        }
+    }
+
+    /// acorn's `keywordRelationalOperator` (`in`, `instanceof`) over the input from `start` to `end`.
+    fn keyword_relational_operator(&self, start: usize, end: usize) -> bool {
+        let word = &self.input[start..end];
+        word == [b'i' as u16, b'n' as u16] || word == "instanceof".encode_utf16().collect::<Vec<_>>().as_slice()
     }
 
     /// acorn's `isAsyncFunction()`.
@@ -501,8 +535,8 @@ impl Parser {
         if next + 8 == self.input.len() {
             return true;
         }
-        let after = self.cc(next + 8);
-        !(is_identifier_char(after, true) || (after > 0xd7ff && after < 0xdc00))
+        let after = self.full_char_code_at(next + 8);
+        !(is_identifier_char(after, true) || after == 92)
     }
 
     pub(super) fn slice_eq(&self, at: usize, s: &str) -> bool {
@@ -518,34 +552,31 @@ impl Parser {
         if has_line_break(&self.input, self.pos, next) {
             return false;
         }
+        let mut next = next;
         if is_await_using {
-            let await_end_pos = next + 5;
-            if !self.slice_eq(next, "using") || await_end_pos == self.input.len() {
+            let using_end_pos = next + 5;
+            if !self.slice_eq(next, "using") || using_end_pos == self.input.len() {
                 return false;
             }
-            let after = self.cc(await_end_pos);
-            if is_identifier_char(after, true) || (after > 0xd7ff && after < 0xdc00) {
+            let after = self.full_char_code_at(using_end_pos);
+            if is_identifier_char(after, true) || after == 92 {
                 return false;
             }
-            let skip_end = skip_white_space(&self.input, await_end_pos);
-            if has_line_break(&self.input, await_end_pos, skip_end) {
+            next = skip_white_space(&self.input, using_end_pos);
+            if has_line_break(&self.input, using_end_pos, next) {
                 return false;
             }
         }
-        if is_for {
-            let of_end_pos = next + 2;
-            if self.slice_eq(next, "of") {
-                if of_end_pos == self.input.len() {
-                    return false;
-                }
-                let after = self.cc(of_end_pos);
-                if !is_identifier_char(after, true) && !(after > 0xd7ff && after < 0xdc00) {
-                    return false;
-                }
-            }
+        // acorn 8.16: the binding must be an identifier other than `in`, `instanceof` and, in a `for` head, `of`.
+        let ch = self.full_char_code_at(next);
+        if !is_identifier_start(ch, true) && ch != 92 {
+            return false;
         }
-        let ch = self.cc(next);
-        is_identifier_start(ch, true) || ch == 92
+        let (end, after) = self.identifier_end(next);
+        if after == 92 {
+            return true;
+        }
+        !(self.keyword_relational_operator(next, end) || (is_for && self.slice_eq(next, "of") && end == next + 2))
     }
 
     pub(super) fn is_await_using(&self, is_for: bool) -> bool {
@@ -622,6 +653,18 @@ impl Parser {
     /// acorn's `inFunction`.
     pub(super) fn in_function(&self) -> bool {
         self.current_var_scope().flags & SCOPE_FUNCTION > 0
+    }
+
+    /// acorn 8.16's `allowReturn`: in a function, or at the top level with `allowReturnOutsideFunction` (not in a
+    /// class static block).
+    pub(super) fn allow_return(&self) -> bool {
+        self.in_function() || (!self.classic && self.current_var_scope().flags & SCOPE_TOP != 0)
+    }
+
+    /// acorn 8.16's `allowUsing`: not directly in a `switch` case, nor at a script's top level.
+    pub(super) fn allow_using(&self) -> bool {
+        let flags = self.current_scope().flags;
+        flags & SCOPE_SWITCH == 0 && flags & SCOPE_TOP == 0
     }
 
     pub(super) fn allow_super(&self) -> bool {

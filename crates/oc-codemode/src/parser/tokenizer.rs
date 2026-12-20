@@ -471,6 +471,10 @@ impl Parser {
             63 => self.read_token_question(),
             126 => self.finish_op(TT::Prefix, 1),
             35 => self.read_token_number_sign(),
+            64 if self.typescript => {
+                self.pos += 1;
+                self.finish_token(TT::At, TokVal::None)
+            }
             _ => Err(self.unexpected_character(self.pos, code)),
         }
     }

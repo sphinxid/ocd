@@ -49,7 +49,8 @@ pub async fn replay(record: &Json) -> Option<String> {
     let entries = tree_entries(&record["tree"]);
     let host = host_arc(record);
     let runtime = match CodeMode::new(entries, host.clone(), Vec::new(), limits_of(record)) {
-        Ok(r) => r.with_bindings(bindings_of(record)),
+        // Recorded from Code Mode before 2.6.4, which ran plain JavaScript.
+        Ok(r) => r.with_bindings(bindings_of(record)).with_typescript(false),
         Err(e) => return Some(format!("make failed: {e}")),
     };
     let code = record["code"].as_str().unwrap_or("");

@@ -32,6 +32,8 @@ pub(super) enum ArrowParam {
     },
     /// `...binding` in a parenthesized list (already a pattern).
     Rest(Pat),
+    /// A parameter TypeScript mode parsed as a binding already (`tsParseParamList`).
+    Pat(Pat),
 }
 
 /// A class element, reduced to what acorn's class checks look at.

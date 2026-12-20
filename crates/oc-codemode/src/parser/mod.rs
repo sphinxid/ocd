@@ -1,4 +1,6 @@
-//! A port of the acorn 8.15 JavaScript parser.
+//! A port of the acorn 8.15 JavaScript parser, with acorn 8.16's parser changes (psychoscript's acorn since opencode
+//! 2.5.1): `return` in a class static block, and `using` declarations bare in a `switch` case, in a statement position,
+//! or before `in`, `instanceof` or a `for` head's `of`. Its identifier tables stay at 8.15's Unicode version.
 //!
 //! The parser runs with the options upstream `@opencode/codemode` passes to acorn: `ecmaVersion: "latest"`,
 //! `sourceType: "script"`, `allowReturnOutsideFunction: true`, `allowAwaitOutsideFunction: true`,
@@ -31,6 +33,7 @@ mod state;
 mod statement;
 mod tokenizer;
 mod tokentype;
+mod typescript;
 mod unicode_data;
 
 use std::fmt;
@@ -51,6 +54,9 @@ pub struct ParseError {
     pub column: u32,
     /// The nesting-depth guard fired: upstream overflows the host stack here (a `RangeError`, not a syntax error).
     pub depth: bool,
+    /// TypeScript mode refused valid TypeScript that has runtime meaning (an `UnsupportedSyntax` diagnostic, without a
+    /// code frame); `message` is then the reason alone, without acorn's ` (line:column)`.
+    pub unsupported: bool,
 }
 
 impl fmt::Display for ParseError {
@@ -70,6 +76,21 @@ pub fn validate_regexp(pattern: &str, flags: &str) -> Result<(), String> {
 /// Parses a script the way upstream codemode's acorn call does.
 pub fn parse(source: &str) -> Result<crate::ast::Program, ParseError> {
     state::Parser::new(source).parse_program()
+}
+
+/// Parses a script as psychoscript 0.20.0 does with `typescript: true` (its acorn plugin): annotations, `interface`,
+/// `type`, `declare`, `as`, `satisfies`, `!`, generics and the other type-only syntax are erased, and TypeScript with
+/// runtime meaning (`enum`, namespaces with values, parameter properties, decorators, `import =`, `export =`, `<T>x`)
+/// fails with [`ParseError::unsupported`] set.
+pub fn parse_typescript(source: &str) -> Result<crate::ast::Program, ParseError> {
+    let mut parser = state::Parser::new(source);
+    parser.typescript = true;
+    parser.parse_program()
+}
+
+/// [`parse`], or [`parse_typescript`] when `typescript` is set.
+pub fn parse_with(source: &str, typescript: bool) -> Result<crate::ast::Program, ParseError> {
+    if typescript { parse_typescript(source) } else { parse(source) }
 }
 
 /// Whether `source` parses as a classic script (`new vm.Script(source)` compiles it): acorn's defaults, so a
@@ -99,6 +120,19 @@ pub fn collect_nodes<T>(f: impl FnOnce() -> T) -> (T, Vec<Node>) {
     let out = f();
     let nodes = NODES.with(|n| std::mem::replace(&mut *n.borrow_mut(), previous)).unwrap_or_default();
     (out, nodes)
+}
+
+/// How many nodes [`collect_nodes`] holds so far, so a TypeScript backtrack can drop the ones its failed attempt made.
+pub(super) fn noted_len() -> usize {
+    NODES.with(|n| n.borrow().as_ref().map_or(0, Vec::len))
+}
+
+pub(super) fn truncate_noted(len: usize) {
+    NODES.with(|n| {
+        if let Some(nodes) = n.borrow_mut().as_mut() {
+            nodes.truncate(len);
+        }
+    });
 }
 
 pub(crate) fn note_function(f: std::rc::Rc<crate::ast::Function>) -> std::rc::Rc<crate::ast::Function> {

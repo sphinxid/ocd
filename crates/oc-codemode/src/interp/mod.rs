@@ -389,6 +389,8 @@ pub struct Interp {
     pub console: RefCell<crate::stdlib::console::ConsoleState>,
     /// The program's text in UTF-16, which `Function.prototype.toString` cuts a function's source from (2.4.5).
     pub source: crate::ast::Utf16,
+    /// The program was parsed as TypeScript (2.6.4): a method's source then also leaves out TypeScript modifiers.
+    pub typescript: bool,
     /// The built-in `Array.prototype.toString` and `join` (2.4.5): while an array still reaches both, its text is made
     /// natively, counting toward the string limit as it goes.
     pub array_text: RefCell<Option<(Obj, Obj)>>,

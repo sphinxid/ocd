@@ -154,6 +154,8 @@ pub struct CodeMode {
     bindings: Arc<Vec<(String, Json)>>,
     /// What a run records (and replays first) for resume by replay.
     recorder: Option<Arc<crate::replay::Recorder>>,
+    /// Programs are TypeScript, with type-only syntax erased (2.6.4's `Language.make({ typescript: true })`).
+    typescript: bool,
 }
 
 /// Interpreter threads get a large stack: evaluation recursion is deep (call depth limit 10 000).
@@ -201,6 +203,7 @@ impl CodeMode {
             globals: None,
             bindings: Arc::new(Vec::new()),
             recorder: None,
+            typescript: true,
         })
     }
 
@@ -258,6 +261,13 @@ impl CodeMode {
     /// replay). A replay that diverges ends the run with an `ExecutionFailure`; the recorder says why.
     pub fn with_recorder(mut self, recorder: Arc<crate::replay::Recorder>) -> CodeMode {
         self.recorder = Some(recorder);
+        self
+    }
+
+    /// Whether programs are TypeScript (the default, as 2.6.4 makes every runtime) or plain JavaScript, as before 2.6.4;
+    /// the older upstream corpora replay as JavaScript.
+    pub fn with_typescript(mut self, typescript: bool) -> CodeMode {
+        self.typescript = typescript;
         self
     }
 
@@ -366,6 +376,7 @@ impl CodeMode {
             tags: RefCell::new(Vec::new()),
             console: RefCell::new(Default::default()),
             source: source.encode_utf16().collect(),
+            typescript: self.typescript && !in_session,
             array_text: RefCell::new(None),
             session,
             bound: RefCell::new(HashMap::new()),
@@ -439,7 +450,7 @@ impl CodeMode {
         };
         let calls = |rt: &Rc<Interp>| rt.tools.calls.borrow().iter().map(|n| ToolCall { name: n.clone() }).collect::<Vec<_>>();
 
-        let program = match parse_program(code) {
+        let program = match parse_program(code, self.typescript) {
             Ok(p) => Rc::new(p),
             Err(error) => {
                 return ExecResult::Failure { error, logs: None, truncated: false, tool_calls: Vec::new() };
@@ -499,27 +510,30 @@ impl CodeMode {
 }
 
 /// `CodeMode.compile(code)`: checks a program without running it, giving the diagnostic a run of it would fail with
-/// first: an empty program or a syntax error. Unsupported syntax still fails where it runs.
+/// first: an empty program or a syntax error. Unsupported syntax still fails where it runs. 2.6.4 compiles as
+/// TypeScript, as it runs programs.
 pub fn compile(code: &str) -> Result<(), Diagnostic> {
     if code.trim_matches(|c: char| (c as u32) < 0x10000 && crate::number::is_js_whitespace(c as u16)).is_empty() {
         return Err(Diagnostic::new(DiagnosticKind::ParseError, "Code cannot be empty."));
     }
-    parse_program(code).map(|_| ())
+    parse_program(code, true).map(|_| ())
 }
 
 /// `parseProgram`: acorn with `allowImportExportEverywhere` (imports bind globals by module name; scripts keep
-/// sloppy-mode semantics), and a top-level export is a located `ParseError`.
-/// The program to run: `parse_source`, and a BigInt literal past the size limit refused, as 2.4.5 (psychoscript
-/// 0.11.0) does when it compiles the program.
-pub(crate) fn parse_program(code: &str) -> Result<crate::ast::Program, Diagnostic> {
-    let program = parse_source(code)?;
+/// sloppy-mode semantics), as TypeScript with type-only syntax erased when `typescript` is set (2.6.4), and a top-level
+/// export is a located `ParseError`.
+/// The program to run: `parse_source`, and a BigInt literal past the size limit refused, as psychoscript refuses it
+/// when it reads the literal.
+pub(crate) fn parse_program(code: &str, typescript: bool) -> Result<crate::ast::Program, Diagnostic> {
+    let program = parse_source(code, typescript)?;
     if let Some(loc) = program.oversized_bigint {
         let location = crate::interp::errors::Location { line: loc.line, column: loc.column + 1 };
         return Err(Diagnostic {
             kind: DiagnosticKind::ParseError,
             message: format!(
-                "RangeError: Maximum BigInt size exceeded{}",
-                crate::interp::errors::format_location(Some(location))
+                "RangeError: Maximum BigInt size exceeded{}{}",
+                crate::interp::errors::format_location(Some(location)),
+                code_frame(code, location)
             ),
             location: Some(location),
             suggestions: None,
@@ -529,16 +543,17 @@ pub(crate) fn parse_program(code: &str) -> Result<crate::ast::Program, Diagnosti
 }
 
 /// The program as `scan` reads it: parsed, with exports refused.
-pub(crate) fn parse_source(code: &str) -> Result<crate::ast::Program, Diagnostic> {
-    let program = crate::parser::parse(code).map_err(|e| parse_diagnostic(&e))?;
+pub(crate) fn parse_source(code: &str, typescript: bool) -> Result<crate::ast::Program, Diagnostic> {
+    let program = crate::parser::parse_with(code, typescript).map_err(|e| parse_diagnostic(&e, code))?;
     if let Some(exported) = program.body.iter().find(|s| matches!(s, crate::ast::Stmt::Export(_))) {
         let loc = exported.loc();
         let location = crate::interp::errors::Location { line: loc.line, column: loc.column + 1 };
         return Err(Diagnostic {
             kind: DiagnosticKind::ParseError,
             message: format!(
-                "SyntaxError: Exports aren't available. Return the result instead.{}",
-                crate::interp::errors::format_location(Some(location))
+                "SyntaxError: Exports aren't available. Return the result instead.{}{}",
+                crate::interp::errors::format_location(Some(location)),
+                code_frame(code, location)
             ),
             location: Some(location),
             suggestions: None,
@@ -547,13 +562,23 @@ pub(crate) fn parse_source(code: &str) -> Result<crate::ast::Program, Diagnostic
     Ok(program)
 }
 
-/// A located `ParseError` for acorn's syntax errors (`parseDiagnostic`). Nesting too deep for the parser is the
-/// host-stack overflow upstream hits instead, which normalizes to the nesting-depth failure.
-pub(crate) fn parse_diagnostic(error: &crate::parser::ParseError) -> Diagnostic {
+/// A located `ParseError` for acorn's syntax errors (`parseDiagnostic`), with the code frame under it (2.6.4). Nesting
+/// too deep for the parser is the host-stack overflow upstream hits instead, which normalizes to the nesting-depth
+/// failure. TypeScript the plugin refuses is an `UnsupportedSyntax` failure without a frame (`unsupportedTsDiagnostic`).
+pub(crate) fn parse_diagnostic(error: &crate::parser::ParseError, code: &str) -> Diagnostic {
     if error.depth {
         return Diagnostic::new(DiagnosticKind::ExecutionFailure, "Execution exceeded the maximum nesting depth.");
     }
     let location = crate::interp::errors::Location { line: error.line, column: error.column + 1 };
+    if error.unsupported {
+        return Diagnostic {
+            kind: DiagnosticKind::UnsupportedSyntax,
+            message: format!("SyntaxError: {}{}", error.message, crate::interp::errors::format_location(Some(location))),
+            location: Some(location),
+            suggestions: None,
+        };
+    }
+    let where_ = format!("{}{}", crate::interp::errors::format_location(Some(location)), code_frame(code, location));
     // Acorn appends ` (line:column)` to its messages.
     let reason = match error.message.rfind(" (") {
         Some(i)
@@ -572,6 +597,14 @@ pub(crate) fn parse_diagnostic(error: &crate::parser::ParseError) -> Diagnostic 
         }
         _ => error.message.as_str(),
     };
+    // 2.6.4: acorn's bare "Unexpected token" names the token, as V8 does.
+    let named;
+    let reason = if reason == "Unexpected token" {
+        named = unexpected_token(code, error.pos as usize);
+        named.as_str()
+    } else {
+        reason
+    };
     // 2.4.1 (#64965): decorators and private class members say what isn't supported.
     let text = if reason == "Unexpected character '@'" {
         "Decorators are not supported.".to_string()
@@ -583,10 +616,141 @@ pub(crate) fn parse_diagnostic(error: &crate::parser::ParseError) -> Diagnostic 
     };
     Diagnostic {
         kind: DiagnosticKind::ParseError,
-        message: format!("SyntaxError: {text}{}", crate::interp::errors::format_location(Some(location))),
+        message: format!("SyntaxError: {text}{where_}"),
         location: Some(location),
         suggestions: None,
     }
+}
+
+/// `unexpectedToken`: names what acorn found unexpected at the UTF-16 offset `pos` the way V8 does.
+pub(crate) fn unexpected_token(code: &str, pos: usize) -> String {
+    const KEYWORDS: &[&str] = &[
+        "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "export",
+        "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "null", "return",
+        "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with",
+    ];
+    // Longest first, so the first match is the longest.
+    const PUNCTUATORS: &[&str] = &[
+        ">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "??=", "=>", "==", "!=", "<=", ">=", "&&",
+        "||", "??", "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "**", "<<", ">>", "{", "}", "(",
+        ")", "[", "]", ";", ",", "<", ">", "+", "-", "*", "/", "%", "&", "|", "^", "!", "~", "?", ":", "=", ".", "#",
+    ];
+    let units: Vec<u16> = code.encode_utf16().collect();
+    if pos >= units.len() {
+        return "Unexpected end of input".to_string();
+    }
+    let rest: String = char::decode_utf16(units[pos..].iter().copied()).map(|c| c.unwrap_or('\u{FFFD}')).collect();
+    let mut chars = rest.chars();
+    let first = chars.next().unwrap_or('\0');
+    let second = chars.next();
+    match first {
+        '"' | '\'' => return "Unexpected string".to_string(),
+        '`' => return "Unexpected template string".to_string(),
+        _ => {}
+    }
+    if first.is_ascii_digit() || (first == '.' && second.is_some_and(|c| c.is_ascii_digit())) {
+        return "Unexpected number".to_string();
+    }
+    if first.is_alphabetic() || first == '$' || first == '_' {
+        let end = rest
+            .char_indices()
+            .skip(1)
+            .find(|&(_, c)| !(c.is_alphabetic() || c.is_numeric() || c == '$' || c == '_'))
+            .map_or(rest.len(), |(i, _)| i);
+        let name = &rest[..end];
+        return if KEYWORDS.contains(&name) {
+            format!("Unexpected token '{name}'")
+        } else {
+            format!("Unexpected identifier '{name}'")
+        };
+    }
+    match PUNCTUATORS.iter().find(|p| rest.starts_with(**p)) {
+        Some(p) => format!("Unexpected token '{p}'"),
+        None => "Unexpected token".to_string(),
+    }
+}
+
+const FRAME_WIDTH: usize = 120;
+
+/// `codeFrame`: the source around a parse error, as Babel shows it: the line before, the error's line and a caret under
+/// its column. A long line shows the 120 UTF-16 units around the column, and the line before only when it starts at its
+/// start.
+pub(crate) fn code_frame(code: &str, location: crate::interp::errors::Location) -> String {
+    let units: Vec<u16> = code.encode_utf16().collect();
+    // Split on /\r\n?|[\n\u2028\u2029]/.
+    let mut lines: Vec<&[u16]> = Vec::new();
+    let mut from = 0;
+    let mut i = 0;
+    while i < units.len() {
+        match units[i] {
+            0x0d => {
+                lines.push(&units[from..i]);
+                i += if units.get(i + 1) == Some(&0x0a) { 2 } else { 1 };
+                from = i;
+            }
+            0x0a | 0x2028 | 0x2029 => {
+                lines.push(&units[from..i]);
+                i += 1;
+                from = i;
+            }
+            _ => i += 1,
+        }
+    }
+    lines.push(&units[from..]);
+    let line = location.line as usize;
+    let column = location.column as usize;
+    let text: &[u16] = lines.get(line.wrapping_sub(1)).copied().unwrap_or(&[]);
+    let (start, end) = if text.len() > FRAME_WIDTH { frame_window(text, column as i64 - 1) } else { (0, text.len()) };
+    let mut shown: Vec<u16> = Vec::new();
+    if start > 0 {
+        shown.push(0x2026);
+    }
+    shown.extend_from_slice(&text[start..end]);
+    if end < text.len() {
+        shown.push(0x2026);
+    }
+    let caret = (column as i64 - 1 - start as i64 + if start > 0 { 1 } else { 0 }).clamp(0, shown.len() as i64) as usize;
+    let width = line.to_string().len();
+    let gutter = |n: usize| format!("{n:>width$}");
+    let previous = if line > 1 && start == 0 {
+        format!("  {} | {}\n", gutter(line - 1), clip(lines.get(line - 2).copied().unwrap_or(&[])))
+    } else {
+        String::new()
+    };
+    let pad: String = shown[..caret].iter().map(|&u| if u == 0x09 { '\t' } else { ' ' }).collect();
+    format!(
+        "\n\n{previous}> {} | {}\n  {} | {pad}^",
+        gutter(line),
+        String::from_utf16_lossy(&shown),
+        " ".repeat(width)
+    )
+}
+
+/// `frameWindow`: the 120 units of a long line around `column` (0-based), never splitting a surrogate pair.
+fn frame_window(text: &[u16], column: i64) -> (usize, usize) {
+    let half = (FRAME_WIDTH / 2) as i64;
+    let from = (column - half).min(text.len() as i64 - FRAME_WIDTH as i64).max(0) as usize;
+    let to = from + FRAME_WIDTH;
+    let start = if is_low_surrogate(text[from]) { from + 1 } else { from };
+    let end = if is_high_surrogate(text[to - 1]) { to - 1 } else { to };
+    (start, end)
+}
+
+/// `clip`: a long line before the error's line, cut to its first 120 units.
+fn clip(text: &[u16]) -> String {
+    if text.len() <= FRAME_WIDTH {
+        return String::from_utf16_lossy(text);
+    }
+    let end = if is_high_surrogate(text[FRAME_WIDTH - 1]) { FRAME_WIDTH - 1 } else { FRAME_WIDTH };
+    format!("{}\u{2026}", String::from_utf16_lossy(&text[..end]))
+}
+
+fn is_high_surrogate(unit: u16) -> bool {
+    (0xd800..=0xdbff).contains(&unit)
+}
+
+fn is_low_surrogate(unit: u16) -> bool {
+    (0xdc00..=0xdfff).contains(&unit)
 }
 
 pub(crate) fn normalize_numbers(value: Json) -> Json {

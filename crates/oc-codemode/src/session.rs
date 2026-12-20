@@ -1052,7 +1052,7 @@ impl Driver {
         cancelled: Arc<AtomicBool>,
         reply: tokio::sync::oneshot::Sender<ExecResult>,
     ) {
-        let program = match crate::codemode::parse_program(&code) {
+        let program = match crate::codemode::parse_program(&code, false) {
             Ok(p) => Rc::new(p),
             Err(error) => {
                 let _ = reply.send(ExecResult::Failure { error, logs: None, truncated: false, tool_calls: Vec::new() });

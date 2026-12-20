@@ -88,7 +88,7 @@ fn nodes(shared: &crate::session::Shared, id: u32) -> Option<Rc<Nodes>> {
         return Some(found.clone());
     }
     let source = shared.sources.borrow().get(&id).cloned()?;
-    let (_, parsed) = crate::parser::collect_nodes(|| crate::codemode::parse_program(&source.code));
+    let (_, parsed) = crate::parser::collect_nodes(|| crate::codemode::parse_program(&source.code, false));
     let mut out = Nodes::default();
     for node in parsed {
         match node {
@@ -1471,7 +1471,7 @@ pub(crate) fn restore(d: &mut Driver, snapshot: Snapshot) -> Result<(), SessionE
     for source in array(&doc["sources"], "sources")? {
         let id = source[0].as_u64().ok_or_else(damaged)? as u32;
         let code = source[1].as_str().ok_or_else(damaged)?.to_string();
-        let program = crate::codemode::parse_program(&code)
+        let program = crate::codemode::parse_program(&code, false)
             .map_err(|e| invalid(format!("a cell's source no longer parses ({}).", e.message)))?;
         let source = CellSource { id, text: code.encode_utf16().collect(), code, program: Rc::new(program) };
         shared.sources.borrow_mut().insert(id, Rc::new(source));

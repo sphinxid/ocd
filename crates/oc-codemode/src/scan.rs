@@ -67,7 +67,7 @@ pub fn scan_program(code: &str, globals: &[&str], forwarding: &[&str]) -> Result
     }
     let code = code.to_string();
     let worker = std::thread::Builder::new().name("codemode-scan".into()).stack_size(STACK_SIZE).spawn(move || {
-        let program = crate::codemode::parse_source(&code)?;
+        let program = crate::codemode::parse_source(&code, true)?;
         Ok::<Value, Diagnostic>(crate::parser::to_estree_full(&program))
     });
     let tree = match worker.map(|w| w.join()) {

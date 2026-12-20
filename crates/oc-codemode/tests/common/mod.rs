@@ -242,7 +242,23 @@ pub fn reworded(text: &str) -> String {
         };
         text.replace_range(at..end, &format!("\": {why}"));
     }
-    text
+    before_2_6_4(&text)
+}
+
+/// A parse error as recordings before 2.6.4 (psychoscript 0.20.0) have it: without the code frame after its location,
+/// and with acorn's bare "Unexpected token" where 2.6.4 names the token as V8 does.
+pub fn before_2_6_4(text: &str) -> String {
+    static FRAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\n\n(?:  *\d+ \| [^\n]*\n)?> *\d+ \| [^\n]*\n  *\| [^\n]*\^$").unwrap()
+    });
+    static TOKEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"SyntaxError: Unexpected (?:end of input|string|template string|number|token '[^']+'|identifier '[^']+')\. Code must be plain JavaScript",
+        )
+        .unwrap()
+    });
+    let text = FRAME.replace(text, "");
+    TOKEN.replace_all(&text, "SyntaxError: Unexpected token. Code must be plain JavaScript").into_owned()
 }
 
 pub fn schema_of(record: &Json) -> ToolSchema {

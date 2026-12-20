@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Generates the expected results the acorn-port test (`tests/parser_acorn.rs`) compares against, by running the real
-// acorn 8.15.0 with the options upstream `@opencode/codemode` uses.
+// acorn 8.16.0 (psychoscript's since opencode 2.5.1) with the options upstream Code Mode uses.
 //
 //   node crates/oc-codemode/tests/fixtures/parser/gen.js [--acorn <path/to/acorn.js>] [--test262 <dir>]
 //
@@ -34,11 +34,11 @@ function arg(name) {
 const acornPath =
   arg("--acorn") ||
   process.env.ACORN ||
-  SCRATCH + "/build/opencode/node_modules/.bun/acorn@8.15.0/node_modules/acorn/dist/acorn.js"
+  SCRATCH + "/build/opencode/node_modules/.bun/acorn@8.16.0/node_modules/acorn/dist/acorn.js"
 const test262Dir =
   arg("--test262") || process.env.OC_TEST262_DIR || SCRATCH + "/src/opencode/packages/codemode/test/test262"
 const acorn = require(acornPath)
-if (acorn.version !== "8.15.0") throw new Error("expected acorn 8.15.0, got " + acorn.version)
+if (acorn.version !== "8.16.0") throw new Error("expected acorn 8.16.0, got " + acorn.version)
 
 const OPTIONS = {
   ecmaVersion: "latest",

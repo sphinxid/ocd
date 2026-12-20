@@ -1,0 +1,659 @@
+[
+ {
+  "code": "const add = (a: number, b: number): number => a + b\ninterface P { x: number }\nreturn add(({ x: 1 } as P).x, 2)",
+  "result": {
+   "ok": true,
+   "value": 3,
+   "toolCalls": []
+  },
+  "compile": "ok"
+ },
+ {
+  "code": "class A { public static m() {} }\nreturn A.m.toString()",
+  "result": {
+   "ok": true,
+   "value": "m() {}",
+   "toolCalls": []
+  },
+  "compile": "ok"
+ },
+ {
+  "code": "class A { public /* c */ override m(x: number): void {} }\nreturn new A().m.toString()",
+  "result": {
+   "ok": true,
+   "value": "m(x: number): void {}",
+   "toolCalls": []
+  },
+  "compile": "ok"
+ },
+ {
+  "code": "class A { static /* c */ m() {} }\nreturn A.m.toString()",
+  "result": {
+   "ok": true,
+   "value": "m() {}",
+   "toolCalls": []
+  },
+  "compile": "ok"
+ },
+ {
+  "code": "class A { static\n// c\nm() {} }\nreturn A.m.toString()",
+  "result": {
+   "ok": true,
+   "value": "m() {}",
+   "toolCalls": []
+  },
+  "compile": "ok"
+ },
+ {
+  "code": "class A { private async *g() {} }\nreturn new A().g.toString()",
+  "result": {
+   "ok": true,
+   "value": "async *g() {}",
+   "toolCalls": []
+  },
+  "compile": "ok"
+ },
+ {
+  "code": "class A { protected get x(): number { return 1 } }\nreturn Object.getOwnPropertyDescriptor(A.prototype, 'x').get.toString()",
+  "result": {
+   "ok": true,
+   "value": "get x(): number { return 1 }",
+   "toolCalls": []
+  },
+  "compile": "ok"
+ },
+ {
+  "code": "class A { static [`k`]() {} }\nreturn A.k.toString()",
+  "result": {
+   "ok": true,
+   "value": "[`k`]() {}",
+   "toolCalls": []
+  },
+  "compile": "ok"
+ },
+ {
+  "code": "enum E { A }",
+  "result": {
+   "ok": false,
+   "error": {
+    "kind": "UnsupportedSyntax",
+    "message": "SyntaxError: TypeScript enums are not supported. Use a plain object instead.\n    at <program>:1:1",
+    "location": {
+     "line": 1,
+     "column": 1
+    }
+   },
+   "toolCalls": []
+  },
+  "compile": {
+   "kind": "UnsupportedSyntax",
+   "message": "SyntaxError: TypeScript enums are not supported. Use a plain object instead.\n    at <program>:1:1",
+   "location": {
+    "line": 1,
+    "column": 1
+   }
+  }
+ },
+ {
+  "code": "return (",
+  "result": {
+   "ok": false,
+   "error": {
+    "kind": "ParseError",
+    "message": "SyntaxError: Unexpected end of input. Code must be plain JavaScript written as a program body.\n    at <program>:1:9\n\n> 1 | return (\n    |         ^",
+    "location": {
+     "line": 1,
+     "column": 9
+    }
+   },
+   "toolCalls": []
+  },
+  "compile": {
+   "kind": "ParseError",
+   "message": "SyntaxError: Unexpected end of input. Code must be plain JavaScript written as a program body.\n    at <program>:1:9\n\n> 1 | return (\n    |         ^",
+   "location": {
+    "line": 1,
+    "column": 9
+   }
+  }
+ },
+ {
+  "code": "let x = 1 2",
+  "result": {
+   "ok": false,
+   "error": {
+    "kind": "ParseError",
+    "message": "SyntaxError: Unexpected number. Code must be plain JavaScript written as a program body.\n    at <program>:1:11\n\n> 1 | let x = 1 2\n    |           ^",
+    "location": {
+     "line": 1,
+     "column": 11
+    }
+   },
+   "toolCalls": []
+  },
+  "compile": {
+   "kind": "ParseError",
+   "message": "SyntaxError: Unexpected number. Code must be plain JavaScript written as a program body.\n    at <program>:1:11\n\n> 1 | let x = 1 2\n    |           ^",
+   "location": {
+    "line": 1,
+    "column": 11
+   }
+  }
+ },
+ {
+  "code": "export const y = 1",
+  "result": {
+   "ok": false,
+   "error": {
+    "kind": "ParseError",
+    "message": "SyntaxError: Exports aren't available. Return the result instead.\n    at <program>:1:1\n\n> 1 | export const y = 1\n    | ^",
+    "location": {
+     "line": 1,
+     "column": 1
+    }
+   },
+   "toolCalls": []
+  },
+  "compile": {
+   "kind": "ParseError",
+   "message": "SyntaxError: Exports aren't available. Return the result instead.\n    at <program>:1:1\n\n> 1 | export const y = 1\n    | ^",
+   "location": {
+    "line": 1,
+    "column": 1
+   }
+  }
+ },
+ {
+  "code": "x = 1n\nreturn <T>x",
+  "result": {
+   "ok": false,
+   "error": {
+    "kind": "UnsupportedSyntax",
+    "message": "SyntaxError: Angle-bracket type assertions are not supported. Use 'as' instead.\n    at <program>:2:8",
+    "location": {
+     "line": 2,
+     "column": 8
+    }
+   },
+   "toolCalls": []
+  },
+  "compile": {
+   "kind": "UnsupportedSyntax",
+   "message": "SyntaxError: Angle-bracket type assertions are not supported. Use 'as' instead.\n    at <program>:2:8",
+   "location": {
+    "line": 2,
+    "column": 8
+   }
+  }
+ },
+ {
+  "code": "function f(): void;\nfunction f() { return 1 }\nreturn f()",
+  "result": {
+   "ok": true,
+   "value": 1,
+   "toolCalls": []
+  },
+  "compile": "ok"
+ },
+ {
+  "code": "return [1, 2].map((x: number): number => x * 2)",
+  "result": {
+   "ok": true,
+   "value": [
+    2,
+    4
+   ],
+   "toolCalls": []
+  },
+  "compile": "ok"
+ },
+ {
+  "code": "class A { constructor(public x: number) {} }",
+  "result": {
+   "ok": false,
+   "error": {
+    "kind": "UnsupportedSyntax",
+    "message": "SyntaxError: TypeScript parameter properties are not supported. Declare and assign the field in the constructor instead.\n    at <program>:1:23",
+    "location": {
+     "line": 1,
+     "column": 23
+    }
+   },
+   "toolCalls": []
+  },
+  "compile": {
+   "kind": "UnsupportedSyntax",
+   "message": "SyntaxError: TypeScript parameter properties are not supported. Declare and assign the field in the constructor instead.\n    at <program>:1:23",
+   "location": {
+    "line": 1,
+    "column": 23
+   }
+  }
+ },
+ {
+  "code": "const f = <T,>(x: T) => x\nreturn f<number>(3)",
+  "result": {
+   "ok": true,
+   "value": 3,
+   "toolCalls": []
+  },
+  "compile": "ok"
+ },
+ {
+  "code": "let x!: number\nx = 4\nreturn x! satisfies number",
+  "result": {
+   "ok": true,
+   "value": 4,
+   "toolCalls": []
+  },
+  "compile": "ok"
+ },
+ {
+  "code": "type A = number\nreturn typeof A",
+  "result": {
+   "ok": true,
+   "value": "undefined",
+   "toolCalls": []
+  },
+  "compile": "ok"
+ },
+ {
+  "code": "abstract class B { abstract m(): number; n() { return this.m() } }\nclass C extends B { m() { return 5 } }\nreturn new C().n()",
+  "result": {
+   "ok": true,
+   "value": 5,
+   "toolCalls": []
+  },
+  "compile": "ok"
+ },
+ {
+  "code": "class P { declare x: number; y?: string; z!: number }\nreturn Object.keys(new P())",
+  "result": {
+   "ok": true,
+   "value": [
+    "y",
+    "z"
+   ],
+   "toolCalls": []
+  },
+  "compile": "ok"
+ },
+ {
+  "code": "  \n ",
+  "result": {
+   "ok": false,
+   "error": {
+    "kind": "ParseError",
+    "message": "Code cannot be empty."
+   },
+   "toolCalls": []
+  },
+  "compile": {
+   "kind": "ParseError",
+   "message": "Code cannot be empty."
+  }
+ },
+ {
+  "code": "return 1 +\n  2 +",
+  "result": {
+   "ok": false,
+   "error": {
+    "kind": "ParseError",
+    "message": "SyntaxError: Unexpected end of input. Code must be plain JavaScript written as a program body.\n    at <program>:2:6\n\n  1 | return 1 +\n> 2 |   2 +\n    |      ^",
+    "location": {
+     "line": 2,
+     "column": 6
+    }
+   },
+   "toolCalls": []
+  },
+  "compile": {
+   "kind": "ParseError",
+   "message": "SyntaxError: Unexpected end of input. Code must be plain JavaScript written as a program body.\n    at <program>:2:6\n\n  1 | return 1 +\n> 2 |   2 +\n    |      ^",
+   "location": {
+    "line": 2,
+    "column": 6
+   }
+  }
+ },
+ {
+  "code": "const s = '😀😀'; return s s",
+  "result": {
+   "ok": false,
+   "error": {
+    "kind": "ParseError",
+    "message": "SyntaxError: Unexpected identifier 's'. Code must be plain JavaScript written as a program body.\n    at <program>:1:28\n\n> 1 | const s = '😀😀'; return s s\n    |                            ^",
+    "location": {
+     "line": 1,
+     "column": 28
+    }
+   },
+   "toolCalls": []
+  },
+  "compile": {
+   "kind": "ParseError",
+   "message": "SyntaxError: Unexpected identifier 's'. Code must be plain JavaScript written as a program body.\n    at <program>:1:28\n\n> 1 | const s = '😀😀'; return s s\n    |                            ^",
+   "location": {
+    "line": 1,
+    "column": 28
+   }
+  }
+ },
+ {
+  "code": "// a comment\nreturn @x",
+  "result": {
+   "ok": false,
+   "error": {
+    "kind": "UnsupportedSyntax",
+    "message": "SyntaxError: Decorators are not supported.\n    at <program>:2:8",
+    "location": {
+     "line": 2,
+     "column": 8
+    }
+   },
+   "toolCalls": []
+  },
+  "compile": {
+   "kind": "UnsupportedSyntax",
+   "message": "SyntaxError: Decorators are not supported.\n    at <program>:2:8",
+   "location": {
+    "line": 2,
+    "column": 8
+   }
+  }
+ },
+ {
+  "code": "class A { #x = 1 }",
+  "result": {
+   "ok": false,
+   "error": {
+    "kind": "UnsupportedSyntax",
+    "message": "SyntaxError: Private class members (#name) are not supported. Use a regular property instead.\n    at <program>:1:11",
+    "location": {
+     "line": 1,
+     "column": 11
+    },
+    "suggestions": [
+     "This is a restricted JavaScript-like language. Supported: plain and async functions, data literals, destructuring, standard control flow, await and Promise, and built-ins such as Array, Object, Math, JSON, Date, RegExp, Map, Set, and URL. Unsupported: private class members and custom Symbols."
+    ]
+   },
+   "toolCalls": []
+  },
+  "compile": "ok"
+ },
+ {
+  "code": "return x => y => z +",
+  "result": {
+   "ok": false,
+   "error": {
+    "kind": "ParseError",
+    "message": "SyntaxError: Unexpected end of input. Code must be plain JavaScript written as a program body.\n    at <program>:1:21\n\n> 1 | return x => y => z +\n    |                     ^",
+    "location": {
+     "line": 1,
+     "column": 21
+    }
+   },
+   "toolCalls": []
+  },
+  "compile": {
+   "kind": "ParseError",
+   "message": "SyntaxError: Unexpected end of input. Code must be plain JavaScript written as a program body.\n    at <program>:1:21\n\n> 1 | return x => y => z +\n    |                     ^",
+   "location": {
+    "line": 1,
+    "column": 21
+   }
+  }
+ },
+ {
+  "code": "let a = 1;\nlet b = 2;\nlet c = a b;",
+  "result": {
+   "ok": false,
+   "error": {
+    "kind": "ParseError",
+    "message": "SyntaxError: Unexpected identifier 'b'. Code must be plain JavaScript written as a program body.\n    at <program>:3:11\n\n  2 | let b = 2;\n> 3 | let c = a b;\n    |           ^",
+    "location": {
+     "line": 3,
+     "column": 11
+    }
+   },
+   "toolCalls": []
+  },
+  "compile": {
+   "kind": "ParseError",
+   "message": "SyntaxError: Unexpected identifier 'b'. Code must be plain JavaScript written as a program body.\n    at <program>:3:11\n\n  2 | let b = 2;\n> 3 | let c = a b;\n    |           ^",
+   "location": {
+    "line": 3,
+    "column": 11
+   }
+  }
+ },
+ {
+  "code": "return import.meta",
+  "result": {
+   "ok": false,
+   "error": {
+    "kind": "UnsupportedSyntax",
+    "message": "SyntaxError: new.target is not supported.\n    at <program>:1:8",
+    "location": {
+     "line": 1,
+     "column": 8
+    },
+    "suggestions": [
+     "This is a restricted JavaScript-like language. Supported: plain and async functions, data literals, destructuring, standard control flow, await and Promise, and built-ins such as Array, Object, Math, JSON, Date, RegExp, Map, Set, and URL. Unsupported: private class members and custom Symbols."
+    ]
+   },
+   "toolCalls": []
+  },
+  "compile": "ok"
+ },
+ {
+  "code": "if (a) { export type A = 1 }",
+  "result": {
+   "ok": false,
+   "error": {
+    "kind": "ParseError",
+    "message": "SyntaxError: 'import' and 'export' may only appear at the top level. Code must be plain JavaScript written as a program body.\n    at <program>:1:10\n\n> 1 | if (a) { export type A = 1 }\n    |          ^",
+    "location": {
+     "line": 1,
+     "column": 10
+    }
+   },
+   "toolCalls": []
+  },
+  "compile": {
+   "kind": "ParseError",
+   "message": "SyntaxError: 'import' and 'export' may only appear at the top level. Code must be plain JavaScript written as a program body.\n    at <program>:1:10\n\n> 1 | if (a) { export type A = 1 }\n    |          ^",
+   "location": {
+    "line": 1,
+    "column": 10
+   }
+  }
+ },
+ {
+  "code": "return f<T>`x`",
+  "result": {
+   "ok": false,
+   "error": {
+    "kind": "ExecutionFailure",
+    "message": "ReferenceError: Unknown identifier 'f'.\n    at <program>:1:8",
+    "location": {
+     "line": 1,
+     "column": 8
+    }
+   },
+   "toolCalls": []
+  },
+  "compile": "ok"
+ },
+ {
+  "code": "const o = { m<T>(x: T): T { return x } }\nreturn o.m(7)",
+  "result": {
+   "ok": true,
+   "value": 7,
+   "toolCalls": []
+  },
+  "compile": "ok"
+ },
+ {
+  "code": "try { throw 1 } catch (e: unknown) { return e }",
+  "result": {
+   "ok": true,
+   "value": 1,
+   "toolCalls": []
+  },
+  "compile": "ok"
+ },
+ {
+  "code": "for (const x: number of [1]) { return x }",
+  "result": {
+   "ok": true,
+   "value": 1,
+   "toolCalls": []
+  },
+  "compile": "ok"
+ },
+ {
+  "code": "return (x as any)?.y ?? 'none'",
+  "result": {
+   "ok": false,
+   "error": {
+    "kind": "ExecutionFailure",
+    "message": "ReferenceError: Unknown identifier 'x'.\n    at <program>:1:9",
+    "location": {
+     "line": 1,
+     "column": 9
+    }
+   },
+   "toolCalls": []
+  },
+  "compile": "ok"
+ },
+ {
+  "code": "namespace N { const v = 1 }",
+  "result": {
+   "ok": false,
+   "error": {
+    "kind": "UnsupportedSyntax",
+    "message": "SyntaxError: TypeScript namespaces with runtime values are not supported.\n    at <program>:1:1",
+    "location": {
+     "line": 1,
+     "column": 1
+    }
+   },
+   "toolCalls": []
+  },
+  "compile": {
+   "kind": "UnsupportedSyntax",
+   "message": "SyntaxError: TypeScript namespaces with runtime values are not supported.\n    at <program>:1:1",
+   "location": {
+    "line": 1,
+    "column": 1
+   }
+  }
+ },
+ {
+  "code": "namespace N { export type T = 1 }\nreturn 2",
+  "result": {
+   "ok": true,
+   "value": 2,
+   "toolCalls": []
+  },
+  "compile": "ok"
+ },
+ {
+  "code": "declare const k: number\nreturn typeof k",
+  "result": {
+   "ok": true,
+   "value": "undefined",
+   "toolCalls": []
+  },
+  "compile": "ok"
+ },
+ {
+  "code": "import type { A } from 'node:path'\nreturn 1",
+  "result": {
+   "ok": true,
+   "value": 1,
+   "toolCalls": []
+  },
+  "compile": "ok"
+ },
+ {
+  "code": "import x = require('m')",
+  "result": {
+   "ok": false,
+   "error": {
+    "kind": "UnsupportedSyntax",
+    "message": "SyntaxError: TypeScript 'import =' declarations are not supported.\n    at <program>:1:1",
+    "location": {
+     "line": 1,
+     "column": 1
+    }
+   },
+   "toolCalls": []
+  },
+  "compile": {
+   "kind": "UnsupportedSyntax",
+   "message": "SyntaxError: TypeScript 'import =' declarations are not supported.\n    at <program>:1:1",
+   "location": {
+    "line": 1,
+    "column": 1
+   }
+  }
+ },
+ {
+  "code": "export = 1",
+  "result": {
+   "ok": false,
+   "error": {
+    "kind": "UnsupportedSyntax",
+    "message": "SyntaxError: TypeScript 'export =' declarations are not supported.\n    at <program>:1:1",
+    "location": {
+     "line": 1,
+     "column": 1
+    }
+   },
+   "toolCalls": []
+  },
+  "compile": {
+   "kind": "UnsupportedSyntax",
+   "message": "SyntaxError: TypeScript 'export =' declarations are not supported.\n    at <program>:1:1",
+   "location": {
+    "line": 1,
+    "column": 1
+   }
+  }
+ },
+ {
+  "code": "@dec class A {}",
+  "result": {
+   "ok": false,
+   "error": {
+    "kind": "UnsupportedSyntax",
+    "message": "SyntaxError: Decorators are not supported.\n    at <program>:1:1",
+    "location": {
+     "line": 1,
+     "column": 1
+    }
+   },
+   "toolCalls": []
+  },
+  "compile": {
+   "kind": "UnsupportedSyntax",
+   "message": "SyntaxError: Decorators are not supported.\n    at <program>:1:1",
+   "location": {
+    "line": 1,
+    "column": 1
+   }
+  }
+ },
+ {
+  "code": "class A { m(): void; m() { return 9 } }\nreturn new A().m()",
+  "result": {
+   "ok": true,
+   "value": 9,
+   "toolCalls": []
+  },
+  "compile": "ok"
+ }
+]

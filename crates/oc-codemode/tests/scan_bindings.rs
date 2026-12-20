@@ -54,6 +54,14 @@ fn scan_tools_results() {
     assert!(scan_tools("var tools = 1; return tools").unwrap().is_empty());
 }
 
+// scan.test.ts (2.6.4) "reads programs with type annotations": the scan parses TypeScript, as programs run.
+#[test]
+fn scan_tools_reads_type_annotations() {
+    use oc_codemode::scan::scan_tools;
+    let scanned = scan_tools("const read = (path: string) => tools.files.read({ path })\nreturn read(\"a\" as string)");
+    assert_eq!(scanned.unwrap(), vec!["files.read"]);
+}
+
 /// `fixtures/scan_program.jsonl`: 2.4.1's `CodeMode.scanProgram(code, ["fetch", "Bun"], ["slice"])`, which automations
 /// read to authorize `fetch` and Bun's file APIs (#65236). 2.4.5 gives the same results.
 #[test]

@@ -111,7 +111,11 @@ async fn bigint_literals_past_the_size_limit_fail_the_program() {
         (format!("const a = 1;\nreturn typeof (() => 0o1{}n)", "0".repeat(349526)), exceeded(22)),
     ];
     for (code, expected) in cases {
-        let result = runtime.execute(&code).await.to_json();
+        let mut result = runtime.execute(&code).await.to_json();
+        // 2.6.4 adds the code frame, which these long lines would make long.
+        if let Some(message) = result["error"]["message"].as_str() {
+            result["error"]["message"] = serde_json::json!(common::before_2_6_4(message));
+        }
         assert_eq!(result, expected, "{}...", &code[..40]);
     }
 }

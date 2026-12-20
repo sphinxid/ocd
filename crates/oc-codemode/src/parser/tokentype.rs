@@ -44,6 +44,8 @@ pub(super) enum TT {
     Slash,
     Starstar,
     Coalesce,
+    /// `@`, which only TypeScript mode reads as a token (psychoscript's decorator token); plain acorn rejects it.
+    At,
     // Keywords.
     Break,
     Case,

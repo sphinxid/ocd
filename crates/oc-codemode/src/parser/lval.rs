@@ -156,6 +156,10 @@ impl Parser {
                     Pat::Rest { argument: Box::new(argument), loc }
                 }
                 ArrowParam::Rest(p) => p,
+                ArrowParam::Pat(p) => {
+                    self.recheck_assignable(&p, true)?;
+                    p
+                }
             });
         }
         Ok(out)

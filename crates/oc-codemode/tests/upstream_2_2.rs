@@ -197,19 +197,24 @@ fn parse_errors_carry_a_location_and_a_hint() {
     let runtime = plain();
     assert_eq!(
         error(&runtime, "const = 1"),
-        json!({ "kind": "ParseError", "message": "SyntaxError: Unexpected token. Code must be plain JavaScript written as a program body.\n    at <program>:1:7", "location": { "line": 1, "column": 7 } })
+        // 2.6.4 names the token and adds the code frame.
+        json!({ "kind": "ParseError", "message": "SyntaxError: Unexpected token '='. Code must be plain JavaScript written as a program body.\n    at <program>:1:7\n\n> 1 | const = 1\n    |       ^", "location": { "line": 1, "column": 7 } })
     );
     // 2.2.7: imports load globals and exports have their own text (see `tests/upstream_2_2_7.rs`).
     assert_eq!(
         error(&runtime, "export const x = 1"),
-        json!({ "kind": "ParseError", "message": "SyntaxError: Exports aren't available. Return the result instead.\n    at <program>:1:1", "location": { "line": 1, "column": 1 } })
+        json!({ "kind": "ParseError", "message": "SyntaxError: Exports aren't available. Return the result instead.\n    at <program>:1:1\n\n> 1 | export const x = 1\n    | ^", "location": { "line": 1, "column": 1 } })
     );
-    let typescript = error(&runtime, "const value: number = 1; return value");
-    assert!(typescript["message"].as_str().unwrap().ends_with("Code must be plain JavaScript written as a program body.\n    at <program>:1:12"));
+    // 2.6.4 runs TypeScript; a runtime made for plain JavaScript still refuses the annotation.
+    assert_eq!(runtime.execute_blocking("const value: number = 1; return value").to_json()["value"], json!(1));
+    let typescript = error(&runtime.clone().with_typescript(false), "const value: number = 1; return value");
+    assert!(typescript["message"].as_str().unwrap().ends_with(
+        "Code must be plain JavaScript written as a program body.\n    at <program>:1:12\n\n> 1 | const value: number = 1; return value\n    |            ^"
+    ));
     assert_eq!(typescript["location"], json!({ "line": 1, "column": 12 }));
     assert_eq!(
         error(&runtime, "const a = 1\nconst b = 2\nreturn a +* b")["message"],
-        json!("SyntaxError: Unexpected token. Code must be plain JavaScript written as a program body.\n    at <program>:3:11")
+        json!("SyntaxError: Unexpected token '*'. Code must be plain JavaScript written as a program body.\n    at <program>:3:11\n\n  2 | const b = 2\n> 3 | return a +* b\n    |           ^")
     );
     assert_eq!(error(&runtime, " \n\t"), json!({ "kind": "ParseError", "message": "Code cannot be empty." }));
 }

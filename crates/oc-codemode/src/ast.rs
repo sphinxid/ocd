@@ -30,6 +30,8 @@ pub struct Program {
     pub loc: Loc,
     /// The first BigInt literal past the size limit (2.4.5 refuses the program before it runs).
     pub oversized_bigint: Option<Loc>,
+    /// Parsed in TypeScript mode (2.6.4): a method's source text then also leaves out TypeScript modifiers.
+    pub typescript: bool,
 }
 
 #[derive(Debug, Clone)]

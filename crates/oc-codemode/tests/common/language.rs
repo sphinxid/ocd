@@ -90,6 +90,8 @@ pub fn runtime() -> CodeMode {
         ExecutionLimits { timeout_ms: Some(5000.0), ..Default::default() },
     )
     .unwrap()
+    // The recordings come from Code Mode before 2.6.4, which ran plain JavaScript.
+    .with_typescript(false)
 }
 
 /// The transcendental `Math` functions come from the platform's libm, in JavaScriptCore as in ocd, so their last

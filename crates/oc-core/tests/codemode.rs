@@ -710,9 +710,11 @@ async fn binds_input_blocks_as_raw_strings_and_keeps_the_programs_line_numbers()
     // A program that fails to parse keeps its error, with a hint when a line equals a block's tag.
     assert_eq!(
         run(vec!["// @input: script <<'EOF'", "cat <<EOF", "hi", "EOF", "echo done", "EOF", "return 1"]).await,
-        "SyntaxError: Unexpected token. Code must be plain JavaScript written as a program body. Line 6 equals the tag of the input block opened at line 1; if the block ended early before line 6, pick a tag the text doesn't contain.\n    at <program>:5:6"
+        "SyntaxError: Unexpected identifier 'done'. Code must be plain JavaScript written as a program body. Line 6 equals the tag of the input block opened at line 1; if the block ended early before line 6, pick a tag the text doesn't contain.\n    at <program>:5:6\n\n  4 | \n> 5 | echo done\n    |      ^"
     );
-    assert!(run(vec!["// @input: x <<'EOF'", "1", "EOF", "const t = `", "EOF", "`", "const y = ;"]).await.ends_with("\n    at <program>:7:11"));
+    assert!(run(vec!["// @input: x <<'EOF'", "1", "EOF", "const t = `", "EOF", "`", "const y = ;"])
+        .await
+        .contains("\n    at <program>:7:11\n\n  6 | `\n> 7 | const y = ;\n"));
     // A program that parses never has a collision.
     assert_eq!(run(vec!["// @input: x <<'result'", "1", "result", "const result = inputs.x", "result"]).await, "1");
     assert_eq!(

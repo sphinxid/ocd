@@ -1,4 +1,5 @@
-//! Compares the acorn port against acorn 8.15.0 itself.
+//! Compares the acorn port against acorn itself: 8.16.0 for the snippets (psychoscript's acorn since opencode 2.5.1;
+//! re-recorded in 2.6.4's catch-up), 8.15.0 for the test262 hashes.
 //!
 //! Expected results come from `tests/fixtures/parser/gen.js` (run with node; see its header):
 //! - `snippets.json`: hand-written sources with acorn's full normalized ESTree or error, compared exactly;

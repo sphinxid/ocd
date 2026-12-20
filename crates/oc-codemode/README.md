@@ -10,14 +10,15 @@ globals the host adds through extensions (core adds `fetch`, and with the opt-in
 `path`, see The `path` global, and `Bun`). `import`, `import()` and
 `require` load those globals by Node module name (see Modules). Getters and setters and classes are supported since
 2.4.1 (see Getters and setters, Classes). BigInt is supported since 2.4.3. Private class members, decorators, arbitrary symbols, timers,
-exports, `eval`/`Function`, and TypeScript syntax are rejected with the same diagnostics as upstream. The exact support matrix is upstream's `interpreter-support.md`; behaviour, diagnostics, and model-visible
+exports, `eval`/`Function`, and TypeScript with runtime meaning are rejected with the same diagnostics as upstream.
+Since 2.6.4 programs are TypeScript: type-only syntax is erased before they run (see TypeScript). The exact support matrix is upstream's `interpreter-support.md`; behaviour, diagnostics, and model-visible
 strings match upstream byte for byte (verified by replaying upstream's recorded test executions, see Tests).
 
 ## Architecture
 
 | Module | Role (upstream source) |
 | --- | --- |
-| `parser` | Port of acorn 8.15 (`ecmaVersion: "latest"`, script, top-level `return`/`await`, `allowImportExportEverywhere`), including its regex validator; exact acorn error messages and UTF-16 positions |
+| `parser` | Port of acorn 8.15 with 8.16's parser changes (identifier tables at 8.15's Unicode) (`ecmaVersion: "latest"`, script, top-level `return`/`await`, `allowImportExportEverywhere`), including its regex validator; exact acorn error messages and UTF-16 positions |
 | `ast` | ESTree-shaped AST |
 | `value`, `object`, `number` | Values (UTF-16 strings, f64, two confined symbols), objects with prototype chains and JS property order, ECMAScript number formatting/parsing (`objects.ts`) |
 | `interp::eval` | Evaluator (`interpreter.ts`): statements, expressions, closures, destructuring, generators, async functions |
@@ -355,8 +356,12 @@ execution is interrupted.
   of its harness, recorded from 2.2.2 and from 2.3.0 (whose harness defines `assert` in a one-line program prelude
   over the host's `$assert`); all identical except 1 documented in `tests/fixtures/test262-skips.txt` (and
   `test262-skips-2.3.0.txt`).
-- `tests/parser_acorn.rs` — parser vs acorn 8.15 (with `allowImportExportEverywhere`) on 2 243 snippets and all
-  15 008 vendored test262 files (AST and exact errors; regenerate with `node tests/fixtures/parser/gen.js`).
+- `tests/parser_acorn.rs` — parser vs acorn (with `allowImportExportEverywhere`) on 2 243 snippets (acorn 8.16, since
+  2.6.4's catch-up) and all 15 008 vendored test262 files (acorn 8.15; AST and exact errors; regenerate with
+  `node tests/fixtures/parser/gen.js`).
+- `tests/parser_typescript.rs` — TypeScript mode and parse diagnostics vs psychoscript 0.20.0 on 2 700 programs (the
+  snippets and `tests/fixtures/parser/ts-snippets.js`; `tests/recorder/estree-ts.ts` records them), and 43 TypeScript
+  programs and parse errors run and compiled as 2.6.4's Code Mode does (`tests/recorder/ts-cases.ts`).
 - `tests/upstream_2_2_7.rs` — the 2.2.6–2.2.7 module support: the 80 programs of
   `tests/fixtures/language-2.4.6/modules-2.2.7.json` (2.4.6's results), upstream's new `errors.test.ts`/
   `extensions.test.ts` cases, and `scanTools` on module code. The two `errors.test.ts` recordings of the replay corpus
@@ -636,7 +641,30 @@ exports and `import.meta`, `new.target`, `super()` in arrow functions, `with`, `
 `queueMicrotask`), `Proxy`/`Reflect`, `__defineGetter__` and friends, `for...in` skipping keys deleted during the loop,
 `ArrayBuffer`/`DataView`/typed arrays other than `Uint8Array`, `Request`/`Response`/`Blob`, `crypto.subtle`, non-UTF-8
 `TextDecoder`, a global `Intl` (see Intl), `Iterator.concat`/`zip`, array methods on array-likes (`Array.prototype.slice.call(arguments)`),
-TypeScript syntax. Unsupported syntax is reported lazily (when reached) as `UnsupportedSyntax`.
+TypeScript with runtime meaning (see TypeScript). Unsupported syntax is reported lazily (when reached) as
+`UnsupportedSyntax`.
+
+## TypeScript (2.6.4)
+
+`CodeMode` parses programs as TypeScript, as 2.6.4's `Language.make({ typescript: true })` does (psychoscript 0.20.0's
+acorn plugin, ported in `parser/typescript.rs`); `CodeMode::with_typescript(false)` keeps plain JavaScript, as the
+older upstream corpora replay. Type-only syntax leaves nothing behind: annotations, `interface`, `type`, `declare` and
+other ambient code, type-only namespaces, `import type` and type-only specifiers and exports, overload signatures,
+member modifiers (`public`, `readonly`, `abstract`, `declare`, `override`), optional and definite members, index
+signatures, `this` parameters, `!`, `as`, `satisfies`, type parameters and arguments, and instantiation expressions.
+TypeScript with runtime meaning fails before the program runs as an `UnsupportedSyntax` diagnostic naming it, without a
+code frame: `enum`, namespaces with values, parameter properties, decorators, `import =`, `export =` and `<T>x`
+assertions. The parser backtracks where TypeScript is ambiguous (`a < b > (c)`, `(a): b => c` in a conditional),
+saving and restoring its whole state, scopes included, and remembers failed attempts by position so nested ones are
+never retried exponentially. `codemode::compile` and the scans (`scan::scan_tools`, `scan::scan_program`) read
+TypeScript too; REPL cells stay JavaScript for now. A method's source text (`toString`) leaves its modifiers out.
+
+Parse errors follow 2.6.4: acorn's bare "Unexpected token" names the token as V8 does (`Unexpected identifier 'x'`,
+`Unexpected token ':'`, `Unexpected number`, `Unexpected string`, `Unexpected template string`, `Unexpected end of
+input`), and the message ends with a Babel-style code frame: the line before, the error's line (120 UTF-16 units of a
+longer one around the column, `…` marking cut sides) and a caret under the column. "Exports aren't available" and an
+oversized BigInt literal get the frame too. `tests/parser_typescript.rs` compares 2,700 programs (the acorn corpus and
+`ts-snippets.js`) with psychoscript 0.20.0's ESTree or diagnostic, and TypeScript programs with 2.6.4's results.
 
 ### Automation code
 

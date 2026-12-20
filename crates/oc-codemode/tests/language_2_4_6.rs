@@ -71,7 +71,8 @@ async fn vm_2_3_0() {
         Vec::new(),
         ExecutionLimits { timeout_ms: Some(5000.0), ..Default::default() },
     )
-    .unwrap();
+    .unwrap()
+    .with_typescript(false);
     language::check_in("language-2.4.6/vm-2.3.0.json", runtime).await;
 }
 

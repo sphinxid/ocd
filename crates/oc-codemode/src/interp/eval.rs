@@ -1564,13 +1564,18 @@ impl Frame {
         Value::Object(f)
     }
 
-    /// A static method's source, which starts after `static` (and the space after it).
-    fn after_static(&self, env: &Env, loc: Loc) -> Loc {
-        let source = super::source_text(&self.rt, Some(env));
-        let (mut start, end) = (loc.start as usize + "static".len(), (loc.end as usize).min(source.len()));
-        while start < end && char::from_u32(source[start] as u32).is_some_and(|c| c.is_whitespace()) {
-            start += 1;
+    /// A method's source (`skipMethodModifiers`): a static method's starts after `static`, and in TypeScript after the
+    /// other member modifiers too (`public`, `override`, ...), and the comments between them.
+    fn method_text(&self, env: &Env, loc: Loc, key_start: u32, is_static: bool) -> Loc {
+        let typescript = match env.cell_source() {
+            Some(cell) => cell.program.typescript,
+            None => self.rt.typescript,
+        };
+        if !is_static && !typescript {
+            return loc;
         }
+        let source = super::source_text(&self.rt, Some(env));
+        let start = skip_method_modifiers(&source, loc.start as usize, (key_start as usize).min(source.len()), typescript);
         Loc { start: start as u32, ..loc }
     }
 
@@ -1641,6 +1646,7 @@ impl Frame {
             for (index, member) in node.members.iter().enumerate() {
                 match member {
                     ClassMember::Method { key, kind, is_static, value, loc } => {
+                        let key_loc_start = key.loc().start;
                         let key = self.class_key(&class_env, key).await?;
                         let home = if *is_static { &ctor } else { &proto };
                         if *is_static && matches!(&key, PropKey::Str(s) if s.eq_str("prototype")) {
@@ -1655,7 +1661,7 @@ impl Frame {
                         let Value::Object(f) = self.create_function(&class_env, value, Some(&shown)) else { unreachable!() };
                         if let Some(c) = f.closure() {
                             *c.home.borrow_mut() = Some(home.clone());
-                            c.text.set(Some(if *is_static { self.after_static(env, *loc) } else { *loc }));
+                            c.text.set(Some(self.method_text(env, *loc, key_loc_start, *is_static)));
                         }
                         match kind {
                             MethodKind::Method => define(home, key, Value::Object(f), HIDDEN),
@@ -3355,4 +3361,59 @@ pub(crate) fn tool_call(rt: &Rt, path: Vec<Rc<str>>, args: Vec<Value>, node: Opt
         }
     }
     Ok(promise)
+}
+
+const METHOD_MODIFIERS: &[&str] = &["static", "public", "private", "protected", "override", "readonly", "abstract", "declare"];
+
+/// `skipMethodModifiers`: where a method's text starts once the modifiers before its key are left out, comments
+/// between them too when `comments` (TypeScript).
+fn skip_method_modifiers(code: &[u16], start: usize, key_start: usize, comments: bool) -> usize {
+    let is_lower = |u: u16| (b'a' as u16..=b'z' as u16).contains(&u);
+    let is_word = |u: u16| u < 128 && ((u as u8).is_ascii_alphanumeric() || u == b'_' as u16 || u == b'$' as u16);
+    let mut at = start;
+    while at < key_start {
+        at = skip_trivia(code, at, key_start, comments);
+        let word_start = at;
+        while at < key_start && is_lower(code[at]) {
+            at += 1;
+        }
+        if at == word_start || (at < code.len() && is_word(code[at])) {
+            return word_start;
+        }
+        let word = String::from_utf16_lossy(&code[word_start..at]);
+        if !METHOD_MODIFIERS.contains(&word.as_str()) {
+            return word_start;
+        }
+        at = skip_trivia(code, at, key_start, comments);
+    }
+    at
+}
+
+/// `skipTrivia`: white space (JS `\s`), and comments when `comments`.
+fn skip_trivia(code: &[u16], start: usize, end: usize, comments: bool) -> usize {
+    let mut at = start;
+    while at < end {
+        if crate::number::is_js_whitespace(code[at]) {
+            at += 1;
+            continue;
+        }
+        if !comments || code[at] != b'/' as u16 {
+            return at;
+        }
+        if code.get(at + 1) == Some(&(b'*' as u16)) {
+            let close = code[at + 2..].windows(2).position(|w| w == [b'*' as u16, b'/' as u16]).map(|i| at + 2 + i);
+            at = match close {
+                Some(close) if close + 2 <= end => close + 2,
+                _ => end,
+            };
+            continue;
+        }
+        if code.get(at + 1) != Some(&(b'/' as u16)) {
+            return at;
+        }
+        while at < end && !matches!(code[at], 0x0a | 0x0d | 0x2028 | 0x2029) {
+            at += 1;
+        }
+    }
+    at
 }
