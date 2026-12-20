@@ -224,3 +224,39 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   Left for later: the catalog251 group still checks the `v7` row against 2.5.1 (it moves to 2.6.4 with S8), the
   bundled plugin helper still carries 2.5.1's "Requires the identities flag." texts (S15's rebuild), and every other
   group keeps the 2.5.1 reference until S28.
+- **S11** (done): the language parses TypeScript as psychoscript 0.20.0 does (`compiler/typescript.js`, its acorn
+  plugin, ported as `parser/typescript.rs`): **every Code Mode runtime runs TypeScript** (2.6.4's   `Language.make({
+  typescript: true })`), and so do `CodeMode.compile` and the tool scans (`scanTools`, and   `scanProgram`, which
+  automations read). Type-only syntax is erased before the program runs: annotations (variables,   parameters,
+  returns, `catch` and `for` bindings), `interface`, `type`, `declare` and the other ambient forms   (`declare
+  global`, `declare module "m"`, ambient enums), namespaces whose members are all types, `import type` and   type-only
+  specifiers (an import of nothing else is dropped), `export type`, `export as namespace`, function and   method
+  overload signatures, abstract and declared members, member modifiers in any order, index signatures, optional   and
+  definite members, `this` parameters, `!`, `as`, `as const`, `satisfies`, type parameters and arguments,
+  instantiation expressions and `f?.<T>(x)`. TypeScript with runtime meaning fails before the program runs as an
+  `UnsupportedSyntax` diagnostic naming it, with no code frame: `enum`, namespaces with values, parameter properties,
+  decorators, `import =`, `export =` and `<T>x`; an `import` or `export` below the top level is the parse error tsc
+  gives. The parser backtracks as the plugin does, saving and restoring its whole state (tokenizer, context, labels,
+  scopes and private names, and the function nodes it noted), remembering failed attempts by position, scanning each
+  parenthesis run once to decide which can start a typed arrow, and following tsc on `c ? (a) : b => d`. A method's
+  source text (`toString`) leaves its TypeScript modifiers out, and comments between them (`skipMethodModifiers`).
+  **Parse errors change text**: acorn's bare "Unexpected token" names the token as V8 does (`Unexpected identifier
+  'x'`,   `Unexpected token ':'`, `Unexpected number`, `Unexpected string`, `Unexpected template string`, `Unexpected
+  end of   input`), and a `ParseError` ends with a Babel-style code frame (the line before, the line with 120 UTF-16
+  units around   the column, a caret); "Exports aren't available" and an oversized BigInt literal get it too, and so
+  does the input   block hint of automations and `execute`. The parser also takes acorn 8.16's parser changes
+  (upstream's acorn since   2.5.1): `return` in a class static block, and `using` declarations bare in a `switch` case
+  or a statement position,   or followed by `in`, `instanceof` or a `for` head's `of`; acorn 8.16's Unicode 17
+  identifier tables and regular   expression script names are not ported. `CodeMode::with_typescript(false)` keeps
+  plain JavaScript, which the older   upstream corpora (language-2.4.6, the psychoscript ones, the 2.2–2.3 replays)
+  replay as; their older parse-error text   compares through a normalizer that drops the frame and the token's name.
+  REPL cells stay JavaScript (TypeScript cells   are S23's). Tests: the ESTree corpus `parser/typescript-0.20.0.json`
+  (2,700 programs: the acorn snippets and 460 new   TypeScript ones, recorded from psychoscript 0.20.0 by
+  `tests/recorder/estree-ts.ts`) parses to the same tree or fails   with the same diagnostic; 43 TypeScript programs
+  and parse errors run and compile as 2.6.4's Code Mode does   (`typescript-2.6.4.json`, `ts-cases.ts`), with
+  codemode.test.ts's "erases type-only syntax" (programs and compiled   scripts) and the `enum E { A }` compile case;
+  scan.test.ts's "reads programs with type annotations"; the acorn   snippets re-recorded from acorn 8.16; the 2.6.4
+  texts in the Code Mode, automation and input-block tests. Side by side, the new `language264` group is 4 of 4
+  identical against the 2.6.4 binary   (`scripts/parity/language264.py`). Left: S12   re-records the language corpora
+  as `language-2.6.4/` and `psychoscript-0.20.0.json` (then running TypeScript);   S23 parses REPL cells as TypeScript
+  (with `n!` and annotated cells) and records `repl-0.20.0.json`.
