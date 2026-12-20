@@ -479,3 +479,48 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   and the hoisted audio label (S6);     - Azure and Vertex `apiKey: false` bearer and #69891's auth `withKey` (S9);
   - the AI corpus re-record (S10);     - the compaction anchor's `providerID` (S3);     - idle compaction's `cacheTTL`
   (S20).
+- **S12** (done): **typed arrays of every kind**, as psychoscript 0.20.0's `typedArrayGlobal` builds them:
+  `Int8Array`,   `Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array`, `Uint32Array`, `Float16Array`,
+  `Float32Array`,   `Float64Array`, `BigInt64Array` and `BigUint64Array` join `Uint8Array`, which is now built the
+  same way   (`stdlib/typed_arrays.rs`) with its own base64 and hex statics and methods. One `ObjKind::Bytes` holds
+  any kind   (`BytesData.kind`, the length in elements; `Obj::bytes()` is a Uint8Array's, `Obj::typed()` any kind's).
+  Each kind   converts as upstream's `toElement` does (wrapping, `Uint8ClampedArray`'s round-half-even clamp, Float16
+  rounding,   BigInt kinds through `ToPrimitive`), stores little-endian, and shares memory with its `ArrayBuffer` and
+  every other   view of it; constructors take a length, an array, an iterable, an array-like, another kind (BigInt and
+  number kinds   don't mix) or a buffer with an offset and a length, with upstream's errors (`Start offset X is
+  outside the bounds of   the buffer`, `start offset of Int16Array should be a multiple of 2`, `Invalid typed array
+  length: x`). The methods   are upstream's, in its property order: `at`, `slice`, `subarray`, `set` (across kinds,
+  overlapping views copied   first), `fill`, `reverse`, `sort` (`NaN` last, `-0` before `0`), `toSorted`,
+  `toReversed`, `with`, `copyWithin`,   `indexOf`, `lastIndexOf`, `includes`, `join` (string limit checked first),
+  `toString`, the iterators and the Array   callbacks (which keep a Buffer a Buffer); each takes the receivers
+  upstream's do (a `Uint8Array` method only a   Uint8Array, the others any typed array). `Array.prototype` now lists
+  its methods in upstream's order too.   `structuredClone` keeps the kind, `crypto.getRandomValues` takes any integer
+  kind (`expects an integer typed array,   received a Float32Array.`), `Buffer.copyBytesFrom` any kind (offset and
+  length in elements), freezing a non-empty   view is refused, and the console, `Object.prototype.toString`, JSON and
+  `String()` show each kind as Bun does.   **Boundaries** (#70511): a host function gets a copy of the same kind
+  (`HostValue::Typed(kind, bytes)`) and one it   returns is that kind in the program; a typed array of another kind
+  than Uint8Array is refused as a result (`A   Float32Array cannot cross to the host as data; pass it to a host
+  function, or its values, e.g.   \`Array.from(values)\`.`); **an ArrayBuffer crosses to and from extensions as an
+  ArrayBuffer** (Code Mode's   `arrayBuffers: "preserve"`, `HostValue::ArrayBuffer`;
+  `CodeMode::with_preserved_array_buffers(false)` keeps the   Uint8Array the older corpora were recorded with), a
+  DataView as a Uint8Array copy; a tool refuses an ArrayBuffer   (`An ArrayBuffer cannot cross to a tool; pass text
+  instead, ...`) and each other kind (`An Int32Array cannot cross   to a tool; pass plain values instead, e.g.
+  \`Array.from(values)\`.`), as before a Uint8Array. **`fetch`** takes an   ArrayBuffer body, refuses the other kinds
+  with 2.6.4's text (`A fetch body must be a string, a Uint8Array, an   ArrayBuffer, URLSearchParams, or a file from
+  Bun.file().`), and `arrayBuffer()` gives an ArrayBuffer. The journal   of resumable runs carries the two new host
+  values; `Bun.write` and a file writer take an ArrayBuffer as its bytes   (so a program's ArrayBuffer still writes;
+  Bun's 2.6.4 texts and `BunFile.arrayBuffer()` stay S22's). Session   snapshots keep a view's kind (typed arrays in
+  REPL snapshots as upstream saves them stay S23's). Tests: the   language corpora re-recorded from 2.6.4 as
+  `language-2.6.4/` (4,926 programs, run as TypeScript in a runtime   preserving ArrayBuffers; 42 results changed from
+  2.4.6's, all in parsing: tokens named, code frames, imports below   the top level, a decorator as
+  `UnsupportedSyntax`, an erased annotation), `modules-2.2.7.json` and the VM programs   with them;
+  `psychoscript-0.20.0.json`, 442 new programs recorded from 2.6.4 (327 on typed arrays and the   boundaries, 15 more
+  ArrayBuffer and typed array crossings, 60 TypeScript programs and refusals, 40 parse errors   with their frames and
+  token names), all identical; `fetch-2.6.4.json` re-recorded from 2.6.4 (124 programs, 6 new:   ArrayBuffer bodies, a
+  DataView, refused kinds, `arrayBuffer()`; S13's hand-added list of calls that already ran now   comes from the
+  recording); upstream's "typed arrays cross as copies in both directions", "ArrayBuffers cross as copies in both
+  directions" and the "CodeMode typed arrays" tests (`tests/typed_arrays.rs`); 3 gap notes in
+  `psychoscript-0.15.0-binary.json` for 2.6.4's reworded view offset error. Side by side, the `language264` group
+  gains `language264_typed_arrays` and `language264_typed_array_boundaries` and is 6 of 6 identical against   the
+  2.6.4 binary (the boundaries one in full Code Mode, where `read` is a listed tool). Left:   S13 re-records the Code
+  Mode corpora; S22 Bun's ArrayBuffer texts and `BunFile.arrayBuffer()`; S23 typed arrays in   REPL snapshots.
