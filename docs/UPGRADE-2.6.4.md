@@ -324,3 +324,36 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   local agent CLI row that first uses per-option `current` and sign-in/Go items (S17), the turn token   dialog's step
   table with its "Hit" column (an older gap), refreshing other dialogs' options live, OpenAI Chat   `systemUpdates`
   and the SSE fast path from #71264 (provider side, not TUI).
+- **S13** (done): Code Mode's 2.6.4 surface. Programs get the calling session's ID as the `sessionID` global in
+  `execute` scripts, REPL cells and automation code (bound over any binding of that name, beside `inputs`), every
+  execute description says "The `sessionID` global is the calling session's ID.", and the
+  `opencode:///api/session/current` alias is gone (`/api/session/current` is asked and refused as any other path); the
+  ≤ 2,048-character description test is now upstream's ≤ 4,096. The catalog is stored as blocks (#68798): a
+  search-first header, `## Tools` with pinned signatures and the other top-level tools a sentence each in registration
+  order (`order`) within about 2,000 tokens, then "More tools aren't listed here…", `## Namespaces` with   " (more:
+  search)"; updates diff by block key (added or updated, signatures removed, no longer listed, entries   removed,
+  namespaces gone, "Every other tool is listed now." / "No other tools are listed now.") and restate the whole
+  catalog when the header changed, a side is empty or the delta isn't shorter; a 2.2.7–2.5.1 `Summary` decodes into
+  the   new layout (`fromLegacy`), an older one into nothing (a full restatement), and context usage renders either.
+  The   catalog golden is re-recorded from 2.6.4 (`tests/recorder/gen-catalog-golden.ts`: builds, renders, updates,
+  the 35   legacy summaries, and the update texts of the property test's first 15 seeds), and `catalog.test.ts` is
+  ported   whole, its 300-seed property test included. Offered direct tools are callable inside `execute` (#69434) by
+  registry   ID or dotted path, kept out of `tools`, `search` and the catalog (`Host::unlisted`); one the request
+  didn't advertise   (`Snapshot.offered`, set from the request's definitions after the hooks) or that is denied is
+  "Unknown tool" before   it counts or runs a hook; a plugin may rename a program's call to any tool the request
+  offers (direct ∪ Code Mode);   `structured_output` refuses inside `execute` and a Code Mode tool's nested
+  `tool.call`; a question form asked from a   program anchors to the `execute` call. A failed script lists the last
+  ten calls that already ran ("Tool calls that   already ran; a failed script doesn't undo them:", "(interrupted; it
+  may have partly run)") in place of "Other calls   completed: N…" (#69795). An invalid call inside Code Mode names
+  "Expected input: <TS>" (#69165). An MCP `isError`   result with structured content gives Code Mode
+  `JSON.stringify(structured)`; a direct call uses it only without text   (#71425). The #70219 test (a session cell
+  reusing a runId gets a fresh tool-call budget) is ported and passes. One   recorded expectation is edited by hand
+  until the corpora are re-recorded: the streaming-fetch corpus's failing   `redirect: "manual"` program now lists its
+  `fetch` as a call that already ran. New side-by-side group `codemode264`:   4 of 6 identical (`sessionID` and the
+  alias gone, offered direct tools, the ran-calls list, "Expected input:"); in the   two catalog scenarios the
+  catalog's blocks and the `sessionID` line match, and what differs is owned elsewhere: tools   2.6.4 pins
+  (`generate_image`, `generate_video`: S1; `opencode.session.create`: S3), the shell output's `truncated` and   tool
+  texts (S1, S3), the harness prompt, full Code Mode's background wording (S22) and the user agent's version (S28).
+  Left: the Code Mode corpora re-record (after S12); the REPL description line and `globalThis` (S23);
+  background-result wording, fingerprint and `codemode_shell_timeout` (S22); ArrayBuffers and typed arrays crossing as
+  themselves (S12); the question tool's 2.6.4 description (S1).
