@@ -577,8 +577,16 @@ fn as_obj(v: Option<&Value>) -> Option<&serde_json::Map<String, Value>> {
     v.and_then(|v| v.as_object())
 }
 
+/// Google/Vertex streaming endpoints (`:streamRawPredict`) wrap `{error}` in a one-element array (2.6.4, #70259).
+fn wrapped_error(decoded: &Value) -> Option<&serde_json::Map<String, Value>> {
+    match decoded.as_array()?.as_slice() {
+        [only] => only.as_object().filter(|o| o.get("error").is_some_and(Value::is_object)),
+        _ => None,
+    }
+}
+
 fn provider_codes_value(decoded: &Value) -> Vec<String> {
-    let Some(obj) = decoded.as_object() else { return vec![] };
+    let Some(obj) = decoded.as_object().or_else(|| wrapped_error(decoded)) else { return vec![] };
     let error = as_obj(obj.get("error"));
     let inner = error.and_then(|e| as_obj(e.get("innererror")));
     let metadata = error.and_then(|e| as_obj(e.get("metadata")));
@@ -741,6 +749,9 @@ fn non_blank(value: Option<&Value>) -> Option<String> {
 /// `providerErrorMessage(body)`: the human-readable message in common error body layouts.
 pub fn provider_error_message(body: &str) -> Option<String> {
     let value: Value = serde_json::from_str(body).ok()?;
+    if let Some(m) = wrapped_error(&value).and_then(|o| o.get("error")).and_then(Value::as_object).and_then(|e| non_blank(e.get("message"))) {
+        return Some(m);
+    }
     let obj = value.as_object()?;
     if let Some(m) = obj.get("error").and_then(|e| e.as_object()).and_then(|e| non_blank(e.get("message"))) {
         return Some(m);

@@ -334,6 +334,7 @@ async fn checkpoint_lists_subagents_and_background_jobs() {
         &app.bus,
         &parent,
         &oc_schema::types::ModelRef { id: "m1".into(), provider_id: "mock".into(), variant: None },
+        None,
     )
     .unwrap();
     let model = oc_schema::types::ModelRef { id: "m1".into(), provider_id: "mock".into(), variant: None };

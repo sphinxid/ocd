@@ -759,7 +759,7 @@ impl Models {
             return sign_in.clone();
         }
         let credential = match &connection {
-            Some(oc_ai::credentials::integration::ConnectionInfo::Credential { id, .. }) => {
+            Some(oc_ai::credentials::ConnectionInfo::Credential { id, .. }) => {
                 integrations.store().get(id).await.ok().flatten().map(|stored| stored.value)
             }
             _ => None,
@@ -1163,13 +1163,22 @@ impl Models {
     /// The active connection's credential for `provider_id`, resolved through location `key`'s
     /// integration registry (its env methods and OAuth refresh implementations).
     pub async fn credential(&self, key: Option<&str>, catalog: &Catalog, provider_id: &str) -> Option<CredentialValue> {
+        self.connection_credential(key, catalog, provider_id).await.0
+    }
+
+    /// [`Models::credential`] and, for a stored credential connection, its ID (`connection.type === "credential"`).
+    async fn connection_credential(&self, key: Option<&str>, catalog: &Catalog, provider_id: &str) -> (Option<CredentialValue>, Option<String>) {
         let integration = catalog
             .provider(provider_id)
             .and_then(|p| p.integration_id.clone())
             .unwrap_or_else(|| provider_id.to_string());
         let integrations = self.integrations_for(key);
-        let connection = integrations.active(&integration).await.ok().flatten()?;
-        integrations.resolve(&connection).await.ok().flatten()
+        let Some(connection) = integrations.active(&integration).await.ok().flatten() else { return (None, None) };
+        let id = match &connection {
+            oc_ai::credentials::ConnectionInfo::Credential { id, .. } => Some(id.clone()),
+            _ => None,
+        };
+        (integrations.resolve(&connection).await.ok().flatten(), id)
     }
 
     /// The identities of location `key` (`None`: the location-less one).
@@ -1199,9 +1208,9 @@ impl Models {
             Some(named) => Some(identities.token(named).await.map_err(authorized)?),
             None => None,
         };
-        let credential = match token {
-            Some(_) => None,
-            None => self.credential(key, catalog, provider_id).await,
+        let (credential, credential_id) = match token {
+            Some(_) => (None, None),
+            None => self.connection_credential(key, catalog, provider_id).await,
         };
         let mut options = self.resolve_options(key);
         // 2.6.4: identities are on in every build, so the selected headers always go through them (2.5.1: only with the
@@ -1217,7 +1226,7 @@ impl Models {
             _ => headers,
         };
         options.identity = Some(catalog::resolve::IdentityAuth { headers, replaces_key: token.is_some() });
-        Ok(Prepared { credential, options })
+        Ok(Prepared { credential, credential_id, options })
     }
 
     /// [`Models::resolve_model`] with what [`Models::prepare`] gave.
@@ -1229,8 +1238,9 @@ impl Models {
         variant: Option<&str>,
         prepared: &Prepared,
     ) -> Result<ResolvedModel, catalog::resolve::ResolveError> {
-        let resolved = catalog.resolve_with(provider_id, model_id, variant, prepared.credential.as_ref(), &prepared.options)?;
+        let mut resolved = catalog.resolve_with(provider_id, model_id, variant, prepared.credential.as_ref(), &prepared.options)?;
         resolved.initialize().await?;
+        resolved.credential_id = prepared.credential_id.clone();
         Ok(resolved)
     }
 
@@ -1349,6 +1359,8 @@ pub fn selected_model(catalog: &Catalog, session_model: Option<&ModelRef>, confi
 #[derive(Clone, Default)]
 pub struct Prepared {
     pub credential: Option<CredentialValue>,
+    /// The stored credential's ID when the connection is one (2.6.4); unset for an environment key or an identity.
+    pub credential_id: Option<String>,
     pub options: catalog::resolve::ResolveOptions,
 }
 

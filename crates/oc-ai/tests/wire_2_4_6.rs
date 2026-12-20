@@ -11,7 +11,14 @@ use oc_ai::*;
 use serde_json::{json, Value};
 
 fn package(name: &str, id: &str) -> LanguageModel {
-    let settings = json!({"apiKey": "fixture", "resourceName": "fixture", "region": "ap-southeast-1"});
+    // Only the settings a provider reads: from 2.6.4 (#69839) any other key is a provider option sent as written.
+    let mut settings = json!({"apiKey": "fixture"});
+    if name.starts_with("azure") {
+        settings["resourceName"] = json!("fixture");
+    }
+    if name.starts_with("alibaba") {
+        settings["region"] = json!("ap-southeast-1");
+    }
     oc_ai::providers::language_model(&format!("@opencode/ai/providers/{name}"), id, settings.as_object().unwrap()).unwrap()
 }
 

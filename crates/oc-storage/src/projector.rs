@@ -1368,10 +1368,11 @@ fn run(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<()> {
                 )?;
             }
         }
-        E::StepStarted { assistant_message_id, agent, model, snapshot, started, .. } => {
+        E::StepStarted { assistant_message_id, agent, model, credential_id, snapshot, started, .. } => {
             if let Some(mut a) = get_assistant(c, e, s, assistant_message_id)? {
                 a.agent = agent.clone();
                 a.model = model.clone();
+                a.credential_id = credential_id.clone();
                 a.retry = None;
                 a.error = None;
                 a.finish = None;
@@ -1400,6 +1401,7 @@ fn run(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<()> {
                 time: AssistantTime { created: *started, first_token: None, streamed: None, completed: None },
                 agent: agent.clone(),
                 model: model.clone(),
+                credential_id: credential_id.clone(),
                 content: vec![],
                 snapshot: snapshot.as_ref().map(|s| AssistantSnapshot { start: Some(s.clone()), end: None, files: None }),
                 finish: None,
@@ -1565,10 +1567,11 @@ fn run(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<()> {
             time: Created { created },
             status: CompactionStatus::Running { reason: *reason, summary: String::new() },
         })))?,
-        E::CompactionEnded { reason, model, native, text, cost, tokens, .. } => {
+        E::CompactionEnded { reason, model, credential_id, native, text, cost, tokens, .. } => {
             let status = CompactionStatus::Completed {
                 reason: *reason,
                 model: model.clone(),
+                credential_id: credential_id.clone(),
                 native: native.clone(),
                 summary: text.clone(),
                 cost: *cost,

@@ -43,6 +43,9 @@ pub fn from_ai(e: &AIError) -> SessionError {
         .as_deref()
         .and_then(|b| TOKEN_SHARING.iter().find(|(code, _)| b.contains(code)).map(|(_, m)| m.to_string()))
         .unwrap_or_else(|| e.message.clone());
+    // A certificate failure suggests the background service started before the trust store changed (2.6.4, #70010),
+    // with ocd's own commands.
+    let message = if crate::retry::is_certificate_failure(e) { message + CERTIFICATE_HINT } else { message };
     let retry_after_ms = match &e.kind {
         ErrorKind::RateLimit { retry_after_ms, .. }
         | ErrorKind::QuotaExceeded { retry_after_ms }
@@ -117,6 +120,7 @@ pub fn from_ai(e: &AIError) -> SessionError {
     error
 }
 
+const CERTIFICATE_HINT: &str = "\n\nIf this certificate is trusted elsewhere, the ocd background service may have started before it changed. Set the CA with `ocd service set env NODE_EXTRA_CA_CERTS <pem>`, then run `ocd service restart`.";
 const FREE_USAGE_LIMIT_MESSAGE: &str =
     "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.";
 const BUDGET_LIMIT_MESSAGE: &str = "Workspace usage limit reached. Model use is paused until the limit resets.";
@@ -175,6 +179,22 @@ mod tests {
 
     fn ai(kind: ErrorKind, message: &str) -> AIError {
         AIError::new(kind, message)
+    }
+
+    // session-error.test.ts (2.6.4, #70010): "points a certificate failure at the background service trust store", with
+    // ocd's commands.
+    #[test]
+    fn certificate_failures_point_at_the_service_trust_store() {
+        let network = |message: &str, code: Option<&str>| {
+            AIError::transport(oc_ai::error::TransportOperation::Request, message, code, None)
+        };
+        let message = from_ai(&network("DEPTH_ZERO_SELF_SIGNED_CERT: self signed certificate", Some("DEPTH_ZERO_SELF_SIGNED_CERT"))).message;
+        assert!(message.starts_with("DEPTH_ZERO_SELF_SIGNED_CERT: self signed certificate\n\nIf this certificate"), "{message}");
+        assert!(message.contains("`ocd service set env NODE_EXTRA_CA_CERTS <pem>`"), "{message}");
+        assert!(message.contains("ocd service restart"), "{message}");
+        assert!(from_ai(&network("self signed certificate in certificate chain", None)).message.contains("ocd service restart"));
+        assert!(from_ai(&network("error sending request: invalid peer certificate: Expired", Some("ConnectionError"))).message.contains("ocd service restart"));
+        assert!(!from_ai(&network("ECONNRESET", Some("ECONNRESET"))).message.contains("ocd service restart"));
     }
 
     // session-error.test.ts: provider session errors carry `retryAfterMs` when the AI error has it.

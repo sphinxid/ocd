@@ -183,6 +183,9 @@ pub struct ResolvedModel {
     pub chunk_timeout: Option<HttpTimeout>,
     /// Prompt-cache settings from the provider and model (`settings.cache`); omitted keeps the provider defaults.
     pub cache: Option<Object>,
+    /// The stored credential the route authenticates with (2.6.4). Unset for an environment key or an identity
+    /// token; the caller that picked the connection sets it.
+    pub credential_id: Option<String>,
 }
 
 impl ResolvedModel {
@@ -328,6 +331,19 @@ pub fn native_credential_settings(provider_id: &str, specifier: &str, credential
     }
 }
 
+/// `CONNECTION_SETTINGS`: settings a provider's plugin sets or reads for the whole provider, which only its own
+/// package paths take. Its models on other packages (Azure's Claude models on anthropic-compatible) would send them
+/// as provider options.
+fn foreign_connection_keys(provider_id: &str, specifier: &str) -> &'static [&'static str] {
+    let (package, keys): (&str, &'static [&'static str]) = match provider_id {
+        "azure" => ("@opencode/ai/providers/azure", &["resourceName", "apiVersion", "useDeploymentBasedUrls"]),
+        "google-vertex" => ("@opencode/ai/providers/google-vertex", &["project", "location"]),
+        "cloudflare-workers-ai" => ("@opencode/ai/providers/cloudflare-workers-ai", &["accountId"]),
+        _ => return &[],
+    };
+    if specifier.starts_with(package) { &[] } else { keys }
+}
+
 /// `fromCatalogModel`: build the runtime model for an effective catalog model (provider settings merged).
 pub fn from_catalog_model(
     model: &ModelInfo,
@@ -389,7 +405,14 @@ pub fn from_catalog_model(
             detail: format!("Provider package {specifier} is not installed"),
         });
     }
-    let mut settings = if credential.is_some() { omit(&mapped, &["accessToken", "apiKey", "authToken"]) } else { mapped };
+    // AI SDK-only settings, connection settings for another package of the provider, and credential keys never
+    // reach the package (2.6.4, #68623 and #69891).
+    let mut dropped: Vec<&str> = super::native_options::SDK_SETTINGS.to_vec();
+    dropped.extend_from_slice(foreign_connection_keys(&resolved.provider_id, &specifier));
+    if credential.is_some() {
+        dropped.extend_from_slice(&["accessToken", "apiKey", "authToken"]);
+    }
+    let mut settings = omit(&mapped, &dropped);
     if let Some(canonical) = &resolved.canonical {
         settings.insert("provider".into(), Value::String(canonical.clone()));
     }
@@ -399,8 +422,13 @@ pub fn from_catalog_model(
     if let Some(headers) = &resolved.headers {
         settings.insert("headers".into(), Value::Object(headers_to_object(headers)));
     }
-    if let Some(body) = &resolved.body {
-        settings.insert("body".into(), Value::Object(body.clone()));
+    // `extraBody` is the AI SDK spelling of `body`; a key in both takes the `body` value.
+    let body = match mapped.get("extraBody") {
+        Some(Value::Object(extra)) => merge_overlay(Some(extra), resolved.body.as_ref()),
+        _ => resolved.body.clone(),
+    };
+    if let Some(body) = body {
+        settings.insert("body".into(), Value::Object(body));
     }
     let runtime = loader.model(&specifier, &resolved.model_id, &settings).map_err(|cause| ResolveError::ModelConfiguration {
         provider_id: resolved.provider_id.clone(),
@@ -414,8 +442,33 @@ pub fn from_catalog_model(
         .with_provider(&provider)
         .with_freeform(resolved.capabilities.freeform.clone().unwrap_or_default())
         .with_temperature(resolved.capabilities.temperature);
-    if let Some(compatibility) = &resolved.compatibility {
-        runtime = runtime.with_compatibility(compatibility.clone());
+    // The AI SDK's `includeUsage: false` turns off `stream_options` for hosts that reject it; `compatibility` wins.
+    let compatibility = match (configured.get("includeUsage"), &resolved.compatibility) {
+        (Some(Value::Bool(false)), Some(c)) if c.stream_usage.is_some() => Some(c.clone()),
+        (Some(Value::Bool(false)), c) => {
+            let mut c = c.clone().unwrap_or_default();
+            c.stream_usage = Some(false);
+            Some(c)
+        }
+        (_, c) => c.clone(),
+    };
+    if let Some(compatibility) = compatibility {
+        runtime = runtime.with_compatibility(compatibility);
+    }
+    // AI SDK option names become the typed options of the model's API; an API that reads its options itself keeps
+    // them as given (2.6.4, #69839).
+    if let Some(typed) = runtime.route.protocol.native_keys() {
+        let route_options = runtime.route.defaults.provider_options.as_ref();
+        if let Some(mapped) = route_options.map(|o| super::native_options::native_options(o, &typed)).filter(|m| Some(m) != route_options) {
+            let mut route = (*runtime.route).clone();
+            route.defaults.provider_options = Some(mapped);
+            runtime.route = Arc::new(route);
+        }
+        if let Some(defaults) = runtime.defaults.as_mut()
+            && let Some(options) = defaults.provider_options.as_mut()
+        {
+            *options = super::native_options::native_options(options, &typed);
+        }
     }
     let defaults = runtime.defaults.clone().unwrap_or_default();
     // Timeouts and body encoding are transport policy, so they land on the route's HTTP defaults
@@ -658,7 +711,14 @@ pub fn from_catalog_media(
             detail: format!("Provider package {specifier} is not installed"),
         });
     }
-    let mut settings = if credential.is_some() { omit(&mapped, &["accessToken", "apiKey", "authToken"]) } else { mapped };
+    // AI SDK-only settings, connection settings for another package of the provider, and credential keys never
+    // reach the package (2.6.4, #68623 and #69891).
+    let mut dropped: Vec<&str> = super::native_options::SDK_SETTINGS.to_vec();
+    dropped.extend_from_slice(foreign_connection_keys(&resolved.provider_id, &specifier));
+    if credential.is_some() {
+        dropped.extend_from_slice(&["accessToken", "apiKey", "authToken"]);
+    }
+    let mut settings = omit(&mapped, &dropped);
     if let Some(canonical) = &resolved.canonical {
         settings.insert("provider".into(), Value::String(canonical.clone()));
     }
@@ -668,8 +728,13 @@ pub fn from_catalog_media(
     if let Some(headers) = &resolved.headers {
         settings.insert("headers".into(), Value::Object(headers_to_object(headers)));
     }
-    if let Some(body) = &resolved.body {
-        settings.insert("body".into(), Value::Object(body.clone()));
+    // `extraBody` is the AI SDK spelling of `body`; a key in both takes the `body` value.
+    let body = match mapped.get("extraBody") {
+        Some(Value::Object(extra)) => merge_overlay(Some(extra), resolved.body.as_ref()),
+        _ => resolved.body.clone(),
+    };
+    if let Some(body) = body {
+        settings.insert("body".into(), Value::Object(body));
     }
     let construction = |cause: ProviderConfigurationError| ResolveError::ModelConfiguration {
         provider_id: resolved.provider_id.clone(),
@@ -796,5 +861,6 @@ pub fn resolve_model(
         },
         chunk_timeout: timeout(provider.and_then(|p| p.setting("chunkTimeout"))),
         cache: runtime_info.settings.as_ref().and_then(|s| s.get("cache")).and_then(Value::as_object).cloned(),
+        credential_id: None,
     })
 }

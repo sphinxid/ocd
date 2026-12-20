@@ -356,6 +356,12 @@ impl Protocol for Gemini {
     fn id(&self) -> &str {
         ADAPTER
     }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(super::native_keys::join(&[super::native_keys::GEMINI]))
+    }
+    fn native_field(&self) -> Option<&'static str> {
+        Some("generationConfig")
+    }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         Ok(finalize(body_fields(request)?))
     }
@@ -389,6 +395,12 @@ pub struct VertexGemini;
 impl Protocol for VertexGemini {
     fn id(&self) -> &str {
         ADAPTER
+    }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(super::native_keys::join(&[super::native_keys::GEMINI, &["labels"]]))
+    }
+    fn native_field(&self) -> Option<&'static str> {
+        Some("generationConfig")
     }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         let mut f = body_fields(request)?;

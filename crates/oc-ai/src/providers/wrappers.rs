@@ -7,6 +7,7 @@ use crate::protocols::anthropic_messages as am;
 use crate::protocols::open_responses;
 use crate::protocols::openai_chat::{self, body_fields, finalize, ChatOptions, ChatParser};
 use crate::protocols::shared::{claude_version, fit_thinking_budget};
+use crate::protocols::native_keys as nk;
 use crate::protocols::{Protocol, Step, StreamParser};
 use crate::route::framing::Frame;
 use crate::types::*;
@@ -35,6 +36,9 @@ impl Protocol for GroqChat {
     fn id(&self) -> &str {
         "groq-chat"
     }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(nk::chat(&["includeReasoning", "user", "serviceTier"]))
+    }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         // `parallelToolCalls` and `serviceTier` are the shared OpenAI Chat options now.
         let include = typed(request, "includeReasoning", Value::is_boolean, "Groq")?;
@@ -60,6 +64,9 @@ pub struct MoonshotChat;
 impl Protocol for MoonshotChat {
     fn id(&self) -> &str {
         "moonshot-chat"
+    }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(nk::chat(&["reasoningEffort", "thinking"]))
     }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         typed(request, "reasoningEffort", Value::is_string, "Moonshot Chat")?;
@@ -93,6 +100,9 @@ impl Protocol for MinimaxChat {
     fn id(&self) -> &str {
         "minimax-chat"
     }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(nk::chat(&["thinking", "reasoningSplit"]))
+    }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         let thinking = match request.po("thinking") {
             None => None,
@@ -115,9 +125,11 @@ impl Protocol for MinimaxChat {
 
 pub struct OpenRouter;
 
-/// The provider options OpenRouter decodes itself (`Options.fields`); everything else except
-/// `promptCacheKey` passes through.
-const OPENROUTER_KNOWN: &[&str] = &["usage", "models", "provider", "plugins", "web_search_options", "debug", "user", "reasoning"];
+/// The provider options OpenRouter decodes itself (`Options.fields`). `promptCacheKey` is typed too, and never
+/// sent: OpenRouter takes `prompt_cache_key` from the request's affinity.
+const OPENROUTER_KNOWN: &[&str] = &["models", "provider", "plugins", "debug", "user", "usage", "web_search_options", "reasoning", "promptCacheKey"];
+/// `SharedOptions.fields`.
+const OPENROUTER_SHARED_KEYS: &[&str] = &["models", "provider", "plugins", "debug", "user"];
 
 fn string_array(v: &Value) -> bool {
     v.as_array().is_some_and(|a| a.iter().all(Value::is_string))
@@ -143,6 +155,9 @@ pub struct OpenRouterResponses;
 impl Protocol for OpenRouterResponses {
     fn id(&self) -> &str {
         "openrouter-responses"
+    }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(nk::responses(OPENROUTER_SHARED_KEYS))
     }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         let mut f = open_responses::body_fields(request, &open_responses::Adapter::base())?;
@@ -189,18 +204,19 @@ impl Protocol for OpenRouter {
     fn id(&self) -> &str {
         "openrouter-chat"
     }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(nk::chat(OPENROUTER_KNOWN))
+    }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
-        let body = body_fields(request, &ChatOptions { cache_control: true, assistant: Some(Arc::new(openrouter_assistant)) })?;
+        // OpenRouter takes continuation details even when the upstream model reads `reasoning_content` (2.6.4, #71261).
+        let replay = request.compat().reasoning_field.as_deref() == Some("reasoning_content");
+        let body = body_fields(
+            request,
+            &ChatOptions { cache_control: true, assistant: Some(Arc::new(openrouter_assistant)), replay_reasoning_details: replay },
+        )?;
         let po = request.provider_options.clone().unwrap_or_default();
-        // Pass-through options come first, so they can never override protocol fields.
-        let mut f: openai_chat::Fields = po
-            .iter()
-            .filter(|(k, _)| !OPENROUTER_KNOWN.contains(&k.as_str()) && k.as_str() != "promptCacheKey")
-            .map(|(k, v)| (k.clone(), Some(v.clone())))
-            .collect();
-        for (k, v) in body {
-            f.insert(k, v);
-        }
+        // Untyped options are sent as written by `with_native` (2.6.4, #69839).
+        let mut f = body;
         // The known options decode leniently: a malformed value is dropped.
         let usage = match po.get("usage") {
             None | Some(Value::Bool(true)) => Some(json!({"include": true})),
@@ -241,7 +257,7 @@ impl Protocol for OpenRouter {
 
 /// DigitalOcean: OpenAI Chat with cache markers.
 pub fn digitalocean_protocol() -> Arc<dyn Protocol> {
-    openai_chat::protocol_with(ChatOptions { cache_control: true, assistant: None })
+    openai_chat::protocol_with(ChatOptions { cache_control: true, ..Default::default() })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -253,6 +269,9 @@ pub struct MantleMessages;
 impl Protocol for MantleMessages {
     fn id(&self) -> &str {
         "anthropic-messages"
+    }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(nk::join(&[nk::ANTHROPIC_MESSAGES]))
     }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         Ok(am::finalize(am::body_fields(request)?))
@@ -359,9 +378,22 @@ impl Gateway {
     }
 }
 
+/// The options the gateway's `prepare` reads (`GatewayOptionsSchema.fields`).
+const GATEWAY_KEYS: &[&str] = &["gateway", "upstream", "reasoningEffort", "thinking", "cacheTTL", "cacheAnchorItems"];
+
 impl Protocol for Gateway {
     fn id(&self) -> &str {
         self.id
+    }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some({
+            let mut keys = self.inner.native_keys()?;
+            keys.extend_from_slice(GATEWAY_KEYS);
+            keys
+        })
+    }
+    fn native_field(&self) -> Option<&'static str> {
+        self.inner.native_field()
     }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         let (prepared, extra) = self.prepare(request)?;

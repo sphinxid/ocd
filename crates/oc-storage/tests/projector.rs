@@ -78,6 +78,7 @@ fn full_turn_projects_messages() {
         assistant_message_id: a.clone(),
         agent: "build".into(),
         model: ModelRef { id: "m".into(), provider_id: "p".into(), variant: None },
+        credential_id: None,
         snapshot: None,
         started: 1300,
     });
@@ -329,6 +330,7 @@ fn step_started(db: &Database, sid: &str, aid: &str, created: u64) -> i64 {
             assistant_message_id: aid.into(),
             agent: "build".into(),
             model: ModelRef { id: "m".into(), provider_id: "p".into(), variant: None },
+            credential_id: None,
             snapshot: None,
             started: created,
         },
@@ -547,4 +549,35 @@ fn a_durable_tool_event_sets_the_data_of_a_running_tool_only() {
     assert!(matches!(&states[1], ToolState::Completed { .. }));
     let encoded = serde_json::to_value(&states[1]).unwrap();
     assert!(encoded.get("data").is_none());
+}
+
+// 2.6.4 (#69851): the stored credential that served a step is kept on its assistant message, and a restarted step
+// takes the one serving it now.
+#[test]
+fn a_step_records_the_credential_that_served_it() {
+    let (db, sid) = setup();
+    let aid = id::message();
+    let started = |credential: Option<&str>, created: u64| {
+        commit(
+            &db,
+            SessionEvent::StepStarted {
+                session_id: sid.clone(),
+                assistant_message_id: aid.clone(),
+                agent: "build".into(),
+                model: ModelRef { id: "m".into(), provider_id: "p".into(), variant: None },
+                credential_id: credential.map(String::from),
+                snapshot: None,
+                started: created,
+            },
+            created,
+        )
+    };
+    started(Some("cred_first"), 1200);
+    assert_eq!(assistant(&db, &sid, &aid).credential_id.as_deref(), Some("cred_first"));
+    let raw: String = db
+        .with(|c| c.query_row("SELECT data FROM session_message WHERE id = ?", [&aid], |r| r.get(0)))
+        .unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&raw).unwrap()["credentialID"], json!("cred_first"));
+    started(None, 1300);
+    assert_eq!(assistant(&db, &sid, &aid).credential_id, None);
 }

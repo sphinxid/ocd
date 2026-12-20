@@ -334,6 +334,7 @@ async fn message_reads_include_the_text_streamed_so_far() {
         assistant_message_id: assistant.clone(),
         agent: "build".into(),
         model: oc_schema::types::ModelRef { id: "m".into(), provider_id: "p".into(), variant: None },
+        credential_id: None,
         snapshot: None,
         started: 1,
     });

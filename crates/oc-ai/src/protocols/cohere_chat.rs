@@ -86,7 +86,7 @@ pub fn body(request: &LLMRequest) -> Result<Value, AIError> {
                             }
                         }
                         ContentPart::ToolCall(c) if message.role == Role::Assistant => {
-                            calls.push(json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": encode(&c.input)}}));
+                            calls.push(json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": encode(&if c.input.is_null() { json!({}) } else { c.input.clone() })}}));
                         }
                         ContentPart::Media(m) if message.role == Role::User && m.media.media_type().starts_with("image/") => {
                             let url = match m.media.url_value() {
@@ -176,6 +176,9 @@ pub struct CohereChat;
 impl Protocol for CohereChat {
     fn id(&self) -> &str {
         ADAPTER
+    }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(super::native_keys::join(&[super::native_keys::COHERE_CHAT]))
     }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         body(request)
@@ -313,6 +316,12 @@ impl StreamParser for CohereParser {
             }
             "message-end" => {
                 let reason = crate::json::path(&event, &["delta", "finish_reason"]).and_then(Value::as_str).ok_or_else(invalid)?;
+                // `ERROR` and `TIMEOUT` fail the stream (2.6.4, #70172).
+                if matches!(reason, "ERROR" | "TIMEOUT") {
+                    let message = format!("Cohere Chat stopped with {reason}");
+                    let error = if reason == "TIMEOUT" { AIError::provider_internal(message) } else { AIError::unknown_provider(message) };
+                    return Err(error.with_body(encode(&event)));
+                }
                 self.tools.finish_all(&mut events)?;
                 let usage = crate::json::path(&event, &["delta", "usage"]).map(map_usage);
                 self.lifecycle.finish(&mut events, finish_reason(reason), usage, None);

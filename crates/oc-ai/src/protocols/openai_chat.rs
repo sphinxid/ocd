@@ -16,7 +16,7 @@ use crate::route::{Endpoint, Route};
 use crate::types::*;
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 pub const ADAPTER: &str = "openai-chat";
@@ -41,6 +41,9 @@ pub struct ChatOptions {
     pub cache_control: bool,
     /// Project provider-specific fields onto lowered assistant messages.
     pub assistant: Option<AssistantHook>,
+    /// Replay `reasoning_details` even when the model declares another scalar reasoning field (OpenRouter with
+    /// `reasoning_content`, 2.6.4 #71261).
+    pub replay_reasoning_details: bool,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -116,6 +119,7 @@ struct Lowering<'a> {
     custom: IndexMap<String, Custom>,
     model_lower: String,
     mistral: bool,
+    replay_reasoning_details: bool,
     request: &'a LLMRequest,
 }
 
@@ -365,7 +369,7 @@ fn lower_assistant(message: &Message, configured: Option<&str>, require_reasonin
     // values from earlier turns (including another model served under the same provider metadata key) are not
     // replayed.
     let replays_structured = configured.is_none_or(|c| c == "reasoning_details");
-    if let Some(d) = details.filter(|_| replays_structured) {
+    if let Some(d) = details.filter(|_| replays_structured || l.replay_reasoning_details) {
         result.insert("reasoning_details".into(), Value::Array(d));
     }
     if let Some(opaque) = opaque.filter(|_| replays_structured) {
@@ -400,8 +404,16 @@ fn lower_tool_messages(message: &Message, l: &mut Lowering) -> Result<(Vec<Value
                 let (texts, files) = shared::content_text_and_files(items);
                 let cc = l.cache(r.cache.as_ref());
                 messages.push(tool_message(id, texts.join("\n"), cc));
+                // Image, video and audio parts have no wire filename field, so a hoisted attachment is labelled
+                // with its name (2.6.4, #72418); PDFs already carry `file.filename`.
                 for (uri, mime, name) in files {
-                    attachments.push(lower_media(&tool_file_media(uri, mime, name))?);
+                    let lowered = lower_media(&tool_file_media(uri, mime, name))?;
+                    if let Some(name) = name.filter(|n| !n.is_empty())
+                        && lowered.get("type").and_then(Value::as_str) != Some("file")
+                    {
+                        attachments.push(json!({"type": "text", "text": name}));
+                    }
+                    attachments.push(lowered);
                 }
             }
             other => {
@@ -450,11 +462,51 @@ fn lower_messages(request: &LLMRequest, l: &mut Lowering, hook: Option<&Assistan
         messages.push(json!({"role": "user", "content": std::mem::take(pending)}));
     }
 
+    // `capabilities.systemUpdates` (2.6.4, #71264): mid-conversation updates go out as standalone `system`
+    // messages, deferred past tool calls whose results haven't come back yet.
+    let native_mid_turn_system = compat.supports_system_updates == Some(true);
+    let mut pending_tool_calls: HashSet<String> = HashSet::new();
+    let mut pending_system: Vec<Value> = vec![];
+    fn flush_system(messages: &mut Vec<Value>, pending: &mut Vec<Value>, system: &mut Vec<Value>, enabled: bool) {
+        if system.is_empty() {
+            return;
+        }
+        flush(messages, pending, enabled);
+        bridge(messages, enabled);
+        messages.append(system);
+    }
+
     for message in &request.messages {
+        if message.role != Role::Tool && message.role != Role::System {
+            pending_tool_calls.clear();
+            flush_system(&mut messages, &mut pending, &mut pending_system, require_assistant_after_tool);
+        }
         if message.role == Role::User {
             bridge(&mut messages, require_assistant_after_tool);
         }
         match message.role {
+            Role::System if native_mid_turn_system => {
+                let parts = shared::system_update_text(NAME, message)?;
+                let lowered = if parts.iter().any(|p| p.cache.is_some()) && l.cc.is_some() {
+                    let content: Vec<Value> = parts
+                        .iter()
+                        .map(|p| {
+                            let cc = l.cache(p.cache.as_ref());
+                            text_content(&p.text, cc)
+                        })
+                        .collect();
+                    json!({"role": "system", "content": content})
+                } else {
+                    json!({"role": "system", "content": shared::join_text(parts.iter().map(|p| p.text.as_str()))})
+                };
+                if !pending_tool_calls.is_empty() {
+                    pending_system.push(lowered);
+                } else {
+                    flush(&mut messages, &mut pending, require_assistant_after_tool);
+                    bridge(&mut messages, require_assistant_after_tool);
+                    messages.push(lowered);
+                }
+            }
             Role::System => {
                 let part = wrapped_system_update(NAME, message)?;
                 let cc = l.cache(part.cache.as_ref());
@@ -484,11 +536,25 @@ fn lower_messages(request: &LLMRequest, l: &mut Lowering, hook: Option<&Assistan
                     }),
                 }
             }
-            Role::Assistant if message.content.iter().all(|p| matches!(p, ContentPart::Text(t) if t.text.trim().is_empty())) => {}
+            // Reasoning-only (or reasoning plus whitespace) assistant messages are skipped too (2.6.4, #68985).
+            Role::Assistant
+                if message.content.iter().all(|p| match p {
+                    ContentPart::Reasoning(_) => true,
+                    ContentPart::Text(t) => t.text.trim().is_empty(),
+                    _ => false,
+                }) => {}
             Role::Tool => {
                 let (lowered, attachments) = lower_tool_messages(message, l)?;
                 messages.extend(lowered);
                 pending.extend(attachments);
+                for part in &message.content {
+                    if let ContentPart::ToolResult(r) = part {
+                        pending_tool_calls.remove(&r.id);
+                    }
+                }
+                if pending_tool_calls.is_empty() {
+                    flush_system(&mut messages, &mut pending, &mut pending_system, require_assistant_after_tool);
+                }
             }
             Role::User => {
                 flush(&mut messages, &mut pending, require_assistant_after_tool);
@@ -496,6 +562,11 @@ fn lower_messages(request: &LLMRequest, l: &mut Lowering, hook: Option<&Assistan
             }
             Role::Assistant => {
                 flush(&mut messages, &mut pending, require_assistant_after_tool);
+                for part in &message.content {
+                    if let ContentPart::ToolCall(c) = part {
+                        pending_tool_calls.insert(c.id.clone());
+                    }
+                }
                 let mut lowered = lower_assistant(message, configured.as_deref(), require_reasoning, l)?;
                 if let Some(hook) = hook {
                     hook(message, &mut lowered);
@@ -504,6 +575,7 @@ fn lower_messages(request: &LLMRequest, l: &mut Lowering, hook: Option<&Assistan
             }
         }
     }
+    flush_system(&mut messages, &mut pending, &mut pending_system, require_assistant_after_tool);
     flush(&mut messages, &mut pending, require_assistant_after_tool);
     Ok(messages)
 }
@@ -542,6 +614,7 @@ pub fn body_fields(request: &LLMRequest, opts: &ChatOptions) -> Result<Fields, A
         key: request.metadata_key(),
         custom: freeform::tools(request),
         mistral: MISTRAL_FAMILIES.iter().any(|f| model_lower.contains(f)),
+        replay_reasoning_details: opts.replay_reasoning_details,
         model_lower,
         request,
     };
@@ -663,6 +736,9 @@ pub struct OpenAIChat {
 impl Protocol for OpenAIChat {
     fn id(&self) -> &str {
         ADAPTER
+    }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(super::native_keys::chat(&[]))
     }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         Ok(finalize(body_fields(request, &self.options)?))

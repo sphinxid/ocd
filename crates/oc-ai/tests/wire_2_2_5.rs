@@ -196,7 +196,8 @@ fn litellm_context_window_errors_are_overflows() {
     ));
 }
 
-/// openai-responses.test.ts: a file given by URL is sent as `file_url` without a `filename` (#60382).
+/// openai-responses.test.ts: a file given by URL is sent as `file_url` without a `filename` (#60382); an image
+/// carries `detail: "auto"` from 2.6.4 (#70520).
 #[tokio::test]
 async fn responses_send_file_url_without_filename() {
     let msgs = json!([{"role": "user", "content": [
@@ -208,7 +209,7 @@ async fn responses_send_file_url_without_filename() {
     assert_eq!(
         body["input"][0]["content"],
         json!([
-            {"type": "input_image", "image_url": "https://example.com/image.png"},
+            {"type": "input_image", "image_url": "https://example.com/image.png", "detail": "auto"},
             {"type": "input_file", "file_url": "https://example.com/report.pdf"},
             {"type": "input_file", "filename": "inline.pdf", "file_data": "data:application/pdf;base64,cGRm"},
         ])
@@ -241,7 +242,9 @@ async fn openrouter_responses_send_routing_options() {
     // The shared options follow the Open Responses fields, in OpenRouter's order; Chat-only options stay out.
     let keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(&keys[keys.len() - 5..], ["models", "provider", "plugins", "debug", "user"]);
-    assert!(body.get("usage").is_none() && body.get("web_search_options").is_none());
+    // 2.6.4 (#69839): the Chat-only options this route doesn't type are sent as written, ahead of the body.
+    assert_eq!((&keys[0], &keys[1]), (&"usage", &"web_search_options"));
+    assert_eq!((&body["usage"], &body["web_search_options"]), (&json!(true), &json!({"max_results": 2})));
 
     // Malformed values are dropped leniently.
     let model = package("openrouter/responses", "openai/gpt-5.4", json!({"models": "openai/gpt-5.4-mini", "user": 1, "plugins": [1]}));

@@ -124,7 +124,7 @@ fn lower_messages(request: &LLMRequest) -> Result<Vec<Value>, AIError> {
                             }
                         }
                         ContentPart::ToolCall(c) => {
-                            tool_calls.push(json!({"id": normalizer.normalize(&c.id), "type": "function", "function": {"name": c.name, "arguments": encode(&c.input)}}));
+                            tool_calls.push(json!({"id": normalizer.normalize(&c.id), "type": "function", "function": {"name": c.name, "arguments": encode(&if c.input.is_null() { json!({}) } else { c.input.clone() })}}));
                         }
                         _ => return Err(unsupported_content(NAME, Role::Assistant, &["text", "reasoning", "tool-call"])),
                     }
@@ -256,6 +256,9 @@ impl Protocol for MistralChat {
     fn id(&self) -> &str {
         ADAPTER
     }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(super::native_keys::join(&[super::native_keys::MISTRAL_CHAT]))
+    }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         Ok(Value::Object(body_fields(request)?.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect()))
     }
@@ -274,6 +277,9 @@ pub struct VertexMistral;
 impl Protocol for VertexMistral {
     fn id(&self) -> &str {
         ADAPTER
+    }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(super::native_keys::join(&[super::native_keys::MISTRAL_CHAT]))
     }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         let mut f = body_fields(request)?;

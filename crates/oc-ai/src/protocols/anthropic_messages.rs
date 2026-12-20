@@ -695,7 +695,9 @@ fn lower_messages(request: &LLMRequest, bp: &mut Breakpoints) -> Result<Vec<Valu
                             o.insert("id".into(), json!(scrub_tool_call_id(&c.id)));
                             o.insert("name".into(), json!(c.name));
                             o.insert("input".into(), c.input.clone());
-                            content.push(Value::Object(o));
+                            // A client tool call takes a cache marker (2.6.4, #70196).
+                            let cc = if c.provider_executed == Some(true) { None } else { cache_control(bp, c.cache.as_ref()) };
+                            content.push(with_cc(o, cc));
                         }
                         ContentPart::ToolResult(r) if r.provider_executed == Some(true) => {
                             let wire = match r.name.as_str() {
@@ -1010,6 +1012,9 @@ impl Protocol for AnthropicMessages {
     fn id(&self) -> &str {
         ADAPTER
     }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(super::native_keys::join(&[super::native_keys::ANTHROPIC_MESSAGES]))
+    }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         Ok(finalize(body_fields(request)?))
     }
@@ -1055,6 +1060,9 @@ pub struct AlibabaMessages;
 impl Protocol for AlibabaMessages {
     fn id(&self) -> &str {
         "alibaba-messages"
+    }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(super::native_keys::join(&[super::native_keys::ANTHROPIC_MESSAGES]))
     }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         let thinking = match request.po("thinking") {
@@ -1110,6 +1118,9 @@ impl Protocol for ZaiMessages {
     fn id(&self) -> &str {
         "zai-messages"
     }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(super::native_keys::join(&[super::native_keys::ANTHROPIC_MESSAGES]))
+    }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         let thinking = match request.po("thinking") {
             None => None,
@@ -1140,6 +1151,9 @@ pub struct MetaMessages;
 impl Protocol for MetaMessages {
     fn id(&self) -> &str {
         "meta-messages"
+    }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(super::native_keys::join(&[super::native_keys::ANTHROPIC_MESSAGES]))
     }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         let (flat, projected) = flatten_tool_request(request);
@@ -1206,6 +1220,9 @@ pub const VERTEX_ANTHROPIC_VERSION: &str = "vertex-2023-10-16";
 impl Protocol for VertexMessages {
     fn id(&self) -> &str {
         ADAPTER
+    }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(super::native_keys::join(&[super::native_keys::ANTHROPIC_MESSAGES]))
     }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         let mut fields = body_fields(request)?;

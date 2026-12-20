@@ -71,7 +71,6 @@ pub fn xai_adapter() -> Adapter {
             h("image_generation_call", "image_generation", empty),
             h("mcp_call", "mcp", mcp),
         ],
-        reasoning_text_delta: false,
         meta: false,
         lower_media: Some(xai_media),
     }
@@ -95,6 +94,9 @@ pub struct XaiResponses;
 impl Protocol for XaiResponses {
     fn id(&self) -> &str {
         "xai-responses"
+    }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(super::native_keys::responses(&["minP", "contextManagement"]))
     }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         if request.po("contextManagement").is_some() {
@@ -181,7 +183,6 @@ pub fn alibaba_adapter() -> Adapter {
             h("web_search_call", "web_search", action),
             h("code_interpreter_call", "code_interpreter", code_only),
         ],
-        reasoning_text_delta: false,
         meta: false,
         lower_media: None,
     }
@@ -192,6 +193,9 @@ pub struct AlibabaResponses;
 impl Protocol for AlibabaResponses {
     fn id(&self) -> &str {
         "alibaba-responses"
+    }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(super::native_keys::responses(&["reasoningEffort", "enableThinking", "store", "previousResponseId", "conversation"]))
     }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         let check = |k: &str, f: fn(&Value) -> bool| -> Result<Option<Value>, AIError> {
@@ -308,7 +312,6 @@ pub fn meta_adapter() -> Adapter {
             h("web_search_call", "web_search", action),
             HostedTool { item_type: "image_generation_call", name: "image_generation", input: empty, result: Some(meta_image_result) },
         ],
-        reasoning_text_delta: false,
         meta: true,
         lower_media: None,
     }
@@ -319,6 +322,9 @@ pub struct MetaResponses;
 impl Protocol for MetaResponses {
     fn id(&self) -> &str {
         "meta-responses"
+    }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(super::native_keys::responses(&[]))
     }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         let key = request.metadata_key();

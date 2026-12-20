@@ -160,6 +160,8 @@ const RESPECTS_INLINE_HINTS: &[&str] = &[
     "alibaba-messages",
     "anthropic-messages",
     "anthropic-compatible-messages",
+    // Claude on Foundry takes cache markers since 2.6.4 (#70548).
+    "azure-anthropic-messages",
     "bedrock-mantle-messages",
     "cloudflare-ai-gateway-messages",
     "google-vertex-messages",

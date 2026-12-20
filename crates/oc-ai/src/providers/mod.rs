@@ -35,11 +35,15 @@ pub struct Settings {
     /// and the provider's ID only for the compatible packages (`idFromSettings`). Any other value, such as
     /// OpenRouter's routing object, stays a provider option like any other key.
     named: Option<String>,
+    /// `authToken` is a credential: only a provider that takes one reads it, and it is never a provider option
+    /// (2.6.4, #69839).
+    auth_token: Option<Value>,
 }
 
 impl Settings {
     pub fn new(settings: &Object) -> Self {
         let mut rest = settings.clone();
+        let auth_token = rest.shift_remove("authToken");
         let named = match rest.get("provider") {
             Some(Value::String(name)) => {
                 let name = name.clone();
@@ -48,7 +52,7 @@ impl Settings {
             }
             _ => None,
         };
-        Self { rest, named }
+        Self { rest, named, auth_token }
     }
     /// The provider a compatible package reports and keys `native` by: a string `provider` setting, else `default`.
     pub fn provider_id(&self, default: &str) -> String {
@@ -58,6 +62,9 @@ impl Settings {
         self.rest.get(key)
     }
     pub fn take(&mut self, key: &str) -> Option<Value> {
+        if key == "authToken" {
+            return self.auth_token.take().filter(|v| !v.is_null());
+        }
         self.rest.shift_remove(key).filter(|v| !v.is_null())
     }
     pub fn string(&mut self, key: &str) -> Option<String> {
@@ -106,7 +113,11 @@ impl Defaults {
     }
     /// `withOpenAIOptions(modelID, defaults)`.
     fn apply_openai(&self, route: Route, model_id: &str) -> Route {
-        let base = options::openai_default_provider_options(model_id);
+        self.apply_openai_with(route, model_id, false)
+    }
+    /// The OpenAI package's defaults also read the bundled catalog's reasoning support (2.6.4, #70203).
+    fn apply_openai_with(&self, route: Route, model_id: &str, reasoning_unsupported: bool) -> Route {
+        let base = options::openai_default_provider_options(model_id, reasoning_unsupported);
         let merged = merge_records(&[Some(&base), Some(&self.provider_options)]).unwrap_or_default();
         self.apply_with_po(route, merged)
     }
@@ -351,7 +362,7 @@ fn openai(model_id: &str, s: &mut Settings, chat: bool) -> Result<LanguageModel>
     if let Some(q) = query {
         route = route.query(q);
     }
-    let route = d.apply_openai(route, model_id);
+    let route = d.apply_openai_with(route, model_id, options::openai_catalog_reasoning_unsupported(model_id));
     let m = model(route, model_id)?;
     Ok(if chat { with_compat(m, compat(json!({"supportsPromptCacheKey": true}))) } else { m })
 }
@@ -1072,6 +1083,9 @@ fn cloudflare_gateway(model_id: &str, s: &mut Settings) -> Result<LanguageModel>
 }
 
 fn cloudflare_workers(model_id: &str, s: &mut Settings) -> Result<LanguageModel> {
+    // A connection setting shared with Cloudflare AI Gateway; Workers AI doesn't use it, and it never reaches a
+    // request (2.6.4, #69839).
+    s.take("gatewayId");
     let account = s.string("accountId");
     let api_key = s.string("apiKey");
     let base = match s.string("baseURL") {

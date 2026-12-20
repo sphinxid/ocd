@@ -980,7 +980,7 @@ impl Run<'_> {
             &self.loaded.rendered,
         );
         let key = metadata_key(model);
-        let mut lowered = crate::lower::to_request_messages(messages, &model.model_ref(), Some(&key));
+        let mut lowered = crate::lower::to_request_messages(messages, &model.model_ref(), Some(&key), model.credential_id.as_deref());
         crate::prompt::unsupported_parts(&mut lowered, &model.capabilities().input, &model.model.provider_id, Some(model.language_model.route.api_name()));
         crate::prompt::bound_media(&mut lowered, crate::media_limit::bounds(&self.session_id, model).as_ref());
         req.messages = lowered;
@@ -1320,6 +1320,7 @@ impl Run<'_> {
                         // was not written by the compaction agent's model, so it belongs to the session's model
                         // (2.4.6, #68836).
                         model: Some(if res.native.is_some() { self.loaded.resolved.model_ref() } else { self.model.model_ref() }),
+                        credential_id: self.loaded.resolved.credential_id.clone(),
                         native: res.native,
                         text: res.text,
                         cost,

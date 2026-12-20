@@ -108,8 +108,6 @@ pub struct Adapter {
     /// Recognize a replayable hosted tool item.
     pub restore_hosted: Option<fn(&Value) -> bool>,
     pub hosted_tools: Vec<HostedTool>,
-    /// OpenAI: handle `response.reasoning_text.delta`.
-    pub reasoning_text_delta: bool,
     /// Meta: replay unseen completed output items and attach message annotations.
     pub meta: bool,
     /// Provider-specific media lowering, tried first (xAI sends video as `input_file`).
@@ -124,7 +122,6 @@ impl Adapter {
             native_tool: None,
             restore_hosted: None,
             hosted_tools: vec![],
-            reasoning_text_delta: false,
             meta: false,
             lower_media: None,
         }
@@ -244,9 +241,8 @@ fn lower_media(part: &MediaPart, request: &LLMRequest, adapter: &Adapter) -> Res
     let mut o = Object::new();
     o.insert("type".into(), json!("input_image"));
     o.insert("image_url".into(), json!(location));
-    if let Some(d) = detail {
-        o.insert("detail".into(), json!(d));
-    }
+    // An image without a detail asks for `auto` (2.6.4, #70520).
+    o.insert("detail".into(), json!(detail.unwrap_or_else(|| "auto".into())));
     Ok(Value::Object(o))
 }
 
@@ -661,9 +657,14 @@ pub fn body_fields(request: &LLMRequest, adapter: &Adapter) -> Result<Fields, AI
     let custom = freeform::tools(request);
     lower_generation(request, &options, &mut f);
     f.insert("tools".into(), if tools.is_empty() { None } else { Some(Value::Array(lower_tools(&tools, adapter, &custom)?)) });
-    let choice = match allowed_tool_choice(&options, &custom) {
-        Some(c) => Some(c),
-        None => request.tool_choice.as_ref().map(|c| lower_tool_choice(adapter.name, c, &custom)).transpose()?,
+    // `lowerChoice` (2.6.4, #70156): no `tool_choice` without tools on every Responses route.
+    let choice = if tools.is_empty() {
+        None
+    } else {
+        match allowed_tool_choice(&options, &custom) {
+            Some(c) => Some(c),
+            None => request.tool_choice.as_ref().map(|c| lower_tool_choice(adapter.name, c, &custom)).transpose()?,
+        }
     };
     f.insert("tool_choice".into(), choice);
     Ok(f)
@@ -680,6 +681,9 @@ pub struct OpenResponses {
 impl Protocol for OpenResponses {
     fn id(&self) -> &str {
         self.adapter.id
+    }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(super::native_keys::responses(&[]))
     }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         Ok(finalize(body_fields(request, &self.adapter)?))
@@ -811,11 +815,37 @@ enum PartStatus {
     Concluded,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReasoningFinal {
+    Raw,
+    Summary,
+}
+
+/// A streamed reasoning item (2.6.4, #70344): only one summary fragment is open at a time, and raw content
+/// (`reasoning_text`) shares the `:0` block on screen while each content index keeps its own final.
+#[derive(Debug, Clone, Default)]
 struct ReasoningItem {
     encrypted: Option<Value>,
     parts: BTreeMap<i64, PartStatus>,
-    delta_indexes: HashSet<i64>,
+    summary: Option<String>,
+    raw: Option<BTreeMap<i64, String>>,
+    final_channel: Option<ReasoningFinal>,
+    corrected: bool,
+}
+
+/// `reasoningText`: completed item fields win. Between channels, a part final beats a draft; the summary is
+/// preferred when both are final or both are drafts.
+fn reasoning_text(item: Option<&ReasoningItem>, content: Option<String>) -> Option<String> {
+    let Some(item) = item.filter(|_| content.is_none()) else { return content };
+    let Some(raw) = &item.raw else {
+        return if item.corrected { item.summary.clone() } else { None };
+    };
+    let summary = item.summary.as_deref().filter(|s| !s.is_empty());
+    if let Some(summary) = summary.filter(|_| item.final_channel != Some(ReasoningFinal::Raw)) {
+        return Some(summary.to_string());
+    }
+    let parts: Vec<&str> = raw.values().map(String::as_str).collect();
+    (summary.is_some() || item.corrected || parts.len() > 1).then(|| parts.join("\n\n"))
 }
 
 pub struct ResponsesParser {
@@ -1006,44 +1036,64 @@ impl ResponsesParser {
         if index == 0 || item.parts.contains_key(&index) {
             return;
         }
+        let final_text = (item.raw.is_some() || item.corrected).then(|| item.summary.clone().unwrap_or_default());
         for (i, status) in &item.parts {
             if *status != PartStatus::Concluded {
                 let meta = self.pm(json!({"itemId": item_id}));
-                self.lifecycle.reasoning_end(events, &format!("{item_id}:{i}"), Some(meta), None);
+                self.lifecycle.reasoning_end(events, &format!("{item_id}:{i}"), Some(meta), final_text.clone());
             }
         }
         let meta = self.reasoning_meta(item_id, item.encrypted.as_ref());
         self.lifecycle.reasoning_start(events, &format!("{item_id}:{index}"), Some(meta));
         let entry = self.reasoning_items.get_mut(item_id).unwrap();
+        entry.summary = None;
+        entry.raw = None;
+        entry.final_channel = None;
+        entry.corrected = false;
         for status in entry.parts.values_mut() {
             *status = PartStatus::Concluded;
         }
         entry.parts.insert(index, PartStatus::Active);
     }
 
-    fn on_reasoning_delta(&mut self, event: &Value, item_id: &str, delta: Option<&str>, events: &mut Vec<LLMEvent>) {
-        let Some(delta) = delta.filter(|d| !d.is_empty()) else { return };
+    /// `onReasoningText`: summary and raw (`reasoning_text`) deltas and finals. Both channels feed one live block; a
+    /// final for the other channel can correct the saved text but doesn't append a second copy to the stream.
+    fn on_reasoning_text(&mut self, event: &Value, item_id: &str, events: &mut Vec<LLMEvent>) {
         let Some(item) = self.reasoning_items.get(item_id) else { return };
-        let index = event.get("summary_index").and_then(Value::as_i64).unwrap_or(0);
+        let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
+        let done = kind.ends_with(".done");
+        let Some(text) = event.get(if done { "text" } else { "delta" }).and_then(Value::as_str) else { return };
+        if text.is_empty() && kind != "response.reasoning_text.done" {
+            return;
+        }
+        let raw = kind == "response.reasoning_text.delta" || kind == "response.reasoning_text.done";
+        let index = if raw { 0 } else { event.get("summary_index").and_then(Value::as_i64).unwrap_or(0) };
         if item.parts.get(&index) == Some(&PartStatus::Concluded) {
             return;
         }
         self.start_summary_part(item_id, index, events);
-        if !self.reasoning_items.contains_key(item_id) {
+        let Some(current) = self.reasoning_items.get(item_id).cloned() else { return };
+        let content = event.get("content_index").and_then(Value::as_i64).unwrap_or(0);
+        let previous = if raw { current.raw.as_ref().and_then(|r| r.get(&content)).cloned() } else { current.summary.clone() };
+        if text.is_empty() && previous.is_none() {
             return;
         }
-        self.lifecycle.reasoning_delta(events, &format!("{item_id}:{index}"), delta, None);
-        self.reasoning_items.get_mut(item_id).unwrap().delta_indexes.insert(index);
-    }
-
-    fn on_reasoning_done(&mut self, event: &Value, item_id: &str, events: &mut Vec<LLMEvent>) {
-        let Some(item) = self.reasoning_items.get(item_id) else { return };
-        let Some(text) = event.get("text").and_then(Value::as_str) else { return };
-        let index = event.get("summary_index").and_then(Value::as_i64).unwrap_or(0);
-        if item.delta_indexes.contains(&index) {
-            return;
+        let other = if raw { current.summary.is_some() } else { current.raw.is_some() };
+        let emit = !done || (previous.is_none() && !other);
+        let value = if done { text.to_string() } else { format!("{}{text}", previous.as_deref().unwrap_or("")) };
+        let entry = self.reasoning_items.get_mut(item_id).unwrap();
+        if raw {
+            entry.raw.get_or_insert_with(BTreeMap::new).insert(content, value);
+        } else {
+            entry.summary = Some(value);
         }
-        self.on_reasoning_delta(event, item_id, Some(text), events);
+        if done && current.final_channel != Some(ReasoningFinal::Summary) {
+            entry.final_channel = Some(if raw { ReasoningFinal::Raw } else { ReasoningFinal::Summary });
+        }
+        entry.corrected = current.corrected || (!emit && previous.as_deref() != Some(text));
+        if emit && !text.is_empty() {
+            self.lifecycle.reasoning_delta(events, &format!("{item_id}:{index}"), text, None);
+        }
     }
 
     fn on_output_item_added(&mut self, item: &Value, events: &mut Vec<LLMEvent>) {
@@ -1073,7 +1123,7 @@ impl ResponsesParser {
                 self.lifecycle.reasoning_start(events, &format!("{id}:0"), Some(meta));
                 let mut parts = BTreeMap::new();
                 parts.insert(0, PartStatus::Active);
-                self.reasoning_items.insert(id, ReasoningItem { encrypted, parts, delta_indexes: HashSet::new() });
+                self.reasoning_items.insert(id, ReasoningItem { encrypted, parts, ..Default::default() });
             }
             Some(kind @ ("function_call" | "custom_tool_call")) => {
                 let Some(call_id) = item.get("call_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return };
@@ -1329,20 +1379,26 @@ impl ResponsesParser {
                     }
                     Some(parts.iter().flatten().cloned().collect::<Vec<_>>().join("\n\n"))
                 };
-                let item_text = join(&summary).or_else(|| join(&content));
-                if let Some(reasoning_item) = self.reasoning_items.shift_remove(&id) {
+                let reasoning_item = self.reasoning_items.shift_remove(&id);
+                let item_text = join(&summary).or_else(|| reasoning_text(reasoning_item.as_ref(), join(&content)));
+                if let Some(reasoning_item) = reasoning_item {
                     let count = reasoning_item.parts.len();
                     for (index, status) in &reasoning_item.parts {
                         if *status == PartStatus::Concluded {
                             continue;
                         }
-                        let final_text = if count == 1 { item_text.clone() } else { summary.get(*index as usize).cloned().flatten() };
-                        self.lifecycle.reasoning_end(
-                            events,
-                            &format!("{id}:{index}"),
-                            Some(meta.clone()),
-                            final_text.filter(|t| !t.is_empty()),
-                        );
+                        // Earlier summaries already emitted as separate fragments aren't repeated.
+                        let final_text = if count == 1 {
+                            item_text.clone()
+                        } else {
+                            summary
+                                .get(*index as usize)
+                                .cloned()
+                                .flatten()
+                                .filter(|t| !t.is_empty())
+                                .or_else(|| reasoning_text(Some(&reasoning_item), None))
+                        };
+                        self.lifecycle.reasoning_end(events, &format!("{id}:{index}"), Some(meta.clone()), final_text);
                     }
                     return Ok(());
                 }
@@ -1413,6 +1469,16 @@ impl ResponsesParser {
             }
             events.extend(pending);
         }
+        // Some streams omit output_item.done: open fragments are reconciled before finish closes them.
+        let items: Vec<(String, ReasoningItem)> = self.reasoning_items.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        for (id, item) in items {
+            let Some(text) = reasoning_text(Some(&item), None) else { continue };
+            for (index, status) in &item.parts {
+                if *status != PartStatus::Concluded {
+                    self.lifecycle.reasoning_end(events, &format!("{id}:{index}"), None, Some(text.clone()));
+                }
+            }
+        }
         let response = event.get("response");
         let raw = response.and_then(|r| r.get("incomplete_details")).and_then(|d| d.get("reason")).and_then(Value::as_str).map(String::from);
         // Copilot reports its billing on the terminal event, beside `response`.
@@ -1468,17 +1534,14 @@ impl ResponsesParser {
                     self.on_output_text_done(Some(value), &id, events);
                 }
             }
-            "response.reasoning.delta" | "response.reasoning_summary_text.delta" => {
+            "response.reasoning.delta"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_text.delta"
+            | "response.reasoning.done"
+            | "response.reasoning_summary_text.done"
+            | "response.reasoning_text.done" => {
                 let id = item_id.ok_or_else(|| missing(&kind))?;
-                self.on_reasoning_delta(event, &id, event.get("delta").and_then(Value::as_str), events);
-            }
-            "response.reasoning_text.delta" if self.adapter.reasoning_text_delta => {
-                let id = item_id.ok_or_else(|| missing(&kind))?;
-                self.on_reasoning_delta(event, &id, event.get("delta").and_then(Value::as_str), events);
-            }
-            "response.reasoning.done" | "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
-                let id = item_id.ok_or_else(|| missing(&kind))?;
-                self.on_reasoning_done(event, &id, events);
+                self.on_reasoning_text(event, &id, events);
             }
             "response.reasoning_summary_part.added" => {
                 let id = item_id.ok_or_else(|| missing(&kind))?;

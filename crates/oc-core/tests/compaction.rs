@@ -976,7 +976,7 @@ async fn compacts_against_mock_provider() {
     }
 
     // History after it starts from the checkpoint, whose kept text is rebuilt from `keepID`.
-    let history = oc_core::runner::history_for_runner(&app.bus, &s.id, &model_ref()).unwrap();
+    let history = oc_core::runner::history_for_runner(&app.bus, &s.id, &model_ref(), None).unwrap();
     assert_eq!(history.len(), 1);
     assert!(matches!(&history[0], Message::Compaction(c) if matches!(c.status, CompactionStatus::Completed { .. })));
     assert_eq!(kept(&history[0]), "[User]: second question\n\n[Assistant]: answer 2");
@@ -1023,7 +1023,7 @@ async fn compacts_against_mock_provider() {
     // One exchange after a summary that kept recent text: keep it all verbatim.
     let third = user_id(&app, &s.id, "third question");
     assert_eq!(c.metadata.as_ref().and_then(|m| m.get("keepID")), Some(&json!(third)));
-    let history = oc_core::runner::history_for_runner(&app.bus, &s.id, &model_ref()).unwrap();
+    let history = oc_core::runner::history_for_runner(&app.bus, &s.id, &model_ref(), None).unwrap();
     assert_eq!(kept(&history[0]), "[User]: third question\n\n[Assistant]: answer 3");
     match &c.status {
         CompactionStatus::Completed { reason, summary, tokens, .. } => {
@@ -1051,7 +1051,7 @@ async fn compacts_against_mock_provider() {
         other => panic!("{other:?}"),
     }
     // A failed compaction does not move the history boundary.
-    let history = oc_core::runner::history_for_runner(&app.bus, &s.id, &model_ref()).unwrap();
+    let history = oc_core::runner::history_for_runner(&app.bus, &s.id, &model_ref(), None).unwrap();
     assert_eq!(history[0].id(), input_id);
 
     // Automatic compaction off: overflow skips too.

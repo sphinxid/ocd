@@ -1220,7 +1220,7 @@ impl Engine {
             .await
             .map_err(|e| crate::errors::StepFailed(SessionError::new(crate::models::ModelError::session_error_type(&e), e.to_string())))?;
         crate::thinking_signature::apply(&mut resolved);
-        let messages = history_for_runner(&self.app.bus, &sel.session.id, &resolved.model_ref())?;
+        let messages = history_for_runner(&self.app.bus, &sel.session.id, &resolved.model_ref(), resolved.credential_id.as_deref())?;
         let rendered = crate::instruction_state::initial_keyed(&self.app.bus, &sel.session.id, &sel.sources)?;
         let initial = crate::instructions::join(&rendered);
         // `select` applied the model policy; without a model it could find, the request's model stands in.
@@ -1338,7 +1338,7 @@ impl Engine {
             &loaded.initial,
         );
         let key = model.language_model.route.provider_metadata_key.clone().unwrap_or_else(|| model.language_model.provider.clone());
-        let mut messages = crate::lower::to_request_messages(&loaded.messages, &model_ref, Some(&key));
+        let mut messages = crate::lower::to_request_messages(&loaded.messages, &model_ref, Some(&key), model.credential_id.as_deref());
         // The last step keeps its tools, so the provider's cached prefix holds; only the turn-ending tool runs
         // (2.6.4, #70023).
         if step_limit {
@@ -1794,6 +1794,7 @@ impl Engine {
                 assistant_message_id: assistant.clone(),
                 agent: loaded.sel.agent.id.clone(),
                 model: resolved.model_ref(),
+                credential_id: resolved.credential_id.clone(),
                 provider_metadata_key: key,
                 cost,
                 request,
@@ -1971,8 +1972,8 @@ impl Engine {
 }
 
 /// `SessionHistory.entriesForRunner`: messages from the latest completed compaction that `model` can replay.
-pub fn history_for_runner(bus: &Bus, session: &str, model: &ModelRef) -> anyhow::Result<Vec<Message>> {
-    crate::history::load(bus.db(), session, crate::history::Boundary::Model(model))
+pub fn history_for_runner(bus: &Bus, session: &str, model: &ModelRef, credential: Option<&str>) -> anyhow::Result<Vec<Message>> {
+    crate::history::load(bus.db(), session, crate::history::Boundary::Model(model, credential))
 }
 
 /// `settleStaleCompactions` + `settleStaleToolCalls`

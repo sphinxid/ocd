@@ -88,6 +88,8 @@ pub struct Input<'a> {
     pub assistant_message_id: String,
     pub agent: String,
     pub model: ModelRef,
+    /// The stored credential serving the step (2.6.4), recorded on its assistant message.
+    pub credential_id: Option<String>,
     pub provider_metadata_key: String,
     pub cost: Vec<Cost>,
     pub request: LLMRequest,
@@ -251,6 +253,7 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
             session_id: input.session_id.clone(),
             agent: input.agent.clone(),
             model: input.model.clone(),
+            credential_id: input.credential_id.clone(),
             provider_metadata_key: input.provider_metadata_key.clone(),
             started: oc_schema::id::now_ms(),
             assistant_message_id: input.assistant_message_id.clone(),

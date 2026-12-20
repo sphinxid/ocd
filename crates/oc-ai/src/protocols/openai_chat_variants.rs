@@ -75,6 +75,9 @@ impl Protocol for ZaiChat {
     fn id(&self) -> &str {
         "zai-chat"
     }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(super::native_keys::chat(&["reasoningEffort", "thinking", "toolStream", "doSample", "responseFormat", "requestID", "userID"]))
+    }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         const R: &str = "Z.ai Chat";
         typed(request, "reasoningEffort", is_str, R)?;
@@ -124,6 +127,22 @@ impl Protocol for AlibabaChat {
     fn id(&self) -> &str {
         "alibaba-chat"
     }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(super::native_keys::chat(&[
+            "reasoningEffort",
+            "enableThinking",
+            "thinkingBudget",
+            "preserveThinking",
+            "clearThinking",
+            "thinking",
+            "toolStream",
+            "parallelToolCalls",
+            "repetitionPenalty",
+            "responseFormat",
+            "enableSearch",
+            "searchOptions",
+        ]))
+    }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         const R: &str = "Alibaba Chat";
         typed(request, "reasoningEffort", is_str, R)?;
@@ -142,7 +161,7 @@ impl Protocol for AlibabaChat {
             .po("searchOptions")
             .map(|v| pick(v, &[("forced_search", is_bool), ("search_strategy", is_str), ("enable_search_extension", is_bool)], R, "searchOptions"))
             .transpose()?;
-        let mut f = body_fields(request, &ChatOptions { cache_control: true, assistant: None })?;
+        let mut f = body_fields(request, &ChatOptions { cache_control: true, ..Default::default() })?;
         let max_tokens = request.generation.as_ref().and_then(|g| g.max_tokens);
         f.insert("enable_thinking".into(), enable_thinking);
         f.insert(
@@ -212,6 +231,27 @@ impl Protocol for VeniceChat {
     fn id(&self) -> &str {
         "venice-chat"
     }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(super::native_keys::chat(&[
+            "reasoningEffort",
+            "reasoning",
+            "veniceParameters",
+            "promptCacheKey",
+            "promptCacheRetention",
+            "parallelToolCalls",
+            "maxCompletionTokens",
+            "maxTokens",
+            "minP",
+            "repetitionPenalty",
+            "stopTokenIds",
+            "logprobs",
+            "topLogprobs",
+            "maxTemp",
+            "minTemp",
+            "responseFormat",
+            "user",
+        ]))
+    }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         const R: &str = "Venice Chat";
         let reasoning_effort = typed(request, "reasoningEffort", is_str, R)?;
@@ -233,7 +273,7 @@ impl Protocol for VeniceChat {
         ];
         let params = request.po("veniceParameters").map(|v| pick(v, PARAMS, R, "veniceParameters")).transpose()?;
         let get = |k: &str, check: fn(&Value) -> bool| typed(request, k, check, R);
-        typed(request, "promptCacheKey", is_str, R)?;
+        let cache_key = typed(request, "promptCacheKey", is_str, R)?;
         let retention = get("promptCacheRetention", is_str)?;
         let parallel = get("parallelToolCalls", is_bool)?;
         let max_completion = get("maxCompletionTokens", is_num)?;
@@ -269,7 +309,7 @@ impl Protocol for VeniceChat {
                 }
             }
         });
-        let mut f = body_fields(request, &ChatOptions { cache_control: true, assistant: Some(hook) })?;
+        let mut f = body_fields(request, &ChatOptions { cache_control: true, assistant: Some(hook), ..Default::default() })?;
         let mct = max_completion.or(max_tokens).or_else(|| request.generation.as_ref().and_then(|g| g.max_tokens).map(num));
         f.insert("max_completion_tokens".into(), mct);
         f.insert("reasoning_effort".into(), None);
@@ -288,8 +328,17 @@ impl Protocol for VeniceChat {
         }
         let vp: Object = vp.into_iter().map(|(k, v)| (snake(&k), v)).collect();
         f.insert("venice_parameters".into(), Some(Value::Object(vp)));
+        // The typed `promptCacheKey` is forwarded (2.6.4, #70189), and `toolChoice.disableParallelToolUse` survives
+        // when no typed `parallelToolCalls` is given (#70086).
+        let cache_key = if crate::protocols::shared::sends_prompt_cache_key(request) {
+            cache_key.or_else(|| f.get("prompt_cache_key").cloned().flatten())
+        } else {
+            None
+        };
+        f.insert("prompt_cache_key".into(), cache_key);
         let retention = retention.or_else(|| f.get("prompt_cache_retention").cloned().flatten());
         f.insert("prompt_cache_retention".into(), retention);
+        let parallel = parallel.or_else(|| f.get("parallel_tool_calls").cloned().flatten());
         f.insert("parallel_tool_calls".into(), parallel);
         f.insert("min_p".into(), min_p);
         f.insert("top_k".into(), request.generation.as_ref().and_then(|g| g.top_k).map(num));

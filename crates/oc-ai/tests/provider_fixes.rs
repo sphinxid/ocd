@@ -540,12 +540,13 @@ async fn openrouter_preserves_reasoning_details_after_an_empty_assistant() {
     req.cache = Some(CachePolicy::none());
     req.messages = vec![
         Message::assistant(vec![ContentPart::text("")]),
-        Message::assistant(vec![reasoning]),
+        // 2.6.4 (#68985): a reasoning-only message is left out, so the reasoning rides with text.
+        Message::assistant(vec![reasoning, ContentPart::text("Hello")]),
     ];
     let body = compile_body(&req).await.unwrap();
     assert_eq!(
         body["messages"],
-        json!([{"role": "assistant", "content": "", "reasoning": "Thinking", "reasoning_details": details}])
+        json!([{"role": "assistant", "content": "Hello", "reasoning": "Thinking", "reasoning_details": details}])
     );
 }
 

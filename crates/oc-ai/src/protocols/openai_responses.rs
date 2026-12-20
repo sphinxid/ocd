@@ -107,7 +107,6 @@ pub fn adapter() -> Adapter {
             HostedTool { item_type: "image_generation_call", name: "image_generation", input: input_empty, result: Some(image_result) },
             hosted("mcp_call", "mcp", input_mcp),
         ],
-        reasoning_text_delta: true,
         meta: false,
         lower_media: None,
     }
@@ -293,6 +292,9 @@ pub struct OpenAIResponses;
 impl Protocol for OpenAIResponses {
     fn id(&self) -> &str {
         ADAPTER
+    }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(super::native_keys::responses(super::native_keys::OPENAI_RESPONSES))
     }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         Ok(finalize(body_fields(request)?))

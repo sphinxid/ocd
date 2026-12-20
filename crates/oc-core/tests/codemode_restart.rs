@@ -66,6 +66,7 @@ fn running_execute(app: &App, session: &str, message: &str, call: &str, data: Op
             assistant_message_id: message.into(),
             agent: "build".into(),
             model,
+            credential_id: None,
             snapshot: None,
             started: 1,
         },

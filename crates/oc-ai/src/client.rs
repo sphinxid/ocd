@@ -234,7 +234,7 @@ impl Client {
     pub async fn compile(&self, request: &LLMRequest) -> Result<Compiled, AIError> {
         crate::compile::reject_local_file_references(request)?;
         let resolved = prepare_request(request);
-        let body = resolved.model.route.protocol.body(&resolved)?;
+        let body = crate::protocols::lower(resolved.model.route.protocol.as_ref(), &resolved)?;
         let mut prepared = transport::prepare_json(&resolved, body.clone()).await?;
         for m in &self.middleware {
             m.on_request(&resolved, &mut prepared).await?;
@@ -268,14 +268,14 @@ impl Client {
             // `compile` then the prepared stream: no HTTP transport (the stream applies the terminal-event rule itself).
             crate::compile::reject_local_file_references(&request)?;
             let resolved = prepare_request(&request);
-            let body = resolved.model.route.protocol.body(&resolved)?;
+            let body = crate::protocols::lower(resolved.model.route.protocol.as_ref(), &resolved)?;
             return Ok(prepared.stream(resolved, body, hook, cancel));
         }
         if let (Some(executor), Some(channel)) = (options.web_socket, request.model.route.channel.clone()) {
             // `OpenResponsesChannel.transport`: prepare both the channel and the HTTP request.
             crate::compile::reject_local_file_references(&request)?;
             let resolved = prepare_request(&request);
-            let body = resolved.model.route.protocol.body(&resolved)?;
+            let body = crate::protocols::lower(resolved.model.route.protocol.as_ref(), &resolved)?;
             let parts = transport::json_request_parts(&resolved, body.clone()).await?;
             let mut prepared = parts.clone();
             prepared.headers.insert("content-type".into(), "application/json".into());

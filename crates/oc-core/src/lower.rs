@@ -236,9 +236,12 @@ fn ran_tool(item: &AssistantContent) -> bool {
     matches!(item, AssistantContent::Tool { time, state, .. } if time.ran.is_some() || matches!(state, ToolState::Completed { .. }))
 }
 
-fn assistant(m: &Assistant, model: &ModelRef, key: &str) -> Vec<Message> {
+fn assistant(m: &Assistant, model: &ModelRef, key: &str, credential: Option<&str>) -> Vec<Message> {
     let same_provider = m.model.provider_id == model.provider_id;
     let same_model = same_provider && m.model.id == model.id;
+    // Item IDs, encrypted reasoning and signatures belong to the model and the account that produced them (2.6.4,
+    // #69851).
+    let can_replay = same_model && crate::history::same_credential(m.credential_id.as_deref(), credential);
     // A failed stream is retried from what had already happened: the local calls that ran and everything before
     // them. Cutting after a local call's result keeps the retried request from ending on an assistant reply; hosted
     // calls after it are provider-side reads, so the retry can redo them.
@@ -277,7 +280,7 @@ fn assistant(m: &Assistant, model: &ModelRef, key: &str) -> Vec<Message> {
                 text: text.clone(),
                 cache: None,
                 metadata: None,
-                provider_metadata: if same_model && Some(*index) != tail { provider_metadata(key, native) } else { None },
+                provider_metadata: if can_replay && Some(*index) != tail { provider_metadata(key, native) } else { None },
             })),
             // Readable reasoning after a model/provider switch is left to the destination adapter.
             AssistantContent::Reasoning { text, native, .. } => {
@@ -290,7 +293,7 @@ fn assistant(m: &Assistant, model: &ModelRef, key: &str) -> Vec<Message> {
                 {
                     continue;
                 }
-                if same_model {
+                if can_replay {
                     content.push(ContentPart::Reasoning(ReasoningPart {
                         text: text.clone(),
                         encrypted: None,
@@ -312,7 +315,7 @@ fn assistant(m: &Assistant, model: &ModelRef, key: &str) -> Vec<Message> {
                 let t = ToolItem { id, name, executed: *executed, state };
                 // Call-side metadata is model-scoped proof of generation (Gemini thought signatures, OpenAI
                 // encrypted reasoning): only the producing model may replay it.
-                content.push(tool_call(&t, if same_model { provider_metadata(key, native) } else { None }));
+                content.push(tool_call(&t, if can_replay { provider_metadata(key, native) } else { None }));
                 if *executed != Some(true) {
                     continue;
                 }
@@ -345,7 +348,7 @@ fn assistant(m: &Assistant, model: &ModelRef, key: &str) -> Vec<Message> {
         .filter_map(|(_, c)| match c {
             AssistantContent::Tool { id, name, executed, native, state, .. } if *executed != Some(true) => {
                 let t = ToolItem { id, name, executed: *executed, state };
-                tool_result(&t, if same_model { provider_metadata(key, native) } else { None }).map(Message::tool)
+                tool_result(&t, if can_replay { provider_metadata(key, native) } else { None }).map(Message::tool)
             }
             _ => None,
         })
@@ -371,6 +374,12 @@ fn msg(id: &str, role: Role, text: String) -> Message {
 }
 
 pub fn to_llm_message(message: &SessionMessage, model: &ModelRef, key: &str) -> Vec<Message> {
+    to_llm_message_with(message, model, key, None)
+}
+
+/// [`to_llm_message`] for a request served by `credential`, the stored credential (2.6.4): provider state recorded
+/// under another one is not replayed.
+fn to_llm_message_with(message: &SessionMessage, model: &ModelRef, key: &str, credential: Option<&str>) -> Vec<Message> {
     match message {
         SessionMessage::AgentSwitched { .. } | SessionMessage::Idle { .. } => vec![],
         SessionMessage::ModelSwitched { model: to, previous, .. } => {
@@ -418,7 +427,7 @@ pub fn to_llm_message(message: &SessionMessage, model: &ModelRef, key: &str) -> 
                 ),
             )]
         }
-        SessionMessage::Assistant(a) => assistant(a, model, key),
+        SessionMessage::Assistant(a) => assistant(a, model, key, credential),
         SessionMessage::Compaction(c) => {
             let CompactionStatus::Completed { summary, .. } = &c.status else { return vec![] };
             // The subagents and background jobs a checkpoint stored when it landed (2.4.3, #65136; written only with
@@ -547,12 +556,14 @@ pub fn to_llm_messages(messages: &[SessionMessage], model: &ModelRef, key: Optio
 /// `baseTranscript` messages (2.3.0, #63590): like [`to_llm_messages`], but the message built from a stored message
 /// (the one with its ID) carries the stored message's `metadata`, for request hooks to read. It is stripped before
 /// the request is sent ([`strip_metadata`]).
-pub fn to_request_messages(messages: &[SessionMessage], model: &ModelRef, key: Option<&str>) -> Vec<Message> {
+///
+/// `credential` is the stored credential serving the request; see [`crate::history::same_credential`].
+pub fn to_request_messages(messages: &[SessionMessage], model: &ModelRef, key: Option<&str>, credential: Option<&str>) -> Vec<Message> {
     let key = key.unwrap_or(&model.provider_id).to_string();
     messages
         .iter()
         .flat_map(|m| {
-            let mut items = to_llm_message(m, model, &key);
+            let mut items = to_llm_message_with(m, model, &key, credential);
             if let Some(metadata) = m.metadata() {
                 for item in items.iter_mut().filter(|item| item.id.as_deref() == Some(m.id())) {
                     item.metadata = Some(metadata.clone().into_iter().collect());
@@ -627,5 +638,37 @@ mod checkpoint_lists {
         // A list that doesn't decode is left out.
         let bad = json!({ "subagents": [{ "id": "nope", "status": "running" }], "background": [{ "kind": "shell" }] });
         assert!(!texts(&to_llm_messages(&[checkpoint(bad, None)], &model, None))[0].contains("lists this session"));
+    }
+}
+
+#[cfg(test)]
+mod credential_replay {
+    use super::*;
+
+    // session-runner-message.test.ts (2.6.4, #69851): "drops reasoning provider state after a credential switch but
+    // keeps it when either credential is unknown"
+    #[test]
+    fn drops_reasoning_provider_state_after_a_credential_switch() {
+        let model = ModelRef { id: "m".into(), provider_id: "provider".into(), variant: None };
+        let lower = |recorded: Option<&str>, current: Option<&str>| {
+            let mut assistant = json!({
+                "type": "assistant", "id": "msg_assistant", "agent": "build",
+                "model": { "id": "m", "providerID": "provider" },
+                "content": [{ "type": "reasoning", "text": "Visible thought", "native": { "signature": "sig" } }],
+                "finish": "stop", "time": { "created": 1, "completed": 1 },
+            });
+            if let Some(recorded) = recorded {
+                assistant["credentialID"] = json!(recorded);
+            }
+            let message: SessionMessage = serde_json::from_value(assistant).unwrap();
+            let lowered = to_request_messages(&[message], &model, None, current);
+            serde_json::to_value(&lowered[0].content).unwrap()
+        };
+        let native = json!([{ "type": "reasoning", "text": "Visible thought", "providerMetadata": { "provider": { "signature": "sig" } } }]);
+        assert_eq!(lower(Some("cred_first"), Some("cred_first")), native);
+        // A step recorded before credentials were, and a request served by an environment key.
+        assert_eq!(lower(None, Some("cred_first")), native);
+        assert_eq!(lower(Some("cred_first"), None), native);
+        assert_eq!(lower(Some("cred_first"), Some("cred_second")), json!([{ "type": "reasoning", "text": "Visible thought" }]));
     }
 }

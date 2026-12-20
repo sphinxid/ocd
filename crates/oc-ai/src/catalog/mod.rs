@@ -30,6 +30,7 @@ pub mod local;
 pub mod models_dev;
 pub mod models_dev_v1;
 pub mod native;
+pub mod native_options;
 pub mod openai;
 pub mod plugins;
 pub mod registry;

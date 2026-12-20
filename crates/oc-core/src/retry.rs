@@ -45,6 +45,26 @@ pub fn is_unreachable(error: &AIError) -> bool {
     matches!(&error.kind, ErrorKind::Transport { code: Some(c), .. } if UNREACHABLE_CODES.contains(&c.as_str()))
 }
 
+// A certificate failure is permanent until the trust store changes, so another attempt cannot fix it (2.6.4,
+// #70010). Upstream matches Bun's codes and messages; ocd's transport reports rustls's `invalid peer certificate`
+// (UnknownIssuer, Expired, NotValidForName and the rest), matched too.
+static CERTIFICATE_FAILURE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+    regex::Regex::new(
+        r"(?i)(?:ERR_CERT_|ERR_TLS_CERT_|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_VERIFY_LEAF_SIGNATURE|UNABLE_TO_GET_ISSUER_CERT|CERT_HAS_EXPIRED|CERT_NOT_YET_VALID|CERT_SIGNATURE_FAILURE|CERT_REVOKED|HOSTNAME_MISMATCH|UNKNOWN_CA|certificate verify failed|self[ -]signed certificate|invalid peer certificate)",
+    )
+    .unwrap()
+});
+
+/// `ModelRetry.isCertificateFailure`: certificate validation that another attempt cannot fix.
+pub fn is_certificate_failure(error: &AIError) -> bool {
+    match &error.kind {
+        ErrorKind::Transport { code, .. } => {
+            CERTIFICATE_FAILURE.is_match(&format!("{} {}", code.as_deref().unwrap_or(""), error.message))
+        }
+        _ => false,
+    }
+}
+
 impl Default for Policy {
     fn default() -> Self {
         Policy { attempt: 1, timeouts: 0, recurrences: 0, unreachable: None }
@@ -61,6 +81,9 @@ impl Policy {
     /// error is not retryable (`retry == false`), for the `session.retry` hook to override.
     /// `None` when the schedule is exhausted.
     pub fn decide_raw(&mut self, cause: &AIError, retryable: bool) -> Option<(Decision, bool)> {
+        if is_certificate_failure(cause) {
+            return None;
+        }
         // Unreachable failures don't spend the general allowance, so a flaky link that also drops streams keeps it.
         let delay = if retryable && is_unreachable(cause) { self.unreachable_step()? } else { self.general_step(cause)? };
         self.attempt += 1;
@@ -125,6 +148,10 @@ const NOT_SENT_CODES: &[&str] = &["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"];
 
 /// `notRun`: whether the provider clearly did not run the call (`x-should-retry` on a failed response decides when present).
 pub fn not_run(error: &AIError) -> bool {
+    // A content filter refusal is never retried, whatever the response says (2.6.4, #69774).
+    if matches!(error.kind, ErrorKind::ContentPolicy) {
+        return false;
+    }
     if let Some(hint) = error.retry_hint() {
         return hint;
     }
@@ -379,6 +406,47 @@ mod unreachable_tests {
         }
         let internal: Vec<bool> = (0..11).map(|_| policy.decide(&internal(), true).is_some()).collect();
         assert_eq!(internal, [vec![true; 10], vec![false]].concat());
+    }
+
+    // session-runner-retry.test.ts (2.6.4, #70010): "doesn't retry a certificate failure even when the transport marks
+    // it retryable".
+    #[test]
+    fn certificate_failures_are_not_retried() {
+        let certificate = AIError::transport(
+            oc_ai::error::TransportOperation::Request,
+            "DEPTH_ZERO_SELF_SIGNED_CERT: self signed certificate",
+            Some("DEPTH_ZERO_SELF_SIGNED_CERT"),
+            None,
+        );
+        assert!(certificate.is_retryable());
+        assert!(is_certificate_failure(&certificate));
+        assert!(Policy::default().decide(&certificate, true).is_none());
+        assert!(Policy::default().decide_raw(&certificate, true).is_none());
+        // ocd's own transport reports rustls's wording.
+        let rustls = AIError::transport(
+            oc_ai::error::TransportOperation::Request,
+            "error sending request: invalid peer certificate: UnknownIssuer",
+            Some("ConnectionError"),
+            None,
+        );
+        assert!(is_certificate_failure(&rustls));
+        assert!(Policy::default().decide(&rustls, true).is_none());
+        assert!(!is_certificate_failure(&refused()));
+        assert!(Policy::default().decide(&refused(), true).is_some());
+        // Only a network failure counts.
+        assert!(!is_certificate_failure(&AIError::new(ErrorKind::ProviderInternal { retry_after_ms: None }, "self signed certificate")));
+    }
+
+    // model-retry.ts (2.6.4, #69774): a content filter refusal is never replayed, even when the response says to.
+    #[test]
+    fn content_filter_refusals_are_never_one_shot_retried() {
+        let mut e = AIError::new(ErrorKind::ContentPolicy, "blocked");
+        e.http = Some(oc_ai::error::HttpContext {
+            url: "http://x".into(),
+            status: 400,
+            headers: [("x-should-retry".to_string(), "true".to_string())].into_iter().collect(),
+        });
+        assert!(!not_run(&e));
     }
 
     // "doesn't replay a call whose response was cut off by the network going down".

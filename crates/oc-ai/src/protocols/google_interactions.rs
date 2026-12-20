@@ -427,6 +427,9 @@ impl Protocol for GoogleInteractions {
     fn id(&self) -> &str {
         ADAPTER
     }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(super::native_keys::join(&[super::native_keys::GOOGLE_INTERACTIONS]))
+    }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         body(request)
     }

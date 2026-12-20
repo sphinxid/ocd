@@ -148,6 +148,8 @@ pub struct Input {
     pub session_id: String,
     pub agent: String,
     pub model: ModelRef,
+    /// The stored credential serving the step (2.6.4). Unset for an environment key or an identity token.
+    pub credential_id: Option<String>,
     pub provider_metadata_key: String,
     pub started: u64,
     pub assistant_message_id: String,
@@ -159,6 +161,7 @@ pub struct Publisher {
     session_id: String,
     agent: String,
     model: ModelRef,
+    credential_id: Option<String>,
     key: String,
     started: u64,
     pub assistant_message_id: String,
@@ -229,6 +232,7 @@ impl Publisher {
             session_id: input.session_id,
             agent: input.agent,
             model: input.model,
+            credential_id: input.credential_id,
             key: input.provider_metadata_key,
             started: input.started,
             assistant_message_id: input.assistant_message_id,
@@ -274,6 +278,7 @@ impl Publisher {
             assistant_message_id: self.assistant_message_id.clone(),
             agent: self.agent.clone(),
             model: self.model.clone(),
+            credential_id: self.credential_id.clone(),
             snapshot,
             started: self.started,
         })?;

@@ -292,6 +292,9 @@ pub struct Assistant {
     pub time: AssistantTime,
     pub agent: String,
     pub model: ModelRef,
+    /// The stored credential that served the step (2.6.4). Unset for an environment key or an identity token.
+    #[serde(rename = "credentialID", default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
     pub content: Vec<AssistantContent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<AssistantSnapshot>,
@@ -333,6 +336,9 @@ pub enum CompactionStatus {
         reason: CompactionReason,
         #[serde(skip_serializing_if = "Option::is_none")]
         model: Option<ModelRef>,
+        /// The stored credential that served the compaction, as on [`Assistant`] (2.6.4).
+        #[serde(rename = "credentialID", default, skip_serializing_if = "Option::is_none")]
+        credential_id: Option<String>,
         /// A provider compaction stores its replacement window in `native.messages`, replayed instead of
         /// `summary`. A summary references the messages it keeps verbatim with `metadata.keepID`.
         #[serde(skip_serializing_if = "Option::is_none")]

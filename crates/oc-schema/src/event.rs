@@ -283,6 +283,9 @@ pub enum SessionEvent {
         assistant_message_id: String,
         agent: String,
         model: ModelRef,
+        /// The stored credential that served the step (2.6.4). Unset for an environment key or an identity token.
+        #[serde(rename = "credentialID", default, skip_serializing_if = "Option::is_none")]
+        credential_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         snapshot: Option<String>,
         started: u64,
@@ -478,6 +481,9 @@ pub enum SessionEvent {
         reason: crate::message::CompactionReason,
         #[serde(skip_serializing_if = "Option::is_none")]
         model: Option<ModelRef>,
+        /// The stored credential that served the compaction, as on the step (2.6.4).
+        #[serde(rename = "credentialID", default, skip_serializing_if = "Option::is_none")]
+        credential_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         native: Option<Metadata>,
         text: String,

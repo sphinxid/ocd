@@ -718,6 +718,7 @@ impl Watched {
                 assistant_message_id: message.clone(),
                 agent: "build".into(),
                 model,
+                credential_id: None,
                 snapshot: None,
                 started: 0,
             },
@@ -839,7 +840,7 @@ async fn sends_only_the_last_500_characters_of_the_turns_text_and_nothing_withou
     let model = ModelRef { id: "model".into(), provider_id: "provider".into(), variant: None };
     let text = format!("  {}{}\n", "a".repeat(10), "漢".repeat(500));
     for event in [
-        SessionEvent::StepStarted { session_id: w.parent.clone(), assistant_message_id: message.clone(), agent: "build".into(), model, snapshot: None, started: 0 },
+        SessionEvent::StepStarted { session_id: w.parent.clone(), assistant_message_id: message.clone(), agent: "build".into(), model, credential_id: None, snapshot: None, started: 0 },
         SessionEvent::TextStarted { session_id: w.parent.clone(), assistant_message_id: message.clone(), ordinal: 0 },
         SessionEvent::TextEnded { session_id: w.parent.clone(), assistant_message_id: message.clone(), ordinal: 0, text, native: None },
     ] {

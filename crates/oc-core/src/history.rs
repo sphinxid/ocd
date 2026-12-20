@@ -11,12 +11,23 @@ use serde_json::Value;
 
 /// Which completed compactions bound a history read. Local summaries always do. Native windows do for
 /// model-neutral readers (`Latest`), never for the original transcript (`Local`), and only when the target
-/// model can replay them.
+/// model and its credential (the stored credential serving the read, if any) can replay them.
 #[derive(Debug, Clone, Copy)]
 pub enum Boundary<'a> {
     Latest,
     Local,
-    Model(&'a ModelRef),
+    Model(&'a ModelRef, Option<&'a str>),
+}
+
+/// `sameCredential` (2.6.4, #69851): provider state (item IDs, encrypted reasoning, signatures, native windows)
+/// belongs to the account that produced it, so it is withheld only when both credentials are known and differ. A
+/// record from before credentials were recorded, and a request served by an environment key or an identity token,
+/// replay as they always have.
+pub fn same_credential(recorded: Option<&str>, current: Option<&str>) -> bool {
+    match (recorded, current) {
+        (Some(recorded), Some(current)) => recorded == current,
+        _ => true,
+    }
 }
 
 /// `isNativeCompaction`: a completed provider compaction, which replays `native.messages` instead of a summary.
@@ -54,10 +65,11 @@ fn replayable(message: &Message, boundary: Boundary) -> bool {
     match boundary {
         Boundary::Latest => true,
         Boundary::Local => false,
-        Boundary::Model(target) => {
+        Boundary::Model(target, credential) => {
             let Message::Compaction(c) = message else { return false };
-            let CompactionStatus::Completed { model, .. } = &c.status else { return false };
+            let CompactionStatus::Completed { model, credential_id, .. } = &c.status else { return false };
             model.as_ref().is_some_and(|m| m.provider_id == target.provider_id && m.id == target.id)
+                && same_credential(credential_id.as_deref(), credential)
                 && native_window(message).and_then(decode_window).is_some()
         }
     }
@@ -76,7 +88,7 @@ fn latest_compaction(db: &Database, session: &str, boundary: Boundary, before: O
     match boundary {
         Boundary::Latest => {}
         Boundary::Local => sql.push_str(&format!(" AND {local}")),
-        Boundary::Model(m) => {
+        Boundary::Model(m, _) => {
             sql.push_str(&format!(
                 " AND ({local} OR (json_extract(data, '$.model.providerID') = ? AND json_extract(data, '$.model.id') = ?))"
             ));

@@ -80,7 +80,11 @@ impl CacheBudget {
             None => json!({"cachePoint": {"type": "default"}}),
         })
     }
+    /// `textWithCache`: blank text is dropped before it takes a breakpoint (2.6.4, #70147).
     fn text(&mut self, text: &str, cache: Option<&CacheHint>) -> Vec<Value> {
+        if text.trim().is_empty() {
+            return vec![];
+        }
         let mut out = vec![json!({"text": text})];
         if let Some(b) = self.block(cache) {
             out.push(b);
@@ -221,18 +225,28 @@ fn lower_messages(request: &LLMRequest, cache: &mut CacheBudget) -> Result<Vec<V
             Role::System => {
                 let part = wrapped_system_update(NAME, message)?;
                 let content = cache.text(&part.text, part.cache.as_ref());
-                append_user(&mut messages, content);
+                if !content.is_empty() {
+                    append_user(&mut messages, content);
+                }
             }
             Role::User => {
                 let mut content = vec![];
                 for part in &message.content {
                     match part {
                         ContentPart::Text(t) => content.extend(cache.text(&t.text, t.cache.as_ref())),
-                        ContentPart::Media(m) => content.extend(lower_media(m, &mut names)?),
+                        ContentPart::Media(m) => {
+                            content.extend(lower_media(m, &mut names)?);
+                            // Media takes a cache point too (2.6.4, #70196).
+                            if let Some(b) = cache.block(m.cache.as_ref()) {
+                                content.push(b);
+                            }
+                        }
                         _ => return Err(unsupported_content(NAME, Role::User, &["text", "media"])),
                     }
                 }
-                append_user(&mut messages, content);
+                if !content.is_empty() {
+                    append_user(&mut messages, content);
+                }
             }
             Role::Assistant => {
                 let mut content = vec![];
@@ -256,6 +270,9 @@ fn lower_messages(request: &LLMRequest, cache: &mut CacheBudget) -> Result<Vec<V
                         }
                         ContentPart::ToolCall(c) => {
                             content.push(json!({"toolUse": {"toolUseId": normalize(&c.id), "name": tool_name(&c.name), "input": remove_empty_keys(&c.input)}}));
+                            if let Some(b) = cache.block(c.cache.as_ref()) {
+                                content.push(b);
+                            }
                         }
                         _ => return Err(unsupported_content(NAME, Role::Assistant, &["text", "reasoning", "tool-call"])),
                     }
@@ -495,7 +512,7 @@ pub fn body(request: &LLMRequest) -> Result<Value, AIError> {
         }
         Some(Value::Object(o))
     };
-    let system: Vec<Value> = request.system.iter().filter(|p| !p.text.is_empty()).flat_map(|p| cache.text(&p.text, p.cache.as_ref())).collect();
+    let system: Vec<Value> = request.system.iter().flat_map(|p| cache.text(&p.text, p.cache.as_ref())).collect();
     let messages = lower_messages(&flattened, &mut cache)?;
     if cache.dropped > 0 {
         tracing::warn!("Bedrock Converse: dropped {} cache breakpoint(s); the API allows at most {CAP} per request.", cache.dropped);
@@ -580,6 +597,12 @@ pub struct BedrockConverse;
 impl Protocol for BedrockConverse {
     fn id(&self) -> &str {
         ADAPTER
+    }
+    fn native_keys(&self) -> Option<Vec<&'static str>> {
+        Some(super::native_keys::join(&[super::native_keys::BEDROCK_CONVERSE]))
+    }
+    fn native_field(&self) -> Option<&'static str> {
+        Some("additionalModelRequestFields")
     }
     fn body(&self, request: &LLMRequest) -> Result<Value, AIError> {
         body(request)

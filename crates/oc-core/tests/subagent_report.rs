@@ -912,6 +912,7 @@ async fn wake_cases(h: &Harness) {
             assistant_message_id: orphan.clone(),
             agent: "build".into(),
             model: oc_schema::types::ModelRef { id: "m1".into(), provider_id: "mock".into(), variant: None },
+            credential_id: None,
             snapshot: None,
             started: 1,
         })

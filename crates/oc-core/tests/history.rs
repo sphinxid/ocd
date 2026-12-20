@@ -74,12 +74,17 @@ fn user(db: &Database, session: &str, text: &str) -> String {
 }
 
 fn compact(db: &Database, session: &str, native: Option<Value>, by: ModelRef, keep: Option<&str>) {
+    compact_with(db, session, native, by, keep, None)
+}
+
+fn compact_with(db: &Database, session: &str, native: Option<Value>, by: ModelRef, keep: Option<&str>, credential: Option<&str>) {
     let metadata = keep.map(|k| json!({ "keepID": k }).as_object().unwrap().clone());
     let eid = id::event();
     let event = SessionEvent::CompactionEnded {
         session_id: session.into(),
         reason: CompactionReason::Manual,
         model: Some(by),
+        credential_id: credential.map(String::from),
         text: if native.is_some() { String::new() } else { "local summary".into() },
         native: native.map(|n| n.as_object().unwrap().clone()),
         cost: None,
@@ -193,12 +198,12 @@ fn a_native_window_replays_only_on_the_model_that_made_it() {
     compact(&db, &sid, Some(window()), model(), None);
     user(&db, &sid, "continue");
 
-    let replayed = history::load(&db, &sid, Boundary::Model(&model())).unwrap();
+    let replayed = history::load(&db, &sid, Boundary::Model(&model(), None)).unwrap();
     assert!(history::is_native_compaction(&replayed[0]));
     assert_eq!(texts(&replayed), vec!["<opaque>", "continue"]);
     let other = ModelRef { id: "other".into(), ..model() };
     let other_provider = ModelRef { provider_id: "other".into(), ..model() };
-    for boundary in [Boundary::Local, Boundary::Model(&other), Boundary::Model(&other_provider)] {
+    for boundary in [Boundary::Local, Boundary::Model(&other, None), Boundary::Model(&other_provider, None)] {
         let expanded = history::load(&db, &sid, boundary).unwrap();
         assert!(!expanded.iter().any(history::is_native_compaction));
         assert_eq!(texts(&expanded), vec!["original request", "continue"]);
@@ -206,6 +211,29 @@ fn a_native_window_replays_only_on_the_model_that_made_it() {
     // Model-neutral readers start at any compaction.
     let latest = history::load(&db, &sid, Boundary::Latest).unwrap();
     assert_eq!(latest.len(), 2);
+}
+
+// session-native.test.ts: "replays a native window only to the credential that recorded it" (2.6.4, #69851)
+#[test]
+fn a_native_window_replays_only_to_the_credential_that_recorded_it() {
+    let (db, sid) = setup();
+    let replays = |credential: Option<&str>| {
+        let model = model();
+        history::load(&db, &sid, Boundary::Model(&model, credential)).unwrap().iter().any(history::is_native_compaction)
+    };
+    user(&db, &sid, "before");
+    compact_with(&db, &sid, Some(window()), model(), None, Some("cred_recorded"));
+    user(&db, &sid, "after");
+    assert!(replays(Some("cred_recorded")));
+    // A request served by an environment key.
+    assert!(replays(None));
+    assert!(!replays(Some("cred_other")));
+    // A window recorded before credentials were.
+    compact(&db, &sid, Some(window()), model(), None);
+    assert!(replays(Some("cred_other")));
+    // The window keeps the credential that served it.
+    let latest = history::load(&db, &sid, Boundary::Latest).unwrap();
+    assert!(latest.iter().all(|m| !matches!(m, Message::Compaction(c) if matches!(&c.status, oc_schema::message::CompactionStatus::Completed { credential_id: Some(_), .. }))));
 }
 
 #[test]
@@ -218,7 +246,7 @@ fn falls_back_to_an_earlier_compatible_native_or_local_checkpoint() {
     user(&db, &sid, "after native");
     compact(&db, &sid, Some(window()), ModelRef { id: "other".into(), ..model() }, None);
 
-    let replayed = history::load(&db, &sid, Boundary::Model(&model())).unwrap();
+    let replayed = history::load(&db, &sid, Boundary::Model(&model(), None)).unwrap();
     assert_eq!(replayed.iter().map(Message::kind).collect::<Vec<_>>(), vec!["compaction", "user"]);
     assert!(history::is_native_compaction(&replayed[0]));
     let local = history::load(&db, &sid, Boundary::Local).unwrap();
@@ -232,7 +260,7 @@ fn skips_a_malformed_native_window_and_replays_the_history_before_it() {
     user(&db, &sid, "before");
     compact(&db, &sid, Some(json!({ "messages": [{ "role": "invalid", "content": [] }] })), model(), None);
     user(&db, &sid, "after");
-    let history = history::load(&db, &sid, Boundary::Model(&model())).unwrap();
+    let history = history::load(&db, &sid, Boundary::Model(&model(), None)).unwrap();
     assert_eq!(texts(&history), vec!["before", "after"]);
     let context = history::load(&db, &sid, Boundary::Latest).unwrap();
     assert_eq!(context.iter().map(Message::kind).collect::<Vec<_>>(), vec!["compaction", "user"]);
@@ -261,7 +289,7 @@ fn loads_and_replays_a_pre_v2_1_provider_context_checkpoint_with_pre_2_0_15_medi
         }),
     );
     user(&db, &sid, "continue");
-    let history = history::load(&db, &sid, Boundary::Model(&model())).unwrap();
+    let history = history::load(&db, &sid, Boundary::Model(&model(), None)).unwrap();
     assert!(history.iter().any(history::is_native_compaction));
     let lowered = to_llm_messages(&history, &model(), None);
     assert_eq!(lowered[0].role, Role::User);
@@ -279,7 +307,7 @@ fn system_messages_before_a_native_checkpoint_are_superseded() {
     compact(&db, &sid, Some(window()), model(), None);
     store(&db, &sid, "system", json!({ "time": { "created": 0 }, "text": "newest instructions" }));
     user(&db, &sid, "continue");
-    let replayed = history::load(&db, &sid, Boundary::Model(&model())).unwrap();
+    let replayed = history::load(&db, &sid, Boundary::Model(&model(), None)).unwrap();
     assert_eq!(replayed.iter().map(Message::kind).collect::<Vec<_>>(), vec!["compaction", "system", "user"]);
     let expanded = history::load(&db, &sid, Boundary::Local).unwrap();
     assert_eq!(expanded.iter().map(Message::kind).collect::<Vec<_>>(), vec!["user", "system", "user"]);
@@ -339,7 +367,7 @@ fn history_from_the_latest_completed_compaction_matches_the_full_transcript_cut_
             .iter()
             .rposition(|m| matches!(m, Message::Compaction(c) if matches!(c.status, oc_schema::message::CompactionStatus::Completed { .. })))
             .unwrap_or(0);
-        let history = history::load(&db, &sid, Boundary::Model(&model())).unwrap();
+        let history = history::load(&db, &sid, Boundary::Model(&model(), None)).unwrap();
         assert_eq!(texts(&history), texts(&all[start..]), "{name}");
     }
 }
@@ -355,7 +383,7 @@ fn history_never_decodes_rows_before_the_latest_compaction_or_its_kept_tail() {
     for id in &earlier {
         db.with(|c| c.execute("UPDATE session_message SET data = json('{}') WHERE id = ?", [id])).unwrap();
     }
-    let history = history::load(&db, &sid, Boundary::Model(&model())).unwrap();
+    let history = history::load(&db, &sid, Boundary::Model(&model(), None)).unwrap();
     assert_eq!(history.len(), 2);
     assert_eq!(kept(&history[0]), "[User]: Kept question");
     assert!(matches!(&history[1], Message::User { text, .. } if text == "After"));

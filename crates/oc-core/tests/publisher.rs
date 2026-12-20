@@ -28,6 +28,7 @@ async fn setup() -> (Bus, String, Arc<Publisher>, tempfile::TempDir) {
             session_id: session.clone(),
             agent: "build".into(),
             model: ModelRef { id: "m".into(), provider_id: "p".into(), variant: None },
+            credential_id: None,
             provider_metadata_key: "p".into(),
             started: 1,
             assistant_message_id: oc_schema::id::message(),

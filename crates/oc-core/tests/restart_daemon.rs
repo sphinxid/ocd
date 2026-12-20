@@ -122,6 +122,7 @@ async fn shell_commands_kept_by_the_daemon_are_taken_back() {
             assistant_message_id: "msg_assistant".into(),
             agent: "build".into(),
             model,
+            credential_id: None,
             snapshot: None,
             started: 1,
         })

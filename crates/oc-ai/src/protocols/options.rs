@@ -85,15 +85,39 @@ pub fn resolve_object(po: Option<&Object>) -> ResponsesOptions {
     out
 }
 
-/// OpenAI provider default provider options (`providers/openai-options.ts`).
-pub fn openai_default_provider_options(model_id: &str) -> Object {
+/// Models the bundled OpenAI catalog (`providers/catalog/openai.json`, responses then chat-completions) marks
+/// `reasoning.supported: false`; only these skip GPT-5's reasoning defaults (2.6.4, #70203).
+const OPENAI_REASONING_UNSUPPORTED: &[&str] = &[
+    "gpt-4.1",
+    "gpt-4.1-mini",
+    "gpt-4o",
+    "gpt-4o-2024-08-06",
+    "gpt-4o-2024-11-20",
+    "gpt-4o-mini",
+    "gpt-5-search-api",
+    "gpt-audio",
+    "gpt-audio-1.5",
+    "gpt-audio-mini",
+];
+
+/// Whether the bundled OpenAI catalog marks this model's reasoning unsupported.
+pub fn openai_catalog_reasoning_unsupported(model_id: &str) -> bool {
+    OPENAI_REASONING_UNSUPPORTED.contains(&model_id)
+}
+
+/// OpenAI provider default provider options (`providers/openai-options.ts`). Since 2.6.4 (#70203) GPT-5's defaults
+/// no longer ask for `include: ["reasoning.encrypted_content"]` (variants still do), and a model whose catalog
+/// capabilities say reasoning is unsupported gets none.
+pub fn openai_default_provider_options(model_id: &str, reasoning_unsupported: bool) -> Object {
     let mut out = Object::new();
     out.insert("store".into(), Value::Bool(false));
+    if reasoning_unsupported {
+        return out;
+    }
     let id = model_id.to_lowercase();
     if id.contains("gpt-5") && !id.contains("gpt-5-chat") && !id.contains("gpt-5-pro") {
         out.insert("reasoningEffort".into(), Value::String("medium".into()));
         out.insert("reasoningSummary".into(), Value::String("auto".into()));
-        out.insert("include".into(), serde_json::json!(["reasoning.encrypted_content"]));
     }
     out
 }
