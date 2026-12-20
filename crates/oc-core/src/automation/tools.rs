@@ -1,5 +1,5 @@
-//! The automation tools (`core/src/tool/plugin/automation.ts`, plugin `opencode.tool.automation`): `create`, `list`,
-//! `pause`, `resume` and `delete` in their own `automation` namespace (2.4.1; registry IDs `automation_create`, ...),
+//! The automation tools (`core/src/tool/plugin/automation.ts`, plugin `opencode.tool.automation`): `create`, `update`
+//! (2.6.4), `list`, `pause`, `resume` and `delete` in their own `automation` namespace (2.4.1; registry IDs `automation_create`, ...),
 //! through Code Mode. They act only on automations in the calling session's project, and each
 //! call rechecks config where that session lives, since a request keeps the tools it started
 //! with after a config reload.
@@ -12,7 +12,7 @@ use oc_tools::tool::{DefinitionContext, ErrorCause, Namespace, ToolOptions};
 use oc_tools::{Registry, Tool, ToolContext, ToolDefinition, ToolError, ToolResult};
 use serde_json::{Map, Value, json};
 
-use super::{AutomationError, Automations, CreateInput, Invocation, ListInput, time};
+use super::{AutomationError, Automations, CreateInput, Invocation, ListInput, UpdateInput, time};
 
 /// The tools' JSON Schemas as upstream's `definition` emits them (`scripts/automation-schemas.ts`).
 static SCHEMAS: LazyLock<Vec<(String, Value, Value)>> = LazyLock::new(|| {
@@ -31,13 +31,14 @@ static SCHEMAS: LazyLock<Vec<(String, Value, Value)>> = LazyLock::new(|| {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Create,
+    Update,
     List,
     Pause,
     Resume,
     Delete,
 }
 
-const KINDS: [Kind; 5] = [Kind::Create, Kind::List, Kind::Pause, Kind::Resume, Kind::Delete];
+const KINDS: [Kind; 6] = [Kind::Create, Kind::Update, Kind::List, Kind::Pause, Kind::Resume, Kind::Delete];
 
 /// The tools' namespace.
 pub const NAMESPACE: &str = "automation";
@@ -69,6 +70,7 @@ impl Kind {
     fn name(self) -> &'static str {
         match self {
             Kind::Create => "create",
+            Kind::Update => "update",
             Kind::List => "list",
             Kind::Pause => "pause",
             Kind::Resume => "resume",
@@ -80,6 +82,7 @@ impl Kind {
     fn id(self) -> &'static str {
         match self {
             Kind::Create => "automation_create",
+            Kind::Update => "automation_update",
             Kind::List => "automation_list",
             Kind::Pause => "automation_pause",
             Kind::Resume => "automation_resume",
@@ -92,7 +95,8 @@ impl Kind {
             Kind::Create => {
                 "Create an automation that runs a prompt, a Code Mode script, or a shell command once at a set time, on an interval, on a cron, or when an MCP server sends an event."
             }
-            Kind::List => "List this project's automations with their status and next run, and the current time.",
+            Kind::Update => "Update an automation in place; omitted fields stay unchanged.",
+            Kind::List => "List this project's automations.",
             Kind::Pause => "Pause an automation. It keeps its settings and does not run until resumed.",
             Kind::Resume => {
                 "Resume a paused automation. A missed `at` runs once; repeating timers resume at their next slot. Event watches request replay from their saved cursor."
@@ -102,12 +106,12 @@ impl Kind {
     }
 }
 
-/// The five tools (`editor.add` in the plugin's tool transform).
+/// The six tools (`editor.add` in the plugin's tool transform).
 pub fn tools(automations: &Arc<Automations>) -> Vec<Arc<dyn Tool>> {
     KINDS.into_iter().map(|kind| Arc::new(AutomationTool { kind, automations: automations.clone() }) as Arc<dyn Tool>).collect()
 }
 
-/// Registers the namespace and the five tools at the end of `registry` (tests; the runner inserts them in plugin order).
+/// Registers the namespace and the six tools at the end of `registry` (tests; the runner inserts them in plugin order).
 pub fn register(registry: &mut Registry, automations: &Arc<Automations>) {
     let _ = registry.namespace(namespace());
     for tool in tools(automations) {
@@ -144,13 +148,22 @@ pub fn view(info: &Value) -> Value {
     };
     // Small fields before the large action and output (2.4.1).
     let mut out = Map::new();
-    for key in ["id", "name", "trigger", "tz", "status"] {
+    for key in ["id", "name"] {
+        out.insert(key.into(), info[key].clone());
+    }
+    if let Some(v) = info.get("sessionID") {
+        out.insert("sessionID".into(), v.clone());
+    }
+    for key in ["trigger", "tz", "status"] {
         out.insert(key.into(), info[key].clone());
     }
     for key in ["nextDueAt", "expires"] {
         if let Some(v) = local(key) {
             out.insert(key.into(), v);
         }
+    }
+    if let Some(v) = info.get("timeout") {
+        out.insert("timeout".into(), v.clone());
     }
     out.insert("runCount".into(), info["runCount"].clone());
     if let Some(v) = local("lastRunAt") {
@@ -213,7 +226,13 @@ pub fn summary(view: &Value) -> String {
     if let Some(expires) = view.get("expires").and_then(Value::as_str).filter(|n| !n.is_empty()) {
         parts.push(format!("expires {expires}"));
     }
+    if let Some(timeout) = view.get("timeout").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+        parts.push(format!("timeout {timeout}"));
+    }
     parts.push(action);
+    if let Some(session) = view.get("sessionID").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        parts.push(format!("created by {session}"));
+    }
     if let Some(output) = view.get("lastOutput").and_then(Value::as_str).filter(|o| !o.is_empty()) {
         parts.push(format!("output: {}", Value::from(clip(output))));
     }
@@ -225,7 +244,7 @@ fn text(content: String) -> Vec<ToolContent> {
     vec![ToolContent::Text { text: content }]
 }
 
-/// `changed(verb)`: what a tool returns for the automation it created, paused or resumed.
+/// `changed(verb)`: what a tool returns for the automation it created, updated, paused or resumed.
 fn changed(verb: &str, info: Value) -> ToolResult {
     let view = view(&info);
     let content = format!("{verb}: {}", summary(&view));
@@ -260,6 +279,11 @@ impl AutomationTool {
                 request.directory = None;
                 let info = self.automations.create(request, Some(&Invocation::of(ctx))).await?;
                 Ok(changed("Created", info))
+            }
+            Kind::Update => {
+                self.owned(&id, session).await?;
+                let info = self.automations.update(UpdateInput::from_value(&id, &input), Some(&Invocation::of(ctx))).await?;
+                Ok(changed("Updated", info))
             }
             Kind::List => {
                 let caller = self.caller(session).await?;
@@ -321,7 +345,7 @@ impl Tool for AutomationTool {
         use oc_tools::validate::{Flavor, Issue, PathSegment, validate};
         let schema = self.definition(&DefinitionContext::default()).input_schema;
         let mut issues = validate(&schema, input, Flavor::Effect);
-        if self.kind != Kind::Create {
+        if !matches!(self.kind, Kind::Create | Kind::Update) {
             return issues;
         }
         for (field, identifier) in [("trigger", "Automation.Trigger"), ("action", "Automation.ActionInput")] {

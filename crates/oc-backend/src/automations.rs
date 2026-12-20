@@ -10,11 +10,11 @@
 use std::sync::{Arc, Weak};
 
 use futures::future::BoxFuture;
-use oc_core::automation::{AutomationError, CreateInput, ListInput};
+use oc_core::automation::{AutomationError, CreateInput, ListInput, UpdateInput};
 use oc_server::generated as api;
 use oc_server::ApiError;
 use rusqlite::OptionalExtension;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::engine::Engine;
 use crate::util::{defect, from_json};
@@ -23,43 +23,56 @@ use crate::util::{defect, from_json};
 pub const AUTOMATIONS_DISABLED: &str = oc_core::automation::DISABLED;
 /// What the machine routes answer while the `machines` flag is off (2.4.5 `handlers/machine.ts` `requireEnabled`).
 pub const MACHINES_DISABLED: &str = crate::machines::DISABLED;
-/// `sessions.prompt` for an automation run: the session API's prompt (plugin activation, the `session.prompt` hook,
-/// admission and the wake), delivered as a steer.
+/// `sessions.synthetic` for an automation (2.6.4, #71388): a run's handoff or a pause notice, admitted as a synthetic
+/// steer that wakes the session unless it has a revert staged. No `session.prompt` hook runs and nothing is titled.
 struct EnginePrompter(Weak<Engine>);
 
 impl oc_core::automation::Prompter for EnginePrompter {
-    fn prompt(&self, session_id: String, id: String, text: String, metadata: Map<String, Value>) -> BoxFuture<'static, Result<(), AutomationError>> {
+    fn admit(&self, notice: oc_core::automation::Notice) -> BoxFuture<'static, Result<(), AutomationError>> {
         let engine = self.0.upgrade();
         Box::pin(async move {
             let other = |e: String| AutomationError::Other(e);
             let engine = engine.ok_or_else(|| other("The server is shutting down".into()))?;
-            let session = engine.session(&session_id).map_err(|e| other(e.to_string()))?;
-            // A new admission needs the session's location (`instances.provide(session)`); one already admitted or
-            // delivered is reconciled without it.
-            let known = engine
-                .app
-                .db
-                .with(|c| {
-                    c.query_row("SELECT 1 FROM session_inbox WHERE id = ?1 UNION ALL SELECT 1 FROM session_message WHERE id = ?1", [&id], |_| Ok(()))
-                        .optional()
-                })
-                .ok()
-                .flatten()
-                .is_some();
-            if !known && !std::path::Path::new(&session.location.directory).is_dir() {
-                return Err(AutomationError::DirectoryNotFound(session.location.directory));
+            let session = engine.app.sessions.get(&notice.session_id).map_err(|e| match e {
+                oc_core::session::SessionError::NotFound(id) => AutomationError::SessionNotFound(id),
+                other => AutomationError::Other(other.to_string()),
+            })?;
+            // A run's handoff is checked in the session's location (`instances.provide(target)`); one already
+            // admitted or delivered is reconciled without it.
+            if let Some(id) = &notice.id {
+                let known = engine
+                    .app
+                    .db
+                    .with(|c| {
+                        c.query_row("SELECT 1 FROM session_inbox WHERE id = ?1 UNION ALL SELECT 1 FROM session_message WHERE id = ?1", [id], |_| Ok(()))
+                            .optional()
+                    })
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if !known && !std::path::Path::new(&session.location.directory).is_dir() {
+                    return Err(AutomationError::DirectoryNotFound(session.location.directory));
+                }
             }
-            let body = api::SessionPromptBody {
-                id: Some(id),
-                text,
-                files: None,
-                agents: None,
-                skills: None,
-                metadata: Some(from_json(Value::Object(metadata)).map_err(|e| other(e.to_string()))?),
-                delivery: Some(from_json(Value::String("steer".into())).map_err(|e| other(e.to_string()))?),
-                resume: None,
-            };
-            engine.prompt(&session_id, body).await.map(|_| ()).map_err(|e| other(e.to_string()))
+            // A run's handoff is admitted in the target's location; a pause notice outside any.
+            let located = notice.id.is_some();
+            let admission = engine.app.sessions.synthetic(
+                &notice.session_id,
+                notice.id,
+                notice.text,
+                Some(notice.description),
+                Some(notice.metadata),
+                Some(oc_schema::event::Delivery::Steer),
+            );
+            let admitted = if located { admission.await } else { oc_core::bus::without_location_async(admission).await };
+            admitted.map_err(|e| match e {
+                oc_core::session::SessionError::NotFound(id) => AutomationError::SessionNotFound(id),
+                other => AutomationError::Other(other.to_string()),
+            })?;
+            if engine.app.sessions.get(&notice.session_id).is_ok_and(|s| s.revert.is_none()) {
+                engine.wake(&notice.session_id, oc_core::inbox::Scope::Input);
+            }
+            Ok(())
         })
     }
 
@@ -136,6 +149,23 @@ impl Engine {
         match oc_core::permission::unattended(Vec::new(), self.automations.create(input, None)).await {
             Ok(value) => info(value),
             Err(AutomationError::Invalid(message)) => Err(invalid(message)),
+            Err(AutomationError::Disabled) => Err(disabled()),
+            Err(AutomationError::Blocked(message)) | Err(AutomationError::Corrected(message)) => Err(ApiError::forbidden(message)),
+            Err(AutomationError::SessionNotFound(id)) => Err(ApiError::session_not_found(&id)),
+            Err(other) => Err(defect(other.message())),
+        }
+    }
+
+    /// `update` (2.6.4, #69833): asks are settled unattended, as for `create`.
+    pub async fn automation_update(&self, id: &str, payload: &api::AutomationUpdatePayload) -> Result<api::AutomationInfo, ApiError> {
+        let input = UpdateInput::from_value(id, &serde_json::to_value(payload).map_err(defect)?);
+        if let Some(directory) = self.automations.row(id).map(|row| row.directory) {
+            self.automation_boot(&directory).await;
+        }
+        match oc_core::permission::unattended(Vec::new(), self.automations.update(input, None)).await {
+            Ok(value) => info(value),
+            Err(AutomationError::Invalid(message)) => Err(invalid(message)),
+            Err(AutomationError::NotFound(_)) => Err(ApiError::automation_not_found(id)),
             Err(AutomationError::Disabled) => Err(disabled()),
             Err(AutomationError::Blocked(message)) | Err(AutomationError::Corrected(message)) => Err(ApiError::forbidden(message)),
             Err(AutomationError::SessionNotFound(id)) => Err(ApiError::session_not_found(&id)),

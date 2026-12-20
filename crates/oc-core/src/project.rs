@@ -434,6 +434,58 @@ mod tests {
             assert_eq!(result.vcs.unwrap().kind(), "git");
         }
 
+        /// session-create.test.ts "follows the directory's project identity established after creation" (2.6.4, #69585): the
+        /// automations under a directory follow it into the project it resolves to, keeping `time_updated`.
+        #[tokio::test]
+        async fn moves_automations_under_a_resolved_directory_into_its_project() {
+            if std::process::Command::new("git").arg("--version").output().is_err() {
+                return;
+            }
+            let (_dir, root) = tmp();
+            let directory = root.join("repo");
+            std::fs::create_dir_all(directory.join("packages/app")).unwrap();
+            run("git", &directory, &["init", "-q"]);
+            let bus = crate::bus::Bus::new(oc_storage::Database::memory().unwrap());
+            let unborn = resolve(&directory).await;
+            super::super::persist(&bus, &unborn).unwrap();
+            let rows = [
+                ("aut_nested", directory.join("packages/app")),
+                ("aut_root", directory.clone()),
+                ("aut_sibling", root.join("repo-other")),
+            ];
+            bus.db()
+                .with(|c| {
+                    for (id, dir) in &rows {
+                        c.execute(
+                            "INSERT INTO automation (id, project_id, directory, name, trigger, tz, action, time_created, time_updated) \
+                             VALUES (?1, ?2, ?3, ?1, '{\"type\":\"at\",\"at\":\"2030-01-01T00:00:00Z\"}', 'UTC', '{\"type\":\"prompt\",\"prompt\":\"Run\"}', 1, 7)",
+                            rusqlite::params![id, unborn.id, dir.display().to_string()],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let identity = ["-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"];
+            run("git", &directory, &[&identity[..], &["commit", "-q", "--allow-empty", "-m", "root"]].concat());
+            let project = resolve(&directory).await;
+            assert_ne!(project.id, unborn.id);
+            super::super::persist(&bus, &project).unwrap();
+            let moved: Vec<(String, String, i64)> = bus
+                .db()
+                .with(|c| {
+                    let mut s = c.prepare("SELECT id, project_id, time_updated FROM automation ORDER BY id")?;
+                    let r = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect();
+                    r
+                })
+                .unwrap();
+            assert_eq!(
+                moved,
+                [("aut_nested", &project.id), ("aut_root", &project.id), ("aut_sibling", &unborn.id)]
+                    .map(|(id, project)| (id.to_string(), project.clone(), 7))
+                    .to_vec()
+            );
+        }
+
         #[tokio::test]
         async fn identifies_by_the_cached_id_or_the_first_root_changeset() {
             if !have_hg() {
@@ -742,6 +794,20 @@ fn worktree_resolved(
                     "UPDATE session_v2 SET project_id = ?, path = ? WHERE id = ?",
                     params![project_id, rel.display().to_string().replace('\\', "/"), sid],
                 )?;
+            }
+            // Automations follow the same way, or every run fails because its session moved to another project
+            // (2.6.4, #69585). Their `time_updated` stays as it was.
+            let sql = format!("SELECT id, directory FROM automation WHERE project_id IN ({placeholders}) AND directory >= ? AND directory <= ?");
+            let mut s = c.prepare(&sql)?;
+            let upper = format!("{directory}\u{ffff}");
+            let params = candidates.iter().map(String::as_str).chain([directory, upper.as_str()]);
+            let automations: Vec<(String, String)> =
+                s.query_map(rusqlite::params_from_iter(params), |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            for (aid, dir) in automations {
+                if Path::new(&dir).strip_prefix(directory).is_err() {
+                    continue;
+                }
+                c.execute("UPDATE automation SET project_id = ? WHERE id = ?", params![project_id, aid])?;
             }
         }
         c.execute(

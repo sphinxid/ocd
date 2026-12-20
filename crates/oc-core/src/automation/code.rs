@@ -19,12 +19,12 @@ use oc_schema::types::{Effect, PermissionRule, SessionInfo};
 use super::{AutomationError, Automations, Invocation, matches_author};
 use crate::permission::{AssertInput, PermissionError};
 
-pub const TIMEOUT_MS: u64 = 30_000;
 const MAX_OUTPUT_BYTES: usize = 32 * 1024;
 
-/// `CODE_LIMITS`: 30 s and 32 KB of output; no tool call cap since 2.4.1 (#65236).
+/// `CODE_LIMITS`: 32 KB of output; no tool call cap since 2.4.1 (#65236), and no time cap since 2.6.4 (#69595): an
+/// automation's own `timeout` limits a run.
 pub fn code_limits() -> ExecutionLimits {
-    ExecutionLimits { timeout_ms: Some(TIMEOUT_MS as f64), max_tool_calls: None, max_output_bytes: Some(MAX_OUTPUT_BYTES as f64) }
+    ExecutionLimits { timeout_ms: None, max_tool_calls: None, max_output_bytes: Some(MAX_OUTPUT_BYTES as f64) }
 }
 
 /// `boundedOutput(text)`: at most 32 KB of UTF-8, cut at a character and marked with `…`.
@@ -50,7 +50,8 @@ pub fn handoff_output(delivery: &str, logs: Option<&str>) -> String {
 
 /// Tools that must not receive an unattended grant from an automation. Shell, renames and worktrees may (2.4.1,
 /// #65217): an approval for a code action covers its own program only.
-pub const FORBIDDEN_TOOLS: [&str; 5] = ["automation.create", "automation.pause", "automation.resume", "automation.delete", "opencode.session.move"];
+pub const FORBIDDEN_TOOLS: [&str; 6] =
+    ["automation.create", "automation.update", "automation.pause", "automation.resume", "automation.delete", "opencode.session.move"];
 
 /// `VALUE_TRUNCATED`: how Code Mode's notice ends when it replaces a value over the output limit.
 fn value_truncated() -> String {
@@ -65,6 +66,8 @@ pub struct RunInput {
     pub state: Value,
     pub now: i64,
     pub runs: i64,
+    /// The automation's `timeout`, a duration. No limit when unset.
+    pub timeout: Option<String>,
     /// The event an event trigger fired on (`AutomationEvent.input`: `{id, timestamp, data}`).
     pub event: Option<Value>,
 }
@@ -248,7 +251,7 @@ pub async fn authorize(
     if let Some(invocation) = invocation
         && !matches_author(session, env.agent.as_ref().map(|a| a.id.as_str()), invocation)
     {
-        return Err(AutomationError::Invalid("Create the automation with the session's current agent".into()));
+        return Err(AutomationError::Invalid("Use the session's current agent for the automation".into()));
     }
     let actions = resolve_capabilities(&env, &scanned)
         .await
@@ -370,16 +373,13 @@ pub fn decode_result(value: &Value) -> Result<(Option<Value>, bool, Option<Send>
     Ok((map.get("state").cloned(), done, send))
 }
 
-/// `run`: runs the program once under the permissions authorized at creation, in `directory`. Plugin activation
-/// counts toward the time cap.
+/// `run`: runs the program once under the permissions authorized at creation, in `directory`. A timeout, if set,
+/// covers the program only, not plugin activation or connecting MCP servers.
 pub async fn run(automations: &Automations, session: &SessionInfo, action: &Value, input: RunInput, directory: &str) -> Result<Outcome, AutomationError> {
     if !std::path::Path::new(directory).is_dir() {
         return Err(AutomationError::DirectoryNotFound(directory.to_string()));
     }
-    match tokio::time::timeout(Duration::from_millis(TIMEOUT_MS), run_once(automations, session, action, input, directory)).await {
-        Ok(outcome) => outcome,
-        Err(_) => Ok(Outcome::failed(format!("Timed out after {TIMEOUT_MS}ms"))),
-    }
+    run_once(automations, session, action, input, directory).await
 }
 
 async fn run_once(automations: &Automations, session: &SessionInfo, action: &Value, input: RunInput, directory: &str) -> Result<Outcome, AutomationError> {
@@ -426,11 +426,18 @@ async fn run_once(automations: &Automations, session: &SessionInfo, action: &Val
     }
     let mut globals: Vec<(String, Value)> = bindings.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     globals.push(("input".into(), Value::Object(bindings)));
-    let result = crate::permission::unattended(
+    let program = crate::permission::unattended(
         unattended,
         engine.run_check(&env, session, &agent.id, &input.message_id, code, &paths, globals, &rules, code_limits()),
-    )
-    .await;
+    );
+    let limit = input.timeout.as_deref().and_then(super::time::duration_millis);
+    let result = match limit {
+        None => program.await,
+        Some(ms) => match tokio::time::timeout(Duration::from_millis(ms.max(0.0) as u64), program).await {
+            Ok(result) => result,
+            Err(_) => return Ok(Outcome::failed(super::timed_out(input.timeout.as_deref().unwrap_or_default()))),
+        },
+    };
     let output = |logs: Option<&Vec<String>>| logs.filter(|l| !l.is_empty()).map(|l| bounded_output(&l.join("\n")));
     match result {
         ExecResult::Failure { error, logs, .. } => {

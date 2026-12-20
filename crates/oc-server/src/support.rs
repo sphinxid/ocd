@@ -115,6 +115,11 @@ pub fn de_double_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserial
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
+/// An optional JSON value whose explicit `null` is kept (`Some(Value::Null)`), unlike a missing key (`None`).
+pub fn de_present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
 /// An optional record keyed by a non-empty string (`Record(NonEmptyString, V)`): an empty key is an excess key, dropped
 /// before its value is decoded.
 pub fn de_opt_map_nonempty_keys<'de, D: Deserializer<'de>, V: serde::de::DeserializeOwned>(

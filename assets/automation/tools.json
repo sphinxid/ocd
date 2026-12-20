@@ -25,7 +25,8 @@
          "description": "An instant with an offset, a wall-clock time in tz such as \"2026-10-27T09:00\", or \"in 10 minutes\"."
         },
         "tz": {
-         "type": "string"
+         "type": "string",
+         "description": "IANA time zone. Defaults to the configured timezone, then the server's local zone."
         }
        },
        "required": [
@@ -48,7 +49,8 @@
          "description": "A duration such as \"90 seconds\", \"5 minutes\" or \"2 hours\"."
         },
         "tz": {
-         "type": "string"
+         "type": "string",
+         "description": "IANA time zone. Defaults to the configured timezone, then the server's local zone."
         }
        },
        "required": [
@@ -70,7 +72,8 @@
          "type": "string"
         },
         "tz": {
-         "type": "string"
+         "type": "string",
+         "description": "IANA time zone. Defaults to the configured timezone, then the server's local zone."
         }
        },
        "required": [
@@ -167,7 +170,8 @@
            ],
            "additionalProperties": false
           }
-         ]
+         ],
+         "description": "Where the prompt goes: { session: \"ses_...\" }, or { subagent: \"<agent>\", model?: \"providerID/modelID\" | \"providerID/modelID#variant\" } to start a new child of the creating Session each run (model overrides the agent's and creating Session's). Defaults to the creating Session."
         }
        },
        "required": [
@@ -190,7 +194,9 @@
          "minLength": 1,
          "description": "Code Mode JavaScript run on each trigger with no model (32 KB output cap). Call tools statically as tools.<ns>.<tool>(...) or tools[\"ns-name\"].tool(...); each is authorized once at creation to run unattended. A shell command still running at its timeout is stopped and the call throws; it never moves to the background. Receives input = { state, now, runs, args } (also globals): state starts null, now is epoch ms, runs counts earlier runs. Event triggers also receive input.event = { id, timestamp, data }; data follows the event type's payloadSchema. Return nothing, or { state?, done?, send? }. JSON state is kept for the next run; done: true stops. lastOutput shows the delivery target and any logs. Return at most one send per run. { send: { prompt } } steers the creating session; { send: { prompt, to: { subagent, model? } } } starts a permitted child that does not report back, where model \"providerID/modelID\" (or \"providerID/modelID#variant\") picks the child's model. No session IDs. Omit send to stay quiet. A rejected send commits neither state nor done. Example code string: if (runs < 2) return; return { done: true, send: { prompt: \"Three checks elapsed. Review the build.\" } }"
         },
-        "args": {}
+        "args": {
+         "description": "JSON passed to every run as input.args."
+        }
        },
        "required": [
         "type",
@@ -223,7 +229,15 @@
      "description": "What it does: { type: \"prompt\", prompt, to? } sends a prompt; { type: \"code\", code, args? } runs Code Mode; { type: \"shell\", command } runs a fixed shell command."
     },
     "expires": {
-     "type": "string"
+     "type": "string",
+     "description": "When it stops for good: an instant, a wall-clock time in tz, or \"in 8 hours\"."
+    },
+    "timeout": {
+     "type": "string",
+     "description": "Max run duration for code and shell only, like \"10 minutes\" (no limit if unset)."
+    },
+    "state": {
+     "description": "Initial JSON state (`input.state` for code actions). Defaults to `null`."
     }
    },
    "required": [
@@ -243,6 +257,10 @@
     "name": {
      "type": "string"
     },
+    "sessionID": {
+     "type": "string",
+     "pattern": "^ses"
+    },
     "trigger": {
      "anyOf": [
       {
@@ -259,7 +277,8 @@
          "description": "An instant with an offset, a wall-clock time in tz such as \"2026-10-27T09:00\", or \"in 10 minutes\"."
         },
         "tz": {
-         "type": "string"
+         "type": "string",
+         "description": "IANA time zone. Defaults to the configured timezone, then the server's local zone."
         }
        },
        "required": [
@@ -282,7 +301,8 @@
          "description": "A duration such as \"90 seconds\", \"5 minutes\" or \"2 hours\"."
         },
         "tz": {
-         "type": "string"
+         "type": "string",
+         "description": "IANA time zone. Defaults to the configured timezone, then the server's local zone."
         }
        },
        "required": [
@@ -304,7 +324,8 @@
          "type": "string"
         },
         "tz": {
-         "type": "string"
+         "type": "string",
+         "description": "IANA time zone. Defaults to the configured timezone, then the server's local zone."
         }
        },
        "required": [
@@ -358,6 +379,568 @@
      "type": "string"
     },
     "expires": {
+     "type": "string"
+    },
+    "timeout": {
+     "type": "string"
+    },
+    "runCount": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "string",
+       "enum": [
+        "Infinity",
+        "-Infinity",
+        "NaN"
+       ]
+      }
+     ]
+    },
+    "lastRunAt": {
+     "type": "string"
+    },
+    "lastOutcome": {
+     "type": "string",
+     "enum": [
+      "fired",
+      "late",
+      "skipped",
+      "disabled",
+      "failed",
+      "expired"
+     ]
+    },
+    "action": {
+     "anyOf": [
+      {
+       "type": "object",
+       "properties": {
+        "type": {
+         "type": "string",
+         "enum": [
+          "prompt"
+         ]
+        },
+        "prompt": {
+         "type": "string"
+        },
+        "to": {
+         "anyOf": [
+          {
+           "type": "object",
+           "properties": {
+            "session": {
+             "type": "string",
+             "pattern": "^ses"
+            },
+            "subagent": {
+             "not": {}
+            },
+            "model": {
+             "not": {}
+            }
+           },
+           "required": [
+            "session"
+           ],
+           "additionalProperties": false
+          },
+          {
+           "type": "object",
+           "properties": {
+            "subagent": {
+             "type": "string"
+            },
+            "session": {
+             "not": {}
+            },
+            "model": {
+             "type": "string",
+             "pattern": "^[^/#]+\\/[^#]+(?:#[^#]+)?$",
+             "description": "A model written \"providerID/modelID\", or \"providerID/modelID#variant\" to include a variant."
+            }
+           },
+           "required": [
+            "subagent"
+           ],
+           "additionalProperties": false
+          }
+         ]
+        }
+       },
+       "required": [
+        "type",
+        "prompt",
+        "to"
+       ],
+       "additionalProperties": false
+      },
+      {
+       "type": "object",
+       "properties": {
+        "type": {
+         "type": "string",
+         "enum": [
+          "code"
+         ]
+        },
+        "code": {
+         "type": "string"
+        },
+        "args": {}
+       },
+       "required": [
+        "type",
+        "code"
+       ],
+       "additionalProperties": false
+      },
+      {
+       "type": "object",
+       "properties": {
+        "type": {
+         "type": "string",
+         "enum": [
+          "shell"
+         ]
+        },
+        "command": {
+         "type": "string",
+         "minLength": 1
+        }
+       },
+       "required": [
+        "type",
+        "command"
+       ],
+       "additionalProperties": false
+      }
+     ]
+    },
+    "lastOutput": {
+     "type": "string"
+    },
+    "state": {}
+   },
+   "required": [
+    "id",
+    "name",
+    "trigger",
+    "tz",
+    "status",
+    "runCount",
+    "action"
+   ],
+   "additionalProperties": false
+  }
+ },
+ {
+  "name": "automation_update",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string",
+     "pattern": "^aut_",
+     "description": "Automation id from automation.list."
+    },
+    "name": {
+     "type": "string",
+     "minLength": 1,
+     "description": "A short label shown in lists."
+    },
+    "trigger": {
+     "anyOf": [
+      {
+       "type": "object",
+       "properties": {
+        "type": {
+         "type": "string",
+         "enum": [
+          "at"
+         ]
+        },
+        "at": {
+         "type": "string",
+         "description": "An instant with an offset, a wall-clock time in tz such as \"2026-10-27T09:00\", or \"in 10 minutes\"."
+        },
+        "tz": {
+         "type": "string",
+         "description": "IANA time zone. Defaults to the configured timezone, then the server's local zone."
+        }
+       },
+       "required": [
+        "type",
+        "at"
+       ],
+       "additionalProperties": false
+      },
+      {
+       "type": "object",
+       "properties": {
+        "type": {
+         "type": "string",
+         "enum": [
+          "every"
+         ]
+        },
+        "every": {
+         "type": "string",
+         "description": "A duration such as \"90 seconds\", \"5 minutes\" or \"2 hours\"."
+        },
+        "tz": {
+         "type": "string",
+         "description": "IANA time zone. Defaults to the configured timezone, then the server's local zone."
+        }
+       },
+       "required": [
+        "type",
+        "every"
+       ],
+       "additionalProperties": false
+      },
+      {
+       "type": "object",
+       "properties": {
+        "type": {
+         "type": "string",
+         "enum": [
+          "cron"
+         ]
+        },
+        "cron": {
+         "type": "string"
+        },
+        "tz": {
+         "type": "string",
+         "description": "IANA time zone. Defaults to the configured timezone, then the server's local zone."
+        }
+       },
+       "required": [
+        "type",
+        "cron"
+       ],
+       "additionalProperties": false
+      },
+      {
+       "type": "object",
+       "properties": {
+        "type": {
+         "type": "string",
+         "enum": [
+          "event"
+         ]
+        },
+        "server": {
+         "type": "string",
+         "minLength": 1
+        },
+        "event": {
+         "type": "string",
+         "minLength": 1
+        },
+        "args": {
+         "type": "object"
+        }
+       },
+       "required": [
+        "type",
+        "server",
+        "event"
+       ],
+       "additionalProperties": false
+      }
+     ],
+     "description": "When it runs: { type: \"at\", at: \"in 20 minutes\" | \"2026-10-27T09:00\" }, { type: \"every\", every: \"1 hour\" } or { type: \"cron\", cron: \"0 9 * * 1-5\" }, each with an optional tz. Or { type: \"event\", server, event, args? } for a connected MCP server advertising push delivery."
+    },
+    "action": {
+     "anyOf": [
+      {
+       "type": "object",
+       "properties": {
+        "type": {
+         "type": "string",
+         "enum": [
+          "prompt"
+         ]
+        },
+        "prompt": {
+         "type": "string",
+         "minLength": 1,
+         "description": "The message the target Session receives, with enough context to act on it without this conversation."
+        },
+        "to": {
+         "anyOf": [
+          {
+           "type": "object",
+           "properties": {
+            "session": {
+             "type": "string",
+             "pattern": "^ses"
+            },
+            "subagent": {
+             "not": {}
+            },
+            "model": {
+             "not": {}
+            }
+           },
+           "required": [
+            "session"
+           ],
+           "additionalProperties": false
+          },
+          {
+           "type": "object",
+           "properties": {
+            "subagent": {
+             "type": "string"
+            },
+            "session": {
+             "not": {}
+            },
+            "model": {
+             "type": "string",
+             "pattern": "^[^/#]+\\/[^#]+(?:#[^#]+)?$",
+             "description": "A model written \"providerID/modelID\", or \"providerID/modelID#variant\" to include a variant."
+            }
+           },
+           "required": [
+            "subagent"
+           ],
+           "additionalProperties": false
+          }
+         ],
+         "description": "Where the prompt goes: { session: \"ses_...\" }, or { subagent: \"<agent>\", model?: \"providerID/modelID\" | \"providerID/modelID#variant\" } to start a new child of the creating Session each run (model overrides the agent's and creating Session's). Defaults to the creating Session."
+        }
+       },
+       "required": [
+        "type",
+        "prompt"
+       ],
+       "additionalProperties": false
+      },
+      {
+       "type": "object",
+       "properties": {
+        "type": {
+         "type": "string",
+         "enum": [
+          "code"
+         ]
+        },
+        "code": {
+         "type": "string",
+         "minLength": 1,
+         "description": "Code Mode JavaScript run on each trigger with no model (32 KB output cap). Call tools statically as tools.<ns>.<tool>(...) or tools[\"ns-name\"].tool(...); each is authorized once at creation to run unattended. A shell command still running at its timeout is stopped and the call throws; it never moves to the background. Receives input = { state, now, runs, args } (also globals): state starts null, now is epoch ms, runs counts earlier runs. Event triggers also receive input.event = { id, timestamp, data }; data follows the event type's payloadSchema. Return nothing, or { state?, done?, send? }. JSON state is kept for the next run; done: true stops. lastOutput shows the delivery target and any logs. Return at most one send per run. { send: { prompt } } steers the creating session; { send: { prompt, to: { subagent, model? } } } starts a permitted child that does not report back, where model \"providerID/modelID\" (or \"providerID/modelID#variant\") picks the child's model. No session IDs. Omit send to stay quiet. A rejected send commits neither state nor done. Example code string: if (runs < 2) return; return { done: true, send: { prompt: \"Three checks elapsed. Review the build.\" } }"
+        },
+        "args": {
+         "description": "JSON passed to every run as input.args."
+        }
+       },
+       "required": [
+        "type",
+        "code"
+       ],
+       "additionalProperties": false
+      },
+      {
+       "type": "object",
+       "properties": {
+        "type": {
+         "type": "string",
+         "enum": [
+          "shell"
+         ]
+        },
+        "command": {
+         "type": "string",
+         "minLength": 1,
+         "description": "The fixed shell command to run on each trigger without a model."
+        }
+       },
+       "required": [
+        "type",
+        "command"
+       ],
+       "additionalProperties": false
+      }
+     ],
+     "description": "What it does: { type: \"prompt\", prompt, to? } sends a prompt; { type: \"code\", code, args? } runs Code Mode; { type: \"shell\", command } runs a fixed shell command."
+    },
+    "expires": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "boolean",
+       "enum": [
+        false
+       ]
+      }
+     ],
+     "description": "When it stops for good: an instant, a wall-clock time in tz, \"in 8 hours\", or false to remove."
+    },
+    "timeout": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "boolean",
+       "enum": [
+        false
+       ]
+      }
+     ],
+     "description": "Max run duration for code and shell only, like \"10 minutes\", or false to remove."
+    },
+    "state": {}
+   },
+   "required": [
+    "id"
+   ],
+   "additionalProperties": false
+  },
+  "outputSchema": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string",
+     "pattern": "^aut_"
+    },
+    "name": {
+     "type": "string"
+    },
+    "sessionID": {
+     "type": "string",
+     "pattern": "^ses"
+    },
+    "trigger": {
+     "anyOf": [
+      {
+       "type": "object",
+       "properties": {
+        "type": {
+         "type": "string",
+         "enum": [
+          "at"
+         ]
+        },
+        "at": {
+         "type": "string",
+         "description": "An instant with an offset, a wall-clock time in tz such as \"2026-10-27T09:00\", or \"in 10 minutes\"."
+        },
+        "tz": {
+         "type": "string",
+         "description": "IANA time zone. Defaults to the configured timezone, then the server's local zone."
+        }
+       },
+       "required": [
+        "type",
+        "at"
+       ],
+       "additionalProperties": false
+      },
+      {
+       "type": "object",
+       "properties": {
+        "type": {
+         "type": "string",
+         "enum": [
+          "every"
+         ]
+        },
+        "every": {
+         "type": "string",
+         "description": "A duration such as \"90 seconds\", \"5 minutes\" or \"2 hours\"."
+        },
+        "tz": {
+         "type": "string",
+         "description": "IANA time zone. Defaults to the configured timezone, then the server's local zone."
+        }
+       },
+       "required": [
+        "type",
+        "every"
+       ],
+       "additionalProperties": false
+      },
+      {
+       "type": "object",
+       "properties": {
+        "type": {
+         "type": "string",
+         "enum": [
+          "cron"
+         ]
+        },
+        "cron": {
+         "type": "string"
+        },
+        "tz": {
+         "type": "string",
+         "description": "IANA time zone. Defaults to the configured timezone, then the server's local zone."
+        }
+       },
+       "required": [
+        "type",
+        "cron"
+       ],
+       "additionalProperties": false
+      },
+      {
+       "type": "object",
+       "properties": {
+        "type": {
+         "type": "string",
+         "enum": [
+          "event"
+         ]
+        },
+        "server": {
+         "type": "string",
+         "minLength": 1
+        },
+        "event": {
+         "type": "string",
+         "minLength": 1
+        },
+        "args": {
+         "type": "object"
+        }
+       },
+       "required": [
+        "type",
+        "server",
+        "event"
+       ],
+       "additionalProperties": false
+      }
+     ]
+    },
+    "tz": {
+     "type": "string"
+    },
+    "status": {
+     "type": "string",
+     "enum": [
+      "active",
+      "paused",
+      "done"
+     ]
+    },
+    "nextDueAt": {
+     "type": "string"
+    },
+    "expires": {
+     "type": "string"
+    },
+    "timeout": {
      "type": "string"
     },
     "runCount": {
@@ -539,6 +1122,10 @@
        "name": {
         "type": "string"
        },
+       "sessionID": {
+        "type": "string",
+        "pattern": "^ses"
+       },
        "trigger": {
         "anyOf": [
          {
@@ -555,7 +1142,8 @@
             "description": "An instant with an offset, a wall-clock time in tz such as \"2026-10-27T09:00\", or \"in 10 minutes\"."
            },
            "tz": {
-            "type": "string"
+            "type": "string",
+            "description": "IANA time zone. Defaults to the configured timezone, then the server's local zone."
            }
           },
           "required": [
@@ -578,7 +1166,8 @@
             "description": "A duration such as \"90 seconds\", \"5 minutes\" or \"2 hours\"."
            },
            "tz": {
-            "type": "string"
+            "type": "string",
+            "description": "IANA time zone. Defaults to the configured timezone, then the server's local zone."
            }
           },
           "required": [
@@ -600,7 +1189,8 @@
             "type": "string"
            },
            "tz": {
-            "type": "string"
+            "type": "string",
+            "description": "IANA time zone. Defaults to the configured timezone, then the server's local zone."
            }
           },
           "required": [
@@ -654,6 +1244,9 @@
         "type": "string"
        },
        "expires": {
+        "type": "string"
+       },
+       "timeout": {
         "type": "string"
        },
        "runCount": {
@@ -843,6 +1436,10 @@
     "name": {
      "type": "string"
     },
+    "sessionID": {
+     "type": "string",
+     "pattern": "^ses"
+    },
     "trigger": {
      "anyOf": [
       {
@@ -859,7 +1456,8 @@
          "description": "An instant with an offset, a wall-clock time in tz such as \"2026-10-27T09:00\", or \"in 10 minutes\"."
         },
         "tz": {
-         "type": "string"
+         "type": "string",
+         "description": "IANA time zone. Defaults to the configured timezone, then the server's local zone."
         }
        },
        "required": [
@@ -882,7 +1480,8 @@
          "description": "A duration such as \"90 seconds\", \"5 minutes\" or \"2 hours\"."
         },
         "tz": {
-         "type": "string"
+         "type": "string",
+         "description": "IANA time zone. Defaults to the configured timezone, then the server's local zone."
         }
        },
        "required": [
@@ -904,7 +1503,8 @@
          "type": "string"
         },
         "tz": {
-         "type": "string"
+         "type": "string",
+         "description": "IANA time zone. Defaults to the configured timezone, then the server's local zone."
         }
        },
        "required": [
@@ -958,6 +1558,9 @@
      "type": "string"
     },
     "expires": {
+     "type": "string"
+    },
+    "timeout": {
      "type": "string"
     },
     "runCount": {
@@ -1139,6 +1742,10 @@
     "name": {
      "type": "string"
     },
+    "sessionID": {
+     "type": "string",
+     "pattern": "^ses"
+    },
     "trigger": {
      "anyOf": [
       {
@@ -1155,7 +1762,8 @@
          "description": "An instant with an offset, a wall-clock time in tz such as \"2026-10-27T09:00\", or \"in 10 minutes\"."
         },
         "tz": {
-         "type": "string"
+         "type": "string",
+         "description": "IANA time zone. Defaults to the configured timezone, then the server's local zone."
         }
        },
        "required": [
@@ -1178,7 +1786,8 @@
          "description": "A duration such as \"90 seconds\", \"5 minutes\" or \"2 hours\"."
         },
         "tz": {
-         "type": "string"
+         "type": "string",
+         "description": "IANA time zone. Defaults to the configured timezone, then the server's local zone."
         }
        },
        "required": [
@@ -1200,7 +1809,8 @@
          "type": "string"
         },
         "tz": {
-         "type": "string"
+         "type": "string",
+         "description": "IANA time zone. Defaults to the configured timezone, then the server's local zone."
         }
        },
        "required": [
@@ -1254,6 +1864,9 @@
      "type": "string"
     },
     "expires": {
+     "type": "string"
+    },
+    "timeout": {
      "type": "string"
     },
     "runCount": {

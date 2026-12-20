@@ -114,6 +114,23 @@ async fn manages_automations_when_enabled_and_honors_automations_false() {
     assert_eq!(ids(&a.list("").await.1), vec![id.clone()]);
     assert_eq!(tag(&a.list("?directory=relative").await.1), "InvalidRequestError");
     assert_eq!(a.req("GET", &format!("/api/experimental/automation/{id}"), None).await.1["data"]["id"], id);
+    // PATCH updates it in place (2.6.4, #69833).
+    let uri = format!("/api/experimental/automation/{id}");
+    let (status, updated) = a.req("PATCH", &uri, Some(json!({ "trigger": { "type": "every", "every": "2 hours" }, "state": { "seen": 1 } }))).await;
+    assert_eq!(status, 200, "{updated}");
+    let updated = updated["data"].clone();
+    assert_eq!((&updated["id"], &updated["name"], &updated["runCount"]), (&json!(id), &json!("build"), &json!(0)));
+    assert_eq!(updated["trigger"], json!({ "type": "every", "every": "2 hours" }));
+    assert_eq!(updated["state"], json!({ "seen": 1 }));
+    assert_eq!(updated["expires"], info["expires"]);
+    let (status, cleared) = a.req("PATCH", &uri, Some(json!({ "expires": false, "state": null }))).await;
+    assert_eq!(status, 200, "{cleared}");
+    assert!(cleared["data"].get("expires").is_none(), "{cleared}");
+    assert!(cleared["data"].get("state").is_none(), "{cleared}");
+    let (status, body) = a.req("PATCH", &uri, Some(json!({ "trigger": { "type": "every", "every": "soon" } }))).await;
+    assert_eq!((status, body), (400, json!({ "_tag": "InvalidRequestError", "message": "Invalid duration: soon", "kind": "automation" })));
+    let (status, body) = a.req("PATCH", "/api/experimental/automation/aut_missing", Some(json!({ "name": "x" }))).await;
+    assert_eq!((status, tag(&body)), (404, "AutomationNotFoundError"));
     assert_eq!(a.req("POST", &format!("/api/experimental/automation/{id}/pause"), None).await.1["data"]["status"], "paused");
     assert_eq!(a.req("POST", &format!("/api/experimental/automation/{id}/resume"), None).await.1["data"]["status"], "active");
     assert_eq!(a.req("DELETE", &format!("/api/experimental/automation/{id}"), None).await.0, 204);
@@ -151,6 +168,8 @@ async fn manages_automations_when_enabled_and_honors_automations_false() {
     a.engine.runner.as_ref().unwrap().reload_location(&enabled.display().to_string()).await.unwrap();
     assert_eq!(a.list("").await.1, json!({ "data": [] }));
     let (status, body) = a.req("GET", &format!("/api/experimental/automation/{}", standalone["id"].as_str().unwrap()), None).await;
+    assert_eq!((status, tag(&body)), (403, "ForbiddenError"));
+    let (status, body) = a.req("PATCH", &format!("/api/experimental/automation/{}", standalone["id"].as_str().unwrap()), Some(json!({ "name": "x" }))).await;
     assert_eq!((status, tag(&body)), (403, "ForbiddenError"));
     let (status, body) = a.create(json!({ "sessionID": session, "name": "x", "trigger": hourly(), "action": { "type": "prompt", "prompt": "ping" } })).await;
     assert_eq!((status, body), (403, json!({ "_tag": "ForbiddenError", "message": "Automations are disabled. Set automations to true in config to enable them." })));
@@ -193,7 +212,7 @@ async fn the_automation_command_follows_the_flag() {
     let names: Vec<&str> = commands["data"].as_array().unwrap().iter().filter_map(|c| c["name"].as_str()).collect();
     assert!(names.contains(&"automation"), "{names:?}");
     let command = commands["data"].as_array().unwrap().iter().find(|c| c["name"] == "automation").unwrap();
-    assert_eq!(command["description"], "create an automation, or list, pause, resume and delete this project's automations");
+    assert_eq!(command["description"], "create an automation, or list, update, pause, resume and delete this project's automations");
     write(&a.cwd, json!({ "automations": false }));
     a.engine.runner.as_ref().unwrap().reload_location(&a.cwd.display().to_string()).await.unwrap();
     // The server drops its location services when it sees the reload's `config.updated` on the bus, in a task of its

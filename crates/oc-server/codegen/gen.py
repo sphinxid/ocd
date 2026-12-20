@@ -184,6 +184,10 @@ DOUBLE_OPTION = {
     ("ConfigPatchExperimental", "env_secrets"),
 }
 
+# Optional JSON properties where an explicit `null` differs from leaving the key out: an automation update's `state`
+# (2.6.4) replaces the saved state, and `null` resets it.
+PRESENT_NULL = {("Automation.UpdatePayload", "state")}
+
 # Optional + nullable properties upstream's encoder writes as `null` when there is no value: a blob page's
 # `cursor.previous` and `cursor.next` (2.4.5) on an empty page.
 ALWAYS_NULL = {("BlobListResponseCursor", "previous"), ("BlobListResponseCursor", "next")}
@@ -571,6 +575,12 @@ class Gen:
                 attrs.append("default")
                 attrs.append('skip_serializing_if = "Option::is_none"')
                 attrs.append('deserialize_with = "crate::support::de_double_option"')
+            elif not is_req and (ctx, pname) in PRESENT_NULL:
+                assert ty == "serde_json::Value", (ctx, pname, ty)
+                ty = f"Option<{ty}>"
+                attrs.append("default")
+                attrs.append('skip_serializing_if = "Option::is_none"')
+                attrs.append('deserialize_with = "crate::support::de_present"')
             elif not is_req and (ctx, pname) in ALWAYS_NULL:
                 assert ty.startswith("Option<"), (ctx, pname, ty)
                 attrs.append("default")

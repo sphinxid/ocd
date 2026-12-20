@@ -15,16 +15,26 @@
 //! its place in `event_position` (`{agent, cursor}`), so a restart, or another process taking the lease, resumes from
 //! the last committed cursor. Like a timer, a watch where automations are off stays active and is checked again an
 //! hour later, starting from now when it reopens. Watches a 2.3.1 process created in the same database run here too.
+//!
+//! 2.6.4: an automation is updated in place ([`Automations::update`]), keeping its id, owning session, run count and
+//! state, and authorized again only when its action or trigger changes (#69833, #71556). Each row is decoded into a
+//! [`lifecycle::Record`] and changed only through the pure transitions of [`lifecycle`] inside one transaction
+//! (#70111), so a run in flight records against the automation as an edit left it (#70050, #70091). Code and shell
+//! runs take an optional `timeout` (the `automation.timeout` column) in place of the fixed 30 s code cap (#69595).
+//! Each due automation runs in a task of its own, at most four at a time, so a stuck run holds only its own
+//! automation (#68471). A run hands off its prompt as a synthetic notice (#71388), and an automatic pause tells the
+//! owning session (#70144).
 
 pub mod code;
 pub mod event;
+pub mod lifecycle;
 pub mod shell;
 pub mod time;
 pub mod tools;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -40,23 +50,15 @@ use oc_storage::Database;
 
 use crate::permission::{AssertInput, PermissionError, Source};
 
+use lifecycle::{Claim, Definition, Expires, Note, Outcome, Plan, Record, Run, Tag};
+
 pub use time::Zone;
 
 const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
 const MIN_PROMPT_INTERVAL: f64 = MINUTE as f64;
 const MIN_CODE_INTERVAL: f64 = 15_000.0;
-/// A run this far past its due time is marked late.
-const LATE_AFTER: i64 = MINUTE;
-
-tokio::task_local! {
-    /// Set while `runNow` runs an automation: a manual run is due now and leaves the schedule alone.
-    static MANUAL: bool;
-}
-
-fn manual() -> bool {
-    MANUAL.try_with(|m| *m).unwrap_or(false)
-}
+use lifecycle::LATE_AFTER;
 
 /// The loop re-reads the table at least this often, so clock jumps and missed doorbells are caught.
 pub const MAX_SLEEP: i64 = 30_000;
@@ -66,7 +68,8 @@ pub const LEADER_TTL: i64 = 2 * MAX_SLEEP;
 const DISABLED_RETRY: i64 = HOUR;
 /// How long an automation whose prompt failed waits before trying again.
 const FAILED_RETRY: i64 = 5 * MINUTE;
-const TICK_CONCURRENCY: usize = 4;
+/// How many scheduled runs this process works on at once (`RUN_CONCURRENCY`, 2.6.4 #68471).
+const RUN_CONCURRENCY: usize = 4;
 
 /// `Automation.DisabledError`'s message.
 pub const DISABLED: &str = "Automations are disabled. Set automations to true in config to enable them.";
@@ -78,7 +81,7 @@ pub const DEFAULT_ENABLED: bool = true;
 /// The `/automation` command template (`plugin/command/automation.txt`).
 pub const COMMAND_TEMPLATE: &str = include_str!("../../../../assets/prompt/command/automation.txt");
 pub const COMMAND: &str = "automation";
-pub const COMMAND_DESCRIPTION: &str = "create an automation, or list, pause, resume and delete this project's automations";
+pub const COMMAND_DESCRIPTION: &str = "create an automation, or list, update, pause, resume and delete this project's automations";
 pub const PLUGIN_ID: &str = "opencode.tool.automation";
 
 /// `Automation.runSessionID`: the child session a `{subagent}` run starts, derived from the run so a retry adopts it.
@@ -180,6 +183,11 @@ pub struct CreateInput {
     pub trigger: Value,
     pub action: Value,
     pub expires: Option<String>,
+    /// The run time limit for code and shell, a duration (2.6.4); `false` only reaches here past a schema check, and
+    /// is refused.
+    pub timeout: Option<Value>,
+    /// The initial JSON state (2.6.4); `null` when left out.
+    pub state: Option<Value>,
 }
 
 impl CreateInput {
@@ -193,7 +201,49 @@ impl CreateInput {
             trigger: input.get("trigger").cloned().unwrap_or(Value::Null),
             action: input.get("action").cloned().unwrap_or(Value::Null),
             expires: text("expires"),
+            timeout: input.get("timeout").cloned(),
+            state: input.get("state").cloned(),
         }
+    }
+}
+
+/// `Automation.UpdateInput` (2.6.4, #69833): changes to automation `id`. Fields left out stay as they are; `false`
+/// removes an expiry or timeout, and a `state` of `null` resets it.
+#[derive(Debug, Clone, Default)]
+pub struct UpdateInput {
+    pub id: String,
+    pub name: Option<String>,
+    pub trigger: Option<Value>,
+    pub action: Option<Value>,
+    pub expires: Option<Value>,
+    pub timeout: Option<Value>,
+    pub state: Option<Value>,
+}
+
+impl UpdateInput {
+    /// From an `Automation.Update` JSON object (already checked against its schema): a key that is present, `null`
+    /// included, is a change.
+    pub fn from_value(id: &str, input: &Value) -> UpdateInput {
+        let get = |k: &str| input.get(k).cloned();
+        UpdateInput {
+            id: id.to_string(),
+            name: input.get("name").and_then(Value::as_str).map(String::from),
+            trigger: get("trigger"),
+            action: get("action"),
+            expires: get("expires"),
+            timeout: get("timeout"),
+            state: get("state"),
+        }
+    }
+}
+
+/// An expiry or timeout as given: left out keeps it, `false` removes it.
+fn removable(value: Option<&Value>) -> Expires {
+    match value {
+        None => Expires::Keep,
+        Some(Value::Bool(false)) => Expires::Remove,
+        Some(Value::String(s)) => Expires::Set(s.clone()),
+        Some(other) => Expires::Set(other.to_string()),
     }
 }
 
@@ -264,6 +314,8 @@ pub struct Row {
     pub last_message_id: Option<String>,
     pub last_outcome: Option<String>,
     pub last_output: Option<String>,
+    /// The run time limit as given, a duration string (2.6.4, migration 77). `None` means no limit.
+    pub timeout: Option<String>,
     /// The loop leaves a due row alone until then, e.g. while its location has automations turned off.
     pub retry_at: Option<i64>,
     /// Code action state persisted across runs; `null` is stored as SQL NULL.
@@ -276,7 +328,7 @@ pub struct Row {
 
 const COLUMNS: &str = "id, project_id, session_id, directory, name, \"trigger\", tz, action, status, next_due_at, expires_at, \
      run_count, failures, last_run_at, last_message_id, last_outcome, last_output, retry_at, state, event_position, \
-     time_created, time_updated";
+     time_created, time_updated, timeout";
 
 fn json_column(text: Option<String>) -> Option<Value> {
     text.and_then(|t| serde_json::from_str(&t).ok())
@@ -307,7 +359,38 @@ impl Row {
             event_position: json_column(r.get(19)?).filter(|v| !v.is_null()),
             time_created: r.get(20)?,
             time_updated: r.get(21)?,
+            timeout: r.get(22)?,
         })
+    }
+
+    /// Every column's value, in [`COLUMNS`] order.
+    fn values(&self) -> Vec<Sql> {
+        let opt_text = |v: &Option<String>| v.clone().map(Sql::Text).unwrap_or(Sql::Null);
+        vec![
+            text(&self.id),
+            text(&self.project_id),
+            opt_text(&self.session_id),
+            text(&self.directory),
+            text(&self.name),
+            Sql::Text(self.trigger.to_string()),
+            text(&self.tz),
+            Sql::Text(self.action.to_string()),
+            text(&self.status),
+            opt(self.next_due_at),
+            opt(self.expires_at),
+            Sql::Integer(self.run_count),
+            Sql::Integer(self.failures),
+            opt(self.last_run_at),
+            opt_text(&self.last_message_id),
+            opt_text(&self.last_outcome),
+            opt_text(&self.last_output),
+            opt(self.retry_at),
+            json_sql(&self.state),
+            self.event_position.as_ref().map(|p| Sql::Text(p.to_string())).unwrap_or(Sql::Null),
+            Sql::Integer(self.time_created),
+            Sql::Integer(self.time_updated),
+            opt_text(&self.timeout),
+        ]
     }
 
     pub fn trigger_type(&self) -> &str {
@@ -319,8 +402,8 @@ impl Row {
         self.info_running(false)
     }
 
-    /// `toInfo(row, running)`: `running: true` while a shell command or code run of this automation is in progress in
-    /// this process (2.4.6, #68521); absent otherwise.
+    /// `toInfo(row, running)`: `running: true` while a run of this automation is in progress in this process (2.4.6,
+    /// #68521); absent otherwise.
     pub fn info_running(&self, running: bool) -> Value {
         let mut out = Map::new();
         out.insert("id".into(), json!(self.id));
@@ -350,6 +433,9 @@ impl Row {
         if let Some(v) = &self.last_output {
             out.insert("lastOutput".into(), json!(v));
         }
+        if let Some(v) = &self.timeout {
+            out.insert("timeout".into(), json!(v));
+        }
         if running {
             out.insert("running".into(), json!(true));
         }
@@ -367,11 +453,6 @@ fn duration(value: &str) -> Result<f64, AutomationError> {
         Some(ms) if ms > 0.0 => Ok(ms),
         Some(_) => Err(AutomationError::Invalid(format!("Duration must be positive: {value}"))),
     }
-}
-
-/// Stored durations were validated on create.
-fn millis(value: &str) -> f64 {
-    time::duration_millis(value).unwrap_or(f64::NAN)
 }
 
 /// `/^in\s+(.+)$/i`: the duration of a relative time.
@@ -410,14 +491,14 @@ pub fn next_cron(cron: &time::Cron, now: i64) -> Option<i64> {
     }
 }
 
-/// `following(row, now)`: the first slot strictly after `now`, or `None` for `at`. Missed slots are skipped, so
-/// downtime runs once.
-pub fn following(trigger: &Value, tz: &str, next_due_at: Option<i64>, now: i64) -> Option<i64> {
+/// `following(trigger, tz, phase, now)`: the first slot strictly after `now`, or `None` for `at`. Missed slots are
+/// skipped, so downtime runs once; an `every` keeps the phase of `phase`.
+pub fn following_slot(trigger: &Value, tz: &str, phase: Option<i64>, now: i64) -> Option<i64> {
     match kind(trigger) {
         "every" => {
             // Keep the phase: skip every missed slot rather than running them in a burst.
-            let every = millis(trigger.get("every").and_then(Value::as_str).unwrap_or_default());
-            let due = next_due_at.unwrap_or(now) as f64;
+            let every = lifecycle::millis(trigger.get("every").and_then(Value::as_str).unwrap_or_default());
+            let due = phase.unwrap_or(now) as f64;
             let next = due + (((now as f64 - due) / every).floor() + 1.0) * every;
             next.is_finite().then_some(next as i64)
         }
@@ -430,20 +511,60 @@ pub fn following(trigger: &Value, tz: &str, next_due_at: Option<i64>, now: i64) 
     }
 }
 
-fn finished(expires_at: Option<i64>, next: Option<i64>) -> bool {
-    match next {
-        None => true,
-        Some(next) => expires_at.is_some_and(|e| next > e),
-    }
-}
-
-fn expired(expires_at: Option<i64>, now: i64) -> bool {
-    expires_at.is_some_and(|e| now > e)
-}
-
 /// `deliverySummary(sessionID, subagent?)`
 fn delivery_summary(session_id: &str, subagent: bool) -> String {
     format!("{} {session_id}", if subagent { "Started subagent" } else { "Prompted" })
+}
+
+/// `timedOut(timeout)`
+pub fn timed_out(timeout: &str) -> String {
+    format!("Timed out after {timeout}")
+}
+
+/// `defaultTarget(to, owner)`
+fn default_target(to: Option<&Value>, owner: Option<&SessionInfo>) -> Option<Value> {
+    match (to.filter(|t| !t.is_null()), owner) {
+        (Some(to), _) => Some(pick(to, &TARGET_KEYS)),
+        (None, Some(owner)) => Some(json!({ "session": owner.id })),
+        (None, None) => None,
+    }
+}
+
+/// `sameAction(next, previous, owner)`: whether an update supplies the same action as the stored definition, after
+/// defaults are applied. Every stored field is compared: when true the stored action is kept.
+fn same_action(next: &Value, previous: &Value, owner: Option<&SessionInfo>) -> bool {
+    if next == previous {
+        return true;
+    }
+    let s = |v: &Value, k: &str| v.get(k).cloned();
+    match kind(next) {
+        "code" => kind(previous) == "code" && s(next, "code") == s(previous, "code") && s(next, "args") == s(previous, "args"),
+        "shell" => kind(previous) == "shell" && s(next, "command") == s(previous, "command"),
+        "prompt" => {
+            if kind(previous) != "prompt" || s(next, "prompt") != s(previous, "prompt") {
+                return false;
+            }
+            let Some(to) = default_target(next.get("to"), owner) else { return false };
+            let was = previous.get("to").cloned().unwrap_or(Value::Null);
+            ["session", "subagent", "model"].iter().all(|k| to.get(*k) == was.get(*k))
+        }
+        _ => false,
+    }
+}
+
+/// `sameTrigger(next, previous)`: whether an update supplies the same trigger as the stored schedule.
+fn same_trigger(next: &Value, previous: &Value) -> bool {
+    if next == previous {
+        return true;
+    }
+    let keys: &[&str] = match kind(next) {
+        "at" => &["at", "tz"],
+        "every" => &["every", "tz"],
+        "cron" => &["cron", "tz"],
+        "event" => &["server", "event", "args"],
+        _ => return false,
+    };
+    kind(previous) == kind(next) && keys.iter().all(|k| next.get(*k) == previous.get(*k))
 }
 
 /// The location settings an automation follows (`settings(directory)`): config is per location, so an automation
@@ -461,10 +582,23 @@ impl Default for Settings {
     }
 }
 
-/// What the automation service needs from the server: admitting a prompt through the session API
-/// (`sessions.prompt`, which also wakes the session).
+/// A synthetic notice for a session (`sessions.synthetic`, 2.6.4): a run's handoff or a pause notice.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notice {
+    pub session_id: String,
+    /// A run's handoff is `msg_<automation>_<run>` (`_send` for a code action's prompt); a pause notice has none.
+    pub id: Option<String>,
+    pub text: String,
+    pub description: String,
+    pub metadata: Map<String, Value>,
+}
+
+/// What the automation service needs from the server.
 pub trait Prompter: Send + Sync {
-    fn prompt(&self, session_id: String, id: String, text: String, metadata: Map<String, Value>) -> BoxFuture<'static, Result<(), AutomationError>>;
+    /// `sessions.synthetic({ ..., delivery: "steer" })`: admits a synthetic notice into the session's inbox and wakes
+    /// the session unless it has a revert staged. A run's handoff (`id` set) is admitted in the session's location
+    /// (`instances.provide(target)`), so a missing folder fails it.
+    fn admit(&self, notice: Notice) -> BoxFuture<'static, Result<(), AutomationError>>;
     /// `execution.wake(sessionID)`
     fn wake(&self, session_id: &str);
     /// Boots the location of `directory` the way the server does on first use (reading its config boots it), before
@@ -548,12 +682,14 @@ impl Doorbell {
     }
 }
 
-#[derive(Default)]
-struct Lease {
-    leading: bool,
-    /// `leadership !== "unchecked"`: claim once on startup even with nothing active, since a finished automation
-    /// may have left a prompt pending.
-    checked: bool,
+/// `leadership`: `Unchecked` claims once on startup even with nothing active, since a finished automation may have
+/// left a prompt pending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Leadership {
+    #[default]
+    Unchecked,
+    Leader,
+    Follower,
 }
 
 /// `ListInput`
@@ -565,6 +701,37 @@ pub struct ListInput {
     pub directory: Option<String>,
 }
 
+/// A task kept by automation id (an entry of a `FiberMap`): it removes itself when it ends, by generation, so a newer
+/// task under the same id is left alone.
+struct Task {
+    generation: u64,
+    handle: tokio::task::AbortHandle,
+    /// Closes when the task has ended and cleaned up.
+    done: tokio::sync::watch::Receiver<()>,
+}
+
+/// Removes a task's entry from its map when the task ends or is aborted, and rings the doorbell (`Effect.ensuring`).
+struct Finish {
+    service: Weak<Automations>,
+    id: String,
+    generation: u64,
+    /// Dropped last, which tells a waiting `remove` that the task is gone.
+    _done: tokio::sync::watch::Sender<()>,
+}
+
+impl Drop for Finish {
+    fn drop(&mut self) {
+        let Some(service) = self.service.upgrade() else { return };
+        let mut runs = service.runs.lock();
+        if runs.get(&self.id).is_some_and(|task| task.generation == self.generation) {
+            runs.remove(&self.id);
+        }
+        drop(runs);
+        // The next slot may be sooner than the loop's wait, which was set before this run moved it.
+        service.doorbell.open();
+    }
+}
+
 /// The automation service (`Automation.Service`).
 pub struct Automations {
     db: Database,
@@ -573,14 +740,25 @@ pub struct Automations {
     prompter: OnceLock<Arc<dyn Prompter>>,
     doorbell: Doorbell,
     owner: String,
-    lease: Mutex<Lease>,
+    leadership: Mutex<Leadership>,
     clock: Clock,
     /// The running event watches, by automation (`watches`, a FiberMap).
     watches: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
-    /// This service, for the shell commands a run leaves running (forked in the service's scope).
+    /// The expiry each open watch waits for, so an update can move it without reopening the stream (2.6.4, #70091).
+    deadlines: Mutex<HashMap<String, Arc<tokio::sync::watch::Sender<Option<i64>>>>>,
+    /// Scheduled runs, one per automation, owned by leadership like watches (`runs`, 2.6.4 #68471).
+    runs: Mutex<HashMap<String, Task>>,
+    /// `slots`: at most [`RUN_CONCURRENCY`] scheduled runs at once.
+    slots: Arc<tokio::sync::Semaphore>,
+    /// The leader's lease heartbeat (`beat`), renewed for as long as this process leads.
+    beat: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Automations a Run now is running in this process (`manual`).
+    manual: Mutex<HashSet<String>>,
+    generation: AtomicU64,
+    /// This service, for the work a run leaves running (forked in the service's scope).
     this: Weak<Automations>,
-    /// Shell and code runs in progress in this process, by automation (`inflight`, 2.4.6, #68521). Counted, because a
-    /// timer slot can start before the previous command exits.
+    /// Runs in progress in this process, by automation (`inflight`, 2.4.6, #68521). Counted, because a timer slot can
+    /// start before the previous command exits.
     inflight: Arc<Mutex<HashMap<String, usize>>>,
 }
 
@@ -602,8 +780,6 @@ impl Drop for Running {
     }
 }
 
-type Values<'a> = Vec<(&'a str, Sql)>;
-
 fn text(v: &str) -> Sql {
     Sql::Text(v.to_string())
 }
@@ -614,6 +790,14 @@ fn opt(v: Option<i64>) -> Sql {
 
 fn json_sql(v: &Value) -> Sql {
     if v.is_null() { Sql::Null } else { Sql::Text(v.to_string()) }
+}
+
+/// A code action's outcome as it is recorded (`Completion`).
+#[derive(Debug, Clone, Default)]
+struct Completion {
+    note: Note,
+    state: Option<Value>,
+    failures: Option<lifecycle::Failures>,
 }
 
 impl Automations {
@@ -629,23 +813,30 @@ impl Automations {
             prompter: OnceLock::new(),
             doorbell: Doorbell::default(),
             owner: uuid::Uuid::new_v4().to_string(),
-            lease: Mutex::new(Lease::default()),
+            leadership: Mutex::new(Leadership::Unchecked),
             clock,
             watches: Mutex::new(HashMap::new()),
+            deadlines: Mutex::new(HashMap::new()),
+            runs: Mutex::new(HashMap::new()),
+            slots: Arc::new(tokio::sync::Semaphore::new(RUN_CONCURRENCY)),
+            beat: Mutex::new(None),
+            manual: Mutex::new(HashSet::new()),
+            generation: AtomicU64::new(0),
             this: this.clone(),
             inflight: Arc::default(),
         })
     }
 
-    /// Counts a shell or code run of automation `id` as in progress until the guard is dropped.
+    /// Counts a run of automation `id` as in progress until the guard is dropped.
     fn running(&self, id: &str) -> Running {
         *self.inflight.lock().entry(id.to_string()).or_insert(0) += 1;
         Running { inflight: self.inflight.clone(), id: id.to_string() }
     }
 
-    /// `info(row)`: `Automation.Info`, `running` while a shell or code run of it is in progress here.
-    fn info(&self, row: &Row) -> Value {
-        row.info_running(self.inflight.lock().contains_key(&row.id))
+    /// `info(record)`: `Automation.Info`, `running` while a run of it is in progress here.
+    fn info(&self, record: &Record) -> Value {
+        let running = self.inflight.lock().contains_key(&record.id);
+        lifecycle::encode(record).info_running(running)
     }
 
     pub fn set_engine(&self, engine: Weak<crate::runner::Engine>) {
@@ -727,7 +918,7 @@ impl Automations {
     }
 
     /// `visible(directory)`: whether automations in `directory` may be managed. An automation whose folder is gone
-    /// stays manageable, so it can be inspected and deleted.
+    /// stays manageable, so it can be inspected and deleted; its location is not booted (2.6.4, #72721).
     pub async fn visible(&self, directory: &str) -> bool {
         match self.settings(directory).await {
             Ok(settings) => settings.enabled,
@@ -735,15 +926,46 @@ impl Automations {
         }
     }
 
-    /// `findVisible(id)`: the row of an automation callers may manage: it exists and its directory has automations on.
-    async fn find_visible(&self, id: &str) -> Result<Row, AutomationError> {
-        self.find_visible_in(id, None).await
+    fn find_row(&self, id: &str) -> Result<Row, AutomationError> {
+        let row = self
+            .db
+            .with(|c| c.query_row(&format!("SELECT {COLUMNS} FROM automation WHERE id = ?"), [id], Row::read).optional())
+            .map_err(|e| AutomationError::Other(e.to_string()))?;
+        row.ok_or_else(|| AutomationError::NotFound(id.to_string()))
     }
 
-    /// `findVisible(id, projectID)` (2.4.3, #65986): also in `project_id` when given. Ownership is checked first, so
-    /// another project's config is never read.
-    async fn find_visible_in(&self, id: &str, project_id: Option<&str>) -> Result<Row, AutomationError> {
-        let row = self.find(id)?;
+    /// `decoded(row)`: no code path writes a row that doesn't decode, so one that doesn't is a defect.
+    fn decoded(row: &Row) -> Result<Record, AutomationError> {
+        lifecycle::decode(row).map_err(|reason| AutomationError::Defect(format!("Automation {} is stored in an invalid state: {reason}", row.id)))
+    }
+
+    /// `readable(rows)`: lists and the scheduler skip a row that doesn't decode, so one bad row doesn't stop the rest.
+    fn readable(rows: Vec<Row>) -> Vec<Record> {
+        rows.into_iter()
+            .filter_map(|row| match lifecycle::decode(&row) {
+                Ok(record) => Some(record),
+                Err(reason) => {
+                    tracing::warn!(automation = %row.id, reason = %reason, "automation skipped: stored in an invalid state");
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn find(&self, id: &str) -> Result<Record, AutomationError> {
+        Self::decoded(&self.find_row(id)?)
+    }
+
+    /// The row, if any (tests and the HTTP layer).
+    pub fn row(&self, id: &str) -> Option<Row> {
+        self.find_row(id).ok()
+    }
+
+    /// `findVisibleRow(id, projectID?)` (2.4.3, #65986): the row of an automation callers may manage: it exists, is in
+    /// `project_id` when given, and its directory has automations on. Ownership is checked first, so another
+    /// project's config is never read.
+    async fn find_visible_row(&self, id: &str, project_id: Option<&str>) -> Result<Row, AutomationError> {
+        let row = self.find_row(id)?;
         if project_id.is_some_and(|project| row.project_id != project) {
             return Err(AutomationError::NotFound(id.to_string()));
         }
@@ -753,48 +975,92 @@ impl Automations {
         Ok(row)
     }
 
-    fn find(&self, id: &str) -> Result<Row, AutomationError> {
-        let row = self
-            .db
-            .with(|c| c.query_row(&format!("SELECT {COLUMNS} FROM automation WHERE id = ?"), [id], Row::read).optional())
-            .map_err(|e| AutomationError::Other(e.to_string()))?;
-        row.ok_or_else(|| AutomationError::NotFound(id.to_string()))
+    async fn find_visible(&self, id: &str, project_id: Option<&str>) -> Result<Record, AutomationError> {
+        Self::decoded(&self.find_visible_row(id, project_id).await?)
     }
 
-    /// The row, if any (tests and the HTTP layer).
-    pub fn row(&self, id: &str) -> Option<Row> {
-        self.find(id).ok()
+    /// `transition(id, change)`: reads the automation, applies `change` to it and writes what it returns, in one
+    /// transaction, so nothing written since the caller read it is lost. `None` writes nothing.
+    fn transition(&self, id: &str, change: impl FnOnce(&Record) -> Result<Option<Record>, AutomationError>) -> Result<Option<Record>, AutomationError> {
+        let mut failed: Option<AutomationError> = None;
+        let result = self.db.immediate(|c| {
+            let row = c.query_row(&format!("SELECT {COLUMNS} FROM automation WHERE id = ?"), [id], Row::read).optional()?;
+            let Some(row) = row else { return Ok(None) };
+            let current = match Self::decoded(&row) {
+                Ok(current) => current,
+                Err(error) => {
+                    failed = Some(error);
+                    return Ok(None);
+                }
+            };
+            let next = match change(&current) {
+                Ok(Some(next)) => next,
+                Ok(None) => return Ok(None),
+                Err(error) => {
+                    failed = Some(error);
+                    return Ok(None);
+                }
+            };
+            let assignments: Vec<String> = COLUMNS.split(", ").skip(1).map(|column| format!("{column} = ?")).collect();
+            let mut params = lifecycle::encode(&next).values();
+            let id = params.remove(0);
+            params.push(id);
+            c.execute(&format!("UPDATE automation SET {} WHERE id = ?", assignments.join(", ")), rusqlite::params_from_iter(params))?;
+            Ok(Some(next))
+        });
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        result.map_err(|e| AutomationError::Defect(e.to_string()))
     }
 
-    /// `settle(row, values, {evenIfPaused})`: writes what came of running `row`, but only while its run_count is the
-    /// one that was read: if another process recorded a run since, as after a leader handoff mid-run, this write
-    /// would clobber its state or count the run twice. A pause that landed meanwhile wins too, except with
-    /// `even_if_paused`, for a run that already happened.
-    fn settle(&self, row: &Row, values: &[(&str, Sql)], even_if_paused: bool) {
-        let assignments: Vec<String> = values.iter().map(|(k, _)| format!("\"{k}\" = ?")).collect();
-        let status = if even_if_paused { "status != 'done'" } else { "status = 'active'" };
-        let sql = format!("UPDATE automation SET {} WHERE id = ? AND run_count = ? AND {status}", assignments.join(", "));
-        let mut params: Vec<Sql> = values.iter().map(|(_, v)| v.clone()).collect();
-        params.push(Sql::Text(row.id.clone()));
-        params.push(Sql::Integer(row.run_count));
-        if let Err(e) = self.db.with(|c| c.execute(&sql, rusqlite::params_from_iter(params))) {
-            tracing::error!(automation = %row.id, error = %e, "automation update failed");
+    /// `apply(id, change)`: [`Self::transition`] with a pure change; a storage failure is logged.
+    fn apply(&self, id: &str, change: impl FnOnce(&Record) -> Option<Record>) -> Option<Record> {
+        match self.transition(id, |current| Ok(change(current))) {
+            Ok(next) => next,
+            Err(error) => {
+                tracing::error!(automation = %id, error = %error, "automation update failed");
+                None
+            }
         }
     }
 
-    /// `pauseWith(row, now, reason)`
-    fn pause_with(&self, row: &Row, now: i64, reason: &str) {
-        self.settle(
-            row,
-            &[
-                ("status", text("paused")),
-                ("last_outcome", text("failed")),
-                ("last_output", text(reason)),
-                ("retry_at", Sql::Null),
-                ("time_updated", Sql::Integer(now)),
-            ],
-            true,
-        );
+    /// `settle(record, run, outcome)`
+    fn settle(&self, record: &Record, run: &Run, outcome: Outcome) -> Option<Record> {
+        self.apply(&record.id, |current| lifecycle::settle(current, run, &outcome))
+    }
+
+    /// `pauseWith(id, runCount, now, reason)`: pauses with the reason a run couldn't go on, unless another run was
+    /// recorded since `run_count`. An automatic pause of an active automation tells its owning session (2.6.4,
+    /// #70144).
+    async fn pause_with(&self, id: &str, run_count: i64, now: i64, reason: &str) -> Option<Record> {
+        let mut notify = false;
+        let paused = self.apply(id, |current| {
+            let next = lifecycle::pause(current, now, Some((run_count, reason)));
+            notify = next.is_some() && current.schedule.tag() == Tag::Active;
+            next
+        });
+        let paused = paused?;
+        let Some(session_id) = paused.session_id.clone().filter(|_| notify) else { return Some(paused) };
+        let mut automation = Map::new();
+        automation.insert("id".into(), json!(paused.id));
+        automation.insert("name".into(), json!(paused.name));
+        let mut metadata = Map::new();
+        metadata.insert("automation".into(), Value::Object(automation));
+        let notice = Notice {
+            session_id: session_id.clone(),
+            id: None,
+            text: format!("Automation \"{}\" ({}) paused{}", paused.name, paused.id, if reason.is_empty() { String::new() } else { format!(": {reason}") }),
+            description: format!("Automation \"{}\" paused", paused.name),
+            metadata,
+        };
+        if let Some(prompter) = self.prompter.get().cloned() {
+            match prompter.admit(notice).await {
+                Ok(()) | Err(AutomationError::SessionNotFound(_)) => {}
+                Err(error) => tracing::warn!(automation = %paused.id, session = %session_id, cause = %error, "automation pause notice failed"),
+            }
+        }
+        Some(paused)
     }
 
     fn pending(&self, message_id: &str) -> bool {
@@ -804,31 +1070,6 @@ impl Automations {
     fn wake(&self, session_id: &str) {
         if let Some(prompter) = self.prompter.get() {
             prompter.wake(session_id);
-        }
-    }
-
-    /// `advance(row, ended, done, event?)`: a successful run's cursor or next timer. A slow timer skips slots it missed
-    /// while running.
-    fn advance(row: &Row, ended: i64, done: bool, event: Option<&event::Message>) -> Values<'static> {
-        // A manual run leaves the schedule alone.
-        if manual() {
-            return if done { vec![("status", text("done")), ("next_due_at", Sql::Null)] } else { Vec::new() };
-        }
-        if let (Some(event), Some(Value::Object(position))) = (event, &row.event_position) {
-            let mut position = position.clone();
-            position.insert("cursor".into(), json!(event.cursor));
-            let mut values = Vec::new();
-            if done {
-                values.push(("status", text("done")));
-            }
-            values.push(("event_position", Sql::Text(Value::Object(position).to_string())));
-            return values;
-        }
-        let next = following(&row.trigger, &row.tz, row.next_due_at, ended);
-        if done || finished(row.expires_at, next) {
-            vec![("status", text("done")), ("next_due_at", Sql::Null)]
-        } else {
-            vec![("next_due_at", opt(next))]
         }
     }
 
@@ -856,16 +1097,18 @@ impl Automations {
         }
     }
 
-    /// `subagent(owner, id, invocation?, model?)`: the agent a run's child starts with, if `owner` could start it with the
-    /// subagent tool: not hidden, not primary-only, within the depth limit and already allowed in the owner's
-    /// current location. The tools authorized when the automation was created do not grant permission to start a
-    /// child. A `model` the target names is resolved here too, in the same location as the agent (2.4.6, #68503).
+    /// `subagent(owner, id, invocation?, model?, authorize)`: the agent a run's child starts with, if `owner` could
+    /// start it with the subagent tool: not hidden, not primary-only, within the depth limit and already allowed in
+    /// the owner's current location. The tools authorized when the automation was created do not grant permission to
+    /// start a child. A `model` the target names is resolved here too, in the same location as the agent (2.4.6,
+    /// #68503). An update that keeps the target validates it without asking again (`authorize` false, 2.6.4).
     async fn subagent(
         &self,
         owner: &SessionInfo,
         id: &str,
         invocation: Option<&Invocation>,
         model: Option<&str>,
+        authorize: bool,
     ) -> Result<(crate::agent::Agent, Option<ModelRef>), AutomationError> {
         let env = self.env(owner, &owner.location.directory).await?;
         if env.location.project.id != owner.project_id {
@@ -903,12 +1146,15 @@ impl Automations {
         if let Some(invocation) = invocation
             && !matches_author(owner, Some(&creator.id), invocation)
         {
-            return Err(AutomationError::Invalid("Create the automation with the session's current agent".into()));
+            return Err(AutomationError::Invalid("Use the session's current agent for the automation".into()));
         }
         let resolved = match model {
             None => None,
             Some(model) => Some(self.resolve_model(&env, model).await?),
         };
+        if !authorize {
+            return Ok((agent, resolved));
+        }
         let app = self.app().ok_or(AutomationError::Declined)?;
         let input = AssertInput {
             id: None,
@@ -933,27 +1179,32 @@ impl Automations {
         }
     }
 
-    /// `promptTarget(row, to)`: the session a prompt goes to; a `{subagent}` target starts this run's child.
-    async fn prompt_target(&self, row: &Row, to: &Value) -> Result<String, AutomationError> {
+    /// `promptTarget(record, run, to)`: the session a prompt goes to; a `{subagent}` target starts this run's child.
+    /// A closed Code Mode worker takes no new input (`requireOpen`).
+    async fn prompt_target(&self, record: &Record, run: &Run, to: &Value) -> Result<SessionInfo, AutomationError> {
+        let open = |session: SessionInfo| {
+            crate::session::Sessions::require_open(&session).map_err(|e| AutomationError::Other(e.to_string()))?;
+            Ok(session)
+        };
         if let Some(session) = to.get("session").and_then(Value::as_str) {
             let Some(target) = self.existing(session) else {
                 return Err(AutomationError::Invalid(format!("Target session {session} no longer exists")));
             };
-            if target.project_id != row.project_id {
+            if target.project_id != record.project_id {
                 return Err(AutomationError::Invalid(format!("Target session {session} moved to another project")));
             }
-            return Ok(target.id);
+            return open(target);
         }
         let subagent = to.get("subagent").and_then(Value::as_str).unwrap_or_default();
         // The child hangs off the creating session, so a run needs that session.
-        let Some(owner) = row.session_id.as_deref().and_then(|id| self.existing(id)) else {
+        let Some(owner) = record.session_id.as_deref().and_then(|id| self.existing(id)) else {
             return Err(AutomationError::Invalid("The session that created this automation no longer exists".into()));
         };
-        if owner.project_id != row.project_id {
+        if owner.project_id != record.project_id {
             return Err(AutomationError::Invalid("The session that created this automation moved to another project".into()));
         }
         let model = to.get("model").and_then(Value::as_str);
-        let (agent, model) = self.subagent(&owner, subagent, None, model).await?;
+        let (agent, model) = self.subagent(&owner, subagent, None, model, true).await?;
         let app = self.app().ok_or_else(|| AutomationError::Other("The server is shutting down".into()))?;
         // The id is derived from the run too, so a retry adopts the child it already started instead of leaking one.
         // Like the subagent tool's children it inherits the parent's location and permissions, but it reports to no
@@ -961,11 +1212,11 @@ impl Automations {
         let child = app
             .sessions
             .create(crate::session::CreateInput {
-                id: Some(run_session_id(&row.id, row.run_count + 1)),
+                id: Some(run_session_id(&record.id, run.run_count + 1)),
                 parent_id: Some(owner.id.clone()),
                 agent: Some(agent.id.clone()),
                 model: model.clone().or_else(|| agent.model.clone()).or_else(|| owner.model.clone()),
-                title: Some(row.name.clone()),
+                title: Some(record.name.clone()),
                 ..Default::default()
             })
             .await
@@ -980,7 +1231,7 @@ impl Automations {
         });
         if child.parent_id.as_deref() != Some(owner.id.as_str())
             || child.agent.as_deref() != Some(agent.id.as_str())
-            || child.project_id != row.project_id
+            || child.project_id != record.project_id
             || other_model
         {
             return Err(AutomationError::Invalid(format!("Run child {} has a different parent, agent, model or project", child.id)));
@@ -991,149 +1242,197 @@ impl Automations {
         if child.permissions != owner.permissions {
             return Err(AutomationError::Invalid(format!("Run child {} no longer matches the creator's permissions", child.id)));
         }
-        Ok(child.id)
+        open(child)
     }
 
-    /// `codeFailed(row, now, outcome, event?)` (2.4.3, #66422): a failed run is recorded and the schedule advances, as
-    /// the event cursor moves past the event; nothing retries it or pauses the automation.
-    fn code_failed(&self, row: &Row, error: &str, output: Option<&str>, event: Option<&event::Message>) {
+    /// `codeFailed(record, run, outcome)` (2.4.3, #66422): a failed run is recorded and the schedule advances, as the
+    /// event cursor moves past the event; nothing retries it or pauses the automation.
+    fn code_failed(&self, record: &Record, run: &Run, error: &str, output: Option<&str>) {
         let ended = self.clock.now();
         // Preserve the diagnostic even when logs alone would fill the budget.
         let reason = match output {
             None => error.to_string(),
             Some(output) => format!("{error}\n{output}"),
         };
-        let mut values: Values<'static> = vec![
-            ("failures", Sql::Integer(row.failures + 1)),
-            ("last_outcome", text("failed")),
-            ("last_output", Sql::Text(code::bounded_output(&reason))),
-            ("retry_at", Sql::Null),
-        ];
-        values.extend(Self::advance(row, ended, false, event));
-        values.push(("time_updated", Sql::Integer(ended)));
-        self.settle(row, &values, false);
+        self.settle(
+            record,
+            run,
+            Outcome {
+                ended,
+                updated: Some(ended),
+                failures: Some(lifecycle::Failures::Count),
+                note: Note::outcome("failed").with_output(code::bounded_output(&reason)),
+                ..Default::default()
+            },
+        );
     }
 
-    /// `admit(sessionID, text, values, done)`: admits the prompt through the session API, then commits the run.
+    /// `complete(result, done)`: commits the action result and advances the timer or cursor together, only after any
+    /// handoff is durable.
+    fn complete(&self, record: &Record, run: &Run, now: i64, late: bool, result: Completion, done: bool) {
+        let ended = self.clock.now();
+        let code = kind(&record.action) == "code";
+        let mut note = result.note;
+        note.last_outcome = Some(Some(if late { "late" } else { "fired" }.into()));
+        self.settle(
+            record,
+            run,
+            Outcome {
+                ended,
+                updated: Some(if code { ended } else { now }),
+                ran: Some(now),
+                note,
+                failures: result.failures,
+                state: result.state,
+                done,
+            },
+        );
+    }
+
+    /// `admit(target, text, result, done)`: hands the prompt to `target` as a synthetic notice, then commits the run.
+    /// A pause or trigger edit must not interrupt an accepted handoff before its checkpoint, so both run in a task of
+    /// their own, which an aborted run leaves to finish.
     #[allow(clippy::too_many_arguments)]
     async fn admit(
         &self,
-        row: &Row,
+        record: &Record,
+        run: &Run,
         now: i64,
-        late: bool,
-        session_id: &str,
+        target: &SessionInfo,
         prompt: &str,
-        mut values: Values<'static>,
+        mut result: Completion,
         done: bool,
         event: Option<&event::Message>,
     ) -> Result<(), AutomationError> {
-        let run = row.run_count + 1;
-        let code = kind(&row.action) == "code";
+        let number = run.run_count + 1;
+        let due_at = run.due.unwrap_or(now);
+        let late = now - due_at >= LATE_AFTER;
+        let code = kind(&record.action) == "code";
         // A code action's unsuffixed ID identifies its tool calls, not its returned prompt.
-        let id = format!("msg_{}_{run}{}", row.id, if code { "_send" } else { "" });
+        let id = format!("msg_{}_{number}{}", record.id, if code { "_send" } else { "" });
+        let trigger = &run.trigger;
         let mut automation = Map::new();
-        automation.insert("id".into(), json!(row.id));
-        automation.insert("name".into(), json!(row.name));
-        automation.insert("run".into(), json!(run));
-        automation.insert("dueAt".into(), json!(row.next_due_at.unwrap_or(now)));
+        automation.insert("id".into(), json!(record.id));
+        automation.insert("name".into(), json!(record.name));
+        automation.insert("run".into(), json!(number));
+        automation.insert("dueAt".into(), json!(due_at));
         automation.insert("late".into(), json!(late));
+        if kind(trigger) == "event" {
+            automation.insert("trigger".into(), json!("event"));
+            automation.insert("server".into(), trigger.get("server").cloned().unwrap_or(Value::Null));
+            automation.insert("event".into(), trigger.get("event").cloned().unwrap_or(Value::Null));
+        } else {
+            automation.insert("trigger".into(), json!(if run.claim == Claim::Manual { "manual" } else { "schedule" }));
+        }
         let mut metadata = Map::new();
+        metadata.insert("source".into(), json!("automation"));
         metadata.insert("automation".into(), Value::Object(automation));
+        let notice = Notice {
+            session_id: target.id.clone(),
+            id: Some(id.clone()),
+            text: prompt.to_string(),
+            description: event::description(&record.name, trigger, event.map(|e| &e.data)),
+            metadata,
+        };
         let prompter = self.prompter.get().cloned().ok_or_else(|| AutomationError::Other("Session runner is not available".into()))?;
-        prompter.prompt(session_id.to_string(), id.clone(), prompt.to_string(), metadata).await?;
-        values.push(("last_message_id", Sql::Text(id)));
-        self.complete(row, now, late, values, done, event);
-        Ok(())
+        let this = self.this.upgrade().ok_or_else(|| AutomationError::Other("The server is shutting down".into()))?;
+        let (record, run) = (record.clone(), run.clone());
+        result.note.last_message_id = Some(Some(id));
+        let handoff = tokio::spawn(async move {
+            prompter.admit(notice).await?;
+            this.complete(&record, &run, now, late, result, done);
+            Ok(())
+        });
+        handoff.await.unwrap_or_else(|e| Err(AutomationError::Defect(e.to_string())))
     }
 
-    /// `complete(values, done)`: commits the action result and advances the timer together, only after any
-    /// handoff is durable.
-    fn complete(&self, row: &Row, now: i64, late: bool, mut values: Values<'static>, done: bool, event: Option<&event::Message>) {
-        let ended = self.clock.now();
-        let code = kind(&row.action) == "code";
-        values.push(("run_count", Sql::Integer(row.run_count + 1)));
-        values.push(("last_run_at", Sql::Integer(now)));
-        values.push(("last_outcome", text(if late { "late" } else { "fired" })));
-        values.push(("retry_at", Sql::Null));
-        values.extend(Self::advance(row, ended, done, event));
-        values.push(("time_updated", Sql::Integer(if code { ended } else { now })));
-        self.settle(row, &values, true);
-    }
-
-    /// `runAction(row, now, event?)`: an invalid target or policy pauses the automation with the reason.
-    async fn run_action(&self, row: &Row, now: i64, event: Option<&event::Message>) -> Result<(), AutomationError> {
-        match self.run_action_inner(row, now, event).await {
+    /// `runAction(record, run, now, event?)`: an invalid target or policy pauses the automation with the reason.
+    async fn run_action(&self, record: &Record, run: &Run, now: i64, event: Option<&event::Message>) -> Result<(), AutomationError> {
+        match self.run_action_inner(record, run, now, event).await {
             Err(AutomationError::Invalid(reason)) => {
-                self.pause_with(row, now, &reason);
+                self.pause_with(&record.id, run.run_count, now, &reason).await;
                 Ok(())
             }
             other => other,
         }
     }
 
-    /// `runShell(row, action, now, event?)`: starts the command and advances the automation on launch; its result is
-    /// recorded when it exits.
-    async fn run_shell(&self, row: &Row, now: i64, event: Option<&event::Message>) -> Result<(), AutomationError> {
-        let run = row.run_count + 1;
-        let Some(owner) = row.session_id.as_deref().and_then(|id| self.existing(id)) else {
-            self.pause_with(row, now, "The session that authorized this command no longer exists");
+    /// Milliseconds left of `timeout` for a run that started at `now`, if it has one (`limited`).
+    fn remaining(&self, timeout: Option<&str>, now: i64) -> Option<Duration> {
+        let timeout = timeout?;
+        let left = now as f64 + lifecycle::millis(timeout) - self.clock.now() as f64;
+        Some(Duration::from_millis(if left.is_finite() { left.max(0.0) as u64 } else { 0 }))
+    }
+
+    /// `runShell(record, run, action, now)`: starts the command and advances the automation on launch; its result is
+    /// recorded when it exits. A `timeout` counts from the run's start, launch included, and stops the command (2.6.4,
+    /// #69595).
+    async fn run_shell(&self, record: &Record, run: &Run, now: i64) -> Result<(), AutomationError> {
+        let number = run.run_count + 1;
+        let Some(owner) = record.session_id.as_deref().and_then(|id| self.existing(id)) else {
+            self.pause_with(&record.id, run.run_count, now, "The session that authorized this command no longer exists").await;
             return Ok(());
         };
         // A workspace session's commands belong in its sandbox, which an automation here cannot reach.
         if owner.location.workspace_id.is_some() {
-            self.pause_with(row, now, "The session that authorized this command runs in a workspace environment");
+            self.pause_with(&record.id, run.run_count, now, "The session that authorized this command runs in a workspace environment").await;
             return Ok(());
         }
-        let missing = || format!("Directory no longer exists: {}", row.directory);
+        let missing = || format!("Directory no longer exists: {}", record.directory);
         // The saved location may still be cached after its directory is removed.
-        if !Path::new(&row.directory).is_dir() {
-            self.pause_with(row, now, &missing());
+        if !Path::new(&record.directory).is_dir() {
+            self.pause_with(&record.id, run.run_count, now, &missing()).await;
             return Ok(());
         }
-        let command = row.action.get("command").and_then(Value::as_str).unwrap_or_default().to_string();
+        let command = record.action.get("command").and_then(Value::as_str).unwrap_or_default().to_string();
+        let timeout = record.timeout.clone();
         // Running from launch until the command exits and its result is recorded.
-        let running = self.running(&row.id);
-        let started = shell::start(self, &owner, &row.project_id, &command, &row.directory).await;
+        let running = self.running(&record.id);
+        let start = shell::start(self, &owner, &record.project_id, &command, &record.directory);
+        let started = match self.remaining(timeout.as_deref(), now) {
+            None => start.await,
+            Some(left) => match tokio::time::timeout(left, start).await {
+                Ok(started) => started,
+                Err(_) => Err(AutomationError::Other(timed_out(timeout.as_deref().unwrap_or_default()))),
+            },
+        };
         if matches!(started, Err(AutomationError::DirectoryNotFound(_))) {
-            self.pause_with(row, now, &missing());
+            self.pause_with(&record.id, run.run_count, now, &missing()).await;
             return Ok(());
         }
         // Advance on launch, so the next timer slot or event can start before this command exits.
-        let mut values = vec![("run_count", Sql::Integer(run)), ("last_run_at", Sql::Integer(now)), ("retry_at", Sql::Null)];
-        values.extend(Self::advance(row, now, false, event));
-        values.push(("time_updated", Sql::Integer(now)));
-        self.settle(row, &values, true);
-        let id = row.id.clone();
+        self.settle(record, run, Outcome { ended: now, updated: Some(now), ran: Some(now), ..Default::default() });
+        let id = record.id.clone();
         let this = self.this.clone();
+        let left = self.remaining(timeout.as_deref(), now);
         let finish = async move {
             let _running = running;
             let (output, fired) = match started {
-                Ok(started) => started.wait().await,
+                Ok(started) => match left {
+                    None => started.wait().await,
+                    // Dropping the wait stops the command.
+                    Some(left) => match tokio::time::timeout(left, started.wait()).await {
+                        Ok(ended) => ended,
+                        Err(_) => (timed_out(timeout.as_deref().unwrap_or_default()), false),
+                    },
+                },
                 Err(error) => (error.message(), false),
             };
             let Some(me) = this.upgrade() else { return };
+            let at = me.clock.now();
+            let note = Note::outcome(if fired { "fired" } else { "failed" }).with_output(code::bounded_output(&output));
             // A late completion must not replace a newer run's result or the reason the automation paused.
-            let result = me.db.with(|c| {
-                c.execute(
-                    "UPDATE automation SET last_outcome = ?, last_output = ?, time_updated = ? WHERE id = ? AND run_count = ? AND status != 'paused'",
-                    rusqlite::params![if fired { "fired" } else { "failed" }, code::bounded_output(&output), me.clock.now(), id, run],
-                )
-            });
-            if let Err(e) = result {
-                tracing::error!(automation = %id, error = %e, "automation update failed");
-            }
+            me.apply(&id, |current| if current.schedule.tag() == Tag::Paused { None } else { lifecycle::note(current, number, &note, at) });
         };
         tokio::spawn(finish);
         Ok(())
     }
 
-    async fn run_action_inner(&self, row: &Row, now: i64, event: Option<&event::Message>) -> Result<(), AutomationError> {
-        let action = &row.action;
+    async fn run_action_inner(&self, record: &Record, run: &Run, now: i64, event: Option<&event::Message>) -> Result<(), AutomationError> {
+        let action = &record.action;
         if kind(action) == "shell" {
-            return self.run_shell(row, now, event).await;
+            return self.run_shell(record, run, now).await;
         }
-        let due = if manual() { now } else { row.next_due_at.unwrap_or(now) };
-        let late = now - due >= LATE_AFTER;
 
         if kind(action) == "prompt" {
             let prompt = action.get("prompt").and_then(Value::as_str).unwrap_or_default();
@@ -1143,84 +1442,78 @@ impl Automations {
             };
             // One oversized event is skipped, so the watch moves past it instead of stopping on it.
             if event.is_some() && prompt.len() > 32_768 {
-                let mut values = vec![
-                    ("last_outcome", text("skipped")),
-                    ("last_output", text("Event prompt exceeds 32 KiB")),
-                    ("retry_at", Sql::Null),
-                ];
-                values.extend(Self::advance(row, now, false, event));
-                values.push(("time_updated", Sql::Integer(now)));
-                self.settle(row, &values, false);
+                self.settle(
+                    record,
+                    run,
+                    Outcome { ended: now, updated: Some(now), note: Note::outcome("skipped").with_output("Event prompt exceeds 32 KiB"), ..Default::default() },
+                );
                 return Ok(());
             }
             let to = action.get("to").cloned().unwrap_or(Value::Null);
-            let target = self.prompt_target(row, &to).await?;
+            let target = self.prompt_target(record, run, &to).await?;
             // Only an unchanging timer prompt can be coalesced. Re-wake it in case the first wake was lost.
             if event.is_none()
                 && to.get("session").is_some()
-                && let Some(last) = &row.last_message_id
+                && let Some(last) = &record.history.last_message_id
                 && self.pending(last)
             {
-                self.wake(&target);
-                let mut values = vec![("last_outcome", text("skipped")), ("retry_at", Sql::Null)];
-                values.extend(Self::advance(row, self.clock.now(), false, None));
-                values.push(("time_updated", Sql::Integer(now)));
-                self.settle(row, &values, false);
+                if target.revert.is_none() {
+                    self.wake(&target.id);
+                }
+                self.settle(record, run, Outcome { ended: self.clock.now(), updated: Some(now), note: Note::outcome("skipped"), ..Default::default() });
                 return Ok(());
             }
-            let summary = delivery_summary(&target, to.get("subagent").is_some());
-            return self.admit(row, now, late, &target, &prompt, vec![("last_output", Sql::Text(summary))], false, event).await;
+            let summary = delivery_summary(&target.id, to.get("subagent").is_some());
+            let result = Completion { note: Note { last_output: Some(Some(summary)), ..Default::default() }, ..Default::default() };
+            return self.admit(record, run, now, &target, &prompt, result, false, event).await;
         }
 
         // The tools were authorized for the creating session's agent and permissions, so a run needs that session.
-        let Some(owner) = row.session_id.as_deref().and_then(|id| self.existing(id)) else {
-            self.pause_with(row, now, "The session that authorized this automation's tools no longer exists");
+        let Some(owner) = record.session_id.as_deref().and_then(|id| self.existing(id)) else {
+            self.pause_with(&record.id, run.run_count, now, "The session that authorized this automation's tools no longer exists").await;
             return Ok(());
         };
-        if owner.project_id != row.project_id {
-            self.pause_with(row, now, "The session that authorized this automation's tools moved to another project");
+        if owner.project_id != record.project_id {
+            self.pause_with(&record.id, run.run_count, now, "The session that authorized this automation's tools moved to another project").await;
             return Ok(());
         }
         // Tool and code runs need a local session, the same as creating an automation from one.
         if owner.location.workspace_id.is_some() {
-            self.pause_with(row, now, "The session that authorized this automation's tools runs in a workspace environment");
+            self.pause_with(&record.id, run.run_count, now, "The session that authorized this automation's tools runs in a workspace environment")
+                .await;
             return Ok(());
         }
         let input = code::RunInput {
-            message_id: format!("msg_{}_{}", row.id, row.run_count + 1),
-            state: row.state.clone(),
+            message_id: format!("msg_{}_{}", record.id, run.run_count + 1),
+            state: record.state.clone(),
             now,
-            runs: row.run_count,
+            runs: record.history.run_count,
+            timeout: record.timeout.clone(),
             event: event.map(event::input),
         };
         let outcome = {
-            let _running = self.running(&row.id);
-            code::run(self, &owner, action, input, &row.directory).await?
+            let _running = self.running(&record.id);
+            code::run(self, &owner, action, input, &record.directory).await?
         };
         let (state, done, send, output) = match outcome {
             // A tool the program names is missing from the catalog right now: this run is skipped.
             code::Outcome::Failed { error, unavailable: true, .. } => {
-                let mut values: Values<'static> =
-                    vec![("last_outcome", text("skipped")), ("last_output", Sql::Text(format!("skipped: {error}"))), ("retry_at", Sql::Null)];
-                values.extend(Self::advance(row, self.clock.now(), false, event));
-                values.push(("time_updated", Sql::Integer(now)));
-                self.settle(row, &values, false);
+                self.settle(
+                    record,
+                    run,
+                    Outcome { ended: self.clock.now(), updated: Some(now), note: Note::outcome("skipped").with_output(format!("skipped: {error}")), ..Default::default() },
+                );
                 return Ok(());
             }
             code::Outcome::Failed { error, output, .. } => {
-                self.code_failed(row, &error, output.as_deref(), event);
+                self.code_failed(record, run, &error, output.as_deref());
                 return Ok(());
             }
             code::Outcome::Ok { state, done, send, output } => (state, done, send, output),
         };
-        let mut values: Values<'static> = Vec::new();
-        if let Some(state) = &state {
-            values.push(("state", json_sql(state)));
-        }
-        values.push(("failures", Sql::Integer(0)));
+        let result = Completion { note: Note { last_output: Some(output.clone()), ..Default::default() }, state, failures: Some(lifecycle::Failures::Reset) };
         let Some(send) = send else {
-            values.push(("last_output", output.clone().map(Sql::Text).unwrap_or(Sql::Null)));
-            self.complete(row, now, late, values, done, event);
+            self.complete(record, run, now, LATE_AFTER <= now - run.due.unwrap_or(now), result, done);
             return Ok(());
         };
         let to = match &send.subagent {
@@ -1234,11 +1527,11 @@ impl Automations {
             None => json!({ "session": owner.id }),
         };
         let sent = async {
-            let target = self.prompt_target(row, &to).await?;
-            let summary = delivery_summary(&target, send.subagent.is_some());
-            let mut values = values.clone();
-            values.push(("last_output", Sql::Text(code::handoff_output(&summary, output.as_deref()))));
-            self.admit(row, now, late, &target, &send.prompt, values, done, event).await
+            let target = self.prompt_target(record, run, &to).await?;
+            let summary = delivery_summary(&target.id, send.subagent.is_some());
+            let mut result = result.clone();
+            result.note.last_output = Some(Some(code::handoff_output(&summary, output.as_deref())));
+            self.admit(record, run, now, &target, &send.prompt, result, done, event).await
         }
         .await;
         match sent {
@@ -1250,108 +1543,129 @@ impl Automations {
                 | AutomationError::Defect(_)),
             ) => Err(error),
             Err(error) => {
-                self.code_failed(row, &error.message(), output.as_deref(), event);
+                self.code_failed(record, run, &error.message(), output.as_deref());
                 Ok(())
             }
             Ok(()) => Ok(()),
         }
     }
 
-    /// `runDue(row, now)`: runs one due automation, after the checks both kinds of action share: leadership,
-    /// expiry and the flag.
-    async fn run_due(&self, row: &Row, now: i64) -> Result<(), AutomationError> {
-        let Some(due) = row.next_due_at else { return Ok(()) };
+    /// `runDue(record, run, now)`: runs one due automation after checking leadership, expiry and whether automations
+    /// are enabled.
+    async fn run_due(&self, record: &Record, run: &Run, now: i64) -> Result<(), AutomationError> {
         // Claimed for each run, not once per tick: the lease may have passed to another process since the tick began.
         if !self.claim_leader(now) {
             return Ok(());
         }
         // A slot that only comes up late, after the automation expired (downtime, a retry), never runs.
-        if expired(row.expires_at, now) && now - due >= LATE_AFTER {
-            self.settle(
-                row,
-                &[
-                    ("status", text("done")),
-                    ("next_due_at", Sql::Null),
-                    ("last_outcome", text("expired")),
-                    ("retry_at", Sql::Null),
-                    ("time_updated", Sql::Integer(now)),
-                ],
-                false,
-            );
+        if lifecycle::expire(record, now).is_some() {
+            self.apply(&record.id, |current| lifecycle::expire(current, now));
             return Ok(());
         }
-        if !self.settings(&row.directory).await?.enabled {
-            // Reading the flag boots the location, so check again in an hour rather than every tick. The row keeps
-            // its due time, so once the flag is back on it catches up like any missed slot.
-            self.settle(
-                row,
-                &[
-                    ("last_outcome", text("disabled")),
-                    ("retry_at", Sql::Integer(now + DISABLED_RETRY)),
-                    ("time_updated", Sql::Integer(now)),
-                ],
-                false,
-            );
+        if !self.settings(&record.directory).await?.enabled {
+            // Reading config boots the location, so check again in an hour rather than every tick. The row keeps its
+            // due time, so once automations are enabled it catches up like any missed slot.
+            self.apply(&record.id, |current| lifecycle::defer(current, run.run_count, now + DISABLED_RETRY, &Note::outcome("disabled"), now));
             return Ok(());
         }
-        self.run_action(row, now, None).await
+        self.run_action(record, run, now, None).await
     }
 
     const ELIGIBLE: &'static str = "status = 'active' AND next_due_at <= ?1 AND (retry_at IS NULL OR retry_at <= ?1)";
 
-    fn due_ids(&self, from: i64) -> Vec<String> {
+    fn due_ids(&self, from: i64) -> Result<Vec<String>, String> {
         self.db
             .with(|c| {
                 let mut stmt = c.prepare(&format!("SELECT id FROM automation WHERE {} ORDER BY next_due_at ASC", Self::ELIGIBLE))?;
                 stmt.query_map([from], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()
             })
-            .unwrap_or_else(|e| {
-                tracing::error!(error = %e, "automation tick failed");
-                Vec::new()
-            })
+            .map_err(|e| e.to_string())
     }
 
-    /// `tickAt(from)`: runs every automation due at `from`, at most once each.
-    pub async fn tick_at(&self, from: i64) {
-        use futures::StreamExt;
-        let due = self.due_ids(from);
-        let concurrency = if due.len() > 1 { TICK_CONCURRENCY } else { 1 };
-        futures::stream::iter(due)
-            .for_each_concurrent(concurrency, |id| async move {
-                // Selection isn't admission: a timer queued behind slow actions can be paused, removed or rescheduled.
-                let row = self
-                    .db
-                    .with(|c| {
-                        c.query_row(&format!("SELECT {COLUMNS} FROM automation WHERE id = ?2 AND {}", Self::ELIGIBLE), rusqlite::params![from, id], Row::read)
-                            .optional()
-                    })
-                    .ok()
-                    .flatten();
-                let Some(row) = row else { return };
-                let now = self.clock.now();
-                match self.run_due(&row, now).await {
-                    Ok(()) => {}
-                    // The folder (e.g. a removed worktree) is gone; pause rather than retrying every 5 minutes.
-                    Err(AutomationError::DirectoryNotFound(directory)) => {
-                        self.pause_with(&row, now, &format!("Directory no longer exists: {directory}"));
-                    }
-                    Err(error) => {
-                        // Back off rather than retrying a failing run on every tick.
-                        tracing::warn!(automation = %row.id, cause = %error, "automation failed to run");
-                        self.settle(
-                            &row,
-                            &[
-                                ("last_outcome", text("failed")),
-                                ("last_output", Sql::Text(error.message())),
-                                ("retry_at", Sql::Integer(now + FAILED_RETRY)),
-                                ("time_updated", Sql::Integer(now)),
-                            ],
-                            false,
-                        );
-                    }
-                }
+    /// `runScheduled(id, from)`
+    async fn run_scheduled(&self, id: &str, from: i64) {
+        // A Run now that started first has the automation; its slot stays due for the next tick.
+        if self.manual.lock().contains(id) {
+            return;
+        }
+        // Selection isn't admission: a timer queued behind slow actions can be paused, removed or rescheduled.
+        let rows = self
+            .db
+            .with(|c| {
+                let mut stmt = c.prepare(&format!("SELECT {COLUMNS} FROM automation WHERE id = ?2 AND {}", Self::ELIGIBLE))?;
+                stmt.query_map(rusqlite::params![from, id], Row::read)?.collect::<rusqlite::Result<Vec<_>>>()
             })
-            .await;
+            .unwrap_or_default();
+        let Some(record) = Self::readable(rows).into_iter().next() else { return };
+        let Some(run) = lifecycle::claim(&record, Claim::Scheduled { now: from }) else { return };
+        let now = self.clock.now();
+        let result = {
+            let _running = self.running(&record.id);
+            self.run_due(&record, &run, now).await
+        };
+        match result {
+            Ok(()) => {}
+            // The folder (e.g. a removed worktree) is gone; pause rather than retrying every 5 minutes.
+            Err(AutomationError::DirectoryNotFound(directory)) => {
+                self.pause_with(&record.id, run.run_count, now, &format!("Directory no longer exists: {directory}")).await;
+            }
+            Err(error) => {
+                // Back off rather than retrying a failing run on every tick.
+                tracing::warn!(automation = %record.id, cause = %error, "automation failed to run");
+                let note = Note::outcome("failed").with_output(error.message());
+                self.apply(&record.id, |current| lifecycle::defer(current, run.run_count, now + FAILED_RETRY, &note, now));
+            }
+        }
+    }
+
+    /// `startDue(from)`: starts each due automation that isn't already running here, without waiting for it. A run
+    /// that never ends holds only its own automation and one slot, so the rest keep their schedule.
+    fn start_due(&self, from: i64) -> Result<Vec<tokio::task::JoinHandle<()>>, String> {
+        let due = self.due_ids(from)?;
+        let mut started = Vec::new();
+        for id in due {
+            if self.manual.lock().contains(&id) {
+                continue;
+            }
+            let mut runs = self.runs.lock();
+            if runs.contains_key(&id) {
+                continue;
+            }
+            let Some(this) = self.this.upgrade() else { break };
+            let generation = self.generation.fetch_add(1, Ordering::SeqCst);
+            let (sender, done) = tokio::sync::watch::channel(());
+            let finish = Finish { service: self.this.clone(), id: id.clone(), generation, _done: sender };
+            let slots = self.slots.clone();
+            // Free slots go out in selection order (oldest due first); the rest wait their turn.
+            let ready = slots.clone().try_acquire_owned().ok();
+            let key = id.clone();
+            let handle = tokio::spawn(async move {
+                let _finish = finish;
+                let _permit = match ready {
+                    Some(permit) => permit,
+                    None => match slots.acquire_owned().await {
+                        Ok(permit) => permit,
+                        Err(_) => return,
+                    },
+                };
+                this.run_scheduled(&key, from).await;
+            });
+            runs.insert(id, Task { generation, handle: handle.abort_handle(), done });
+            started.push(handle);
+        }
+        Ok(started)
+    }
+
+    /// `tickAt(from)`: runs every automation due at `from`, at most once each, and waits for them. A run interrupted
+    /// by remove, or by losing leadership, just didn't happen.
+    pub async fn tick_at(&self, from: i64) {
+        let started = self.start_due(from).unwrap_or_else(|e| {
+            tracing::error!(error = %e, "automation tick failed");
+            Vec::new()
+        });
+        for task in started {
+            let _ = task.await;
+        }
     }
 
     /// `tick`: runs every automation that is due now.
@@ -1360,26 +1674,27 @@ impl Automations {
     }
 
     /// `nextWake(from)`: rows due by `from` that could not run are rechecked after at most MAX_SLEEP.
-    fn next_wake(&self, from: i64) -> i64 {
+    fn next_wake(&self, from: i64) -> Result<i64, String> {
         let at: Option<i64> = self
             .db
             .with(|c| c.query_row("SELECT min(next_due_at) FROM automation WHERE status = 'active' AND next_due_at > ?", [from], |r| r.get(0)))
-            .ok()
-            .flatten();
-        match at {
+            .map_err(|e| e.to_string())?;
+        Ok(match at {
             None => MAX_SLEEP,
             Some(at) => (at - self.clock.now()).clamp(0, MAX_SLEEP),
-        }
+        })
     }
 
     /// `rewake`: a crash between admission and a session claiming the work can lose the wake. Each automation
-    /// records only its last admission, not earlier pending children.
+    /// records only its last admission, not earlier pending children. A session with a revert staged is left alone.
     fn rewake(&self) {
         let sessions: Vec<String> = self
             .db
             .with(|c| {
                 let mut stmt = c.prepare(
-                    "SELECT DISTINCT session_inbox.session_id FROM automation INNER JOIN session_inbox ON session_inbox.id = automation.last_message_id",
+                    "SELECT DISTINCT session_inbox.session_id FROM automation \
+                     INNER JOIN session_inbox ON session_inbox.id = automation.last_message_id \
+                     INNER JOIN session_v2 ON session_v2.id = session_inbox.session_id WHERE session_v2.revert IS NULL",
                 )?;
                 stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()
             })
@@ -1392,31 +1707,65 @@ impl Automations {
         }
     }
 
-    /// `hasActiveRows(timersOnly)`: whether any automation is active (only timers with `timers_only`).
-    fn has_active_rows(&self, timers_only: bool) -> bool {
-        self.try_has_active_rows(timers_only).unwrap_or(false)
+    /// `hasActiveTimers`: only an active timer has a due time.
+    fn has_active_timers(&self) -> Result<bool, String> {
+        self.db
+            .with(|c| c.query_row("SELECT id FROM automation WHERE status = 'active' AND next_due_at IS NOT NULL LIMIT 1", [], |_| Ok(())).optional())
+            .map(|row| row.is_some())
+            .map_err(|e| e.to_string())
     }
 
-    fn try_has_active_rows(&self, timers_only: bool) -> Result<bool, String> {
-        let sql = if timers_only {
-            "SELECT id FROM automation WHERE status = 'active' AND next_due_at IS NOT NULL LIMIT 1"
-        } else {
-            "SELECT id FROM automation WHERE status = 'active' LIMIT 1"
-        };
-        self.db.with(|c| c.query_row(sql, [], |_| Ok(())).optional()).map(|row| row.is_some()).map_err(|e| e.to_string())
+    /// `hasEnabledRows` (2.6.4, #68839): a process whose config turns automations off for every active directory never
+    /// takes the lease, so another process sharing the database can run them. A missing directory counts as enabled:
+    /// the leader pauses it.
+    async fn has_enabled_rows(&self) -> Result<bool, String> {
+        let directories: Vec<String> = self
+            .db
+            .with(|c| {
+                let mut stmt = c.prepare("SELECT DISTINCT directory FROM automation WHERE status = 'active'")?;
+                stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(|e| e.to_string())?;
+        for directory in directories {
+            if self.visible(&directory).await {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
-    /// Stops every running event watch (`FiberMap.clear(watches)`).
+    /// `hasWork`: a run still in flight keeps leadership after its automation is paused, so what it did is still
+    /// recorded.
+    async fn has_work(&self) -> Result<bool, String> {
+        if !self.runs.lock().is_empty() {
+            return Ok(true);
+        }
+        self.has_enabled_rows().await
+    }
+
+    /// Stops every running event watch (`FiberMap.clear(watches)`). Tasks are aborted outside the map's lock, since a
+    /// stopped task cleans up after itself.
     fn clear_watches(&self) {
-        for (_, watch) in self.watches.lock().drain() {
+        let watches: Vec<_> = self.watches.lock().drain().collect();
+        for (_, watch) in watches {
             watch.abort();
         }
     }
 
     /// Stops one event watch (`FiberMap.remove(watches, id)`).
     fn remove_watch(&self, id: &str) {
-        if let Some(watch) = self.watches.lock().remove(id) {
+        let watch = self.watches.lock().remove(id);
+        if let Some(watch) = watch {
             watch.abort();
+        }
+    }
+
+    /// Stops one scheduled run and waits for it to end (`FiberMap.remove(runs, id)`).
+    async fn remove_run(&self, id: &str) {
+        let task = self.runs.lock().remove(id);
+        if let Some(mut task) = task {
+            task.handle.abort();
+            while task.done.changed().await.is_ok() {}
         }
     }
 
@@ -1444,14 +1793,23 @@ impl Automations {
             .map_err(|e| e.to_string())
     }
 
+    /// `demote`: stops the watches, the scheduled runs and the heartbeat this process ran as leader.
+    fn demote(&self) {
+        self.clear_watches();
+        let runs: Vec<_> = self.runs.lock().drain().collect();
+        for (_, task) in runs {
+            task.handle.abort();
+        }
+        let beat = self.beat.lock().take();
+        if let Some(beat) = beat {
+            beat.abort();
+        }
+        *self.leadership.lock() = Leadership::Follower;
+    }
+
     /// `releaseLeader`
     pub fn release_leader(&self) {
-        self.clear_watches();
-        {
-            let mut lease = self.lease.lock();
-            lease.leading = false;
-            lease.checked = true;
-        }
+        self.demote();
         let _ = self
             .db
             .with(|c| c.execute("DELETE FROM kv WHERE key = ? AND json_extract(value, '$.owner') = ?", rusqlite::params![LEADER_KEY, self.owner]));
@@ -1461,13 +1819,10 @@ impl Automations {
     /// busy_timeout).
     async fn iteration(self: &Arc<Self>) -> Result<(), String> {
         self.doorbell.close();
-        let active = self.try_has_active_rows(false)?;
-        let (leading, checked) = {
-            let lease = self.lease.lock();
-            (lease.leading, lease.checked)
-        };
-        if !active && checked {
-            if leading {
+        let active = self.has_work().await?;
+        let leadership = *self.leadership.lock();
+        if !active && leadership != Leadership::Unchecked {
+            if leadership == Leadership::Leader {
                 self.release_leader();
             }
             self.doorbell.wait(MAX_SLEEP).await;
@@ -1475,20 +1830,23 @@ impl Automations {
         }
         let now = self.clock.now();
         if !self.try_claim_leader(now)? {
-            self.clear_watches();
-            {
-                let mut lease = self.lease.lock();
-                lease.leading = false;
-                lease.checked = true;
-            }
+            self.demote();
             self.doorbell.wait(MAX_SLEEP).await;
             return Ok(());
         }
-        if !leading {
-            {
-                let mut lease = self.lease.lock();
-                lease.leading = true;
-                lease.checked = true;
+        if leadership != Leadership::Leader {
+            *self.leadership.lock() = Leadership::Leader;
+            // Renewed for as long as this process leads, so a long run can't let the lease lapse mid-run.
+            let me = Arc::downgrade(self);
+            let beat = tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis((LEADER_TTL / 3) as u64)).await;
+                    let Some(me) = me.upgrade() else { return };
+                    me.claim_leader(me.clock.now());
+                }
+            });
+            if let Some(old) = self.beat.lock().replace(beat) {
+                old.abort();
             }
             self.rewake();
         }
@@ -1498,33 +1856,19 @@ impl Automations {
             return Ok(());
         }
         // No timer tick or next-slot query for event-only databases; timer-only databases need no extra probe.
-        if self.reconcile_watches(now).await > 0 && !self.has_active_rows(true) {
+        if self.reconcile_watches(now).await > 0 && !self.has_active_timers()? {
             self.doorbell.wait(MAX_SLEEP).await;
             return Ok(());
         }
-        let me = self.clone();
-        let heartbeat = tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_millis((LEADER_TTL / 3) as u64)).await;
-                me.claim_leader(me.clock.now());
-            }
-        });
-        // Aborted on the way out, also when the tick panics.
-        struct Abort(tokio::task::JoinHandle<()>);
-        impl Drop for Abort {
-            fn drop(&mut self) {
-                self.0.abort();
-            }
+        if let Err(error) = self.start_due(now) {
+            tracing::error!(error = %error, "automation tick failed");
         }
-        let heartbeat = Abort(heartbeat);
-        self.tick_at(now).await;
-        drop(heartbeat);
-        if !self.has_active_rows(false) {
+        if !self.has_work().await? {
             self.release_leader();
             self.doorbell.wait(MAX_SLEEP).await;
             return Ok(());
         }
-        let wait = self.next_wake(now);
+        let wait = self.next_wake(now)?;
         if wait > 0 {
             self.doorbell.wait(wait).await;
         }
@@ -1563,13 +1907,12 @@ impl Automations {
         }
     }
 
-    /// `firstDue(trigger, action, zone, now)`: the trigger as stored, with a relative `at` fixed to an instant, and
-    /// its first due time.
-    fn first_due(trigger: &Value, action: &Value, zone: &Zone, now: i64) -> Result<(Value, Option<i64>), AutomationError> {
+    /// `firstDue(trigger, action, zone, now)`: the timer trigger as stored, with a relative `at` fixed to an instant,
+    /// and its first due time.
+    fn first_due(trigger: &Value, action: &Value, zone: &Zone, now: i64) -> Result<Plan, AutomationError> {
         let s = |k: &str| trigger.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
         let trigger = encode_trigger(trigger);
         match kind(&trigger) {
-            "event" => Ok((trigger, None)),
             "at" => {
                 let input = s("at");
                 let Some(at) = parse_time(&input, zone, now) else {
@@ -1587,7 +1930,7 @@ impl Automations {
                 } else {
                     trigger
                 };
-                Ok((stored, Some(at)))
+                Ok(Plan::Timer { trigger: stored, first_due: Some(at) })
             }
             "every" => {
                 let every = duration(&s("every"))?;
@@ -1597,7 +1940,7 @@ impl Automations {
                         if code { "every must be at least 15 seconds" } else { "every must be at least 1 minute" }.into(),
                     ));
                 }
-                Ok((trigger, Some(now + every as i64)))
+                Ok(Plan::Timer { trigger, first_due: Some(now + every as i64) })
             }
             _ => {
                 let expr = s("cron");
@@ -1606,27 +1949,29 @@ impl Automations {
                     return Err(AutomationError::Invalid("cron must run at most once a minute".into()));
                 }
                 let next = next_cron(&cron, now).ok_or_else(|| AutomationError::Invalid(format!("cron never runs: {expr}")))?;
-                Ok((trigger, Some(next)))
+                Ok(Plan::Timer { trigger, first_due: Some(next) })
             }
         }
     }
 
-    /// `resolveAction`: resolves a prompt's target and checks a code action, both in the automation's directory.
+    /// `resolveAction`: resolves an action to its stored form, validating and authorizing it unless `retained` (the
+    /// stored action an update keeps) is given.
+    #[allow(clippy::too_many_arguments)]
     async fn resolve_action(
         &self,
-        input: &CreateInput,
+        name: &str,
+        action: &Value,
         owner: Option<&SessionInfo>,
         trigger: &Value,
         directory: &str,
         project_id: &str,
         invocation: Option<&Invocation>,
+        retained: Option<&Value>,
     ) -> Result<Value, AutomationError> {
-        let action = &input.action;
+        let action = retained.unwrap_or(action);
         if kind(action) == "prompt" {
-            let to = match (action.get("to").filter(|t| !t.is_null()), owner) {
-                (Some(to), _) => pick(to, &TARGET_KEYS),
-                (None, Some(owner)) => json!({ "session": owner.id }),
-                (None, None) => return Err(AutomationError::Invalid("A prompt action needs `to` when there is no session".into())),
+            let Some(to) = default_target(action.get("to"), owner) else {
+                return Err(AutomationError::Invalid("A prompt action needs `to` when there is no session".into()));
             };
             // Another project's session is out of reach, as it is for the automation tools.
             if let Some(session) = to.get("session").and_then(Value::as_str)
@@ -1639,28 +1984,45 @@ impl Automations {
                 let Some(owner) = owner else {
                     return Err(AutomationError::Invalid("A prompt to a subagent needs a session to be its parent".into()));
                 };
-                self.subagent(owner, subagent, invocation, to.get("model").and_then(Value::as_str)).await?;
+                self.subagent(owner, subagent, invocation, to.get("model").and_then(Value::as_str), retained.is_none()).await?;
             }
             return Ok(json!({ "type": "prompt", "prompt": action.get("prompt").cloned().unwrap_or(json!("")), "to": to }));
         }
         if kind(action) == "shell" {
             let Some(owner) = owner else { return Err(AutomationError::Invalid("A shell action needs a session".into())) };
             let command = action.get("command").and_then(Value::as_str).unwrap_or_default();
-            shell::authorize(self, owner, &input.name, trigger, command, invocation).await?;
+            if retained.is_none() {
+                shell::authorize(self, owner, name, trigger, command, invocation).await?;
+            }
             return Ok(json!({ "type": "shell", "command": command }));
         }
         // Tool permissions are asked in, and checked against, the creating session.
         let Some(owner) = owner else { return Err(AutomationError::Invalid("A code action needs a session".into())) };
+        if let Some(retained) = retained {
+            return Ok(retained.clone());
+        }
         let mut code = json!({ "type": "code", "code": action.get("code").cloned().unwrap_or(json!("")) });
         if let Some(args) = action.get("args") {
             code["args"] = args.clone();
         }
-        code::authorize(self, owner, &input.name, trigger, &code, invocation, directory).await?;
+        code::authorize(self, owner, name, trigger, &code, invocation, directory).await?;
         Ok(code)
     }
 
-    /// `create(input, invocation?)`: validates and authorizes, then stores the automation. Returns `Automation.Info`.
-    pub async fn create(&self, input: CreateInput, invocation: Option<&Invocation>) -> Result<Value, AutomationError> {
+    /// `assertAuthor(owner, invocation, reason)`: a tool call must come from the session's current agent.
+    async fn assert_author(&self, owner: &SessionInfo, invocation: &Invocation, reason: &str) -> Result<(), AutomationError> {
+        let env = self.env(owner, &owner.location.directory).await?;
+        if !matches_author(owner, env.agent.as_ref().map(|a| a.id.as_str()), invocation) {
+            return Err(AutomationError::Invalid(reason.into()));
+        }
+        Ok(())
+    }
+
+    /// `prepare(input, invocation?, previous?)`: validates an automation's definition and authorizes it when it
+    /// changed, as create runs it. An update passes its `previous` record, whose directory, project and, while the
+    /// trigger and action are unchanged, zone and approval it keeps. The schedule is left to [`lifecycle`], which
+    /// applies the definition to the automation as it is when it's written.
+    async fn prepare(&self, input: &Prepare, invocation: Option<&Invocation>, previous: Option<&Record>) -> Result<Prepared, AutomationError> {
         let owner = match &input.session_id {
             Some(id) => Some(self.session(id)?),
             None => None,
@@ -1668,12 +2030,13 @@ impl Automations {
         // Every action type outlives its creating session and runs against this server, so a session confined to a
         // workspace environment may not create one (2.4.5, #67211).
         if owner.as_ref().is_some_and(|owner| owner.location.workspace_id.is_some()) {
-            return Err(AutomationError::Invalid("Create an automation from a local session, not one in a workspace environment".into()));
+            return Err(AutomationError::Invalid("Create or update an automation from a local session, not one in a workspace environment".into()));
         }
-        let directory = match (&owner, &input.directory) {
-            (Some(owner), _) => owner.location.directory.clone(),
-            (None, Some(directory)) => directory.clone(),
-            (None, None) => self.app().map(|a| a.global.home.display().to_string()).unwrap_or_default(),
+        let directory = match (previous, &owner, &input.directory) {
+            (Some(previous), _, _) => previous.directory.clone(),
+            (None, Some(owner), _) => owner.location.directory.clone(),
+            (None, None, Some(directory)) => directory.clone(),
+            (None, None, None) => self.app().map(|a| a.global.home.display().to_string()).unwrap_or_default(),
         };
         if !is_absolute(&directory) {
             return Err(AutomationError::Invalid(format!("Directory must be an absolute path: {directory}")));
@@ -1686,59 +2049,185 @@ impl Automations {
         if !config.enabled {
             return Err(AutomationError::Disabled);
         }
-        if kind(&input.trigger) == "event" {
-            let (Some(owner), Some(invocation)) = (&owner, invocation) else {
-                return Err(AutomationError::Invalid("Create an event automation from a tool call in a local session".into()));
-            };
-            self.authorize_watch(owner, invocation, &input, &directory).await.map_err(missing)?;
-        }
-        let tz = if kind(&input.trigger) == "event" { None } else { input.trigger.get("tz").and_then(Value::as_str).map(String::from) };
-        let zone = Self::resolve_zone(tz.or(config.timezone.clone()).as_deref())?;
-        let now = self.clock.now();
-        let (trigger, due) = Self::first_due(&input.trigger, &input.action, &zone, now)?;
-        let expires_at = match &input.expires {
-            None => None,
-            Some(expires) => Some(parse_time(expires, &zone, now).ok_or_else(|| AutomationError::Invalid(format!("Invalid time: {expires}")))?),
+        let kept = previous.filter(|previous| same_trigger(&input.trigger, previous.schedule.trigger()));
+        let trigger = match kept {
+            Some(previous) => previous.schedule.trigger().clone(),
+            None => input.trigger.clone(),
         };
-        if expires_at.is_some_and(|e| due.unwrap_or(now) > e) {
+        let unchanged = kept.filter(|previous| same_action(&input.action, &previous.action, owner.as_ref()));
+        // A kept approval still requires a tool call to come from the session's current agent. Subagent prompts check
+        // this in `subagent`; session prompts never did.
+        if let (Some(previous), Some(owner), Some(invocation)) = (unchanged, &owner, invocation)
+            && (kind(&trigger) == "event" || kind(&previous.action) != "prompt")
+        {
+            let reason = format!("Use the session's current agent for the {}", if kind(&trigger) == "event" { "watch" } else { "automation" });
+            self.assert_author(owner, invocation, &reason).await.map_err(missing)?;
+        }
+        let tz = match kept {
+            Some(previous) => Some(previous.tz.clone()),
+            None if kind(&trigger) == "event" => config.timezone.clone(),
+            None => trigger.get("tz").and_then(Value::as_str).map(String::from).or(config.timezone.clone()),
+        };
+        let zone = Self::resolve_zone(tz.as_deref())?;
+        let plan = if kind(&trigger) == "event" {
+            match unchanged.and_then(|previous| previous.schedule.agent()) {
+                Some(agent) => Plan::Watch { trigger: encode_trigger(&trigger), agent: agent.to_string() },
+                None => {
+                    let (Some(owner), Some(invocation)) = (&owner, invocation) else {
+                        return Err(AutomationError::Invalid("Create or update an event automation from a tool call in a local session".into()));
+                    };
+                    self.authorize_watch(owner, invocation, &input.name, &trigger, &directory).await.map_err(missing)?;
+                    Plan::Watch { trigger: encode_trigger(&trigger), agent: invocation.agent.clone() }
+                }
+            }
+        } else {
+            match kept {
+                // A kept `at` may already be past, so only an interval or cron is checked again.
+                Some(previous) if !previous.schedule.is_watch() && kind(previous.schedule.trigger()) == "at" => {
+                    Plan::Timer { trigger: previous.schedule.trigger().clone(), first_due: None }
+                }
+                _ => Self::first_due(&trigger, &input.action, &zone, self.clock.now())?,
+            }
+        };
+        let now = self.clock.now();
+        // An update leaves out what it keeps and passes false for what it removes.
+        let expires_at = match &input.expires {
+            Expires::Keep => previous.and_then(|p| p.expires_at),
+            Expires::Remove => None,
+            Expires::Set(expires) => Some(parse_time(expires, &zone, now).ok_or_else(|| AutomationError::Invalid(format!("Invalid time: {expires}")))?),
+        };
+        if lifecycle::expires_first(previous, &plan, expires_at, &input.expires, now) {
             return Err(AutomationError::Invalid("The automation expires before it first runs".into()));
         }
-        let project_id = match &owner {
-            Some(owner) => owner.project_id.clone(),
-            None => {
+        let timeout = match (&input.timeout, previous) {
+            (Expires::Keep, previous) => previous.and_then(|p| p.timeout.clone()).map(Expires::Set),
+            (Expires::Remove, Some(_)) => None,
+            (given, _) => Some(given.clone()),
+        };
+        if let Some(timeout) = &timeout {
+            if kind(&input.action) == "prompt" {
+                return Err(AutomationError::Invalid(
+                    if input.timeout == Expires::Keep && previous.is_some() {
+                        "timeout is only allowed for code and shell actions; pass timeout: false when switching to prompt"
+                    } else {
+                        "timeout is only allowed for code and shell actions"
+                    }
+                    .into(),
+                ));
+            }
+            let valid = match timeout {
+                Expires::Set(value) => input.timeout_text && time::duration_millis(value).is_some_and(|ms| ms > 0.0),
+                _ => false,
+            };
+            if !valid {
+                let shown = match timeout {
+                    Expires::Set(value) => value.clone(),
+                    _ => "false".into(),
+                };
+                return Err(AutomationError::Invalid(format!("Invalid timeout: {shown}. Use a positive duration like \"10 minutes\", or omit for no limit.")));
+            }
+        }
+        let timeout = match timeout {
+            Some(Expires::Set(value)) => Some(value),
+            _ => None,
+        };
+        let project_id = match (previous, &owner) {
+            (Some(previous), _) => previous.project_id.clone(),
+            (None, Some(owner)) => owner.project_id.clone(),
+            (None, None) => {
                 let app = self.app().ok_or_else(|| AutomationError::Other("The server is shutting down".into()))?;
                 crate::project::resolve_and_persist(&app.bus, std::path::Path::new(&directory)).await.map_err(|e| AutomationError::Other(e.to_string()))?.id
             }
         };
-        let action = self.resolve_action(&input, owner.as_ref(), &trigger, &directory, &project_id, invocation).await.map_err(missing)?;
+        let action = self
+            .resolve_action(&input.name, &input.action, owner.as_ref(), plan.trigger(), &directory, &project_id, invocation, unchanged.map(|p| &p.action))
+            .await
+            .map_err(missing)?;
+        let session_id = previous.and_then(|p| p.session_id.clone()).or(owner.map(|o| o.id));
+        let definition = Definition { session_id, name: input.name.clone(), tz: time::zone_to_string(&zone), action, timeout, expires_at, plan };
+        Ok(Prepared { project_id, directory, definition, now })
+    }
 
+    /// `create(input, invocation?)`: validates and authorizes, then stores the automation. Returns `Automation.Info`.
+    pub async fn create(&self, input: CreateInput, invocation: Option<&Invocation>) -> Result<Value, AutomationError> {
+        let prepare = Prepare {
+            session_id: input.session_id.clone(),
+            directory: input.directory.clone(),
+            name: input.name.clone(),
+            trigger: input.trigger.clone(),
+            action: input.action.clone(),
+            expires: input.expires.clone().map(Expires::Set).unwrap_or(Expires::Keep),
+            timeout: removable(input.timeout.as_ref()),
+            timeout_text: input.timeout.as_ref().is_none_or(Value::is_string),
+        };
+        let prepared = self.prepare(&prepare, invocation, None).await?;
         let id = oc_schema::id::ascending("aut");
-        let event_position = (kind(&trigger) == "event").then(|| invocation.map(|i| json!({ "agent": i.agent }))).flatten();
-        let values: Vec<(&str, Sql)> = vec![
-            ("id", Sql::Text(id.clone())),
-            ("project_id", Sql::Text(project_id)),
-            ("session_id", owner.as_ref().map(|o| Sql::Text(o.id.clone())).unwrap_or(Sql::Null)),
-            ("directory", Sql::Text(directory.clone())),
-            ("name", Sql::Text(input.name.clone())),
-            ("trigger", Sql::Text(trigger.to_string())),
-            ("event_position", event_position.map(|p| Sql::Text(p.to_string())).unwrap_or(Sql::Null)),
-            ("tz", Sql::Text(time::zone_to_string(&zone))),
-            ("action", Sql::Text(action.to_string())),
-            ("next_due_at", opt(due)),
-            ("expires_at", opt(expires_at)),
-            ("time_created", Sql::Integer(now)),
-            ("time_updated", Sql::Integer(now)),
-        ];
-        let columns: Vec<String> = values.iter().map(|(k, _)| format!("\"{k}\"")).collect();
-        let marks: Vec<&str> = values.iter().map(|_| "?").collect();
-        let sql = format!("INSERT INTO automation ({}) VALUES ({}) RETURNING {COLUMNS}", columns.join(", "), marks.join(", "));
-        let params: Vec<Sql> = values.into_iter().map(|(_, v)| v).collect();
-        let row = self
-            .db
-            .with(|c| c.query_row(&sql, rusqlite::params_from_iter(params), Row::read))
+        let record = lifecycle::create(&id, &prepared.project_id, &prepared.directory, input.state.unwrap_or(Value::Null), &prepared.definition, prepared.now);
+        let values = lifecycle::encode(&record).values();
+        let marks = vec!["?"; values.len()].join(", ");
+        self.db
+            .with(|c| c.execute(&format!("INSERT INTO automation ({COLUMNS}) VALUES ({marks})"), rusqlite::params_from_iter(values)))
             .map_err(|e| AutomationError::Other(e.to_string()))?;
         self.doorbell.open();
-        Ok(self.info(&row))
+        Ok(self.info(&record))
+    }
+
+    /// `update(input, invocation?)` (2.6.4, #69833): changes an automation in place, keeping its id, owning session, run
+    /// count and state. Changing its action or trigger authorizes the result as create does, and only from the owning
+    /// session; other updates validate without reauthorizing. A run already in progress finishes, and is recorded
+    /// against the automation as edited. Returns `Automation.Info`.
+    pub async fn update(&self, input: UpdateInput, invocation: Option<&Invocation>) -> Result<Value, AutomationError> {
+        let record = self.find_visible(&input.id, None).await?;
+        let owner = record.session_id.as_deref().and_then(|id| self.existing(id));
+        let trigger = input.trigger.clone().unwrap_or_else(|| record.schedule.trigger().clone());
+        let action = input.action.clone().unwrap_or_else(|| record.action.clone());
+        // What create approves in the creating session is approved there again, so only that session can change it.
+        if let (Some(owner), Some(invocation)) = (&owner, invocation)
+            && invocation.session_id != owner.id
+            && (kind(&trigger) == "event" || kind(&action) != "prompt" || action.get("to").and_then(|t| t.get("subagent")).is_some())
+        {
+            return Err(AutomationError::Invalid(format!(
+                "Update this automation from its owning session ({}) to approve the action or trigger",
+                owner.id
+            )));
+        }
+        let expires = match input.expires.as_ref() {
+            None => Expires::Keep,
+            Some(Value::Bool(false)) => Expires::Remove,
+            Some(value) => Expires::Set(value.as_str().map(String::from).unwrap_or_else(|| value.to_string())),
+        };
+        let prepare = Prepare {
+            session_id: owner.as_ref().map(|o| o.id.clone()),
+            directory: None,
+            name: input.name.clone().unwrap_or_else(|| record.name.clone()),
+            trigger,
+            action,
+            expires: expires.clone(),
+            timeout: removable(input.timeout.as_ref()),
+            timeout_text: input.timeout.as_ref().is_none_or(|t| t.is_string() || t == &Value::Bool(false)),
+        };
+        let prepared = self.prepare(&prepare, invocation, Some(&record)).await?;
+        let change = lifecycle::Change { definition: prepared.definition, expires, state: input.state.clone() };
+        // `prepare` may have waited on a permission ask while a run settled, so the edit applies to the automation as
+        // it is now.
+        self.transition(&record.id, |current| {
+            if lifecycle::expires_first(Some(current), &change.definition.plan, change.definition.expires_at, &change.expires, prepared.now) {
+                return Err(AutomationError::Invalid("The automation expires before it first runs".into()));
+            }
+            Ok(Some(lifecycle::edit(current, &change, prepared.now)))
+        })?;
+        // The new row is written before the old watch closes, so the loop reopens it on the new trigger. An open watch
+        // on the same trigger only moves its expiry.
+        if record.schedule.trigger() != change.definition.plan.trigger() {
+            self.remove_watch(&record.id);
+        }
+        if input.expires.is_some()
+            && let Some(deadline) = self.deadlines.lock().get(&record.id).cloned()
+        {
+            deadline.send_replace(change.definition.expires_at);
+        }
+        self.doorbell.open();
+        Ok(self.info(&self.find(&record.id)?))
     }
 
     /// `list({sessionID, projectID, directory})`: oldest first, leaving out automations whose directory has
@@ -1766,20 +2255,24 @@ impl Automations {
             Some(directory) => Some(crate::project::resolve(std::path::Path::new(directory)).await.id),
             None => None,
         };
+        // Snapshot `inflight` before reading SQLite and awaiting `visible`: `inflight` clears only after a run's
+        // settle commits, preventing a torn snapshot.
+        let active: HashSet<String> = self.inflight.lock().keys().cloned().collect();
         // A deleted folder may no longer resolve to its project, so also match automations that ran there.
         let matching: Vec<Row> = self
             .rows(input)
             .into_iter()
             .filter(|row| directory.is_none() || owner.as_deref() == Some(row.project_id.as_str()) || Some(row.directory.as_str()) == directory)
             .collect();
-        let mut shown = std::collections::HashSet::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut shown = HashSet::new();
+        let mut seen = HashSet::new();
         for row in &matching {
             if seen.insert(row.directory.clone()) && self.visible(&row.directory).await {
                 shown.insert(row.directory.clone());
             }
         }
-        Ok(matching.iter().filter(|row| shown.contains(&row.directory)).map(|row| self.info(row)).collect())
+        let rows = matching.into_iter().filter(|row| shown.contains(&row.directory)).collect();
+        Ok(Self::readable(rows).iter().map(|record| lifecycle::encode(record).info_running(active.contains(&record.id))).collect())
     }
 
     pub fn rows(&self, input: &ListInput) -> Vec<Row> {
@@ -1809,84 +2302,106 @@ impl Automations {
 
     /// `get(id, { projectID })`: an automation in another project is missing, whatever its directory's config.
     pub async fn get_in(&self, id: &str, project_id: Option<&str>) -> Result<Value, AutomationError> {
-        Ok(self.info(&self.find_visible_in(id, project_id).await?))
+        let running = self.inflight.lock().contains_key(id);
+        Ok(lifecycle::encode(&self.find_visible(id, project_id).await?).info_running(running))
     }
 
     pub async fn pause(&self, id: &str) -> Result<Value, AutomationError> {
-        let row = self.find_visible(id).await?;
-        if row.status != "active" {
-            return Ok(self.info(&row));
+        let record = self.find_visible(id, None).await?;
+        if record.schedule.tag() != Tag::Active {
+            return Ok(self.info(&record));
         }
         let now = self.clock.now();
-        let _ = self.db.with(|c| {
-            c.execute("UPDATE automation SET status = 'paused', time_updated = ? WHERE id = ? AND status = 'active'", rusqlite::params![now, id])
-        });
-        if row.trigger_type() == "event" {
+        self.apply(id, |current| lifecycle::pause(current, now, None));
+        if record.schedule.is_watch() {
             self.remove_watch(id);
         }
         Ok(self.info(&self.find(id)?))
     }
 
     pub async fn resume(&self, id: &str) -> Result<Value, AutomationError> {
-        let row = self.find_visible(id).await?;
-        if row.status != "paused" {
-            return Ok(self.info(&row));
+        let record = self.find_visible(id, None).await?;
+        if record.schedule.tag() != Tag::Paused {
+            return Ok(self.info(&record));
         }
         let now = self.clock.now();
-        // An `at` that fell due while paused runs once, late, unless it has expired; a repeating automation resumes
-        // at its next slot.
-        let next = match row.next_due_at {
-            None => None,
-            Some(due) if due > now => Some(due),
-            Some(due) => Some(following(&row.trigger, &row.tz, row.next_due_at, now).unwrap_or(due)),
-        };
-        let done = (row.trigger_type() != "event" && (next.is_none() || finished(row.expires_at, next))) || expired(row.expires_at, now);
-        let _ = self.db.with(|c| {
-            c.execute(
-                "UPDATE automation SET status = ?, next_due_at = ?, failures = 0, retry_at = NULL, time_updated = ? WHERE id = ? AND status = 'paused'",
-                rusqlite::params![if done { "done" } else { "active" }, if done { None } else { next }, now, id],
-            )
-        });
+        self.apply(id, |current| lifecycle::resume(current, now));
         self.doorbell.open();
         Ok(self.info(&self.find(id)?))
     }
 
     /// `runNow(id)` (2.4.5): runs an active timer automation once now, leaving its schedule as it was. Event watches
-    /// can't run now. A run that fails is recorded on the automation; a missing folder pauses it.
+    /// can't run now, and neither can an automation this process is already running. A run that fails is recorded on
+    /// the automation; a missing folder pauses it.
     pub async fn run_now(&self, id: &str) -> Result<Value, AutomationError> {
-        let row = self.find_visible(id).await?;
-        if row.status != "active" {
+        // `exclusive`
+        {
+            let mut manual = self.manual.lock();
+            if manual.contains(id) || self.runs.lock().contains_key(id) {
+                return Err(AutomationError::Invalid("The automation is already running".into()));
+            }
+            manual.insert(id.to_string());
+        }
+        struct Exclusive<'a>(&'a Automations, String);
+        impl Drop for Exclusive<'_> {
+            fn drop(&mut self) {
+                self.0.manual.lock().remove(&self.1);
+                // A scheduled slot skipped meanwhile is still due.
+                self.0.doorbell.open();
+            }
+        }
+        let _exclusive = Exclusive(self, id.to_string());
+        let record = self.find_visible(id, None).await?;
+        if record.schedule.tag() != Tag::Active {
             return Err(AutomationError::Invalid("Resume the automation before running it".into()));
         }
         // An event watch's action expects the event that triggered it.
-        if row.trigger_type() == "event" {
+        let Some(run) = lifecycle::claim(&record, Claim::Manual) else {
             return Err(AutomationError::Invalid("An event automation runs only when its event arrives".into()));
-        }
+        };
         let now = self.clock.now();
-        match MANUAL.scope(true, self.run_action(&row, now, None)).await {
+        match self.run_action(&record, &run, now, None).await {
             Ok(()) => {}
             Err(AutomationError::DirectoryNotFound(directory)) => {
-                self.pause_with(&row, now, &format!("Directory no longer exists: {directory}"));
+                self.pause_with(id, run.run_count, now, &format!("Directory no longer exists: {directory}")).await;
             }
-            Err(error) => self.settle(
-                &row,
-                &[
-                    ("last_outcome", text("failed")),
-                    ("last_output", Sql::Text(code::bounded_output(&error.message()))),
-                    ("time_updated", Sql::Integer(now)),
-                ],
-                false,
-            ),
+            Err(error) => {
+                let note = Note::outcome("failed").with_output(code::bounded_output(&error.message()));
+                self.apply(id, |current| (current.schedule.tag() == Tag::Active).then(|| lifecycle::note(current, run.run_count, &note, now)).flatten());
+            }
         }
         Ok(self.info(&self.find(id)?))
     }
 
     pub async fn remove(&self, id: &str) -> Result<(), AutomationError> {
-        self.find_visible(id).await?;
+        self.find_visible_row(id, None).await?;
         let _ = self.db.with(|c| c.execute("DELETE FROM automation WHERE id = ?", [id]));
         self.remove_watch(id);
+        // Frees the slot of a run that never ends.
+        self.remove_run(id).await;
         Ok(())
     }
+}
+
+/// What create and update validate (`PrepareInput`): create's input, where an update may also pass `false` to remove
+/// an expiry or timeout.
+struct Prepare {
+    session_id: Option<String>,
+    directory: Option<String>,
+    name: String,
+    trigger: Value,
+    action: Value,
+    expires: Expires,
+    timeout: Expires,
+    /// Whether the timeout given is a string (or `false` on an update): anything else is an invalid timeout.
+    timeout_text: bool,
+}
+
+struct Prepared {
+    project_id: String,
+    directory: String,
+    definition: Definition,
+    now: i64,
 }
 
 fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {

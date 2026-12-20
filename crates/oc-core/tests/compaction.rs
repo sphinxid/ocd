@@ -782,6 +782,23 @@ fn recent_user_messages_within_keep() {
     assert_eq!(recent_user_messages(&msgs, &model_ref(), &[], "mock", None, 1_000).len(), 2);
 }
 
+/// `isTaskInput` (2.6.4, #71388): a task an automation handed the session is kept like a user message; other
+/// synthetic context is not.
+#[test]
+fn recent_user_messages_keep_automation_tasks() {
+    let synthetic = |id: &str, metadata: serde_json::Value| {
+        msg(json!({"type": "synthetic", "id": id, "time": {"created": 1}, "text": format!("task {id}"), "metadata": metadata}))
+    };
+    let msgs = vec![
+        user("u1", "first"),
+        synthetic("s1", json!({"source": "automation", "automation": {"id": "aut_1", "name": "poll"}})),
+        synthetic("s2", json!({"source": "fork"})),
+        assistant("a1", "r"),
+    ];
+    let kept = recent_user_messages(&msgs, &model_ref(), &[], "mock", None, 1_000);
+    assert_eq!(kept.iter().map(|m| m.id.as_deref()).collect::<Vec<_>>(), [Some("u1"), Some("s1")]);
+}
+
 // ------------------------------------------------------------------------------------------
 // End to end
 // ------------------------------------------------------------------------------------------

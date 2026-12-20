@@ -915,7 +915,7 @@ pub struct AutomationUpdatePayload {
     /// Max run duration for code and shell only, like "10 minutes", or false to remove.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<AutomationUpdatePayloadTimeout>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::support::de_present")]
     pub state: Option<serde_json::Value>,
 }
 

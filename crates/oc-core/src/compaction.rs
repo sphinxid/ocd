@@ -508,7 +508,7 @@ pub fn split_conversation(messages: &[Message], keep: u64) -> Option<Split> {
         .enumerate()
         .filter_map(|(index, m)| {
             let text = message_to_text(m);
-            (!text.is_empty()).then(|| Entry { index, text, user: matches!(m, Message::User { .. }) })
+            (!text.is_empty()).then(|| Entry { index, text, user: is_task_input(m) })
         })
         .collect();
     if entries.is_empty() {
@@ -517,6 +517,15 @@ pub fn split_conversation(messages: &[Message], keep: u64) -> Option<Split> {
     let previous_recent = previous_compaction(messages).is_some_and(|p| !kept(p).is_empty());
     let first = entries.get(recent_start(&entries, keep, previous_recent));
     Some(Split { keep_id: first.map(|e| messages[e.index].id().to_string()) })
+}
+
+/// `isTaskInput` (2.6.4, #71388): a user message, or a task an automation handed the session.
+fn is_task_input(message: &Message) -> bool {
+    match message {
+        Message::User { .. } => true,
+        Message::Synthetic { metadata, .. } => metadata.as_ref().and_then(|m| m.get("source")).and_then(|s| s.as_str()) == Some("automation"),
+        _ => false,
+    }
 }
 
 fn recent_start(entries: &[Entry], keep: u64, previous_recent: bool) -> usize {
@@ -1638,20 +1647,18 @@ impl Engine {
     }
 }
 
-/// `recentUserMessages`: the newest whole, real user messages within `keep` tokens (no skills, no synthetic
-/// guidance), lowered for the model. Used by native trigger-mechanism compaction.
+/// `recentUserMessages`: the newest whole user messages and automation tasks within `keep` tokens (no skills, no
+/// other synthetic context), lowered for the model. Used by native trigger-mechanism compaction.
 pub fn recent_user_messages(messages: &[Message], model: &ModelRef, input_modalities: &[String], provider: &str, api: Option<&str>, keep: u64) -> Vec<LlmMessage> {
     let users: Vec<Message> = messages
         .iter()
-        .filter_map(|m| match m {
-            Message::User { .. } => {
-                let mut m = m.clone();
-                if let Message::User { skills, .. } = &mut m {
-                    *skills = None;
-                }
-                Some(m)
+        .filter(|m| is_task_input(m))
+        .map(|m| {
+            let mut m = m.clone();
+            if let Message::User { skills, .. } = &mut m {
+                *skills = None;
             }
-            _ => None,
+            m
         })
         .collect();
     let mut sendable = crate::lower::to_llm_messages(&users, model, None);

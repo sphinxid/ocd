@@ -16,12 +16,13 @@ const ListOutput = Schema.Struct({
 const RemoveOutput = Schema.Struct({ id: Automation.ID, removed: Schema.Boolean })
 const definitions = [
   ["automation_create", Automation.Request, tools.View],
+  ["automation_update", Schema.Struct({ ...tools.IDInput.fields, ...Automation.Update.fields }), tools.View],
   ["automation_list", Schema.Struct({}), ListOutput],
   ["automation_pause", tools.IDInput, tools.View],
   ["automation_resume", tools.IDInput, tools.View],
   ["automation_delete", tools.IDInput, RemoveOutput],
 ].map(([name, input, output]) => {
-  // Registered as `create`, `list`, ... in the `automation` namespace (2.4.1); keyed by the registry ID.
+  // Registered as `create`, `update`, `list`, ... in the `automation` namespace (2.4.1); keyed by the registry ID.
   const definition = runtime.definition({
     name: name.replace("automation_", ""),
     description: "",

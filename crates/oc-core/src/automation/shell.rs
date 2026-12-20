@@ -96,7 +96,7 @@ pub async fn authorize(
     if let Some(invocation) = invocation
         && !matches_author(owner, env.agent.as_ref().map(|a| a.id.as_str()), invocation)
     {
-        return Err(AutomationError::Invalid("Create the automation with the session's current agent".into()));
+        return Err(AutomationError::Invalid("Use the session's current agent for the automation".into()));
     }
     let program = select::resolve(select::Priority::Compat, env.shell.as_deref(), Some(&env.bin));
     let agent_rules = env.agent.as_ref().map(|a| a.permissions.clone()).unwrap_or_default();
