@@ -15,6 +15,8 @@ static OPENCODE_ORIGIN: LazyLock<Regex> =
 
 const ALLOW_METHODS: &str = "GET, HEAD, PUT, PATCH, POST, DELETE";
 const MAX_AGE: &str = "86400";
+/// `exposedHeaders: ["etag", "vary"]` (2.6.4, #72725): a browser app can read the catalog ETags.
+const EXPOSE_HEADERS: &str = "etag,vary";
 
 /// `isAllowedCorsOrigin`.
 pub fn is_allowed_cors_origin(origin: Option<&str>, extra: &[String]) -> bool {
@@ -75,6 +77,7 @@ pub(crate) async fn cors(State(app): State<Arc<App>>, req: Request, next: Next) 
             set(h, header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
         }
         set(h, header::VARY, "Origin");
+        set(h, header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSE_HEADERS);
         set(h, header::ACCESS_CONTROL_ALLOW_METHODS, ALLOW_METHODS);
         set(h, header::ACCESS_CONTROL_MAX_AGE, MAX_AGE);
         match req.headers().get(header::ACCESS_CONTROL_REQUEST_HEADERS).and_then(|v| v.to_str().ok()) {
@@ -94,6 +97,7 @@ pub(crate) async fn cors(State(app): State<Arc<App>>, req: Request, next: Next) 
     if allowed && let Some(o) = &origin {
         set(h, header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
     }
+    set(h, header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSE_HEADERS);
     let vary = vary_with(h.get(header::VARY), "Origin");
     set(h, header::VARY, &vary);
     res

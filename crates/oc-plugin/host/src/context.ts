@@ -137,6 +137,8 @@ export function makeContext(runtime: LocationRuntime, slot: Slot): Plugin.Contex
         text: api("generate.text"),
         image: api("generate.image"),
         decisions: api("generate.decisions"),
+        // 2.6.4: streamed speech stays server-only; transcription reaches plugins.
+        transcription: api("generate.transcription"),
       },
       // Automations (2.4.1): the HTTP handlers, so a create settles its asks unattended and fails where automations
       // are off.

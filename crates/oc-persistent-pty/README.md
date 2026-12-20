@@ -3,7 +3,7 @@
 Client side of opencode's process daemon, a port of `packages/core/src/persistent-pty/**` of 2.3.1
 (plus the handoff sidecar from `packages/client/src/pty-handoff.ts`). Persistent terminals and pipe
 processes (the shell service's commands, see `oc-tools`) live in the external MIT Rust daemon
-`opencode-pty` (npm `@opencode/pty@0.6.0`, protocol 9; upstream vendors its sources as
+`opencode-pty` (npm `@opencode/pty@0.6.1`, protocol 9; upstream vendors its sources as
 `packages/process-daemon`), so they survive server restarts. Spec: `docs/spec/08-mcp-pty-plugins-misc.md`
 §2.5–§2.9.
 
@@ -118,14 +118,14 @@ An `exited` event seen by any attachment removes the terminal in the background
 
 1. A non-empty `OPENCODE_PTY_BIN` wins.
 2. Unsupported targets fall back to `opencode-pty` on `PATH`.
-3. Otherwise the crate installs into `<global.bin>/opencode-pty/0.6.0-<sha256[0..16]>/opencode-pty` (`opencode-pty.exe`
+3. Otherwise the crate installs into `<global.bin>/opencode-pty/0.6.1-<sha256[0..16]>/opencode-pty` (`opencode-pty.exe`
    on Windows). This is
    the same layout and validation as upstream's embedded asset: 0700 private dirs, no symlinks, owned by
    the current uid, sha256-verified, chmod 755, atomic `opencode-pty.<pid>.<uuid>.tmp` + rename, and the
    same error strings.
 
 When the binary isn't cached, the crate downloads
-`<registry>/@opencode/pty-<os>-<arch>[-gnu|-musl]/-/pty-…-0.6.0.tgz` (`<os>` is `darwin`, `linux` or `win32`). The
+`<registry>/@opencode/pty-<os>-<arch>[-gnu|-musl]/-/pty-…-0.6.1.tgz` (`<os>` is `darwin`, `linux` or `win32`). The
 registry is `$npm_config_registry` or the public registry. The download is checked against the pinned npm `integrity`
 (sha512), `package/bin/opencode-pty` (`opencode-pty.exe` on Windows) is extracted in memory, and its pinned sha256 is checked before install. The platform is chosen from the
 build target, the same as upstream (musl targets use `-musl`).

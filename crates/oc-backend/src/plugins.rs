@@ -21,6 +21,7 @@ fn operation_id(method: &str) -> &str {
         "generate.text" => "experimental.generate.text",
         "generate.image" => "experimental.generate.image",
         "generate.decisions" => "experimental.generate.decisions",
+        "generate.transcription" => "experimental.generate.transcription",
         "session.wait" => "experimental.session.wait",
         "session.instructions.entry.list" => "experimental.session.instructions.entry.list",
         "session.instructions.entry.put" => "experimental.session.instructions.entry.put",

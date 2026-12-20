@@ -138,11 +138,11 @@ async fn data_attachments_keep_their_source() {
 }
 
 #[tokio::test]
-async fn gui_plugin_bundles_are_never_found() {
+async fn gui_plugin_manifests_of_unknown_plugins_are_not_found() {
     let h = harness();
     let r = h.get("/api/plugin/gui?id=acme").await;
     assert_eq!(r.status, 404);
-    // 2.6.4 reads a manifest rather than a bundle (its reading comes with a later batch).
+    // 2.6.4 reads a manifest rather than a bundle (served in `plugins.rs`).
     assert_eq!(r.json(), json!({ "_tag": "PluginNotFoundError", "pluginID": "acme", "message": "No active plugin with a ./gui-experimental manifest: acme" }));
 }
 

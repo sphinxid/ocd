@@ -54,3 +54,4 @@ sha2.workspace = true
 hex.workspace = true
 oc-machine = { path = "../oc-machine", features = ["worker"] }
 oc-codemode = { path = "../oc-codemode" }
+oc-persistent-pty = { path = "../oc-persistent-pty", features = ["testing"] }

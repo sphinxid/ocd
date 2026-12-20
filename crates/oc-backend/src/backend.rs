@@ -349,9 +349,13 @@ impl Backend for Engine {
     }
 
     /// `job.cancel` (2.4.1): cancels a running job, interrupting the work it started; a finished or unknown job is
-    /// left alone.
+    /// left alone. With `quiet` (2.6.4) no cancellation notice is queued: the caller reports the cancel itself.
     async fn experimental_job_cancel(&self, _ctx: &RequestContext, req: ExperimentalJobCancelRequest) -> Result<(), ApiError> {
-        self.app.jobs.cancel_unlocated(&req.id);
+        if req.quiet == Some(true) {
+            self.app.jobs.cancel_quiet_unlocated(&req.id);
+        } else {
+            self.app.jobs.cancel_unlocated(&req.id);
+        }
         Ok(())
     }
 
@@ -429,11 +433,32 @@ impl Backend for Engine {
     }
 
     async fn session_generate(&self, _ctx: &RequestContext, req: SessionGenerateRequest) -> Result<SessionGenerateResponse, ApiError> {
-        self.session_scope(&req.session_id).await?;
+        let (_, loc) = self.session_scope(&req.session_id).await?;
         let Some(runner) = &self.runner else {
             return Err(ApiError::service_unavailable("Session generation is not available", Some("session generation".into())));
         };
-        match runner.session_generate(&req.session_id, &req.body.prompt).await {
+        // `files` and `skills` (2.6.4, #71141) are materialized as a prompt's are, but nothing is staged; an
+        // attachment the model could only read through a tool is refused, since a one-shot answer runs none.
+        let body = req.body;
+        let message = if body.files.as_ref().is_some_and(|f| !f.is_empty()) || body.skills.as_ref().is_some_and(|s| !s.is_empty()) {
+            self.app.plugins.await_activation(&loc.key).await;
+            let (files, skills) = self.prepare_prompt(&loc, body.files, body.skills).await?;
+            let files = files.unwrap_or_default();
+            if let Some(file) = files.iter().find(|f| !oc_core::lower::can_inline(f)) {
+                let name = file.name.as_deref();
+                return Err(ApiError::invalid_request(format!(
+                    "Cannot include {} in a one-shot answer ({}).",
+                    name.unwrap_or("this attachment"),
+                    file.mime
+                ))
+                .with_field("files"));
+            }
+            let content = oc_core::lower::user_content(&body.prompt, &files, skills.as_deref().unwrap_or(&[]));
+            oc_ai::types::Message::new(oc_ai::types::Role::User, content)
+        } else {
+            oc_ai::types::Message::user_text(body.prompt)
+        };
+        match runner.session_generate_message(&req.session_id, message).await {
             Ok(generated) => Ok(SessionGenerateResponse {
                 data: SessionGenerateResponseData {
                     text: generated.text,
@@ -993,9 +1018,15 @@ impl Backend for Engine {
     }
 
     async fn plugin_gui(&self, ctx: &RequestContext, req: PluginGuiRequest) -> Result<PluginGuiBundle, ApiError> {
-        // No plugin ships a `./gui-experimental` manifest to ocd (GUI plugins are desktop-only; 2.6.4 reads a manifest).
-        self.locations.get(&ctx.location.directory).await?;
-        Err(ApiError::plugin_not_found(req.id.clone(), format!("No active plugin with a ./gui-experimental manifest: {}", req.id)))
+        // The active plugin's Psychoscript `plugin.toml` descriptor (2.6.4); a legacy `.cjs` bundle is not a GUI.
+        let loc = self.locations.get(&ctx.location.directory).await?;
+        match self.app.plugins.gui(&loc.key, &req.id) {
+            Some(bundle) => from_json(bundle),
+            None => Err(ApiError::plugin_not_found(
+                req.id.clone(),
+                format!("No active plugin with a ./gui-experimental manifest: {}", req.id),
+            )),
+        }
     }
 
     /// The deprecated `POST /api/experimental/generate`: the same handler as `generate/text`.
@@ -1146,7 +1177,8 @@ impl Backend for Engine {
 
     async fn integration_oauth_status(&self, ctx: &RequestContext, req: IntegrationOauthStatusRequest) -> Result<IntegrationAttemptStatus, ApiError> {
         let integrations = self.integrations_ready(ctx).await?;
-        self.integration(&integrations, &req.integration_id).await?;
+        // An attempt answers on its own (2.6.4, #70997): a plugin reload may have replaced its integration's
+        // registration while the attempt still waits for its callback.
         match integrations.oauth_status(&req.integration_id, &req.attempt_id) {
             Ok(s) => conv(s),
             Err(_) => Err(attempt_not_found(&req.integration_id, &req.attempt_id, "OAuth")),
@@ -1161,7 +1193,6 @@ impl Backend for Engine {
 
     async fn integration_oauth_complete(&self, ctx: &RequestContext, req: IntegrationOauthCompleteRequest) -> Result<(), ApiError> {
         let integrations = self.integrations_ready(ctx).await?;
-        self.integration(&integrations, &req.integration_id).await?;
         integrations
             .complete_oauth(&req.integration_id, &req.attempt_id, req.body.code)
             .await
@@ -1192,7 +1223,6 @@ impl Backend for Engine {
 
     async fn integration_command_status(&self, ctx: &RequestContext, req: IntegrationCommandStatusRequest) -> Result<IntegrationCommandAttemptStatus, ApiError> {
         let integrations = self.integrations_ready(ctx).await?;
-        self.integration(&integrations, &req.integration_id).await?;
         match integrations.command_status(&req.integration_id, &req.attempt_id) {
             Ok(s) => conv(s),
             Err(_) => Err(attempt_not_found(&req.integration_id, &req.attempt_id, "Command")),
@@ -2014,9 +2044,12 @@ impl Backend for Engine {
 
     async fn experimental_persistent_pty_create(
         &self,
-        _ctx: &RequestContext,
-        req: ExperimentalPersistentPtyCreateRequest,
+        ctx: &RequestContext,
+        mut req: ExperimentalPersistentPtyCreateRequest,
     ) -> Result<PersistentPtyInfo, ApiError> {
+        if req.body.command.is_none() {
+            req.body.command = self.configured_shell(&req.session_id, &ctx.location.directory).await;
+        }
         let pty = self.persistent().await;
         let input: oc_persistent_pty::types::CreateInput = conv(req.body)?;
         conv(pty.create(&req.session_id, input).await.map_err(persistent_error)?)
@@ -2564,6 +2597,25 @@ fn form_error(e: FormError) -> ApiError {
         FormError::InvalidAnswer { id, message } => ApiError::form_invalid_answer(id, message),
         FormError::AlreadyExists(id) => ApiError::conflict(format!("Form already exists: {id}"), Some(id)),
         FormError::InvalidForm(m) => ApiError::invalid_request(m).with_field("fields"),
+    }
+}
+
+impl Engine {
+    /// The shell a persistent terminal created without a `command` runs (2.6.4, #72231): the configured one
+    /// (`ShellSelect` with config priority, once plugins are active) in the session's location, or the request's when
+    /// the session is unknown. `None` when the location can't load, so the terminal keeps its `$SHELL` fallback.
+    async fn configured_shell(&self, session_id: &str, request_directory: &str) -> Option<String> {
+        let directory = match self.app.db.session_get(session_id) {
+            Ok(Some(session)) => session.location.directory,
+            _ => request_directory.to_string(),
+        };
+        let loc = self.locations.get(&directory).await.ok()?;
+        self.app.plugins.await_activation(&loc.key).await;
+        Some(oc_tools::shell::select::resolve(
+            oc_tools::shell::select::Priority::Config,
+            oc_config::fold::shell(&loc.location.entries),
+            Some(&self.app.global.bin),
+        ))
     }
 }
 

@@ -998,8 +998,11 @@ async fn web_ui_bodies_are_unsized_on_the_wire() {
 async fn api_vary_matches_node_compression() {
     let h = harness(Some(PASSWORD));
     // compressible JSON: `Origin, Accept-Encoding`, whatever the size, compressed or not
-    let r = h.send(Request::get("/api/project").header("authorization", basic(PASSWORD)).body(Body::empty()).unwrap()).await;
+    let r = h.send(Request::get("/api/session").header("authorization", basic(PASSWORD)).body(Body::empty()).unwrap()).await;
     assert_eq!(r.header("vary"), Some("Origin, Accept-Encoding"));
+    // A catalog answer's ETag names what it varies by (2.6.4), before CORS's `Origin`.
+    let r = h.send(Request::get("/api/project").header("authorization", basic(PASSWORD)).body(Body::empty()).unwrap()).await;
+    assert_eq!(r.header("vary"), Some("Accept-Encoding, Authorization, X-OpenCode-Directory, Origin"));
     let r = h
         .send(Request::get("/openapi.json").header("authorization", basic(PASSWORD)).header("accept-encoding", "br").body(Body::empty()).unwrap())
         .await;
@@ -1023,6 +1026,8 @@ async fn json_responses_are_compressed() {
         )
         .await;
     assert_eq!(r.header("content-encoding"), Some("br"));
+    // Compressed in one piece, with its compressed length, as upstream sends it.
+    assert_eq!(r.header("content-length"), Some(r.body.len().to_string().as_str()));
     // small bodies are not
     let r = h
         .send(
@@ -1034,6 +1039,94 @@ async fn json_responses_are_compressed() {
         )
         .await;
     assert!(r.header("content-encoding").is_none());
+}
+
+// etag.test.ts (2.6.4, #72725): the catalog `GET`s carry a weak ETag of their uncompressed bytes, `no-cache` and
+// the merged `Vary`, answer a matching `If-None-Match` with a bodiless 304 (never compressed), `HEAD` too; other
+// routes, other methods and failures get none; CORS exposes `etag` and `vary`.
+#[tokio::test]
+async fn catalog_etags_and_revalidation() {
+    let h = harness(Some(PASSWORD));
+    let get = |uri: &str, headers: &[(&str, &str)]| {
+        let mut b = Request::get(uri).header("authorization", basic(PASSWORD));
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        b.body(Body::empty()).unwrap()
+    };
+    let first = h.send(get("/api/project", &[("origin", "http://localhost:3001")])).await;
+    assert_eq!(first.status, 200);
+    let etag = first.header("etag").unwrap().to_string();
+    assert!(etag.starts_with("W/\"") && etag.ends_with('"') && etag.len() == 47, "{etag}");
+    let digest = {
+        use base64::Engine;
+        use sha2::Digest;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(&first.body))
+    };
+    assert_eq!(etag, format!("W/\"{digest}\""));
+    assert_eq!(first.header("cache-control"), Some("no-cache"));
+    assert_eq!(first.header("access-control-expose-headers"), Some("etag,vary"));
+    assert_eq!(first.header("access-control-allow-origin"), Some("http://localhost:3001"));
+
+    let strong = etag[2..].to_string();
+    for value in [etag.clone(), strong.clone(), "*".into(), format!("\"other\", {etag}"), format!("w/{strong}")] {
+        let hit = h.send(get("/api/project", &[("if-none-match", &value), ("accept-encoding", "gzip")])).await;
+        assert_eq!(hit.status, 304, "{value}");
+        assert!(hit.body.is_empty());
+        assert_eq!(hit.header("etag"), Some(etag.as_str()));
+        assert_eq!(hit.header("cache-control"), Some("no-cache"));
+        assert_eq!(hit.header("vary"), Some("Accept-Encoding, Authorization, X-OpenCode-Directory, Origin"));
+        assert!(hit.header("content-encoding").is_none() && hit.header("content-type").is_none());
+    }
+    let miss = h.send(get("/api/project", &[("if-none-match", "W/\"different\"")])).await;
+    assert_eq!(miss.status, 200);
+    assert_eq!(miss.body, first.body);
+
+    // `HEAD` carries the same validators, and revalidates.
+    let head = h.send(Request::head("/api/project").header("authorization", basic(PASSWORD)).body(Body::empty()).unwrap()).await;
+    assert_eq!(head.status, 200);
+    assert_eq!(head.header("etag"), Some(etag.as_str()));
+    assert_eq!(head.header("content-length"), Some(first.body.len().to_string().as_str()));
+    assert!(head.body.is_empty());
+    let head = h
+        .send(Request::head("/api/project").header("authorization", basic(PASSWORD)).header("if-none-match", &etag).body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(head.status, 304);
+
+    // The answer depends on the location, and so does its tag.
+    let (a, b) = (h.dir.path().join("a"), h.dir.path().join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let other = h.send(get("/api/location", &[("x-opencode-directory", &enc(a.to_str().unwrap()))])).await;
+    let again = h.send(get("/api/location", &[("x-opencode-directory", &enc(b.to_str().unwrap()))])).await;
+    assert_eq!((other.status, again.status), (StatusCode::OK, StatusCode::OK), "{:?}", String::from_utf8_lossy(&other.body));
+    assert!(other.header("etag").is_some() && again.header("etag").is_some());
+    assert_ne!(other.header("etag"), again.header("etag"));
+
+    // Not a catalog path, not a 200: no tag. A preflight may ask for `If-None-Match`.
+    for uri in ["/api/session", "/api/agent/missing", "/api/project/p1"] {
+        let r = h.send(get(uri, &[])).await;
+        assert!(r.header("etag").is_none(), "{uri}");
+        assert_eq!(r.header("access-control-expose-headers"), Some("etag,vary"), "{uri}");
+    }
+    let preflight = h
+        .send(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/api/config")
+                .header("origin", "http://localhost:3001")
+                .header("access-control-request-method", "GET")
+                .header("access-control-request-headers", "if-none-match")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(preflight.status, 204);
+    assert_eq!(preflight.header("access-control-allow-headers"), Some("if-none-match"));
+    assert_eq!(preflight.header("access-control-expose-headers"), Some("etag,vary"));
+    let unauthorized = h.send(Request::get("/api/project").body(Body::empty()).unwrap()).await;
+    assert_eq!(unauthorized.status, 401);
+    assert!(unauthorized.header("etag").is_none());
 }
 
 #[test]

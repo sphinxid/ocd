@@ -1,7 +1,7 @@
 //! Client for opencode's persistent terminals (`packages/core/src/persistent-pty/**`).
 //!
 //! Terminals and pipe processes (shell commands) live in the external `opencode-pty` daemon
-//! (npm `@opencode/pty@0.6.0`, protocol 9) so they survive server restarts. [`PersistentPty`] is
+//! (npm `@opencode/pty@0.6.1`, protocol 9) so they survive server restarts. [`PersistentPty`] is
 //! the service the HTTP `persistentPty.*` endpoints, the TUI terminal pane and the shell service
 //! use; see `README.md`.
 

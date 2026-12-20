@@ -175,13 +175,13 @@ PROXY_KEYS = ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "ALL_PRO
 
 SCRATCH = os.environ.get("OCD_SCRATCH", "/tmp/ocd-scratch")
 
-# The pinned `@opencode/pty` daemon (0.6.0, protocol 9): upstream installs its embedded copy at this path, so placing
+# The pinned `@opencode/pty` daemon (0.6.1, protocol 9): upstream installs its embedded copy at this path, so placing
 # the same bytes there first lets ocd (which downloads it otherwise) run terminals and shell commands in the same
-# daemon without a download. Taken from any opencode checkout with its dependencies installed (2.3.1 and later all
-# pin 0.6.0). Without it ocd cannot fetch the daemon through the dead proxy, runs shell commands without it and
-# answers the PTY handoff with `handoff: null`, so the `daemon231` scenarios differ.
-PTY_VERSION = "0.6.0"
-PTY_DIR = "0.6.0-3a781ac5ff8bc189"
+# daemon without a download. Taken from any opencode checkout with its dependencies installed (2.6.4 pins 0.6.1;
+# 2.3.1 to 2.5.1 pinned 0.6.0). Without it ocd cannot fetch the daemon through the dead proxy, runs shell commands
+# without it and answers the PTY handoff with `handoff: null`, so the `daemon231` scenarios differ.
+PTY_VERSION = "0.6.1"
+PTY_DIR = "0.6.1-601fc891dd061e87"
 _pty_warned = False
 
 

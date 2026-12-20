@@ -33,6 +33,8 @@ pub struct Loaded {
     pub revision: String,
     pub source: Value,
     pub features: Value,
+    /// The `./gui-experimental` manifest's `Plugin.GuiBundle` (`{directory, manifest, revision, options}`).
+    pub gui: Option<Value>,
 }
 
 impl Loaded {
@@ -228,7 +230,7 @@ mod tests {
     }
 
     fn loaded(id: &str, target: &str) -> Loaded {
-        Loaded { id: id.into(), target: target.into(), revision: "r".into(), source: json!({"type":"package","target":target}), features: json!({}) }
+        Loaded { id: id.into(), target: target.into(), revision: "r".into(), source: json!({"type":"package","target":target}), features: json!({}), gui: None }
     }
 
     async fn run(ops: Vec<Operation>) -> Resolution {

@@ -544,3 +544,107 @@ async fn client_mcp_connect_checks() {
     assert!(!mock.calls.lock().iter().any(|c| c.0 == "experimental.mcp.client"));
     server.shutdown().await;
 }
+
+// process.test.ts (2.6.4, #72725): the event stream is gzipped, flushed per event, only when the client asks for
+// gzip by name; `Vary: Accept-Encoding` (then CORS's `Origin`) either way. Responses say `Connection: keep-alive` with Node's
+// `Keep-Alive: timeout=60`, and the connection serves more than one request.
+#[tokio::test]
+async fn event_feed_gzip_and_keep_alive() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::new();
+    let server = start(mock.clone(), dir.path().to_str().unwrap()).await;
+    let client = reqwest::Client::builder().no_gzip().no_brotli().no_deflate().build().unwrap();
+    for encoding in [None, Some("br"), Some("*"), Some("gzip;q=0"), Some("x-gzip")] {
+        let mut req = client.get(format!("{}/api/event", server.url())).header("authorization", basic(PASSWORD));
+        if let Some(encoding) = encoding {
+            req = req.header("accept-encoding", encoding);
+        }
+        let res = req.send().await.unwrap();
+        assert!(res.headers().get("content-encoding").is_none(), "{encoding:?}");
+        assert_eq!(res.headers()["vary"], "Accept-Encoding, Origin", "{encoding:?}");
+        assert_eq!(res.headers()["connection"], "keep-alive");
+        assert_eq!(res.headers()["keep-alive"], "timeout=60");
+        assert_eq!(res.headers()["access-control-expose-headers"], "etag,vary");
+    }
+
+    let res = client
+        .get(format!("{}/api/event", server.url()))
+        .header("authorization", basic(PASSWORD))
+        .header("accept-encoding", "br, GZIP;q=0.5")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.headers()["content-encoding"], "gzip");
+    assert_eq!(res.headers()["vary"], "Accept-Encoding, Origin");
+    assert_eq!(res.headers()["cache-control"], "no-cache, no-transform");
+    assert!(res.headers().get("content-length").is_none());
+    let mut res = res;
+    let mut decoder = flate2::write::GzDecoder::new(Vec::new());
+    // Each event arrives whole as soon as it is sent: the encoder syncs after every chunk.
+    let mut read_until = async |decoder: &mut flate2::write::GzDecoder<Vec<u8>>, needle: &str| {
+        loop {
+            if String::from_utf8_lossy(decoder.get_ref()).contains(needle) {
+                return;
+            }
+            let chunk = tokio::time::timeout(Duration::from_secs(10), res.chunk()).await.unwrap().unwrap().unwrap();
+            decoder.write_all(&chunk).unwrap();
+            decoder.flush().unwrap();
+        }
+    };
+    read_until(&mut decoder, "server.connected").await;
+    for _ in 0..50 {
+        if mock.events.receiver_count() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    mock.events
+        .send(json!({"id":"evt_2","created":1,"type":"session.text.delta","location":{"directory":"/d"},"data":{"delta":"hi"}}))
+        .unwrap();
+    read_until(&mut decoder, r#""delta":"hi""#).await;
+
+    // Two requests over one connection, both told to keep it.
+    let mut stream = tokio::net::TcpStream::connect(server.url().trim_start_matches("http://")).await.unwrap();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let request = |extra: &str| format!("GET /api/project HTTP/1.1\r\nHost: localhost\r\nAuthorization: {}\r\n{extra}\r\n", basic(PASSWORD));
+    for _ in 0..2 {
+        stream.write_all(request("").as_bytes()).await.unwrap();
+        // One whole response: its head, then `content-length` bytes.
+        let mut buf = Vec::new();
+        let head = loop {
+            let mut chunk = [0u8; 4096];
+            let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut chunk)).await.unwrap().unwrap();
+            assert!(n > 0, "connection closed");
+            buf.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&buf).to_lowercase();
+            let Some(end) = text.find("\r\n\r\n") else { continue };
+            let length: usize = text[..end]
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length: "))
+                .map(|v| v.trim().parse().unwrap())
+                .expect("content-length");
+            if buf.len() >= end + 4 + length {
+                break text[..end + 2].to_string();
+            }
+        };
+        assert!(head.starts_with("http/1.1 200"), "{head}");
+        assert!(head.contains("\r\nconnection: keep-alive\r\n") && head.contains("\r\nkeep-alive: timeout=60\r\n"), "{head}");
+    }
+    // `Connection: close` is honoured and not contradicted.
+    stream.write_all(request("Connection: close\r\n").as_bytes()).await.unwrap();
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut rest)).await.unwrap().unwrap();
+    let head = String::from_utf8_lossy(&rest).to_lowercase();
+    assert!(head.contains("\r\nconnection: close\r\n") && !head.contains("keep-alive"), "{head}");
+    // HTTP/1.0 is answered `Connection: close` and closed, even when it asks for keep-alive.
+    let mut stream = tokio::net::TcpStream::connect(server.url().trim_start_matches("http://")).await.unwrap();
+    let old = format!("GET /api/project HTTP/1.0\r\nConnection: keep-alive\r\nAuthorization: {}\r\n\r\n", basic(PASSWORD));
+    stream.write_all(old.as_bytes()).await.unwrap();
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut rest)).await.unwrap().unwrap();
+    let head = String::from_utf8_lossy(&rest).to_lowercase();
+    assert!(head.contains("\r\nconnection: close\r\n") && !head.contains("keep-alive"), "{head}");
+    server.shutdown().await;
+}

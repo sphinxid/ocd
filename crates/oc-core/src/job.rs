@@ -612,6 +612,26 @@ impl Jobs {
     /// when it was cancelled so; false when it had already finished or is settling (reporting its outcome), so its
     /// notice still follows.
     pub fn cancel_quiet(&self, id: &str) -> bool {
+        self.cancel_quiet_at(id, true)
+    }
+
+    /// `POST /api/experimental/job/{id}/cancel?quiet=true` (2.6.4, #71528): [`Jobs::cancel_quiet`] for a global
+    /// request, whose update has no location. A finished job is consumed as by [`Jobs::cancel_unlocated`]; settling
+    /// work is left to report its outcome.
+    pub fn cancel_quiet_unlocated(&self, id: &str) {
+        let finished = self.jobs.lock().get(id).map(|job| job.info.status != JobStatus::Running);
+        match finished {
+            Some(true) => {
+                self.cancel_internal(id, true, false);
+            }
+            Some(false) => {
+                self.cancel_quiet_at(id, false);
+            }
+            None => {}
+        }
+    }
+
+    fn cancel_quiet_at(&self, id: &str, located: bool) -> bool {
         let mut jobs = self.jobs.lock();
         let Some(job) = jobs.get_mut(id) else { return false };
         if job.info.status != JobStatus::Running || job.settling {
@@ -633,7 +653,7 @@ impl Jobs {
             tracing::error!(error = %e, notificationID = %notification_id, "failed to delete a cancelled job's row");
         }
         let _ = done.send_replace(Some(info));
-        self.publish_updated(ended);
+        self.publish_updated_at(ended, located);
         cancel.cancel();
         true
     }

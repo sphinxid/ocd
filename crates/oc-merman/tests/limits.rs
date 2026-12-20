@@ -43,3 +43,35 @@ fn hostile_diagrams_end_promptly() {
         assert!(started.elapsed() < limit, "{:?}: {source}", started.elapsed());
     }
 }
+
+const CROWDED_STATE: &str = "stateDiagram-v2\n  direction TB\n  AcceptingJobs --> Done\n  AcceptingJobs --> AcceptingJobs: waiting for job\n  note right of AcceptingJobs: ";
+
+fn crowded_state(direction: &str) -> String {
+    format!("{}{}<br/>1<br/>2<br/>3<br/>4", CROWDED_STATE.replace("direction TB", direction), "x".repeat(500))
+}
+
+fn grid_text(grid: &oc_merman::state::drawing::Grid) -> String {
+    grid.rows().iter().map(|row| row.iter().map(|cell| cell.ch.as_str()).collect::<String>()).collect::<Vec<_>>().join("\n")
+}
+
+/// markdown.test.ts (2.6.4 #71250): a state diagram whose layout fails shows its source instead of closing the
+/// TUI, and a horizontal one whose fold fails on resize keeps its horizontal drawing.
+#[test]
+fn failed_state_layouts_show_the_source() {
+    let palette = common::corpus_palette(&common::corpus());
+    for suffix in ["", "\n  Done -->"] {
+        let source = format!("{}{suffix}", crowded_state("direction TB"));
+        let rendered = render(&source, 80, &palette);
+        assert!(matches!(rendered, Rendered::Code | Rendered::Syntax { prefix: None, .. }), "{suffix:?}: {rendered:?}");
+    }
+    let composites = "stateDiagram-v2\n  direction LR\n  state \"left\" as left {\n    done --> [*]\n  }\n  \
+                      state \"right\" as right {\n    [*] --> pending\n    failed --> [*]\n  }";
+    assert_eq!(render(composites, 80, &palette), Rendered::Code);
+
+    let source = oc_merman::state::parser::parse(&crowded_state("direction LR")).unwrap();
+    let wide = oc_merman::state::drawing::draw(&source, Some(600)).unwrap();
+    assert!(grid_text(&wide).contains("waiting for job"));
+    let narrow = oc_merman::state::drawing::draw(&source, Some(80)).unwrap();
+    assert!(grid_text(&narrow).contains("AcceptingJobs"));
+    assert_eq!(grid_text(&narrow), grid_text(&wide));
+}

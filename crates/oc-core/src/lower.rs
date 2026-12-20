@@ -144,6 +144,22 @@ fn eligible(f: &FileAttachment) -> bool {
     is_media_attachment(f) && matches!(f.source, AttachmentSource::Inline) && f.mention.as_ref().is_some_and(|m| !m.text.is_empty())
 }
 
+/// `canInline` (2.6.4, #71141): an attachment the model can take without a tool reading it from disk (text, a
+/// directory listing, media).
+pub fn can_inline(f: &FileAttachment) -> bool {
+    f.mime == "text/plain" || f.mime == "application/x-directory" || is_media_attachment(f)
+}
+
+/// `userContent`: a user message's parts, its skills' texts first, then its text, then its attachments.
+pub fn user_content(text: &str, files: &[FileAttachment], skills: &[oc_schema::types::SkillAttachment]) -> Vec<ContentPart> {
+    let mut content: Vec<ContentPart> = skills.iter().filter_map(|s| s.text.as_ref().map(|t| ContentPart::text(t.clone()))).collect();
+    if !text.is_empty() {
+        content.push(ContentPart::text(text.to_string()));
+    }
+    content.extend(user_attachment_content(files));
+    content
+}
+
 fn user_attachment_content(files: &[FileAttachment]) -> Vec<ContentPart> {
     let label_all_inline = files.iter().any(|f| {
         is_media_attachment(f) && matches!(f.source, AttachmentSource::Inline) && f.mention.as_ref().is_some_and(|m| m.text.starts_with('@'))
@@ -397,15 +413,7 @@ fn to_llm_message_with(message: &SessionMessage, model: &ModelRef, key: &str, cr
             vec![msg(id, Role::User, format!("The working directory has been changed to {}.", location.directory))]
         }
         SessionMessage::User { id, text, files, skills, .. } => {
-            let mut content: Vec<ContentPart> = skills
-                .iter()
-                .flatten()
-                .filter_map(|s| s.text.as_ref().map(|t| ContentPart::text(t.clone())))
-                .collect();
-            if !text.is_empty() {
-                content.push(ContentPart::text(text.clone()));
-            }
-            content.extend(user_attachment_content(files.as_deref().unwrap_or(&[])));
+            let content = user_content(text, files.as_deref().unwrap_or(&[]), skills.as_deref().unwrap_or(&[]));
             if content.is_empty() {
                 return vec![];
             }

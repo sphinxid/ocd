@@ -12,6 +12,7 @@ mod browser_tunnel;
 pub mod context;
 pub mod cors;
 pub mod error;
+mod etag;
 pub mod fsread;
 pub mod generated;
 mod handlers;

@@ -794,8 +794,15 @@ async fn v22_event_filter_idle_hook_and_api_calls() {
     s.host.shutdown().await;
 }
 
+/// `realpath`: Node's answer, without the `\\?\` prefix Rust adds on Windows.
+fn real(path: &std::path::Path) -> String {
+    let real = std::fs::canonicalize(path).unwrap().to_string_lossy().into_owned();
+    real.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(real)
+}
+
 /// 2.2 loader: a package with only a GUI part (and a TUI part) loads under its directory name with nothing to run;
-/// a TUI-only package has no entrypoint for the server.
+/// a TUI-only package has no entrypoint for the server. 2.6.4: the GUI part is a Psychoscript `plugin.toml`, and
+/// the loaded plugin carries its `Plugin.GuiBundle`.
 #[tokio::test]
 async fn gui_only_and_tui_only_packages() {
     require_bun!();
@@ -812,6 +819,14 @@ async fn gui_only_and_tui_only_packages() {
             "features": { "tui": true, "gui": true },
         })
     );
+    let loaded = result.resolution.packages.values().find(|p| p.id == "gui-only").unwrap();
+    let gui = loaded.gui.as_ref().unwrap();
+    let directory = real(std::path::Path::new(&fixture("gui-only")));
+    assert_eq!(gui["directory"], directory);
+    assert_eq!(gui["manifest"], std::path::Path::new(&directory).join("plugin.toml").to_string_lossy().as_ref());
+    assert_eq!(gui["options"], json!({ "flag": true }));
+    let revision = gui["revision"].as_str().unwrap();
+    assert!(revision.len() == 64 && revision.chars().all(|c| c.is_ascii_hexdigit()), "{revision}");
     let failures = &result.resolution.failures;
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0]["state"]["error"], format!("Plugin entrypoint not found: {}", fixture("tui-only")));
@@ -848,5 +863,48 @@ async fn real_npm_plugin_opencode_models_discovery() {
     assert!(domains.contains(&"provider".to_string()), "{domains:?}");
     let providers = s.host.transform(&s.location, "provider", json!({ "records": [] })).await.unwrap();
     assert!(providers["records"].is_array());
+    s.host.shutdown().await;
+}
+
+/// module.test.ts, plugin.test.ts (2.6.4): a legacy Electron `.cjs` bundle, a `./gui-experimental` export that
+/// escapes the package or names nothing are warned about and dropped; the server and TUI parts still load.
+#[tokio::test]
+async fn unsupported_gui_entries_keep_the_other_parts() {
+    require_bun!();
+    let s = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let write = |file: &str, text: &str| {
+        let path = dir.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("legacy/index.ts", "export default { id: \"fixture.legacy\", setup() {} }\n");
+    write("legacy/gui-experimental.cjs", "module.exports = {}\n");
+    write(
+        "invalid/package.json",
+        r#"{"name":"opencode-invalid-gui","exports":{"./server":"./server.js","./tui":"./tui.js","./gui-experimental":"../gui/plugin.toml"}}"#,
+    );
+    write("invalid/server.js", "export default { id: \"fixture.invalid-gui\", setup() {} }\n");
+    write("invalid/tui.js", "export default {}\n");
+    let mut targets = vec![("legacy", "fixture.legacy", json!({ "server": true })), ("invalid", "fixture.invalid-gui", json!({ "server": true, "tui": true }))];
+    #[cfg(unix)]
+    {
+        write(
+            "escape/package.json",
+            r#"{"name":"opencode-escape-gui","exports":{"./server":"./server.js","./gui-experimental":"./gui/plugin.toml"}}"#,
+        );
+        write("escape/server.js", "export default { id: \"fixture.escape\", setup() {} }\n");
+        write("outside/plugin.toml", "id = \"escaped\"\n");
+        std::os::unix::fs::symlink(dir.path().join("outside"), dir.path().join("escape/gui")).unwrap();
+        targets.push(("escape", "fixture.escape", json!({ "server": true })));
+    }
+    let operations = targets.iter().map(|(name, ..)| add(dir.path().join(name).to_string_lossy().into_owned(), json!({}))).collect();
+    let result = s.host.load(request(&s, operations)).await;
+    assert!(result.resolution.failures.is_empty(), "{:?}", result.resolution.failures);
+    for (_, id, features) in &targets {
+        let loaded = result.resolution.packages.values().find(|p| p.id == *id).unwrap_or_else(|| panic!("{id}"));
+        assert_eq!(&loaded.features, features, "{id}");
+        assert!(loaded.gui.is_none(), "{id}");
+    }
     s.host.shutdown().await;
 }

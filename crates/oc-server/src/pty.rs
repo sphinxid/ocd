@@ -186,6 +186,32 @@ pub(crate) async fn persistent_connect(app: &App, call: Call, ws: Option<WebSock
     Ok(ws.on_upgrade(move |socket| run_persistent(socket, backend, ctx, req, framed)))
 }
 
+/// How long a persistent terminal's socket may go without a frame before it gets [`KEEPALIVE_FRAME`] (2.6.4,
+/// #70302): a reverse proxy drops a WebSocket that carries nothing for its read timeout (nginx's is 60 s), so a
+/// terminal whose program is quiet, such as a watcher, would otherwise be disconnected. Plain PTY sockets get none.
+pub const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(20);
+/// Clients ignore text frames they don't know.
+pub const KEEPALIVE_FRAME: &str = r#"{"type":"keepalive"}"#;
+
+/// `runPtySocket`'s writer: sends the queued frames in order until a close frame, a failed send or the end of the
+/// queue; with `keepalive`, its frame whenever nothing else was sent for its interval.
+async fn write_frames<S>(mut sink: S, mut outbox: tokio::sync::mpsc::UnboundedReceiver<Message>, keepalive: Option<(Message, std::time::Duration)>)
+where
+    S: futures::Sink<Message> + Unpin,
+{
+    loop {
+        let next = match &keepalive {
+            Some((frame, interval)) => tokio::time::timeout(*interval, outbox.recv()).await.unwrap_or_else(|_| Some(frame.clone())),
+            None => outbox.recv().await,
+        };
+        let Some(msg) = next else { return };
+        let closing = matches!(msg, Message::Close(_));
+        if sink.send(msg).await.is_err() || closing {
+            return;
+        }
+    }
+}
+
 async fn run_persistent(
     socket: WebSocket,
     backend: Arc<dyn Backend>,
@@ -222,60 +248,63 @@ async fn run_persistent(
     let end_offset = attachment.replay.end_offset;
     let replay = attachment.replay.data.clone();
     let mut events = attachment.events;
-    let ok = async {
-        sink.send(Message::Text(attached.to_string().into())).await.ok()?;
-        if !replay.is_empty() {
-            sink.send(Message::Binary(replay)).await.ok()?;
-        }
-        sink.send(Message::Text(json!({ "type": "replay_complete", "endOffset": end_offset }).to_string().into()))
-            .await
-            .ok()?;
-        Some(())
+    // One writer drains the outbox so the replay, live output and the close frame keep their order.
+    let (outbox, queued) = tokio::sync::mpsc::unbounded_channel::<Message>();
+    let _ = outbox.send(Message::Text(attached.to_string().into()));
+    if !replay.is_empty() {
+        let _ = outbox.send(Message::Binary(replay));
     }
-    .await;
-    if ok.is_some() {
-        loop {
-            tokio::select! {
-                ev = events.next() => {
-                    let msg = match ev {
-                        Some(PersistentPtyEvent::Output(b)) => Message::Binary(b),
-                        Some(PersistentPtyEvent::Resized { cols, rows, generation, checkpoint }) => Message::Text(
-                            json!({
-                                "type": "resized",
-                                "cols": cols,
-                                "rows": rows,
-                                "generation": generation,
-                                "checkpoint": base64::engine::general_purpose::STANDARD.encode(&checkpoint),
-                            })
-                            .to_string()
-                            .into(),
-                        ),
-                        Some(PersistentPtyEvent::Json(v)) => Message::Text(crate::support::to_js_string(&v).unwrap_or_default().into()),
-                        None => { let _ = sink.send(close(1000, "")).await; break }
-                    };
-                    if sink.send(msg).await.is_err() { break }
+    let _ = outbox.send(Message::Text(json!({ "type": "replay_complete", "endOffset": end_offset }).to_string().into()));
+    let writer = write_frames(sink, queued, Some((Message::Text(KEEPALIVE_FRAME.into()), KEEPALIVE_INTERVAL)));
+    tokio::pin!(writer);
+    let mut writing = true;
+    loop {
+        tokio::select! {
+            _ = &mut writer => { writing = false; break }
+            ev = events.next() => {
+                let msg = match ev {
+                    Some(PersistentPtyEvent::Output(b)) => Message::Binary(b),
+                    Some(PersistentPtyEvent::Resized { cols, rows, generation, checkpoint }) => Message::Text(
+                        json!({
+                            "type": "resized",
+                            "cols": cols,
+                            "rows": rows,
+                            "generation": generation,
+                            "checkpoint": base64::engine::general_purpose::STANDARD.encode(&checkpoint),
+                        })
+                        .to_string()
+                        .into(),
+                    ),
+                    Some(PersistentPtyEvent::Json(v)) => Message::Text(crate::support::to_js_string(&v).unwrap_or_default().into()),
+                    None => { let _ = outbox.send(close(1000, "")); break }
+                };
+                let _ = outbox.send(msg);
+            }
+            msg = stream.next() => {
+                let data: Bytes = match msg {
+                    Some(Ok(Message::Text(t))) => Bytes::copy_from_slice(t.as_str().as_bytes()),
+                    Some(Ok(Message::Binary(b))) => b,
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                    _ => break,
+                };
+                if !framed {
+                    control.input(cols, rows, data).await;
+                    continue;
                 }
-                msg = stream.next() => {
-                    let data: Bytes = match msg {
-                        Some(Ok(Message::Text(t))) => Bytes::copy_from_slice(t.as_str().as_bytes()),
-                        Some(Ok(Message::Binary(b))) => b,
-                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                        _ => break,
-                    };
-                    if !framed {
-                        control.input(cols, rows, data).await;
-                        continue;
+                match decode_framed(&data) {
+                    Some(FramedInput::Control { cols, rows }) => control.control(cols, rows).await,
+                    Some(FramedInput::Input { cols, rows, payload }) => {
+                        control.input(cols, rows, Bytes::copy_from_slice(payload)).await
                     }
-                    match decode_framed(&data) {
-                        Some(FramedInput::Control { cols, rows }) => control.control(cols, rows).await,
-                        Some(FramedInput::Input { cols, rows, payload }) => {
-                            control.input(cols, rows, Bytes::copy_from_slice(payload)).await
-                        }
-                        None => {}
-                    }
+                    None => {}
                 }
             }
         }
+    }
+    // Let the writer send what is queued (the close frame), then stop.
+    drop(outbox);
+    if writing {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), writer).await;
     }
     control.detach();
 }
@@ -296,6 +325,50 @@ mod tests {
         assert_eq!(c.len(), 2);
         assert_eq!(c[0].chars().count(), REPLAY_CHUNK / 2);
         assert!(replay_chunks("").is_empty());
+    }
+
+    // pty-socket.test.ts (2.6.4, #70302) "writes the keepalive frame only while no other output was written for its
+    // interval".
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_only_after_a_quiet_interval() {
+        let (sink, mut written) = futures::channel::mpsc::unbounded::<Message>();
+        let (outbox, queued) = tokio::sync::mpsc::unbounded_channel();
+        let keepalive = Message::Text("keepalive".into());
+        let writer = tokio::spawn(write_frames(sink, queued, Some((keepalive.clone(), std::time::Duration::from_secs(20)))));
+        let settle = || async {
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+        };
+        let mut drain = || {
+            let mut out = Vec::new();
+            while let Ok(Some(m)) = written.try_next() {
+                out.push(m);
+            }
+            out
+        };
+        settle().await;
+        tokio::time::advance(std::time::Duration::from_secs(19)).await;
+        settle().await;
+        assert_eq!(drain(), vec![]);
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        settle().await;
+        assert_eq!(drain(), vec![keepalive.clone()]);
+
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        outbox.send(Message::Text("output".into())).unwrap();
+        settle().await;
+        tokio::time::advance(std::time::Duration::from_secs(19)).await;
+        settle().await;
+        assert_eq!(drain(), vec![Message::Text("output".into())]);
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        settle().await;
+        assert_eq!(drain(), vec![keepalive]);
+
+        // A close frame is the last one sent.
+        outbox.send(close(1000, "")).unwrap();
+        writer.await.unwrap();
+        assert!(matches!(drain().as_slice(), [Message::Close(_)]));
     }
 
     #[test]

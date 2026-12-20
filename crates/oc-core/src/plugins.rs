@@ -338,6 +338,9 @@ struct LocState {
     report_plugins: Option<Vec<String>>,
     /// Inventory last announced with `plugin.updated` (`None` until the first activation settled).
     announced: Option<Vec<Value>>,
+    /// The active plugins' `./gui-experimental` revisions when `announced` was recorded: a changed manifest alone
+    /// restarts nothing, but tells the app to reload it (`plugin.updated`).
+    announced_gui: Vec<Option<String>>,
 }
 
 impl LocState {
@@ -838,11 +841,15 @@ impl Plugins {
     /// the location's first activation settled; the boot notifications announce that one).
     fn announce(&self, key: &str) {
         let inventory = self.inventory(key);
+        let gui = self.gui_revisions(key);
         let previous = {
             let mut locations = self.locations.lock();
             let Some(state) = locations.get_mut(key) else { return };
             match &state.announced {
-                Some(previous) if *previous != inventory => state.announced.replace(inventory.clone()),
+                Some(previous) if *previous != inventory || state.announced_gui != gui => {
+                    state.announced_gui = gui;
+                    state.announced.replace(inventory.clone())
+                }
                 _ => None,
             }
         };
@@ -1198,11 +1205,12 @@ impl Plugins {
         self.cache.lock().retain(|(k, _), _| *k != key);
         self.catalog_cache.lock().retain(|(k, _), _| *k != key);
         self.catalog_changed("*");
-        let inventory = first.then(|| self.inventory(&key));
-        if let Some(inventory) = inventory
+        let inventory = first.then(|| (self.inventory(&key), self.gui_revisions(&key)));
+        if let Some((inventory, gui)) = inventory
             && let Some(state) = self.locations.lock().get_mut(&key)
         {
             state.announced = Some(inventory);
+            state.announced_gui = gui;
         }
         // Upstream's State shows each registration as soon as it is made: plugin web search providers are listed
         // once activation settles, now that `websearch.providers` callers no longer wait behind other routes.
@@ -1329,6 +1337,39 @@ impl Plugins {
             }
             None => BUILTIN_PLUGINS.iter().map(|id| builtin_info(id)).collect(),
         }
+    }
+
+    /// The `./gui-experimental` revisions of the location's loaded plugins, in boot order.
+    fn gui_revisions(&self, key: &str) -> Vec<Option<String>> {
+        let locations = self.locations.lock();
+        let Some(result) = locations.get(key).and_then(|s| s.result.as_ref()) else { return Vec::new() };
+        result
+            .resolution
+            .packages
+            .values()
+            .map(|loaded| loaded.gui.as_ref().and_then(|gui| gui["revision"].as_str()).map(str::to_string))
+            .collect()
+    }
+
+    /// `Plugin.gui`: the `Plugin.GuiBundle` of the active plugin `id` at the location, when it has a Psychoscript
+    /// `./gui-experimental` manifest (2.6.4).
+    pub fn gui(&self, key: &str, id: &str) -> Option<Value> {
+        let active = self
+            .inventory(key)
+            .iter()
+            .any(|plugin| plugin["id"] == id && plugin.pointer("/state/status").and_then(Value::as_str) != Some("failed"));
+        if !active {
+            return None;
+        }
+        let locations = self.locations.lock();
+        let result = locations.get(key)?.result.as_ref()?;
+        let gui = result.resolution.packages.values().find(|loaded| loaded.id == id)?.gui.as_ref()?;
+        Some(json!({
+            "directory": gui["directory"],
+            "manifest": gui["manifest"],
+            "revision": gui["revision"],
+            "options": gui["options"],
+        }))
     }
 
     /// Enabled plugin ids (built-in gating), `None` when the location loaded no operations.

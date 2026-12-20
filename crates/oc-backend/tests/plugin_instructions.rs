@@ -141,7 +141,8 @@ async fn plugins_put_list_and_remove_session_instruction_entries() {
     let r = h.get(&format!("/api/experimental/session/{session}/instructions/entries")).await;
     assert_eq!(r.json()["data"], json!([{ "key": "team.guidelines", "value": "Prefer small, focused changes." }]));
 
-    // A missing session fails with `Session.NotFoundError` for every operation.
+    // A missing session fails for every operation; since 2.6.4 (#70874) a Promise plugin gets the public
+    // `SessionNotFoundError`.
     let missing = "ses_missing0000000000000000";
     for input in [
         json!({ "op": "list", "sessionID": missing }),
@@ -150,7 +151,7 @@ async fn plugins_put_list_and_remove_session_instruction_entries() {
     ] {
         let out = rpc(&h, "instructions", input).await;
         assert_eq!(out["type"], "failed", "{out}");
-        assert_eq!(out["data"]["name"], "Session.NotFoundError", "{out}");
+        assert_eq!(out["data"]["name"], "SessionNotFoundError", "{out}");
     }
     // Invalid keys are rejected by the endpoint schema before anything is stored.
     for op in ["put", "remove"] {

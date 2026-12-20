@@ -839,8 +839,8 @@ impl Inner {
         };
         match sidecar.request("module.load", json!({ "operation": operation, "install": install })).await {
             Ok(value) => match serde_json::from_value::<ModuleLoad>(value) {
-                Ok(ModuleLoad::Loaded { id, revision, features, source }) => {
-                    LoadOutcome::Loaded(Loaded { id, target: target.clone(), revision, source, features })
+                Ok(ModuleLoad::Loaded { id, revision, features, source, gui }) => {
+                    LoadOutcome::Loaded(Loaded { id, target: target.clone(), revision, source, features, gui })
                 }
                 Ok(ModuleLoad::Failed { error, r#ref }) => LoadOutcome::Failed { error, r#ref },
                 Err(error) => failed("Plugin failed to load", error.to_string()),

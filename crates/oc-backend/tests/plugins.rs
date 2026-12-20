@@ -817,6 +817,66 @@ async fn local_plugin_hot_reload() {
     s.shutdown().await;
 }
 
+/// plugin.test.ts (2.6.4): `plugin.gui` serves an active local plugin's Psychoscript `plugin.toml` descriptor with the
+/// options its server entry gets and an opaque revision; editing only `plugin.toml` changes the revision and
+/// announces `plugin.updated` without restarting the server entry.
+#[tokio::test]
+async fn local_plugin_gui_manifest_is_served_and_reloads_alone() {
+    require_bun!();
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = oc_util::fs::canonicalize(dir.path()).unwrap().join("gui");
+    std::fs::create_dir_all(&plugin).unwrap();
+    let starts = plugin.join("starts");
+    std::fs::write(
+        plugin.join("index.ts"),
+        format!(
+            "import {{ appendFileSync }} from \"node:fs\"\nexport default {{ id: \"fixture.gui\", setup() {{ appendFileSync({}, \"x\") }} }}\n",
+            serde_json::to_string(&starts.display().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+    let manifest = "id = \"fixture-gui\"\nname = \"Fixture GUI\"\nversion = \"0.1.0\"\ncontract = \"1.19\"\n";
+    std::fs::write(plugin.join("plugin.toml"), manifest).unwrap();
+    let s = setup(json!([{ "package": plugin.display().to_string(), "options": { "token": "secret" } }]), vec![]).await;
+    let list = s.h.get("/api/plugin").await.json();
+    let entry = list["data"].as_array().unwrap().iter().find(|p| p["id"] == "fixture.gui").cloned().unwrap();
+    assert_eq!(entry["features"], json!({ "server": true, "gui": true }));
+    let served = s.h.get("/api/plugin/gui?id=fixture.gui").await;
+    assert_eq!(served.status, 200, "{}", String::from_utf8_lossy(&served.body));
+    let bundle = served.json()["data"].clone();
+    assert_eq!(bundle["directory"], plugin.display().to_string());
+    assert_eq!(bundle["manifest"], plugin.join("plugin.toml").display().to_string());
+    // The GUI gets the options its server entry gets; windows get the revision, so it is opaque.
+    assert_eq!(bundle["options"], json!({ "token": "secret" }));
+    let revision = bundle["revision"].as_str().unwrap().to_string();
+    assert!(revision.len() == 64 && revision.chars().all(|c| c.is_ascii_hexdigit()), "{revision}");
+    let missing = s.h.get("/api/plugin/gui?id=missing").await;
+    assert_eq!(missing.status, 404);
+    assert_eq!(missing.json()["message"], "No active plugin with a ./gui-experimental manifest: missing");
+    assert_eq!(std::fs::read_to_string(&starts).unwrap(), "x");
+
+    if oc_config::discovery::filewatcher_disabled() {
+        eprintln!("skipping the reload: file watching is disabled");
+        s.shutdown().await;
+        return;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    while s.events.lock().try_recv().is_ok() {}
+    std::fs::write(plugin.join("plugin.toml"), format!("{manifest}# edited\n")).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let now = s.h.get("/api/plugin/gui?id=fixture.gui").await.json()["data"]["revision"].clone();
+        if now.as_str().is_some_and(|r| r != revision) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the GUI was not reloaded");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    s.updates_until_plugin_updated(1).await;
+    assert_eq!(std::fs::read_to_string(&starts).unwrap(), "x");
+    s.shutdown().await;
+}
+
 /// A configured local plugin folder is watched where it lives (`watchConfiguredSources`, 2.4.3 #66471 keeps its
 /// `node_modules` and `.git` out): a `server.ts` added beside its `index.ts`, which no loaded module reads, reloads it
 /// with the new entry point. The ignored folders are checked in `oc-core`'s `plugins` unit tests.

@@ -162,6 +162,12 @@ impl Engine {
     /// `SessionGenerate.generate`: text from the session's context without mutating its history. Usage is
     /// reported like a step's (`session.usage.recorded`, source `generate`) and added to the session's totals.
     pub async fn session_generate(self: &Arc<Self>, session_id: &str, prompt: &str) -> anyhow::Result<SessionGenerated> {
+        self.session_generate_message(session_id, LlmMessage::user_text(prompt)).await
+    }
+
+    /// [`Engine::session_generate`] with the user message already built: a prompt with attachments and skills
+    /// (2.6.4, #71141; see [`crate::lower::user_content`]).
+    pub async fn session_generate_message(self: &Arc<Self>, session_id: &str, message: LlmMessage) -> anyhow::Result<SessionGenerated> {
         let sel = self.select(session_id).await?;
         let (_, update) = crate::instruction_state::preview(&self.app.bus, session_id, &sel.sources)?;
         let loaded = self.load_for(sel, crate::plugin_request::Kind::Generate).await?;
@@ -170,7 +176,7 @@ impl Engine {
         if !update.is_empty() {
             req.messages.push(LlmMessage::system(update));
         }
-        req.messages.push(LlmMessage::user_text(prompt));
+        req.messages.push(message);
         let shaped = crate::plugin_request::shape(
             &self.app.plugins,
             &loaded.sel.location.key,

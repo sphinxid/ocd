@@ -965,6 +965,15 @@ async fn models_providers_and_integrations() {
     let r = h.get("/api/integration/anthropic/connect/oauth/missing").await;
     assert_eq!(r.status, 404);
     assert_eq!(r.json()["message"], "OAuth attempt not found: missing");
+    // An attempt answers on its own, whether or not its integration is registered (2.6.4, #70997).
+    for (path, kind) in [("oauth", "OAuth"), ("command", "Command")] {
+        let r = h.get(&format!("/api/integration/nope/connect/{path}/missing")).await;
+        assert_eq!(r.status, 404);
+        assert_eq!(r.json()["_tag"], "IntegrationAttemptNotFoundError", "{path}");
+        assert_eq!(r.json()["message"], format!("{kind} attempt not found: missing"));
+    }
+    let r = h.post("/api/integration/nope/connect/oauth/missing/complete", json!({})).await;
+    assert_eq!(r.json()["_tag"], "IntegrationAttemptNotFoundError");
 
     // Connecting a key makes the provider and its models available.
     let r = h.post("/api/integration/anthropic/connect/key", json!({"key": "sk-test"})).await;

@@ -234,6 +234,45 @@ async fn mark_vary(req: axum::extract::Request, next: axum::middleware::Next) ->
     res
 }
 
+/// An API answer whose whole body was known before compression (`SizedBody`): upstream compresses it in one piece and
+/// sends the compressed length, where tower-http streams it chunked. The web UI's assets stay chunked, as upstream's.
+#[derive(Clone, Copy)]
+struct SizedBody;
+
+/// Inside compression: mark API answers with a body of known length.
+async fn mark_sized(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let path = req.uri().path();
+    let api = path.starts_with("/api/") || path == "/openapi.json";
+    let mut res = next.run(req).await;
+    if api && res.body().size_hint().exact().is_some_and(|n| n > 0) {
+        res.extensions_mut().insert(SizedBody);
+    }
+    res
+}
+
+/// Just outside compression: give a compressed `SizedBody` answer its compressed length.
+async fn length_compressed(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let res = next.run(req).await;
+    if res.extensions().get::<SizedBody>().is_none()
+        || res.extensions().get::<PreEncoded>().is_some()
+        || !res.headers().contains_key(header::CONTENT_ENCODING)
+    {
+        return res;
+    }
+    let (mut parts, body) = res.into_parts();
+    match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(bytes) => {
+            parts.headers.remove(header::TRANSFER_ENCODING);
+            parts.headers.insert(header::CONTENT_LENGTH, axum::http::HeaderValue::from(bytes.len()));
+            axum::response::Response::from_parts(parts, axum::body::Body::from(bytes))
+        }
+        Err(error) => {
+            tracing::warn!(%error, "failed to compress a response");
+            axum::response::Response::from_parts(parts, axum::body::Body::empty())
+        }
+    }
+}
+
 /// Outermost: Node's `compression` (behind Effect's middleware) adds `Vary: Accept-Encoding` when
 /// it writes the headers, i.e. after CORS's `Origin`, to every response with a compressible type
 /// that allows transforms and has a body, whatever its size. tower-http adds `accept-encoding` before CORS and
@@ -275,8 +314,8 @@ async fn vary_accept_encoding(req: axum::extract::Request, next: axum::middlewar
     res
 }
 
-/// Build the full HTTP application (CORS → compression → cross-site check → web UI → gate → remote access → panic
-/// catch → API router).
+/// Build the full HTTP application (keep-alive headers → CORS → compression → catalog ETags → event-stream gzip →
+/// cross-site check → web UI → gate → remote access → panic catch → API router).
 pub(crate) fn build_router(app: Arc<App>) -> Router {
     crate::router::api_router(app.clone())
         .layer(axum::middleware::from_fn(crate::error::catch_panic))
@@ -284,10 +323,15 @@ pub(crate) fn build_router(app: Arc<App>) -> Router {
         .layer(from_fn_with_state(app.clone(), crate::app::gate))
         .layer(from_fn_with_state(app.clone(), crate::webui::web_ui))
         .layer(from_fn_with_state(app.clone(), crate::request_site::middleware))
+        .layer(axum::middleware::from_fn(crate::etag::event_gzip))
+        .layer(axum::middleware::from_fn(crate::etag::etag))
         .layer(axum::middleware::from_fn(mark_vary))
+        .layer(axum::middleware::from_fn(mark_sized))
         .layer(CompressionLayer::new().compress_when(CompressionPolicy))
+        .layer(axum::middleware::from_fn(length_compressed))
         .layer(from_fn_with_state(app, crate::cors::cors))
         .layer(axum::middleware::from_fn(vary_accept_encoding))
+        .layer(axum::middleware::from_fn(keep_alive))
 }
 
 fn format_url(host: &str, port: u16) -> String {
@@ -316,6 +360,81 @@ async fn bind(hostname: &str, port: Option<u16>) -> anyhow::Result<TcpListener> 
             Err(e) => return Err(e.into()),
         }
     }
+}
+
+/// How long an idle keep-alive connection stays open (2.6.4's `keepAliveTimeout`, #72716: Bun's and Node's 5 s
+/// default churned connections on relayed links). Advertised as `Keep-Alive: timeout=60`.
+pub const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Accept connections until `shutdown`, then let each finish what it is answering. Each connection carries its peer
+/// address (`ConnectInfo`: whether a request comes from another machine decides `RemoteAccess`). An HTTP/1
+/// connection waiting for a request's headers is closed after [`KEEP_ALIVE_TIMEOUT`], which is how an idle
+/// keep-alive connection ends (hyper starts that clock as soon as the previous answer is sent).
+async fn serve_connections(mut listener: TcpListener, router: Router, shutdown: oneshot::Receiver<()>) {
+    use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+    use hyper_util::server::conn::auto::Builder;
+    use tower::ServiceExt;
+
+    let graceful = hyper_util::server::graceful::GracefulShutdown::new();
+    let mut builder = Builder::new(TokioExecutor::new());
+    builder.http1().timer(TokioTimer::new()).header_read_timeout(KEEP_ALIVE_TIMEOUT);
+    // The CONNECT protocol carries WebSockets over HTTP/2.
+    builder.http2().enable_connect_protocol();
+    tokio::pin!(shutdown);
+    loop {
+        let (stream, peer) = tokio::select! {
+            accepted = axum::serve::Listener::accept(&mut listener) => accepted,
+            _ = &mut shutdown => break,
+        };
+        let router = router.clone();
+        let service = hyper::service::service_fn(move |mut req: axum::http::Request<hyper::body::Incoming>| {
+            req.extensions_mut().insert(axum::extract::ConnectInfo(peer));
+            router.clone().oneshot(req.map(axum::body::Body::new))
+        });
+        let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), service).into_owned();
+        let conn = graceful.watch(conn);
+        tokio::spawn(async move {
+            if let Err(e) = conn.await {
+                tracing::trace!(error = %e, "connection ended");
+            }
+        });
+    }
+    drop(listener);
+    graceful.shutdown().await;
+}
+
+/// The answer headers of upstream's server for a connection kept open: `Connection: keep-alive` and
+/// `Keep-Alive: timeout=60` on every answer to an HTTP/1.1 request that doesn't ask to close (hyper itself names only
+/// a close). An HTTP/1.0 request is answered `Connection: close` and its connection closed, keep-alive asked or not,
+/// as the 2.6.4 binary does.
+async fn keep_alive(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let close = req
+        .headers()
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|m| m.trim().eq_ignore_ascii_case("close"));
+    let version = req.version();
+    let mut res = next.run(req).await;
+    if res.status() == StatusCode::SWITCHING_PROTOCOLS || res.headers().contains_key(header::CONNECTION) {
+        return res;
+    }
+    let h = res.headers_mut();
+    match version {
+        axum::http::Version::HTTP_11 if !close => {
+            h.insert(header::CONNECTION, axum::http::HeaderValue::from_static("keep-alive"));
+            h.insert("keep-alive", axum::http::HeaderValue::from_static("timeout=60"));
+        }
+        axum::http::Version::HTTP_10 => {
+            h.insert(header::CONNECTION, axum::http::HeaderValue::from_static("close"));
+            // An HTTP/1.0 answer is what makes hyper drop a keep-alive the request asked for (it would otherwise
+            // add `keep-alive` to the `Connection` header); it writes 1.0 status lines to 1.0 clients anyway.
+            *res.version_mut() = axum::http::Version::HTTP_10;
+        }
+        _ => {}
+    }
+    res
 }
 
 /// Build the application state + router without binding (tests, embedding).
@@ -385,15 +504,7 @@ pub async fn serve(backend: Arc<dyn Backend>, opts: ServerOptions) -> anyhow::Re
     let backend = app.backend.clone();
     let (tx, rx) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
-        // The peer address decides whether a request comes from another machine (`RemoteAccess`).
-        let result = axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>())
-            .with_graceful_shutdown(async {
-                let _ = rx.await;
-            })
-            .await;
-        if let Err(e) = result {
-            tracing::error!(error = %e, "http server failed");
-        }
+        serve_connections(listener, router, rx).await;
         backend.browser_tunnel_reserve_port(addr.port(), false);
     });
     tracing::info!(%url, "server listening");

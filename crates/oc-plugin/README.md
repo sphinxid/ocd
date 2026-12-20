@@ -208,13 +208,17 @@ Behavior that matches upstream verbatim:
 
 - The validation message `Plugin must export a default definition with an id and an effect or
   setup function.`
-- `Plugin entrypoint not found: <target>` (neither a server nor a `./gui-experimental` entry).
+- `Plugin entrypoint not found: <target>` (neither a server nor a `./gui-experimental` entry, valid or not).
 - `Plugin options must be JSON to reach its ./gui-experimental`.
 - `Plugin.Info.features` lists the package's own parts, `{server?, tui?, rpc?, gui?}` (`rpc` only with a server
   entry); built-in plugins and failures report `{server: true}`. A GUI-only package (maybe with a TUI part) loads
   with its package name (`Host.packageID`) as id and nothing to run. A local plugin's `source.path` is the
-  configured target (its directory), not the entry file. The GUI bundle itself is the desktop app's: ocd watches a
-  local one and keeps its revision, but serves no `plugin.gui`.
+  configured target (its directory), not the entry file. From 2.6.4 a GUI is a Psychoscript `plugin.toml` (the
+  package's `./gui-experimental` export, or `plugin.toml` at a local directory's root) inside the package:
+  `plugin.gui` serves its `Plugin.GuiBundle` (real directory and manifest paths, a revision hashing the plugin's
+  revision and a local manifest's bytes, and the options), a local manifest is watched, and a changed revision
+  alone announces `plugin.updated`. A legacy `gui-experimental.cjs`/`.js` bundle, a manifest outside the package and
+  an invalid export are logged as warnings and leave no `gui` feature; the other parts still load.
 - `Plugin failed to load` for any other load error, with a `ref` of `err_<8 hex>`.
 - `Duplicate plugin ID: <id>`.
 - `Plugin disabled after <domain>.transform failed. Check server logs for details.`
@@ -564,10 +568,12 @@ Without an override, Bun 1.4.4 is downloaded from the release for this platform:
 BUN=/path/to/bun-1.4.4 scripts/build-plugin-host.sh /path/to/opencode-checkout
 ```
 
-The checkout must be at the pinned upstream commit (`UPSTREAM_COMMIT` in `.github/workflows/release.yml`, now the
-`v2.5.1` tag), with `bun install` run at its root (the committed bundle was built that way with Bun 1.4.4, the
-version the sidecar runs on). `host/build.ts` bundles `host/src/main.ts` with `Bun.build` into `host/dist/host.js`
-(about 2.6 MiB):
+The checkout must be at the pinned upstream commit (`UPSTREAM_COMMIT` in `.github/workflows/release.yml`), with
+`bun install` run at its root (the committed bundle was built that way with Bun 1.4.4, the version the sidecar runs
+on). The committed bundle is built from the `v2.6.4` tag (`a448ad5`), ahead of the release workflows' pin, which
+moves to it with the 2.6.4 release batch; until then the script's pin check refuses that checkout, and
+`bun host/build.ts <checkout> host/dist` builds the same bytes. `host/build.ts` bundles `host/src/main.ts` with
+`Bun.build` into `host/dist/host.js` (about 2.7 MiB):
 
 - target bun, ESM, minified;
 - bare imports from `host/src` resolve from the checkout's `packages/plugin`, and
@@ -575,8 +581,11 @@ version the sidecar runs on). `host/build.ts` bundles `host/src/main.ts` with `B
 - `runtime-modules.ts` is replaced with the static specifier map, without `@opencode/plugin/tui*` (2.2's
   discovery already skips the desktop-only `gui/` SDK);
 - the HttpApi Scalar/Swagger assets are stubbed, as in upstream's build;
+- the tool runtime's dynamic import of `@opencode/codemode` (2.6.4, to name a Code Mode call's expected input)
+  resolves to Code Mode's `tool-schema.ts`, the one module with the `jsonSchemaToTypeScript` it uses, so Code Mode
+  and its language (about 0.7 MiB) stay out of the bundle;
 - the tool runtime's import of core's `permission.js` (2.4.5; still its one import from core's own modules in
-  2.5.1, which dropped its `@opencode/ai/internal` one) resolves to `host/src/permission.ts`, which has the
+  2.6.4, 2.5.1 having dropped its `@opencode/ai/internal` one) resolves to `host/src/permission.ts`, which has the
   two error classes the runtime checks for, so core's config, machines and database layer stay out of the bundle
   (their import cycles made bun 1.4.4's output differ from run to run);
 - `host/src/location.ts` imports core's `session/hook-message.ts` (types only otherwise) for the hook chain's

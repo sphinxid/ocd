@@ -1,0 +1,4 @@
+id = "gui-only"
+name = "GUI only"
+version = "0.1.0"
+contract = "1.19"

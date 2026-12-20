@@ -1,6 +1,6 @@
 //! `opencode-pty` executable resolution (`persistent-pty/binary.bun.ts`).
 //!
-//! Upstream's compiled build embeds the platform binary from npm `@opencode/pty-<suffix>@0.6.0`
+//! Upstream's compiled build embeds the platform binary from npm `@opencode/pty-<suffix>@0.6.1`
 //! as `{path, version, sha256}` and installs it into
 //! `<global.bin>/opencode-pty/<version>-<sha256[0..16]>/opencode-pty[.exe]`. The Rust port cannot embed
 //! it, so the same bytes are fetched from the npm registry tarball (pinned sha512 `integrity`
@@ -21,16 +21,17 @@ pub fn available() -> bool {
     AVAILABLE
 }
 
-/// Pinned `@opencode/pty` version (`packages/core/package.json` of 2.3.1; protocol 9, which adds pipe processes
-/// to the terminals; the package moved from the `@opencode-ai` scope with 0.3.3).
-pub const VERSION: &str = "0.6.0";
+/// Pinned `@opencode/pty` version (`packages/core/package.json` of 2.6.4, #70256: 0.6.1 frees exited pipe
+/// commands; protocol 9 since 2.3.1, which adds pipe processes to the terminals; the package moved from the
+/// `@opencode-ai` scope with 0.3.3).
+pub const VERSION: &str = "0.6.1";
 pub const DEFAULT_REGISTRY: &str = "https://registry.npmjs.org";
 /// Name of the executable (Windows only launches executables with their extension).
 pub const EXECUTABLE: &str = if cfg!(windows) { "opencode-pty.exe" } else { "opencode-pty" };
 /// Path of the executable inside this platform's package tarball.
 pub const TARBALL_ENTRY: &str = if cfg!(windows) { "package/bin/opencode-pty.exe" } else { "package/bin/opencode-pty" };
 
-/// One `@opencode/pty-<suffix>@0.6.0` platform package.
+/// One `@opencode/pty-<suffix>@0.6.1` platform package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlatformPackage {
     pub suffix: &'static str,
@@ -40,47 +41,47 @@ pub struct PlatformPackage {
     pub sha256: &'static str,
 }
 
-/// `bun.lock` integrity of each 0.6.0 tarball and the sha256 of its installed binary.
+/// `bun.lock` integrity of each 0.6.1 tarball and the sha256 of its installed binary.
 pub const PACKAGES: &[PlatformPackage] = &[
     PlatformPackage {
         suffix: "darwin-arm64",
-        integrity: "sha512-KDDVvVVcJJlb5vqtzqs/os1DxNwviKV1iwfjODww9y6qAl/Dx/IFZnqlDjp7sTwrAmX2HnJgqIqhwSii+QFRIw==",
-        sha256: "9a39dc481a87f89019451dacf0f0d8b8652618001b5e1adf7ce66b39efbd2fa4",
+        integrity: "sha512-QgkpZ6vWt7fEbcNKJggfwIuYUoyTFPUm++rRJFhkOTvY8FehGyP5SDRcCUmfjfmUaX8Ap1nSl/tLYyvi8F1vHA==",
+        sha256: "b1d093db7b4673a33c2e4e1c4887ea6559c86111033522ffec53620a2452ee09",
     },
     PlatformPackage {
         suffix: "darwin-x64",
-        integrity: "sha512-A97X8lI7EvEcLhIEPHi79hKZDlBpjO2hopL0ehphjzzQpoS8iCivY+6lo2+9Lf+B/sAHVQYWE4jqpymdM4l6nw==",
-        sha256: "9d2510f60e2df9e866f9b0e4d8ab7cedf8650a1fd0b2827fdf44717e95a2deb2",
+        integrity: "sha512-JZQsQkO6dlqIqeyZM0gtaodKcCUm4jbGYYlytU9krV4tzXz2cy2UQom5xqo6WF+KuUdeILyftFV2MOiWRgxWiA==",
+        sha256: "22d34498dd74d5eaec9e6bc4a20d17938fefaabb2442a91fe859872c58038ef4",
     },
     PlatformPackage {
         suffix: "linux-arm64-gnu",
-        integrity: "sha512-XMLczimkpuY1fYxn1UmybhbRt7bvDL33qY3NcJq0xE3mNhFTT75SEneduG+3i56+WmIa2QXLrbvubvOWk/u9CQ==",
-        sha256: "7a0f3fa51d79d0688a2a9fb5a0f2b0676a147653f281e309bbbded511ac99cf4",
+        integrity: "sha512-sHs4mRZDK98nKe3tbcuhbWb7q+U3WNeawg8+URvqMiQAHDgsZfPSKYurfBCFvS/zftgOMKQ4NQ+PQQp+0SvTNA==",
+        sha256: "65ea4185d320d0be77ee86cb5e78e0c3351d6b9affee9929b027b5de94f23966",
     },
     PlatformPackage {
         suffix: "linux-arm64-musl",
-        integrity: "sha512-JjC0D3xhdr0ArDydPg1j0ubo0qypeGPM7fLYbjpvAn3HVgFwdHvhX8DmUqjZHsCtiBVZLGsu5o51vluLLN47/g==",
-        sha256: "3545488a399c55bebaaa185d4aa32ce542f09513d8209990d48b86931c592cbe",
+        integrity: "sha512-QWgNPfER4WaoLe15WFFDVSZnBTb+kexJoAKOrvWKJKBVuBpJNGWJRp1VSelKhJ7TZ5T5Gz+eOmzgniW88tLyQA==",
+        sha256: "f37868349ef67b097bde2dc8d7f690fcad498cc93e6ae14930308941e3020704",
     },
     PlatformPackage {
         suffix: "linux-x64-gnu",
-        integrity: "sha512-OdeuIfAzBM78DNTBoqcwoDanmlokHg+/wPIIB38QbvTms1mNlbUZhILBOw7ra9EwUfSOy6jfcUlrBFLMKj1aOA==",
-        sha256: "3a781ac5ff8bc189d229149f73a9555c82d4bc8a27c7642240859411cc5f0049",
+        integrity: "sha512-YnwrJfFX6qcReKAugcM8y8aeASQqkkuN6vhAi+IhbdV/q5eskltIPNtXFguciayaVHGw2Jhg7bYKk5rmadVkag==",
+        sha256: "601fc891dd061e8737b2c1f23904db2f3648d8b245b5b5d01b19f6a158f0fd73",
     },
     PlatformPackage {
         suffix: "linux-x64-musl",
-        integrity: "sha512-8Vm4xBxMQZK212ccHdhVtkAgumueVODYJuazsXzw0yOp5jZhuGCNdxSHeTCItM/SuvoVgVV7c0yySrwszTXwTg==",
-        sha256: "0bf6545399c8668e730e3f3320eca89665fb546929020a0b389eea041e0d68ea",
+        integrity: "sha512-PTtlBkGO+bZo5280FUP2scaACIojE/ZfFbz3XnrdCs5sXXsLzOcz4UhWaXpmqovA2olBDCG07SnKmXbWRMb9sw==",
+        sha256: "169cd970f361408ab787684caf5646d89cc5d05194d55c78eb9e99a7cbd8e4ac",
     },
     PlatformPackage {
         suffix: "win32-arm64",
-        integrity: "sha512-lYPHn9pqM/0dpuDw+aqAx4k88oHEGM4lNvleQf0Pw+LF+aWTQjHtnx3LoUJEKAlYFOuCbNvLUr4SfAKwhPLsGQ==",
-        sha256: "c96c6e2f04ad9b078404c0ef84910161d8f6a110bbec7937f392d88fa1c0ddf5",
+        integrity: "sha512-ZuKqrJzioNJXY36RYROXEkX7yP0XV+0lFowogUxPSV+CZX8vjAsyFF05b631Ul0nrOKPLneaFkwkNfjB5NG5TQ==",
+        sha256: "d4681a60201e7a817f1735b33f2d89a6c011373b2a52aa40797f32fc24e683f5",
     },
     PlatformPackage {
         suffix: "win32-x64",
-        integrity: "sha512-Qb0dqKJyRqe8Q2olfiEc47UybtIUEH12SWag0PkVqDqXabWA3urvcO4+hhD4g/WDkm9F6lPzafiSddtjb2HMtA==",
-        sha256: "3ca87f140ff90483d40c73be836d33a507618a9eac99f95122a7d462b9f441a9",
+        integrity: "sha512-9LWXWnKvctywI8kABLQDBUYdh+fMUuQM2BlIlFWoACG0ynX5PJcaEbc5TpdrlheUwQ0vyJ8r7j1WT1dExaNPhA==",
+        sha256: "5869139d0fa413960339130f3146a2b322fd57c211989d8c90e8f3b52d543278",
     },
 ];
 
@@ -426,11 +427,11 @@ mod tests {
     fn urls_and_paths() {
         assert_eq!(
             tarball_url("https://registry.npmjs.org/", "linux-x64-gnu", VERSION),
-            "https://registry.npmjs.org/@opencode/pty-linux-x64-gnu/-/pty-linux-x64-gnu-0.6.0.tgz"
+            "https://registry.npmjs.org/@opencode/pty-linux-x64-gnu/-/pty-linux-x64-gnu-0.6.1.tgz"
         );
         assert_eq!(
             install_path(Path::new("/c/bin"), VERSION, PACKAGES[4].sha256),
-            PathBuf::from("/c/bin/opencode-pty/0.6.0-3a781ac5ff8bc189").join(EXECUTABLE)
+            PathBuf::from("/c/bin/opencode-pty/0.6.1-601fc891dd061e87").join(EXECUTABLE)
         );
         assert_eq!(PACKAGES.len(), 8);
     }

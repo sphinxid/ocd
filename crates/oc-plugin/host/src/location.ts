@@ -33,8 +33,13 @@ export interface Generation {
   readonly target: string
   readonly source?: unknown
   readonly features?: Record<string, true>
-  /** The `./gui-experimental` bundle (`Generation.gui` upstream); the desktop app's, never served by ocd. */
-  readonly gui?: { readonly file: string; readonly revision: string; readonly options: Record<string, unknown> }
+  /** The `./gui-experimental` Psychoscript manifest (`Generation.gui`, a `Plugin.GuiBundle`), served by `plugin.gui`. */
+  readonly gui?: {
+    readonly directory: string
+    readonly manifest: string
+    readonly revision: string
+    readonly options: Record<string, unknown>
+  }
   readonly effect: (host: any) => Effect.Effect<void, never, Scope.Scope>
 }
 

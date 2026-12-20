@@ -107,7 +107,17 @@ pub struct Installed {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged)]
 pub enum ModuleLoad {
-    Loaded { id: String, revision: String, #[serde(default)] features: Value, #[serde(default)] source: Value },
+    Loaded {
+        id: String,
+        revision: String,
+        #[serde(default)]
+        features: Value,
+        #[serde(default)]
+        source: Value,
+        /// The `./gui-experimental` manifest's `Plugin.GuiBundle` (2.6.4), when the plugin has one.
+        #[serde(default)]
+        gui: Option<Value>,
+    },
     Failed { error: String, #[serde(default)] r#ref: Option<String> },
 }
 

@@ -91,6 +91,80 @@ async fn cancels_jobs_and_publishes_their_updates() {
     subset(&next_update(&mut rx).await, json!({"id": "job_last", "status": "completed"}));
 }
 
+// job.test.ts (2.6.4, #71528) "cancels background jobs quietly when asked, and emits a cancelled notice otherwise":
+// `?quiet=true` cancels without a notice (no outbox row, no entry), no `quiet` or `quiet=false` the usual way.
+#[tokio::test]
+async fn cancels_background_jobs_quietly_when_asked() {
+    let h = harness();
+    let session = h.session().await;
+    let mut stopped = Vec::new();
+    for id in ["sh_quiet", "sh_default", "sh_false"] {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        stopped.push(rx);
+        // Dropped when the job's work is interrupted.
+        struct Gate(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for Gate {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let gate = Gate(Some(tx));
+        h.app.jobs.start_input(StartInput {
+            id: id.into(),
+            kind: "shell".into(),
+            title: Some(id.into()),
+            metadata_session: None,
+            recovery: Some(JobRecovery::Shell { session_id: session.clone(), shell_id: id.into(), command: id.into() }),
+            notification_id: None,
+            background: false,
+            run: Box::pin(async move {
+                let _gate = gate;
+                futures::future::pending::<()>().await;
+                Ok(String::new())
+            }),
+        });
+        h.app.jobs.background(id);
+    }
+
+    for (path, expect) in [
+        ("/api/experimental/job/sh_quiet/cancel?quiet=true", 204),
+        ("/api/experimental/job/sh_default/cancel", 204),
+        ("/api/experimental/job/sh_false/cancel?quiet=false", 204),
+    ] {
+        assert_eq!(h.post(path, json!({})).await.status.as_u16(), expect, "{path}");
+    }
+    for rx in stopped {
+        tokio::time::timeout(Duration::from_secs(5), rx).await.expect("the work stops").ok();
+    }
+
+    let listed = h.get(&format!("/api/experimental/job?sessionID={session}")).await;
+    assert_eq!(listed.status, 200);
+    let mut listed: Vec<(String, String)> = listed
+        .json()["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|j| (j["id"].as_str().unwrap().to_string(), j["status"].as_str().unwrap().to_string()))
+        .collect();
+    listed.sort();
+    let cancelled = vec![("sh_default".to_string(), "cancelled".to_string()), ("sh_false".to_string(), "cancelled".to_string())];
+    assert_eq!(listed, cancelled);
+    let mut pending: Vec<(String, String)> = h
+        .app
+        .jobs
+        .pending_background()
+        .iter()
+        .map(|j| (j["id"].as_str().unwrap().to_string(), j["status"].as_str().unwrap().to_string()))
+        .collect();
+    pending.sort();
+    assert_eq!(pending, cancelled);
+    assert!(h.app.jobs.get("sh_quiet").is_none());
+    assert_eq!(h.app.jobs.get("sh_default").map(|job| job.status), Some(oc_tools::host::JobStatus::Cancelled));
+    assert_eq!(h.app.jobs.get("sh_false").map(|job| job.status), Some(oc_tools::host::JobStatus::Cancelled));
+}
+
 /// A Code Mode host whose every tool call reports its name and then waits for good.
 struct Waiting(tokio::sync::mpsc::UnboundedSender<String>);
 

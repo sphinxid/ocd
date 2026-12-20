@@ -331,7 +331,7 @@ impl Engine {
     }
 
     /// Prompt preparation (`SessionPrompt.prepare`): attachments and skills.
-    async fn prepare_prompt(
+    pub(crate) async fn prepare_prompt(
         &self,
         loc: &crate::locations::Loc,
         files: Option<Vec<api::PromptInputFileAttachment>>,

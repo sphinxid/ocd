@@ -59,6 +59,13 @@ const hostPlugin: BunPlugin = {
     build.onResolve({ filter: /^\.\.\/permission\.js$/ }, (args) =>
       args.importer === path.join(coreSource, "tool", "runtime.ts") ? { path: path.join(src, "permission.ts") } : undefined,
     )
+    // 2.6.4's tool runtime imports all of Code Mode (and the language) to name a Code Mode call's expected input;
+    // that is `jsonSchemaToTypeScript` alone, from a module that imports nothing but `effect`.
+    build.onResolve({ filter: /^@opencode\/codemode$/ }, (args) =>
+      args.importer === path.join(coreSource, "tool", "runtime.ts")
+        ? { path: path.join(upstream, "packages", "codemode", "src", "codemode", "tool-schema.ts") }
+        : undefined,
+    )
     // Our sources live outside the upstream workspace: resolve their bare imports from
     // packages/plugin, and `@upstream-core/*` from packages/core/src.
     build.onResolve({ filter: /^@upstream-core\// }, (args) => ({
