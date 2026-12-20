@@ -399,3 +399,29 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   is `muse-image-2.0`, the default 2.6.4 picks.    Left for later: Persistent reminders (S3's step hook); the provider
   taking its integration's name (#71024) and   gateway discovery (S9); `catalog251` keeps checking the `v7` row
   against 2.5.1 until S28.
+- **S14** (done): ocd builds and serves 2.6.4's web UI, Rune Web (`packages/desktop/apps/web`, Rust compiled to
+  wasm32). `scripts/build-web-ui.sh` picks the UI by checkout: `packages/app` when it exists (2.5.1 has both trees),
+  otherwise Rune Web. For Rune Web it runs upstream's `pwsh scripts/web.ps1 -NoServe -Out <dir>` in
+  `packages/desktop`, after checking for `pwsh`, the pinned toolchain's wasm32 target and the `wasm-bindgen` that
+  `Cargo.lock` names. `OPENCODE_WEB_FAST` follows the channel as upstream's does, `OPENCODE_WEB_DIR` packs a build
+  made   elsewhere, and the path-leak check now covers the target directory. Upstream's `buildAppArchive` packs the
+  result.   The release workflows' web job installs the Rune Web toolchain when the pinned checkout has no
+  `packages/app` and   gets a 300-minute timeout; their upstream commit and Rust version are unchanged. `webui.rs`
+  serves as 2.6.4 does:   every asset `no-cache` with a strong ETag of the bytes sent (`-br` added for stored brotli
+  bytes, made weak when   compressed on the fly), and a 304 for a matching `If-None-Match` (`*`, weak, or in a list).
+  A missing static asset   (Rune Web's folders, its fixed files and split-chunk `.wasm` names) is a `no-store` 404,
+  and Rune Web's own types are   served (`.svg.body`, `.dic`/`.aff`, `.psbcpack`). **Immutable caching is gone.** A
+  directory web UI   (`OPENCODE_WEB_DIR`, a new source after an embedded archive) is read from disk on each request,
+  so a rebuild shows   without a restart. Effect never compresses a bodiless answer, so neither does ocd (a `HEAD` of
+  the shell had come   back `br`-encoded). **Pairing is cookie-free**: a browser's `GET /auth/connect/<code>` is a
+  `no-store` 302 to   `/#pair=<code>` (chunked, without a length, the code kept, any code) and the app redeems the
+  code as JSON.   `opencode_session*` cookies are neither issued nor accepted, so a remote cookie alone gets 401. Side
+  by side: the new   `web264` group (assets, revalidation, pairing) is 3 of 3 identical against the 2.6.4 binary with
+  ocd embedding the   2.6.4 release's archive. In a browser check (Chromium and Firefox, signed out, then pair link,
+  session, reload), both   servers reached the app with no cookies and gave identical screenshots, and Chromium's 304
+  revalidation matched.   Left: S28 moves `UPSTREAM_COMMIT` to `a448ad5` in both workflows (the web job then takes the
+  Rune Web path and   installs Rust 1.99.1 from `rust-toolchain.toml` with wasm32 and wasm-bindgen 0.2.129 on its
+  own), moves BUILDING.md's   pin, rebuilds the embedded archive, and could reuse the Release run's web artifact in
+  glibc2.17 instead of a second   multi-hour build. `config251_pairing` now differs from 2.5.1 by design. CORS
+  `access-control-expose-headers` and   Keep-Alive are S15's. The Rune Web build itself was not run to the end locally
+  (it takes hours; the reboot lost the   toolchain).
