@@ -61,8 +61,9 @@ fn basic(password: &str) -> String {
 }
 
 impl Server {
-    fn cookie(&self) -> String {
-        format!("{}={}", oc_server::auth::session_cookie_name(Some("127.0.0.1:4096")), self.token)
+    /// A session cookie 2.5.1 issued (2.6.4 accepts none).
+    fn legacy_cookie(&self) -> String {
+        format!("opencode_session_4096={}", self.token)
     }
 
     /// A request as the socket server sees it: with a peer address (loopback unless given).
@@ -96,7 +97,8 @@ async fn experimental_server_pair_deny_refuses_pairing_paired_devices_and_other_
     assert_eq!(s.request("/api/pair", Init { method: Some("POST"), authorization: password(), ..Default::default() }).await, forbidden);
     assert_eq!(s.request("/auth/connect/code", Init::default()).await, forbidden);
     assert_eq!(s.request("/api/info", Init { authorization: Some(basic(&s.token)), ..Default::default() }).await, forbidden);
-    assert_eq!(s.request("/api/info", Init { cookie: Some(s.cookie()), ..Default::default() }).await, forbidden);
+    // Legacy pairing cookies are rejected as unauthenticated rather than trusted.
+    assert_eq!(s.request("/api/info", Init { cookie: Some(s.legacy_cookie()), ..Default::default() }).await.0, 401);
     assert_eq!(
         s.request("/api/info", Init { authorization: password(), peer: Some("192.168.1.20"), ..Default::default() }).await,
         forbidden
@@ -107,8 +109,8 @@ async fn experimental_server_pair_deny_refuses_pairing_paired_devices_and_other_
         s.request("/api/info", Init { authorization: password(), peer: Some("::ffff:127.0.0.1"), ..Default::default() }).await.0,
         200
     );
-    // The password wins over a pairing cookie left in the same browser.
-    assert_eq!(s.request("/api/info", Init { authorization: password(), cookie: Some(s.cookie()), ..Default::default() }).await.0, 200);
+    // A leftover cookie does not interfere with explicit Basic password auth.
+    assert_eq!(s.request("/api/info", Init { authorization: password(), cookie: Some(s.legacy_cookie()), ..Default::default() }).await.0, 200);
     // Another machine without credentials still gets the 401 of the gate first, as the process dispatch answers
     // before the routes.
     assert_eq!(s.request("/api/info", Init { peer: Some("192.168.1.20"), ..Default::default() }).await.0, 401);

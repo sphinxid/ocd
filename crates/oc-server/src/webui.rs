@@ -1,15 +1,17 @@
 //! Static web UI serving (spec 06 §10.5, upstream `packages/cli/src/services/web-ui.ts`): SPA
-//! fallback, CSP, brotli passthrough.
+//! fallback, CSP, brotli passthrough, strong ETags with `no-cache` revalidation (2.6.4: Rune Web's
+//! file names carry no hash, so nothing is cached as immutable).
 //!
 //! Assets come from either an archive (`packages/cli/src/app-archive.ts`: `[u32 LE indexLen][JSON
-//! {"path":[offset,len]}][brotli bodies]`, offsets relative to the body) or a plain directory (an
-//! unpacked `packages/app/dist`, like upstream's local builds).
+//! {"path":[offset,len]}][brotli bodies]`, offsets relative to the body) or a plain directory (a
+//! Rune Web build, like upstream's `OPENCODE_WEB_DIR`), whose files are read when requested so a
+//! rebuild shows without a restart.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use anyhow::{Context, bail};
 use axum::extract::{Request, State};
@@ -44,22 +46,20 @@ impl From<WebUi> for WebUiSource {
     }
 }
 
-enum Source {
-    /// Brotli-compressed bytes from an archive.
-    Brotli(Bytes),
-    /// A file on disk.
-    File(PathBuf),
-}
-
 /// Loaded web UI assets.
 pub struct WebUi {
-    assets: HashMap<String, Source>,
+    /// Brotli-compressed bytes from an archive.
+    assets: HashMap<String, Bytes>,
+    /// A directory read on demand (upstream's `diskAssets`).
+    dir: Option<PathBuf>,
     mime: fn(&str) -> String,
+    /// ETags of archive assets (they never change), by name and encoding.
+    etags: Mutex<HashMap<(String, bool), String>>,
 }
 
 impl fmt::Debug for WebUi {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WebUi").field("assets", &self.assets.len()).finish()
+        f.debug_struct("WebUi").field("assets", &self.assets.len()).field("dir", &self.dir).finish()
     }
 }
 
@@ -73,18 +73,28 @@ impl WebUi {
     /// No assets: every non-API path answers `404` (upstream with an empty embedded archive,
     /// i.e. a build made with `--skip-web-ui`).
     pub fn empty() -> Self {
-        Self { assets: HashMap::new(), mime: default_mime }
+        Self::new(HashMap::new(), None)
     }
 
-    /// Load from an archive file or a directory.
+    fn new(assets: HashMap<String, Bytes>, dir: Option<PathBuf>) -> Self {
+        Self { assets, dir, mime: default_mime, etags: Mutex::new(HashMap::new()) }
+    }
+
+    /// Load from an archive file or an existing directory.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         if path.is_dir() {
-            let mut assets = HashMap::new();
-            walk(path, path, &mut assets)?;
-            return Ok(Self { assets, mime: default_mime });
+            return Ok(Self::dir(path));
         }
         let data = std::fs::read(path).with_context(|| format!("reading web UI archive {}", path.display()))?;
         Self::from_archive(Bytes::from(data))
+    }
+
+    /// Serve the files of `root`, read when requested (upstream `diskAssets`): files a rebuild adds, removes or
+    /// rewrites show at once, and a directory that doesn't exist yet serves nothing until it does. `.br` and
+    /// `.map` files are left out, and nothing outside `root` is reachable.
+    pub fn dir(root: &Path) -> Self {
+        let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+        Self::new(HashMap::new(), Some(root))
     }
 
     /// Decode an in-memory archive (`Bytes::from_static` keeps an embedded one zero-copy).
@@ -105,9 +115,9 @@ impl WebUi {
             if end > archive.len() {
                 bail!("web UI archive entry {key} is out of range");
             }
-            assets.insert(key, Source::Brotli(archive.slice(start..end)));
+            assets.insert(key, archive.slice(start..end));
         }
-        Ok(Self { assets, mime: default_mime })
+        Ok(Self::new(assets, None))
     }
 
     /// Use `lookup` (asset path → MIME type) for `content-type`.
@@ -116,19 +126,22 @@ impl WebUi {
         self
     }
 
-    /// Number of assets.
+    /// Number of assets (for a directory, the files it holds now).
     pub fn len(&self) -> usize {
-        self.assets.len()
+        match &self.dir {
+            Some(root) => count_files(root),
+            None => self.assets.len(),
+        }
     }
 
     /// Whether there are no assets.
     pub fn is_empty(&self) -> bool {
-        self.assets.is_empty()
+        self.len() == 0
     }
 
     /// Whether the asset `key` (path without leading `/`) exists.
     pub fn contains(&self, key: &str) -> bool {
-        self.assets.contains_key(key)
+        self.has(key)
     }
 
     /// Encode assets into the archive format (each body brotli-compressed by the caller).
@@ -149,33 +162,65 @@ impl WebUi {
     }
 
     fn plain(&self, key: &str) -> Option<Bytes> {
-        match self.assets.get(key)? {
-            Source::Brotli(b) => {
-                let mut out = Vec::new();
-                brotli_decompressor::Decompressor::new(&b[..], 4096).read_to_end(&mut out).ok()?;
-                Some(Bytes::from(out))
-            }
-            Source::File(p) => std::fs::read(p).ok().map(Bytes::from),
+        if let Some(root) = &self.dir {
+            return std::fs::read(disk_path(root, key)?).ok().map(Bytes::from);
         }
+        let b = self.assets.get(key)?;
+        let mut out = Vec::new();
+        brotli_decompressor::Decompressor::new(&b[..], 4096).read_to_end(&mut out).ok()?;
+        Some(Bytes::from(out))
     }
 
     fn brotli(&self, key: &str) -> Option<Bytes> {
-        match self.assets.get(key)? {
-            Source::Brotli(b) => Some(b.clone()),
-            Source::File(_) => None,
-        }
+        self.assets.get(key).cloned()
     }
 
     fn has(&self, key: &str) -> bool {
-        self.assets.contains_key(key)
+        match &self.dir {
+            Some(root) => disk_path(root, key).is_some(),
+            None => self.assets.contains_key(key),
+        }
+    }
+
+    /// `etagFor`: `"<first 16 of the base64url SHA-256>"` of the bytes sent, `-br` added for brotli ones. Archive
+    /// assets keep theirs; a directory's are computed per request, as its files can change.
+    fn etag(&self, name: &str, body: &[u8], brotli: bool) -> String {
+        let key = (name.to_string(), brotli);
+        if self.dir.is_none()
+            && let Some(tag) = self.etags.lock().ok().and_then(|cache| cache.get(&key).cloned())
+        {
+            return tag;
+        }
+        let digest = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(body));
+        let tag = format!("\"{}{}\"", &digest[..16], if brotli { "-br" } else { "" });
+        if self.dir.is_none()
+            && let Ok(mut cache) = self.etags.lock()
+        {
+            cache.insert(key, tag.clone());
+        }
+        tag
+    }
+
+    /// `contentType`: Rune Web's own extensions, else the MIME lookup.
+    fn content_type(&self, name: &str) -> String {
+        if name.ends_with(".svg.body") {
+            return "image/svg+xml; charset=utf-8".into();
+        }
+        if name.ends_with(".dic") || name.ends_with(".aff") {
+            return "text/plain; charset=utf-8".into();
+        }
+        if name.ends_with(".psbcpack") {
+            return "application/octet-stream".into();
+        }
+        (self.mime)(name)
     }
 
     /// Serve one request (`path` = URL pathname, not decoded).
     pub(crate) fn serve(&self, method: &Method, path: &str, headers: &HeaderMap) -> Response {
         let key = path.strip_prefix('/').unwrap_or(path);
         let encoded = if key != "index.html" && accepts_brotli(headers) { self.brotli(key) } else { None };
-        let exists = self.has(key);
-        if (key.starts_with("_assets/") || key.starts_with("icons/")) && !exists {
+        let exists = encoded.is_some() || self.has(key);
+        if is_static_asset_path(key) && !exists {
             let mut res = empty(StatusCode::NOT_FOUND);
             res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             return res;
@@ -190,25 +235,31 @@ impl WebUi {
         let html = name == "index.html";
         let body = match &encoded {
             Some(b) => b.clone(),
-            // HEAD needs the bytes only for the HTML's CSP hash.
-            None if method == Method::HEAD && !html => Bytes::new(),
             None => match self.plain(name) {
                 Some(b) => b,
                 None => return empty(StatusCode::NOT_FOUND),
             },
         };
-        let revalidate = html || name == "sw.js" || name == "registerSW.js";
+        let etag = self.etag(name, &body, encoded.is_some());
+        let not_modified = matches_if_none_match(headers, &etag);
         // Upstream writes the asset without a content-length, so Node's compression applies to
         // every size (no 1 KiB threshold) and the response is chunked; a body without a size hint
         // does the same here.
-        let mut res = if method == Method::HEAD { empty(StatusCode::OK) } else { (StatusCode::OK, unsized_body(body.clone())).into_response() };
+        let mut res = if not_modified {
+            empty(StatusCode::NOT_MODIFIED)
+        } else if method == Method::HEAD {
+            empty(StatusCode::OK)
+        } else {
+            (StatusCode::OK, unsized_body(body.clone())).into_response()
+        };
         let h = res.headers_mut();
-        let ct = (self.mime)(name);
+        let ct = self.content_type(name);
         h.insert(header::CONTENT_TYPE, HeaderValue::from_str(&ct).unwrap_or(HeaderValue::from_static("application/octet-stream")));
-        h.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static(if revalidate { "no-cache" } else { "public, max-age=31536000, immutable" }),
-        );
+        // Rune Web's file names carry no hash (app.js, app_bg.wasm, boot.js), so every response revalidates.
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        if let Ok(v) = HeaderValue::from_str(&etag) {
+            h.insert(header::ETAG, v);
+        }
         let policy = if html { csp_for_html(&String::from_utf8_lossy(&body)) } else { csp("") };
         if let Ok(v) = HeaderValue::from_str(&policy) {
             h.insert(header::CONTENT_SECURITY_POLICY, v);
@@ -242,18 +293,80 @@ fn empty(status: StatusCode) -> Response {
     res
 }
 
-fn walk(root: &Path, dir: &Path, out: &mut HashMap<String, Source>) -> anyhow::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let p = entry.path();
-        if p.is_dir() {
-            walk(root, &p, out)?;
-        } else if !p.to_string_lossy().ends_with(".map") {
-            let rel = p.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
-            out.insert(rel, Source::File(p));
+/// The file `key` names under `root`: `None` for `.br` and `.map` files, anything that isn't a regular file, and any
+/// key that would leave `root`.
+fn disk_path(root: &Path, key: &str) -> Option<PathBuf> {
+    if key.is_empty() || key.ends_with(".br") || key.ends_with(".map") {
+        return None;
+    }
+    let mut path = root.to_path_buf();
+    for part in key.split('/') {
+        let mut components = Path::new(part).components();
+        match (components.next(), components.next()) {
+            (Some(std::path::Component::Normal(c)), None) => path.push(c),
+            _ => return None,
         }
     }
-    Ok(())
+    std::fs::metadata(&path).ok().filter(|m| m.is_file()).map(|_| path)
+}
+
+fn count_files(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .map(|entry| {
+            let p = entry.path();
+            if p.is_dir() {
+                count_files(&p)
+            } else {
+                let name = p.to_string_lossy();
+                usize::from(!name.ends_with(".map") && !name.ends_with(".br"))
+            }
+        })
+        .sum()
+}
+
+/// `STATIC_ASSET_PREFIXES`, `STATIC_ASSET_FILES` and the split chunks (`SPLIT_CHUNK_WASM`): a missing one is a 404,
+/// never the app shell.
+fn is_static_asset_path(key: &str) -> bool {
+    const PREFIXES: [&str; 10] =
+        ["_assets/", "assets/", "fonts/", "i18n/", "icons/", "math/", "plugins/", "snippets/", "sounds/", "spell/"];
+    const FILES: [&str; 15] = [
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.md",
+        "app.js",
+        "app_bg.wasm",
+        "boot.js",
+        "chunk-loader.js",
+        "highlights.wasm",
+        "manifest.webmanifest",
+        "mermaid.wasm",
+        "spell.wasm",
+        "split-manifest.json",
+        "sw.js",
+        "terminal.wasm",
+        "themes.json",
+        "warm.js",
+    ];
+    static SPLIT_CHUNK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)?\.[0-9a-f]{12}\.wasm$").expect("regex")
+    });
+    FILES.contains(&key) || SPLIT_CHUNK.is_match(key) || PREFIXES.iter().any(|p| key.starts_with(p))
+}
+
+/// `matchesIfNoneMatch`: `*`, or any listed tag equal to `etag` once a `W/` is dropped.
+fn matches_if_none_match(headers: &HeaderMap, etag: &str) -> bool {
+    let Some(value) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) else { return false };
+    let value = value.trim();
+    if value.is_empty() {
+        return false;
+    }
+    if value == "*" {
+        return true;
+    }
+    static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?:W/)?"[^"]*""#).expect("regex"));
+    let target = etag.strip_prefix("W/").unwrap_or(etag);
+    TAG.find_iter(value).any(|m| m.as_str().strip_prefix("W/").unwrap_or(m.as_str()) == target)
 }
 
 fn accepts_brotli(headers: &HeaderMap) -> bool {

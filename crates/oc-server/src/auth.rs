@@ -1,5 +1,5 @@
-//! Authentication (spec 06 §4): Basic / `auth_token` / session cookie, pairing-code session
-//! tokens, and the pairing / PTY-ticket caches.
+//! Authentication (spec 06 §4): Basic / `auth_token`, pairing-code session tokens, and the pairing / PTY-ticket
+//! caches. Since 2.6.4 no session cookie is issued or accepted.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,8 +16,8 @@ use crate::error::json_response;
 
 /// Fixed username.
 pub const USERNAME: &str = "opencode";
-/// The session cookie's `Max-Age` and the stamp of a session token: 400 days, the cap RFC 6265bis puts on a browser
-/// cookie (2.5.1 #69039). A paired session itself no longer expires.
+/// The stamp of a session token: 400 days ahead, the cap RFC 6265bis puts on a browser cookie, which 2.5.1 (#69039)
+/// sent the token in. A paired session itself no longer expires.
 pub const SESSION_COOKIE_SECONDS: u64 = 400 * 24 * 60 * 60;
 /// `www-authenticate` challenge.
 pub const WWW_AUTHENTICATE: &str = "Basic realm=\"Secure Area\"";
@@ -171,40 +171,20 @@ impl Auth {
             .is_some_and(|expires| expires * 1000.0 > now as f64)
     }
 
-    /// Full request check: credentials or same-origin session cookie. Always true when no
-    /// password is configured.
+    /// Full request check: the credentials (2.6.4: a session cookie no longer counts). Always true when no password
+    /// is configured.
     pub(crate) fn authorized_request(&self, query: &[(String, String)], headers: &HeaderMap) -> bool {
         if !self.required() {
             return true;
         }
-        self.authorized(&credential_from_request(query, headers)) || self.authorized_cookie(headers)
+        self.authorized(&credential_from_request(query, headers))
     }
 
-    /// `pairedRequest` (2.4.6): whether the request signs in with a session a pairing link issued rather than the
-    /// server password, which wins.
+    /// `pairedRequest` (2.6.4): whether the request signs in as the server's user with a session token a pairing
+    /// link issued rather than with the server password.
     pub(crate) fn paired_request(&self, query: &[(String, String)], headers: &HeaderMap) -> bool {
         let credential = credential_from_request(query, headers);
-        let session = self.verify_session(&credential.password);
-        if !session && self.authorized(&credential) {
-            return false;
-        }
-        session || self.authorized_cookie(headers)
-    }
-
-    fn authorized_cookie(&self, headers: &HeaderMap) -> bool {
-        let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
-        let name = session_cookie_name(host);
-        let Some(token) = cookie(headers, &name) else { return false };
-        if token.is_empty() {
-            return false;
-        }
-        if let Some(origin) = headers.get(header::ORIGIN) {
-            let origin = origin.to_str().unwrap_or("");
-            if url_host(origin).as_deref() != host {
-                return false;
-            }
-        }
-        self.verify_session(&token)
+        credential.username == USERNAME && self.verify_session(&credential.password)
     }
 }
 
@@ -243,30 +223,6 @@ pub(crate) fn url_host(input: &str) -> Option<String> {
         Some(p) => format!("{host}:{p}"),
         None => host.to_string(),
     })
-}
-
-/// `opencode_session_<port>`, or `opencode_session` when Host has no (non-default) port.
-pub fn session_cookie_name(host: Option<&str>) -> String {
-    let port = url::Url::parse(&format!("http://{}", host.unwrap_or(""))).ok().and_then(|u| u.port());
-    match port {
-        Some(p) => format!("opencode_session_{p}"),
-        None => "opencode_session".to_string(),
-    }
-}
-
-fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
-    for value in headers.get_all(header::COOKIE) {
-        let Ok(s) = value.to_str() else { continue };
-        for pair in s.split(';') {
-            if let Some((k, v)) = pair.split_once('=')
-                && k.trim() == name
-            {
-                let v = v.trim().trim_matches('"');
-                return Some(crate::location::decode_uri_component(v).unwrap_or_else(|| v.to_string()));
-            }
-        }
-    }
-    None
 }
 
 /// Whether a browser would show a native prompt: only when `sec-fetch-mode` is absent or
@@ -501,20 +457,27 @@ mod tests {
     }
 
     #[test]
-    fn cookie_name_and_same_origin() {
-        assert_eq!(session_cookie_name(Some("127.0.0.1:4096")), "opencode_session_4096");
-        assert_eq!(session_cookie_name(Some("localhost")), "opencode_session");
-        assert_eq!(session_cookie_name(None), "opencode_session");
+    /// 2.6.4 (29e0256eb0): session cookies are neither accepted nor a sign of a paired device; a paired request is
+    /// the server's user with a session token.
+    fn cookies_never_sign_in() {
         let a = auth();
         let token = a.issue_session().unwrap();
         let mut h = HeaderMap::new();
         h.insert(header::HOST, HeaderValue::from_static("127.0.0.1:4096"));
-        h.insert(header::COOKIE, HeaderValue::from_str(&format!("x=1; opencode_session_4096={token}")).unwrap());
+        for name in ["opencode_session_4096", "opencode_session"] {
+            h.insert(header::COOKIE, HeaderValue::from_str(&format!("x=1; {name}={token}")).unwrap());
+            assert!(!a.authorized_request(&[], &h));
+            assert!(!a.paired_request(&[], &h));
+        }
+        let basic = |user: &str, pw: &str| HeaderValue::from_str(&format!("Basic {}", STANDARD.encode(format!("{user}:{pw}")))).unwrap();
+        h.insert(header::AUTHORIZATION, basic(USERNAME, &token));
         assert!(a.authorized_request(&[], &h));
-        h.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:4096"));
+        assert!(a.paired_request(&[], &h));
+        h.insert(header::AUTHORIZATION, basic("someone", &token));
+        assert!(!a.paired_request(&[], &h));
+        h.insert(header::AUTHORIZATION, basic(USERNAME, "secret"));
         assert!(a.authorized_request(&[], &h));
-        h.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:5000"));
-        assert!(!a.authorized_request(&[], &h));
+        assert!(!a.paired_request(&[], &h));
     }
 
     #[test]

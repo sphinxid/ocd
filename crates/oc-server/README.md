@@ -182,9 +182,10 @@ deterministic). Regenerate with `python3 crates/oc-server/codegen/gen.py`.
 ## Transport behaviour
 
 * **Auth** (username `opencode`): `auth_token` query (base64 `user:pass`, takes precedence),
-  `Authorization: Basic`, or the `opencode_session_<port>` cookie (same-origin only). The
-  password or a pairing session token (`<expires>.<base64url HMAC-SHA256>`, key =
-  `HMAC(password, "opencode-session-v1")`, 30 days) is accepted. `401
+  or `Authorization: Basic`. The password or a pairing session token (`<stamp>.<base64url HMAC-SHA256>`, key =
+  `HMAC(password, "opencode-session-v1")`, valid until the password changes) is accepted. Since 2.6.4 no session
+  cookie is accepted (a request with only `opencode_session[_<port>]` is a 401), and a paired request (what a
+  managed policy that turns remote access off refuses) is the user `opencode` with a session token. `401
   {"_tag":"UnauthorizedError","message":"Authentication required"}` with `www-authenticate:
   Basic realm="Secure Area"` only when `sec-fetch-mode` is absent or `navigate`. Auth runs
   before routing (unknown `/api/*` and `/openapi.json` → 401). Exempt: `OPTIONS`,
@@ -194,8 +195,8 @@ deterministic). Regenerate with `python3 crates/oc-server/codegen/gen.py`.
   target that isn't a path (an absolute-form URI) is never exempt.
 * **Pairing**: `POST /api/pair` → `{code, expires_in:300}` (16 random bytes base64url,
   single-use, 5 min, 1000 entries). `GET /auth/connect/{code}`: `Accept` containing `text/html`
-  → `302 Location: /` + `Set-Cookie: opencode_session_<port>=<token>; Max-Age=2592000; Path=/;
-  HttpOnly; SameSite=Lax` (failure: `401 text/plain`); otherwise `{token}` (failure: 401 JSON).
+  → `302 Location: /#pair=<encodeURIComponent(code)>`, `cache-control: no-store`, whatever the code, which stays
+  unused and sets no cookie (2.6.4: the web app redeems it); otherwise `{token}` (failure: 401 JSON).
 * **CORS** (outermost): every `OPTIONS` → `204` with `access-control-allow-origin` (allowed
   origins only), `vary`, `access-control-allow-methods: GET, HEAD, PUT, PATCH, POST, DELETE`,
   echoed `access-control-allow-headers`, `access-control-max-age: 86400`; other responses
@@ -243,30 +244,39 @@ deterministic). Regenerate with `python3 crates/oc-server/codegen/gen.py`.
   CORS's `Origin` (`vary: Origin, Accept-Encoding`, also when not compressed or below the
   threshold); a handler's own `vary: accept-encoding` (web UI brotli assets) stays first
   (`accept-encoding, Origin`); bodiless answers get none.
-* **Web UI** (`opts.web_ui`, `webui.rs`, upstream `cli/src/services/web-ui.ts`):
-  `WebUiSource::Path(p)` (archive file or unpacked `dist` directory, loaded at startup) or
+* **Web UI** (`opts.web_ui`, `webui.rs`, upstream `cli/src/services/web-ui.ts`; Rune Web since 2.6):
+  `WebUiSource::Path(p)` (archive file or directory, loaded at startup) or
   `WebUiSource::Loaded(Arc<WebUi>)` (`WebUi::from_archive(Bytes::from_static(..))` for an
-  embedded archive, `WebUi::empty()`, `WebUi::load(path)`; `.with_mime(fn)` installs the
+  embedded archive, `WebUi::empty()`, `WebUi::load(path)`, `WebUi::dir(path)`; `.with_mime(fn)` installs the
   `content-type` lookup — callers pass upstream's `mime-types` table, the default is
   `mime_guess`). Archive format (`cli/src/app-archive.ts`): `[u32 LE indexLen][JSON
   {"path":[offset,len]}][brotli bodies]`, offsets relative to the body;
-  `WebUi::encode_archive` writes it. Behaviour:
+  `WebUi::encode_archive` writes it. A directory (upstream's `OPENCODE_WEB_DIR`) is read per request,
+  so a rebuild shows at once; it need not exist yet, and its `.br`, `.map` files and anything outside
+  it are never served. Behaviour:
   * runs before auth/readiness for every path except `/api`, `/api/*`, `/auth/*`,
     `/openapi.json`; the path is `new URL(url, "http://localhost").pathname` (dot segments
     resolved), the key is that path without its leading `/`;
-  * missing key under `_assets/` or `icons/` → empty `404` + `cache-control: no-store` (any
-    method); other missing keys → `index.html` (SPA fallback, also for dotted names and the
-    legacy `/assets/*`); no `index.html` (an empty web UI, like upstream `--skip-web-ui`) →
-    empty `404`; then non-GET/HEAD → empty `405`;
-  * headers: `content-type` from the lookup (no charset), `cache-control: no-cache` for
-    `index.html`, `sw.js`, `registerSW.js`, else `public, max-age=31536000, immutable`,
-    `content-security-policy` (`sha256` of the inline `oc-theme-preload-script` only on HTML),
-    `x-content-type-options: nosniff`, `vary: accept-encoding` when the asset has stored brotli
-    bytes (not for HTML), and those bytes as-is with `content-encoding: br` when
-    `Accept-Encoding` takes `br` (q≠0) and the key is not `index.html`;
+  * a missing static asset → empty `404` + `cache-control: no-store` (any method): keys under
+    `_assets/ assets/ fonts/ i18n/ icons/ math/ plugins/ snippets/ sounds/ spell/`, Rune Web's files
+    (`app.js`, `app_bg.wasm`, `boot.js`, `sw.js`, `warm.js`, `chunk-loader.js`, `split-manifest.json`,
+    `themes.json`, `manifest.webmanifest`, the `*.wasm` helpers, `LICENSE`, `THIRD_PARTY_NOTICES.md`) and
+    split chunks `name[.variant].<12 hex>.wasm`; other missing keys → `index.html` (SPA fallback, also
+    for dotted names); no `index.html` (an empty web UI, like upstream `--skip-web-ui`) → empty `404`;
+    then non-GET/HEAD → empty `405`;
+  * headers: `content-type` from the lookup (no charset), except `.svg.body` (`image/svg+xml;
+    charset=utf-8`), `.dic`/`.aff` (`text/plain; charset=utf-8`) and `.psbcpack`
+    (`application/octet-stream`); `cache-control: no-cache` for everything (2.6.4: no more
+    `immutable`); a strong `etag` `"<first 16 of the base64url SHA-256>"` of the bytes sent, `-br`
+    added for stored brotli bytes (cached for an archive); `content-security-policy` (`sha256` of the
+    inline `oc-theme-preload-script` only on HTML); `x-content-type-options: nosniff`;
+    `vary: accept-encoding` when the asset has stored brotli bytes (not for HTML), and those bytes
+    as-is with `content-encoding: br` when `Accept-Encoding` takes `br` (q≠0) and the key is not
+    `index.html`;
+  * `If-None-Match` with `*` or the tag (weak or not, alone or in a list) → empty `304` with the same
+    headers;
   * bodies have no size hint, so hyper frames them chunked (HEAD: no length) and compression
-    has no threshold — byte-for-byte what upstream's Node server sends;
-  * `.map` files of a directory source are skipped.
+    has no threshold — byte-for-byte what upstream's Node server sends.
 * Unknown routes and method mismatches → empty `404`.
 * **Payload validation** (`validate.rs`): request bodies are checked against the operation's schema in
   `openapi.json` with Effect's `SchemaError` texts (first issue, union candidates by discriminator).
@@ -286,12 +296,13 @@ deterministic). Regenerate with `python3 crates/oc-server/codegen/gen.py`.
 
 ## Tests
 
-`cargo test -p oc-server`: unit tests (auth tokens/cookies, CORS predicates, cursor codecs,
+`cargo test -p oc-server`: unit tests (auth tokens, no cookies, CORS predicates, cursor codecs,
 Range/ETag, UTF-16 chunking, framed input, ID generator, SSE overflow/lag/heartbeat, JSON number
 encoding, error shapes, registration files) and integration tests with a `MockBackend`
-(`tests/common`): routing and envelopes, decoding errors, auth/pairing/cookies, CORS,
-readiness, RPC mapping, fs.read, PTY tickets, web UI (archive/directory/empty, SPA fallback,
-brotli passthrough, CSP, HEAD, 404/405, dot segments, wire framing), compression and `Vary`
+(`tests/common`): routing and envelopes, decoding errors, auth/pairing (cookie-free), CORS,
+readiness, RPC mapping, fs.read, PTY tickets, web UI (archive/directory/empty, a directory following rebuilds,
+SPA fallback, brotli passthrough, ETags and 304, Rune Web's static paths and types, CSP, HEAD, 404/405, dot segments,
+wire framing), compression and `Vary`
 (`tests/api.rs`); SSE and PTY
 WebSockets over a real listener, port scanning (`tests/stream.rs`); JSON-schema validation of
 success and error bodies against `assets/openapi.json` (`tests/schema.rs`).

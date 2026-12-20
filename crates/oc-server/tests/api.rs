@@ -365,48 +365,42 @@ async fn pairing_flow() {
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     assert_eq!(r.json(), json!({"_tag":"UnauthorizedError","message":"Pairing link expired or already used"}));
 
-    // browser
+    // 2.6.4 (cookie-free): a browser navigation goes to the web app with the code in the fragment, without using
+    // the code up or setting a cookie; the app redeems it as JSON and signs in with Basic.
     let r = h.req("POST", "/api/pair", None).await;
     let code = r.json()["code"].as_str().unwrap().to_string();
-    let r = h
-        .send(
-            Request::get(format!("/auth/connect/{code}"))
-                .header("accept", "text/html,application/xhtml+xml")
-                .header("host", "127.0.0.1:4096")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
+    let browse = |path: &str| {
+        Request::get(path).header("accept", "text/html,application/xhtml+xml").header("host", "127.0.0.1:4096").body(Body::empty()).unwrap()
+    };
+    let r = h.send(browse(&format!("/auth/connect/{code}"))).await;
     assert_eq!(r.status, StatusCode::FOUND);
-    assert_eq!(r.header("location"), Some("/"));
-    let cookie = r.header("set-cookie").unwrap().to_string();
-    assert!(cookie.starts_with("opencode_session_4096="));
-    assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax") && cookie.contains("Max-Age=34560000"));
-    let pair = cookie.split(';').next().unwrap().to_string();
-    let r = h
-        .send(Request::get("/api/project").header("host", "127.0.0.1:4096").header("cookie", &pair).body(Body::empty()).unwrap())
-        .await;
+    assert_eq!(r.header("location"), Some(format!("/#pair={code}").as_str()));
+    assert_eq!(r.header("cache-control"), Some("no-store"));
+    assert!(r.header("set-cookie").is_none());
+    assert!(r.body.is_empty());
+    let r = h.send(Request::get(format!("/auth/connect/{code}")).header("accept", "application/json").body(Body::empty()).unwrap()).await;
     assert_eq!(r.status, StatusCode::OK);
-    let r = h
-        .send(
-            Request::get("/api/project")
-                .header("host", "127.0.0.1:4096")
-                .header("origin", "http://localhost:3000")
-                .header("cookie", &pair)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
+    let token = r.json()["token"].as_str().unwrap().to_string();
+    let r = h.send(Request::get("/api/project").header("authorization", basic(&token)).body(Body::empty()).unwrap()).await;
+    assert_eq!(r.status, StatusCode::OK);
+    // legacy session cookies are never accepted, from this origin or another
+    for cookie in [format!("opencode_session_4096={token}"), format!("opencode_session={token}")] {
+        let r = h.send(Request::get("/api/project").header("host", "127.0.0.1:4096").header("cookie", &cookie).body(Body::empty()).unwrap()).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{cookie}");
+    }
+    let r = h.send(Request::get(format!("/auth/connect/{code}")).header("accept", "application/json").body(Body::empty()).unwrap()).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
 
-    let r = h
-        .send(Request::get("/auth/connect/unknown").header("accept", "text/html").body(Body::empty()).unwrap())
-        .await;
+    // any code redirects (the app reports a bad one), encoded as `encodeURIComponent` does
+    let r = h.send(browse("/auth/connect/unknown")).await;
+    assert_eq!(r.status, StatusCode::FOUND);
+    assert_eq!(r.header("location"), Some("/#pair=unknown"));
+    let r = h.send(browse("/auth/connect/a%20b%26c%2Fd!~*'()")).await;
+    assert_eq!(r.status, StatusCode::FOUND);
+    assert_eq!(r.header("location"), Some("/#pair=a%20b%26c%2Fd!~*'()"));
+    let r = h.send(Request::get("/auth/connect/unknown").body(Body::empty()).unwrap()).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(
-        String::from_utf8_lossy(&r.body),
-        "This pairing link expired or was already used. Run `opencode pair` to get a new one."
-    );
+    assert_eq!(r.json(), json!({"_tag":"UnauthorizedError","message":"Pairing link expired or already used"}));
 }
 
 // ---- CORS -----------------------------------------------------------------------------------
@@ -652,13 +646,17 @@ async fn web_ui_archive_serving() {
         ("_assets/big.js", &big_br),
         ("sw.js", &js),
         ("registerSW.js", &js),
+        ("assets/anomaly-brush.svg.body", &js),
+        ("spell/en_US.dic", &js),
+        ("spell/en_US.aff", &js),
+        ("plugins/context.psbcpack", &js),
     ]);
     let path = dir.path().join("app.bin");
     std::fs::write(&path, archive).unwrap();
     let h = web_ui_harness(path.into(), dir);
 
-    // SPA fallback (deep routes, dotted names, legacy /assets), before auth
-    for route in ["/", "/index.html", "/workspace/x", "/workspace/example.js", "/assets/missing.js", "/settings?x=1"] {
+    // SPA fallback (deep routes, dotted names), before auth
+    for route in ["/", "/index.html", "/workspace/x", "/workspace/example.js", "/settings?x=1"] {
         let r = h.send(get(route, None)).await;
         assert_eq!(r.status, StatusCode::OK, "{route}");
         assert_eq!(&r.body[..], THEME_HTML, "{route}");
@@ -684,32 +682,121 @@ async fn web_ui_archive_serving() {
     assert_eq!(r.header("content-encoding"), Some("br"));
     assert_eq!(r.header("vary"), Some("accept-encoding, Origin"));
     assert_eq!(r.header("content-type"), Some("text/javascript"));
-    assert_eq!(r.header("cache-control"), Some("public, max-age=31536000, immutable"));
+    // 2.6.4: no more immutable caching; every asset revalidates with a strong ETag of the bytes sent.
+    assert_eq!(r.header("cache-control"), Some("no-cache"));
+    let digest = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(b))[..16].to_string();
+    let br_tag = format!("\"{}-br\"", digest(&js));
+    assert_eq!(r.header("etag"), Some(br_tag.as_str()));
     assert!(!r.header("content-security-policy").unwrap().contains("sha256"));
     assert_eq!(&r.body[..], &js[..]);
 
+    let raw_tag = format!("\"{}\"", digest(b"console.log(1)"));
     for encoding in [None, Some("br;q=0"), Some("br; q=0.0")] {
         let r = h.send(get("/_assets/app.js", encoding)).await;
         assert!(r.header("content-encoding").is_none(), "{encoding:?}");
         assert_eq!(r.header("vary"), Some("accept-encoding, Origin"));
+        assert_eq!(r.header("etag"), Some(raw_tag.as_str()));
+        assert_eq!(&r.body[..], b"console.log(1)");
+    }
+    let html_tag = format!("\"{}\"", digest(THEME_HTML));
+    assert_eq!(h.send(get("/deep", None)).await.header("etag"), Some(html_tag.as_str()));
+    assert_eq!(h.send(get("/deep", Some("br"))).await.header("etag"), Some(format!("W/{html_tag}").as_str()));
+
+    // `If-None-Match`: the tag (weak or strong, alone or in a list) or `*` gets an empty 304 with the same headers
+    let revalidate = |path: &str, tag: &str, encoding: Option<&str>| {
+        let mut b = Request::get(path).header("if-none-match", tag);
+        if let Some(e) = encoding {
+            b = b.header("accept-encoding", e);
+        }
+        b.body(Body::empty()).unwrap()
+    };
+    for tag in [raw_tag.clone(), format!("W/{raw_tag}"), format!("\"x\", {raw_tag}"), "*".to_string()] {
+        let r = h.send(revalidate("/_assets/app.js", &tag, None)).await;
+        assert_eq!(r.status, StatusCode::NOT_MODIFIED, "{tag}");
+        assert!(r.body.is_empty());
+        assert_eq!(r.header("etag"), Some(raw_tag.as_str()));
+        assert_eq!(r.header("cache-control"), Some("no-cache"));
+        assert_eq!(r.header("content-type"), Some("text/javascript"));
+    }
+    let r = h.send(revalidate("/_assets/app.js", &br_tag, Some("br"))).await;
+    assert_eq!(r.status, StatusCode::NOT_MODIFIED);
+    assert!(r.header("content-encoding").is_some_and(|v| v == "br"));
+    // the brotli tag doesn't match the plain bytes, nor the reverse
+    assert_eq!(h.send(revalidate("/_assets/app.js", &br_tag, None)).await.status, StatusCode::OK);
+    assert_eq!(h.send(revalidate("/_assets/app.js", &raw_tag, Some("br"))).await.status, StatusCode::OK);
+    assert_eq!(h.send(revalidate("/_assets/app.js", "\"other\"", None)).await.status, StatusCode::OK);
+    let r = h.send(revalidate("/workspace/x", &html_tag, None)).await;
+    assert_eq!(r.status, StatusCode::NOT_MODIFIED);
+    assert!(r.header("content-security-policy").unwrap().contains("'sha256-"));
+
+    // Rune Web's own file types
+    for (route, content_type) in [
+        ("/assets/anomaly-brush.svg.body", "image/svg+xml; charset=utf-8"),
+        ("/spell/en_US.dic", "text/plain; charset=utf-8"),
+        ("/spell/en_US.aff", "text/plain; charset=utf-8"),
+        ("/plugins/context.psbcpack", "application/octet-stream"),
+    ] {
+        let r = h.send(get(route, None)).await;
+        assert_eq!(r.status, StatusCode::OK, "{route}");
+        assert_eq!(r.header("content-type"), Some(content_type), "{route}");
         assert_eq!(&r.body[..], b"console.log(1)");
     }
     // gzip-only clients get on-the-fly gzip even for tiny assets (no 1 KiB threshold, like upstream)
     let r = h.send(get("/_assets/app.js", Some("gzip"))).await;
     assert_eq!(r.header("content-encoding"), Some("gzip"));
+    // compressing on the fly makes the ETag weak (2.6.4), which still revalidates
+    assert_eq!(r.header("etag"), Some(format!("W/{raw_tag}").as_str()));
+    let r = h.send(revalidate("/_assets/app.js", &format!("W/{raw_tag}"), Some("gzip"))).await;
+    assert_eq!(r.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(r.header("etag"), Some(raw_tag.as_str()));
+    let r = h.send(get("/deep", Some("gzip"))).await;
+    assert_eq!(r.header("etag"), Some(format!("W/{html_tag}").as_str()));
     let r = h.send(get("/_assets/big.js", Some("gzip"))).await;
     assert_eq!(r.header("content-encoding"), Some("gzip"));
 
-    for revalidate in ["/sw.js", "/registerSW.js"] {
-        assert_eq!(h.send(get(revalidate, None)).await.header("cache-control"), Some("no-cache"));
+    for path in ["/sw.js", "/registerSW.js"] {
+        assert_eq!(h.send(get(path, None)).await.header("cache-control"), Some("no-cache"));
     }
 
     // dot segments resolve like `new URL(...)`
     let r = h.send(get("/x/../_assets/app.js", None)).await;
     assert_eq!(&r.body[..], b"console.log(1)");
 
-    // missing hashed assets and icons: 404 no-store, empty, whatever the method
-    for (method, route) in [("GET", "/_assets/missing.js"), ("GET", "/icons/x.png"), ("POST", "/_assets/old.css")] {
+    // missing static assets (2.6.4: Rune Web's folders and files, and its split chunks): 404 no-store, empty,
+    // whatever the method
+    let missing = [
+        "/_assets/old.js",
+        "/_assets/old.css",
+        "/_assets/missing",
+        "/assets/missing.js",
+        "/assets/anomaly-brush2.svg.body",
+        "/fonts/missing.woff2",
+        "/i18n/zz.json",
+        "/icons/missing.png",
+        "/math/ratex-math.wasm.deflate",
+        "/plugins/other.psbcpack",
+        "/spell/en_GB.dic",
+        "/sounds/done.wav",
+        "/snippets/helper.js",
+        "/app.js",
+        "/app_bg.wasm",
+        "/chunk-loader.js",
+        "/split-manifest.json",
+        "/settings.a1b2c3d4e5f6.wasm",
+        "/shared.0123456789ab.wasm",
+        "/settings.webgl.deadbeefcafe.wasm",
+        "/highlights.wasm",
+        "/mermaid.wasm",
+        "/spell.wasm",
+        "/terminal.wasm",
+        "/boot.js",
+        "/warm.js",
+        "/manifest.webmanifest",
+        "/themes.json",
+        "/LICENSE",
+        "/THIRD_PARTY_NOTICES.md",
+    ];
+    for (method, route) in missing.iter().map(|r| ("GET", *r)).chain([("GET", "/icons/x.png"), ("POST", "/_assets/old.css")]) {
         let r = h.send(Request::builder().method(method).uri(route).body(Body::empty()).unwrap()).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{route}");
         assert_eq!(r.header("cache-control"), Some("no-store"));
@@ -725,16 +812,34 @@ async fn web_ui_archive_serving() {
         assert!(r.header("content-type").is_none());
     }
 
+    // not static assets: the app shell
+    for route in ["/settings.a1b2c3d4e5f.wasm", "/Settings.a1b2c3d4e5f6.wasm", "/app.js.br", "/license"] {
+        let r = h.send(get(route, None)).await;
+        assert_eq!(r.status, StatusCode::OK, "{route}");
+        assert_eq!(&r.body[..], THEME_HTML, "{route}");
+    }
+
     // HEAD: headers only, no Vary: Accept-Encoding (nothing to compress)
     let r = h.send(Request::head("/deep/route").body(Body::empty()).unwrap()).await;
     assert_eq!(r.status, StatusCode::OK);
     assert!(r.body.is_empty());
     assert_eq!(r.header("content-type"), Some("text/html"));
+    assert_eq!(r.header("etag"), Some(html_tag.as_str()));
     assert!(r.header("content-security-policy").unwrap().contains("'sha256-"));
     assert_eq!(r.header("vary"), Some("Origin"));
+    // Nothing is compressed on the fly for a HEAD: no content-encoding, and the ETag stays strong.
+    for encoding in ["br", "gzip", "gzip, deflate, br"] {
+        let r = h.send(Request::head("/deep/route").header("accept-encoding", encoding).body(Body::empty()).unwrap()).await;
+        assert_eq!(r.header("content-encoding"), None, "{encoding}");
+        assert_eq!(r.header("etag"), Some(html_tag.as_str()), "{encoding}");
+        assert_eq!(r.header("vary"), Some("Origin"), "{encoding}");
+    }
     let r = h.send(Request::head("/_assets/app.js").header("accept-encoding", "br").body(Body::empty()).unwrap()).await;
     assert_eq!(r.header("content-encoding"), Some("br"));
+    assert_eq!(r.header("etag"), Some(br_tag.as_str()));
     assert!(r.body.is_empty());
+    let r = h.send(Request::head("/_assets/app.js").body(Body::empty()).unwrap()).await;
+    assert_eq!(r.header("etag"), Some(raw_tag.as_str()));
 
     // API paths still need auth, and unknown API routes never fall back to the SPA
     for route in ["/api", "/api/project", "/api/missing", "/openapi.json", "/x/../api/project"] {
@@ -765,6 +870,10 @@ async fn web_ui_from_a_directory_uses_the_mime_lookup() {
     });
     assert_eq!(ui.len(), 3);
     let h = web_ui_harness(ui.into(), dir);
+    let r = h.send(get("/_assets/app.js", None)).await;
+    assert_eq!(r.header("cache-control"), Some("no-cache"));
+    let digest = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(b"console.log(1)"));
+    assert_eq!(r.header("etag"), Some(format!("\"{}\"", &digest[..16]).as_str()));
 
     // no stored brotli: plain bytes, no Vary from the web UI itself
     let r = h.send(get("/_assets/app.js", Some("br"))).await;
@@ -780,6 +889,57 @@ async fn web_ui_from_a_directory_uses_the_mime_lookup() {
     let r = h.send(get("/_assets/app.js.map", None)).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     assert_eq!(r.header("cache-control"), Some("no-store"));
+}
+
+/// 2.6.4 `web-ui.test.ts` "resolves local disk-backed Rune Web builds dynamically across first build, snippet swaps,
+/// and edits": a directory is read per request, so a build that appears, rewrites a file or swaps a snippet shows
+/// without a restart, and its ETags follow the bytes.
+#[tokio::test]
+async fn web_ui_directory_follows_rebuilds() {
+    let dir = tempfile::tempdir().unwrap();
+    let web = dir.path().join("web");
+    let h = web_ui_harness(oc_server::webui::WebUi::dir(&web).into(), dir);
+
+    // before the first build the directory doesn't exist
+    assert_eq!(h.send(get("/", None)).await.status, StatusCode::NOT_FOUND);
+
+    std::fs::create_dir_all(web.join("snippets")).unwrap();
+    std::fs::write(web.join("index.html"), "<html><script type=\"module\" src=\"boot.js\"></script></html>").unwrap();
+    std::fs::write(web.join("boot.js"), "console.log('v1')").unwrap();
+    std::fs::write(web.join("snippets/old.js"), "export const v = 1").unwrap();
+    assert_eq!(h.send(get("/", None)).await.status, StatusCode::OK);
+    let first = h.send(get("/boot.js", None)).await;
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(&first.body[..], b"console.log('v1')");
+    let etag1 = first.header("etag").unwrap().to_string();
+    assert!(regex::Regex::new(r#"^"[A-Za-z0-9_-]+"$"#).unwrap().is_match(&etag1), "{etag1}");
+    let old = h.send(get("/snippets/old.js", None)).await;
+    assert_eq!(&old.body[..], b"export const v = 1");
+    let cached = h.send(Request::get("/boot.js").header("if-none-match", &etag1).body(Body::empty()).unwrap()).await;
+    assert_eq!(cached.status, StatusCode::NOT_MODIFIED);
+
+    // a rebuild rewrites boot.js, removes old.js and adds new.js under the same server
+    std::fs::write(web.join("boot.js"), "console.log('v2')").unwrap();
+    std::fs::remove_file(web.join("snippets/old.js")).unwrap();
+    std::fs::write(web.join("snippets/new.js"), "export const v = 2").unwrap();
+    let updated = h.send(Request::get("/boot.js").header("if-none-match", &etag1).body(Body::empty()).unwrap()).await;
+    assert_eq!(updated.status, StatusCode::OK);
+    assert_eq!(&updated.body[..], b"console.log('v2')");
+    assert_ne!(updated.header("etag").unwrap(), etag1);
+    assert_eq!(&h.send(get("/snippets/new.js", None)).await.body[..], b"export const v = 2");
+    let removed = h.send(get("/snippets/old.js", None)).await;
+    assert_eq!(removed.status, StatusCode::NOT_FOUND);
+    assert_eq!(removed.header("cache-control"), Some("no-store"));
+
+    // `.br` sidecars, source maps and paths out of the directory are never served
+    std::fs::write(web.join("boot.js.br"), "x").unwrap();
+    std::fs::write(web.join("boot.js.map"), "{}").unwrap();
+    std::fs::write(h.dir.path().join("secret.txt"), "secret").unwrap();
+    for route in ["/boot.js.br", "/boot.js.map", "/%2e%2e/secret.txt", "/..%2fsecret.txt", "/snippets/..%2f..%2fsecret.txt"] {
+        let r = h.send(get(route, None)).await;
+        assert!(!String::from_utf8_lossy(&r.body).contains("secret") && r.body != b"x"[..], "{route}");
+    }
+    assert!(h.send(get("/boot.js.br", None)).await.body.starts_with(b"<html>"));
 }
 
 #[tokio::test]
@@ -988,7 +1148,11 @@ async fn cross_site_api_requests_are_forbidden() {
     assert_eq!(h.send(send("/api/fs/read/hello.txt", &cors("https://example.com"), true)).await.status, StatusCode::FORBIDDEN);
     let media = [("sec-fetch-site", "cross-site"), ("sec-fetch-mode", "no-cors"), ("sec-fetch-dest", "video")];
     assert_eq!(h.send(send("/api/fs/read/hello.txt", &media, true)).await.status, StatusCode::OK);
+    // 2.6.4: a pairing link opened from elsewhere goes to the web app; redeemed as JSON, an expired code is a 401.
     let r = h.send(send("/auth/connect/expired", &[navigate("cross-site")[0], navigate("cross-site")[1], ("accept", "text/html")], false)).await;
+    assert_eq!(r.status, StatusCode::FOUND);
+    assert_eq!(r.header("location"), Some("/#pair=expired"));
+    let r = h.send(send("/auth/connect/expired", &[navigate("cross-site")[0], navigate("cross-site")[1], ("accept", "application/json")], false)).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
 }
 

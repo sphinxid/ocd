@@ -2,7 +2,7 @@
 //!
 //! The engine is abstracted behind the generated [`Backend`] trait (one method per OpenAPI
 //! operation). This crate owns transport concerns: routing, request decoding and 400 shapes,
-//! envelopes, the error table, auth (Basic / `auth_token` / pairing cookie), CORS, readiness,
+//! envelopes, the error table, auth (Basic / `auth_token`, pairing tokens), CORS, readiness,
 //! SSE framing, raw file reads, PTY WebSockets and web-UI serving. See `README.md`.
 
 pub mod app;

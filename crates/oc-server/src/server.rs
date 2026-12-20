@@ -175,6 +175,10 @@ impl Predicate for CompressionPolicy {
         if s.as_u16() < 200 || s == StatusCode::NO_CONTENT || s == StatusCode::PARTIAL_CONTENT || s == StatusCode::NOT_MODIFIED {
             return false;
         }
+        // Effect compresses only a body it holds (bytes, a stream, a raw value), never an empty one (a `HEAD`, a 304).
+        if response.extensions().get::<crate::webui::Bodiless>().is_some() {
+            return false;
+        }
         let h = response.headers();
         if h.contains_key(header::CONTENT_ENCODING) {
             return false;
@@ -202,6 +206,11 @@ impl Predicate for CompressionPolicy {
 #[derive(Debug, Clone, Copy)]
 struct VaryPreset;
 
+/// Response marker: the handler sent its body already encoded (the web UI's brotli assets), so
+/// compression left it alone.
+#[derive(Debug, Clone, Copy)]
+struct PreEncoded;
+
 fn vary_members(headers: &axum::http::HeaderMap) -> Vec<String> {
     headers
         .get_all(header::VARY)
@@ -219,6 +228,9 @@ async fn mark_vary(req: axum::extract::Request, next: axum::middleware::Next) ->
     if vary_members(res.headers()).iter().any(|m| m.eq_ignore_ascii_case("accept-encoding")) {
         res.extensions_mut().insert(VaryPreset);
     }
+    if res.headers().contains_key(header::CONTENT_ENCODING) {
+        res.extensions_mut().insert(PreEncoded);
+    }
     res
 }
 
@@ -231,7 +243,16 @@ async fn vary_accept_encoding(req: axum::extract::Request, next: axum::middlewar
     // Nothing to compress: upstream adds no `Vary` to bodiless answers (e.g. the web UI's `HEAD`).
     let bodiless = res.body().size_hint().exact() == Some(0) || res.extensions().get::<crate::webui::Bodiless>().is_some();
     let preset = res.extensions().get::<VaryPreset>().is_some();
+    let compressed = res.extensions().get::<PreEncoded>().is_none() && res.headers().contains_key(header::CONTENT_ENCODING);
     let h = res.headers_mut();
+    // Compressing the body changes its bytes, so upstream's compression makes a strong ETag weak (2.6.4's web UI
+    // assets: `W/"<tag>"` when gzip or brotli is applied on the fly, the tag as is for stored brotli bytes).
+    if compressed
+        && let Some(tag) = h.get(header::ETAG).and_then(|v| v.to_str().ok()).filter(|t| !t.starts_with("W/"))
+        && let Ok(v) = axum::http::HeaderValue::from_str(&format!("W/{tag}"))
+    {
+        h.insert(header::ETAG, v);
+    }
     let before = vary_members(h);
     let mut members = before.clone();
     if !preset {

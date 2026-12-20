@@ -8,7 +8,7 @@ use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 
 use crate::app::App;
-use crate::auth::{PAIRING_TTL_SECONDS, TICKET_TTL_SECONDS, TicketScope, session_cookie_name};
+use crate::auth::{PAIRING_TTL_SECONDS, TICKET_TTL_SECONDS, TicketScope};
 use crate::backend::{
     CursorDirection, EventSubscribeRequest, FsReadRequest, MessageCursor, ParentFilter, SessionListAnchor,
     SessionListQuery, SessionListRequest, SessionMessageListRequest,
@@ -300,6 +300,9 @@ async fn remote_access_allowed(app: &App) -> Result<(), ApiError> {
     }
 }
 
+/// `server.connect` (2.6.4, cookie-free): a browser navigation (`Accept` with `text/html`) is sent to the web app with
+/// the code in the fragment (`302 /#pair=<code>`, `no-store`), whatever the code, without using it up or setting a
+/// cookie; the web app redeems it as JSON. Anything else redeems the code for a session token.
 fn server_connect(app: &App, call: &Call) -> Result<Response, ApiError> {
     let code = call.path_str("code", None)?;
     let browser = call
@@ -307,32 +310,37 @@ fn server_connect(app: &App, call: &Call) -> Result<Response, ApiError> {
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|a| a.contains("text/html"));
+    if browser {
+        // No body and no length, chunked on the wire as upstream's redirect is.
+        let mut res = (StatusCode::FOUND, crate::webui::unsized_body(bytes::Bytes::new())).into_response();
+        res.extensions_mut().insert(crate::webui::Bodiless);
+        let location = format!("/#pair={}", encode_uri_component(&code));
+        if let Ok(v) = HeaderValue::from_str(&location) {
+            res.headers_mut().insert(header::LOCATION, v);
+        }
+        res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return Ok(res);
+    }
     let token = if app.pairing.consume(&code) { app.auth.issue_session() } else { None };
     let Some(token) = token else {
-        if !browser {
-            return Err(ApiError::unauthorized("Pairing link expired or already used"));
-        }
-        return Err(ApiError::Text {
-            status: StatusCode::UNAUTHORIZED,
-            body: "This pairing link expired or was already used. Run `opencode pair` to get a new one.".into(),
-        });
+        return Err(ApiError::unauthorized("Pairing link expired or already used"));
     };
-    if !browser {
-        return Ok(respond::bare(&PairingSession { token }));
-    }
-    let host = call.headers.get(header::HOST).and_then(|v| v.to_str().ok());
-    let cookie = format!(
-        "{}={}; Max-Age={}; Path=/; HttpOnly; SameSite=Lax",
-        session_cookie_name(host),
-        token,
-        crate::auth::SESSION_COOKIE_SECONDS
-    );
-    let mut res = StatusCode::FOUND.into_response();
-    res.headers_mut().insert(header::LOCATION, HeaderValue::from_static("/"));
-    if let Ok(v) = HeaderValue::from_str(&cookie) {
-        res.headers_mut().insert(header::SET_COOKIE, v);
-    }
-    Ok(res)
+    Ok(respond::bare(&PairingSession { token }))
+}
+
+/// `encodeURIComponent`: everything but `A-Z a-z 0-9 - _ . ! ~ * ' ( )` percent-encoded as UTF-8.
+fn encode_uri_component(input: &str) -> String {
+    const SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'!')
+        .remove(b'~')
+        .remove(b'*')
+        .remove(b'\'')
+        .remove(b'(')
+        .remove(b')');
+    percent_encoding::utf8_percent_encode(input, SET).to_string()
 }
 
 fn b64url_decode(input: &str) -> Option<Vec<u8>> {

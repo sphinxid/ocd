@@ -48,12 +48,14 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Building $tag as $version"
 
-  # The web UI is upstream's web app, built once from the pinned upstream commit and embedded in
-  # every binary. If it fails, the binaries are built without it (ocd serve then answers 404 for
+  # The web UI is upstream's (Rune Web from 2.6, the web app before), built once from the pinned upstream commit
+  # and embedded in every binary. If it fails, the binaries are built without it (ocd serve then answers 404 for
   # web pages; the TUI and CLI don't need it).
   web-ui:
     runs-on: ubuntu-22.04
     continue-on-error: true
+    # A Rune Web release build (fat LTO, one codegen unit): upstream gives it 90 minutes on 16 cores, these runners have 4.
+    timeout-minutes: 300
     steps:
       # The web UI depends only on the pinned upstream commit above, not on the tag's code, so build it with this
       # workflow's own revision of scripts/build-web-ui.sh (an older tag keeps working with today's script).
@@ -80,6 +82,23 @@ jobs:
           git fetch -q --depth 1 "$UPSTREAM_REPO" "$UPSTREAM_COMMIT"
           git checkout -q FETCH_HEAD
           bun install
+      # From 2.6 the web UI is Rune Web (packages/desktop/apps/web, Rust compiled to wasm32). Like upstream's build-web
+      # job: the toolchain the commit pins in packages/desktop/rust-toolchain.toml with the wasm32 target, and
+      # wasm-bindgen at its Cargo.lock version; PowerShell 7 comes with the runner. A commit that still has
+      # packages/app (2.5 and earlier) builds that instead and needs none of it.
+      - name: Install the Rune Web toolchain
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/opencode"
+          if [ -f packages/app/package.json ] || [ ! -f packages/desktop/apps/web/Cargo.toml ]; then
+            echo "This upstream commit has no Rune Web to build."
+            exit 0
+          fi
+          cd packages/desktop
+          rustup toolchain install
+          rustup target add wasm32-unknown-unknown
+          version="$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')"
+          cargo install wasm-bindgen-cli --version "$version" --locked
       - name: Build the web UI archive
         shell: bash
         run: |

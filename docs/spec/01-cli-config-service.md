@@ -2366,12 +2366,12 @@ This is the HTTP transform used by the server (`src/server-process.ts:92`).
 - All other paths are served from embedded assets, **before** authentication.
 - `key` is the path without its leading `/`.
   - Brotli: when the key is not `index.html` and `accept-encoding` lists `br` without `q=0`, the brotli bytes are used if present.
-  - A missing asset under `_assets/` or `icons/` gives 404 with `cache-control: no-store`.
-  - Any other unknown path serves `index.html` (SPA fallback, including `/assets/missing.js` and `/workspace/example.js`). If there is no index, the response is an empty 404.
+  - A missing static asset gives 404 with `cache-control: no-store`: since 2.6.4 any key under `_assets/ assets/ fonts/ i18n/ icons/ math/ plugins/ snippets/ sounds/ spell/`, Rune Web's own files (`app.js`, `app_bg.wasm`, `boot.js`, `sw.js`, `warm.js`, …) and its split chunks (`name.<12 hex>.wasm`).
+  - Any other unknown path serves `index.html` (SPA fallback, including `/workspace/example.js`). If there is no index, the response is an empty 404.
   - Methods other than GET and HEAD get 405. HEAD returns an empty 200 with the same headers.
 - Headers:
-  - `content-type` is the mime type of the name.
-  - `cache-control` is `no-cache` for `index.html`, `sw.js`, and `registerSW.js`; otherwise `public, max-age=31536000, immutable`.
+  - `content-type` is the mime type of the name, except `.svg.body`, `.dic`/`.aff` and `.psbcpack` (2.6.4).
+  - `cache-control` is `no-cache` for everything since 2.6.4 (Rune Web's names carry no hash), with a strong `etag` of the bytes sent (`-br` for brotli bytes) and an empty 304 on a matching `If-None-Match`; until 2.5.1 it was `public, max-age=31536000, immutable` except for `index.html`, `sw.js` and `registerSW.js`.
   - `x-content-type-options: nosniff`.
   - `vary: accept-encoding` for non-HTML assets that have a brotli variant.
   - `content-encoding: br` when brotli bytes are served.
@@ -2380,7 +2380,7 @@ This is the HTTP transform used by the server (`src/server-process.ts:92`).
     default-src 'self'; script-src 'self' 'wasm-unsafe-eval'[ 'sha256-<hash>']; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: blob:; font-src 'self' data:; media-src 'self' data:; connect-src * data: blob:; worker-src 'self' blob:
     ```
     For HTML, the hash is the base64 SHA-256 of the inline `<script id="oc-theme-preload-script">` body (`web-ui.ts:81-92`).
-- Tests (`test/web-ui.test.ts`): the shell and assets return 200 with no `www-authenticate` header. API paths return 401 with `Basic realm="Secure Area"` when a password is set. `/auth/connect/<code>` with `accept: text/html` returns 302 and sets a cookie that authorizes `/api/*`.
+- Tests (`test/web-ui.test.ts`): the shell and assets return 200 with no `www-authenticate` header. API paths return 401 with `Basic realm="Secure Area"` when a password is set. `/auth/connect/<code>` with `accept: text/html` returns 302 to `/#pair=<code>` with no cookie (2.6.4); the code redeemed as JSON gives a token that authorizes `/api/*` with Basic. A disk build (`OPENCODE_WEB_DIR`) is read per request.
 
 ### `reload` (`src/commands/handlers/reload.ts`)
 

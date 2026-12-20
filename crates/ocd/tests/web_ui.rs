@@ -50,7 +50,14 @@ async fn serve_answers_non_api_paths_with_the_web_ui() {
 
         let r = client.get(format!("{url}/_assets/app-1234.js")).send().await?;
         assert_eq!(r.headers()["content-type"], "text/javascript");
-        assert_eq!(r.headers()["cache-control"], "public, max-age=31536000, immutable");
+        // 2.6.4: no immutable caching; every asset revalidates against its ETag.
+        assert_eq!(r.headers()["cache-control"], "no-cache");
+        // weak (`W/`) when the client's Accept-Encoding has it compressed on the fly
+        let etag = r.headers()["etag"].to_str()?.to_string();
+        let tag = etag.strip_prefix("W/").unwrap_or(&etag);
+        assert!(tag.len() > 2 && tag.starts_with('"') && tag.ends_with('"'), "{etag}");
+        let r = client.get(format!("{url}/_assets/app-1234.js")).header("if-none-match", &etag).send().await?;
+        assert_eq!(r.status(), 304);
         // the exact `mime-types` table (oc-tools), not a generic guess
         let r = client.get(format!("{url}/site.webmanifest")).send().await?;
         assert_eq!(r.headers()["content-type"], "application/manifest+json");

@@ -190,9 +190,10 @@ A request is authorized if ANY of (`packages/server/src/middleware/authorization
    `^Basic\s+(.+)$`). Decode failure or missing `:` ⇒ empty credentials.
    Password matches if it equals the server password **or** is a valid session token (4.2)
    (`auth.ts:33-37`).
-3. **Session cookie** `opencode_session_<port>` (or `opencode_session` if Host has no port)
-   (`auth.ts:58-61`), valid token, AND (`Origin` header absent OR `URL(origin).host == Host`)
-   (authorization.ts:64-71).
+3. Until 2.5.1, a **session cookie** `opencode_session_<port>` (or `opencode_session` if Host has no port) with a
+   valid token and a same-origin (or absent) `Origin`. 2.6.4 (29e0256eb0) dropped it: no cookie is issued or
+   accepted, and a request carrying only one is a 401. A paired request (`pairedRequest`) is the configured
+   username with a valid session token.
 
 There is no Bearer scheme.
 
@@ -409,7 +410,7 @@ OpenAPI error list and are repeated below. Types use OpenAPI component names
   - Params: p `code`: `string`
   - Response: `200 PairingSession`
   - Errors: 400 InvalidRequestError; 401 UnauthorizedError
-  - Behavior: `Accept` contains `text/html` => browser: success = `302 Location: /` + `Set-Cookie: opencode_session_<port>=<token>; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`; failure = `401 text/plain` "This pairing link expired or was already used. Run `opencode pair` to get a new one.". Otherwise: success `200 {token}`, failure `401 {_tag:"UnauthorizedError",message:"Pairing link expired or already used"}`.
+  - Behavior (2.6.4; the description above still names the cookie): `Accept` contains `text/html` => browser: `302 Location: /#pair=<encodeURIComponent(code)>` + `cache-control: no-store`, for any code, which is not consumed; no cookie. The web app (Rune Web) redeems the code as JSON. Otherwise: success `200 {token}`, failure `401 {_tag:"UnauthorizedError",message:"Pairing link expired or already used"}`.
   - Src: `packages/protocol/src/groups/server.ts:64`, `packages/server/src/handlers/server.ts:30`
 
 
@@ -1812,7 +1813,7 @@ OpenAPI error list and are repeated below. Types use OpenAPI component names
 ### 8.1 Global event feed — `GET /api/event` (SSE)
 
 Handler: `packages/server/src/handlers/event.ts:11-34`; feed: `packages/server/src/event-feed.ts`.
-Auth: normal (no ticket/query exemption; browsers use cookie or `auth_token`). Scope **G**: one
+Auth: normal (no ticket/query exemption; browsers use `auth_token` or Basic). Scope **G**: one
 feed for all locations.
 
 Response: `200`, headers `content-type: text/event-stream`,
@@ -1952,7 +1953,7 @@ TTL 60 s, `expires_in: 60`, single use, in-memory cache capacity 10 000
 `{ptyID, directory, workspaceID}` for location PTYs, `{ptyID}` for persistent PTYs; consumption
 must match the stored scope exactly (ticket.ts:27-31). The `connect` URL with a non-empty
 `ticket` param skips credential auth (§4.4); without a ticket normal auth applies
-(`auth_token` query or cookie for browsers).
+(`auth_token` query for browsers).
 
 ### 9.1 `GET /api/pty/{ptyID}/connect` (location PTY)
 
@@ -2088,14 +2089,20 @@ dispatch/auth for any path other than `/api`, `/api/*`, `/auth/*`, `/openapi.jso
 
 * Assets: embedded archive `virtual:opencode-app-assets` = `[u32 LE indexLen][JSON index
   {"<path>":[offset,len]}][concatenated brotli-compressed bodies]`
-  (`packages/cli/src/app-archive.ts:1-36`, `packages/cli/src/app-assets.ts`); local dev builds
-  read `packages/app/dist` instead. ocd embeds the archive `scripts/build-web-ui.sh` builds from
-  upstream's v2.1.4 tag (68bc26b) with Bun 1.4.4 (the serving code is unchanged in 2.1.4).
+  (`packages/cli/src/app-archive.ts:1-36`, `packages/cli/src/app-assets.ts`). Since 2.6 the app is
+  Rune Web (`packages/desktop/apps/web`, built by `web.ps1`); an empty embedded archive reads
+  `OPENCODE_WEB_DIR` on demand instead. ocd embeds the archive `scripts/build-web-ui.sh` builds from
+  the pinned upstream tag.
 * Only `GET`/`HEAD` (else `405` empty). `HEAD` → 200 with headers, no body.
-* Lookup key = pathname without leading `/`. Missing key under `_assets/` or `icons/` → `404`
-  with `cache-control: no-store`; any other missing key → `index.html` (SPA fallback).
-* Headers: `content-type` from extension; `cache-control: no-cache` for `index.html`, `sw.js`,
-  `registerSW.js`, else `public, max-age=31536000, immutable`; `x-content-type-options: nosniff`;
+* Lookup key = pathname without leading `/`. A missing static asset (2.6.4: keys under `_assets/
+  assets/ fonts/ i18n/ icons/ math/ plugins/ snippets/ sounds/ spell/`, Rune Web's files and its split
+  chunks `name[.variant].<12 hex>.wasm`) → `404` with `cache-control: no-store`; any other missing
+  key → `index.html` (SPA fallback).
+* Headers: `content-type` from extension (`.svg.body`, `.dic`/`.aff` and `.psbcpack` have their own);
+  `cache-control: no-cache` for everything (2.6.4; before, `immutable` for all but `index.html`,
+  `sw.js` and `registerSW.js`), a strong `etag` (`"<first 16 of base64url sha256>"` of the bytes sent,
+  `-br` added for brotli bytes) and an empty `304` on a matching `If-None-Match`;
+  `x-content-type-options: nosniff`;
   `content-security-policy` = `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'[
   'sha256-<b64 sha256 of inline <script id="oc-theme-preload-script">>]; style-src 'self'
   'unsafe-inline'; img-src 'self' data: https: blob:; font-src 'self' data:; media-src 'self'
@@ -2103,7 +2110,7 @@ dispatch/auth for any path other than `/api`, `/api/*`, `/auth/*`, `/openapi.jso
   (web-ui.ts:83-92).
 * If the request `Accept-Encoding` contains `br` (with q≠0) and the asset is not `index.html`, the
   stored brotli bytes are sent with `content-encoding: br` and `vary: accept-encoding`.
-* `/auth/connect/{code}` browser success redirects to `/` (the SPA).
+* `/auth/connect/{code}` from a browser redirects to `/#pair=<code>` (the SPA redeems it).
 
 ### 10.6 Compression
 
