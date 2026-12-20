@@ -425,3 +425,57 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   glibc2.17 instead of a second   multi-hour build. `config251_pairing` now differs from 2.5.1 by design. CORS
   `access-control-expose-headers` and   Keep-Alive are S15's. The Rune Web build itself was not run to the end locally
   (it takes hours; the reboot lost the   toolchain).
+- **S5** (done): the AI wire follows 2.6.4.   - **Defaults and Responses:**     - GPT-5's default provider options are
+  the effort and summary alone (#70203). The `include` is gone from them,       while the Responses routes' stateless
+  default still sends `store: false` and the encrypted reasoning       `include`.     - A model the bundled OpenAI
+  catalog marks `reasoning.supported: false` (`gpt-5-search-api`, `gpt-4o`, `gpt-4.1`,       …) gets no default
+  reasoning options.     - The Responses routes (OpenAI, Azure, Open Responses and its variants) send no `tool_choice`
+  without tools, and       images carry `detail: "auto"`.     - Raw reasoning (`response.reasoning_text.delta/done`)
+  streams as deltas, and the finals correct the saved text       (the per-route `reasoning_text_delta` switch is
+  gone).   - **Chat Completions:**     - A reasoning-only assistant message is left out of the request (#68985).     -
+  Hoisted tool media carry their file names as a text part before them (#72418's AI half; PDFs keep
+  `file.filename`).     - A model with `supportsSystemUpdates` gets a mid-conversation system message as its own
+  `role: "system"`       message, after any pending tool results.   - **Provider fixes:**     - OpenRouter replays
+  `reasoning_details` for models that read `reasoning_content`, and sends `promptCacheKey`.     - Venice keeps
+  `disableParallelToolUse` and sends `promptCacheKey`.     - Mistral and Cohere send a missing tool input as `{}`, and
+  Cohere fails a stream that finishes with `ERROR` or       `TIMEOUT`.     - Azure's Anthropic Messages route
+  (`azure-anthropic-messages`) gets cache markers.     - Bedrock puts cache points on tool calls and media and drops
+  blank text; Anthropic marks `tool_use`.     - Array-wrapped Google errors are read.   - **Settings mapping (#68623,
+  #69839):**     - Every protocol declares its typed option keys (`Protocol::native_keys`, with Gemini's
+  `generationConfig` and       Bedrock's `additionalModelRequestFields` as the field untyped keys go under). Provider
+  options no API types       are merged into the body as written (`protocols::with_native`/`lower`), the body winning.
+  - Core's `AISDKNative.nativeOptions` table (`catalog/native_options.rs`) maps AI SDK option names onto the typed
+  keys and drops the null-mapped ones.     - The model resolver drops the AI SDK-only settings, another package's
+  connection keys (Azure, Vertex, Workers       AI) and, for a stored credential, the credential keys. It merges
+  `extraBody` under the resolver's `body` and       turns `includeUsage: false` into `streamUsage: false`.     -
+  `authToken` is never a provider option.     - These are minimal edits in oc-ai's catalog (resolve.rs, the new
+  native_options.rs), where the wire change needs       them. S8 should keep them when it reworks the catalog.   -
+  **Retry policy:**     - A content-filter refusal is never one-shot retried, whatever `x-should-retry` says (#69774).
+  - A TLS certificate failure is not retried, and its message says how to give the background service the CA
+  (`ocd service set env NODE_EXTRA_CA_CERTS <pem>`).   - **Credential-bound replay, both halves (#69851):**     - The
+  model resolver keeps the stored credential's ID (`ResolvedModel::credential_id`, set only for a credential
+  connection; an env key or identity leaves it unset).     - The step and compaction events carry it as
+  `credentialID`, and the projector keeps it on the assistant message       (a restarted step takes the new one) and
+  on the completed compaction.     - Replay uses `sameCredential`: item IDs, encrypted reasoning, signatures and
+  hosted tool state replay only when       the model matches and the credentials don't both exist and differ. Native
+  compaction windows bound history       only for the credential that recorded them (`Boundary::Model(ref,
+  credential)`).   - **Not ported (library-only; core doesn't use the AI cost estimate):** TTL pricing (#70202), and
+  #69889's cost     clamp and tool-history change.   - **Tests (32 new):**     - `ai_wire_2_6_4.rs` (23, from
+  upstream's openai-chat, openai-responses, open-responses, openrouter, venice,       mistral, cohere, bedrock,
+  anthropic, azure and google tests);     - native_options (3);     - lower's credential replay (1), the history
+  credential boundary (1) and the projector's `credentialID` (1);     - retry's content filter and certificate cases
+  (2) and the certificate hint (1).   - **Existing tests updated to 2.6.4:**     - wire_2_2_5: `detail: "auto"`, and
+  OpenRouter Responses sending untyped Chat options as written;     - provider_fixes: the OpenRouter reasoning rides
+  with text;     - wire_2_4_6: its tool-loop helper passes only the settings each provider reads (Azure's
+  `resourceName`,       Alibaba's `region`), since an unread setting is now sent;     - `credential_id` added to event
+  and step literals.   - **Recorded corpora:** none re-recorded. The 2.4.6 tool-loop recordings still match byte for
+  byte.   - **Workspace suite:** 4,729 passed, 14 ignored and 3 failed, all timing tests under a load of about 17:
+  - `codemode_225`'s progress throttle passes alone, 3 of 3;     - the two TUI perf tests pass alone.   - **After
+  rebasing onto S1, S13 and S16:** oc-core and oc-storage are 1,064 passed and 1 failed (`goal_plugin` timed out under
+  load and passes alone; after S1 alone, `trace_roots` did the same).     `credential_id` was added to the stop test
+  S1 added.   - **Side by side:** the new `ai264` group is 3 of 3 identical against the 2.6.4 binary (see PARITY.md).
+  Its first     run also differed in `session.created`'s version, the instruction hashes, the system prompt and the
+  title     request's usage race, which the group now leaves out or avoids.   - **Left for later:**     - audio parts
+  and the hoisted audio label (S6);     - Azure and Vertex `apiKey: false` bearer and #69891's auth `withKey` (S9);
+  - the AI corpus re-record (S10);     - the compaction anchor's `providerID` (S3);     - idle compaction's `cacheTTL`
+  (S20).
