@@ -333,6 +333,18 @@ message: a single bad `type` fails both members of the "one or several" union in
 (fixed for every such query, `model.list`'s `types` included). Outside the harness, the 2.1.4 database the storage
 fixture comes from, migrated by the 2.6.4 binary, dumps the same as a fresh one, and ocd matches both.
 
+**2.6.4 TUI startup and cache telemetry (batch S16 of the 2.6.4 catch-up; debug build, 2026-12-20):** TUI changes, so
+checked in a pty with `scripts/tui_capture.py` (now with `--arg`, one more TUI argument, repeatable; give it as
+`--arg=--continue`) against the official 2.6.4 binary, 140x34, the mock answering with 20,000 prompt tokens of which
+19,900 cached, then 21,000 with 20,000. `--continue --prompt hello-there` in a project with no session: both open Home
+with `hello-there` in the editor, unsent. A seeded session and `--continue`: both open it, with `99.5% cached` in the
+sidebar and `20.1K (20%) · 99.5% cache` in the footer. The same with `--prompt again`: both open it, send `again`
+(after "Switched model to Mock One") and then show `95% cached` and `21.0K (21%) · 95% cache`. `--session` with an ID
+the server doesn't have, then `hello` and Enter: both start the session under that ID (read back from the database)
+and title it. The screens differ only in the logo and version, the dot 2.6.4 puts before the tab's title, the work
+directory's name, durations, and how long the debug build takes to load its providers (an Enter before the model is
+known is ignored, so the first run of that scenario kept `hello` in the editor; the rerun typed it later).
+
 **2.5.1 foundation (batch S0; debug build, 2026-12-16):** against the official 2.5.1 binary, the new
 `foundation251` group is **7 of 7 identical**: the operation list (212), the event types (with `env_secret.updated`)
 and the `experimental` key descriptions of `/openapi.json`; the flag route by default, where a directory turns the

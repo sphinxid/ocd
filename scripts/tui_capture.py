@@ -6,7 +6,7 @@ usage:
                  [--seed-session ses_…:TITLE] [--project-config JSON]
                  [--seed-prompt ses_…:JSON] [--session ses_…] [--no-standalone] [--file NAME:BASE64]
                  [--env K=V] [--terminal kitty|sixel|plain] [--pixels WxH]
-                 [--state-file NAME:BASE64[:HOURS]]
+                 [--state-file NAME:BASE64[:HOURS]] [--arg ARG ...]
 
 Everything runs isolated: DIR/project holds `opencode.json` (provider `mock` → the mock on a free port),
 DIR/state holds XDG_* / HOME / OPENCODE_TEST_HOME (the background service is disabled), and the TUI runs with
@@ -142,6 +142,7 @@ def main():
     ap.add_argument("--seed-prompt", action="append", default=[], metavar="ID:JSON",
                     help="send this prompt to a seeded session and wait for the turn to finish")
     ap.add_argument("--session", default=None, help="open the TUI on this session (`--session`)")
+    ap.add_argument("--arg", action="append", default=[], help="one more command-line argument for the TUI (repeatable)")
     ap.add_argument("--no-standalone", action="store_true",
                     help="leave out `--standalone` (the background service stays disabled, so the TUI still runs its own server)")
     ap.add_argument("--file", action="append", default=[], metavar="NAME:BASE64", help="a project file")
@@ -220,7 +221,7 @@ def main():
             os.utime(target, (at, at))
     env.update(dict(kv.split("=", 1) for kv in a.env))
     pixels = tuple(int(v) for v in a.pixels.split("x")) if a.pixels else (0, 0)
-    args = [os.path.abspath(a.bin)] + (["mini"] if a.mini else []) + ([] if a.no_standalone else ["--standalone"]) + (["--session", a.session] if a.session else [])
+    args = [os.path.abspath(a.bin)] + (["mini"] if a.mini else []) + ([] if a.no_standalone else ["--standalone"]) + (["--session", a.session] if a.session else []) + a.arg
     # Our own pty (not `script`): every byte is timestamped as it is read.
     master, slave = os.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", a.rows, a.cols, pixels[0], pixels[1]))
