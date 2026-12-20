@@ -150,7 +150,7 @@ fn restrict(level: &str, value: Value) -> JsResult<Value> {
     if level == "preventExtensions" {
         return Ok(value);
     }
-    if let Some(b) = o.bytes()
+    if let Some(b) = o.typed()
         && b.length > 0
     {
         return Err(type_error(format!("Cannot {level} array buffer views with elements.")));

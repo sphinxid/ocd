@@ -879,10 +879,27 @@ pub fn host_to_json(value: &HostValue) -> Result<Option<Json>, Thrown> {
             }
             Json::Object(crate::data::js_ordered(out))
         }
+        // 2.6.4: an ArrayBuffer crosses as itself and asks to be decoded; another typed array asks for its values.
+        HostValue::ArrayBuffer(_) => {
+            return Err(tool_runtime_error(
+                DiagnosticKind::InvalidDataValue,
+                "An ArrayBuffer cannot cross to a tool; pass text instead, e.g. `new TextDecoder().decode(buffer)` or `new Uint8Array(buffer).toBase64()`.".to_string(),
+                Vec::new(),
+            ));
+        }
         HostValue::Bytes(_) | HostValue::Buffer(_) => {
             return Err(tool_runtime_error(
                 DiagnosticKind::InvalidDataValue,
                 "A Uint8Array cannot cross to a tool; pass text instead, e.g. `new TextDecoder().decode(bytes)` or `bytes.toBase64()`.".to_string(),
+                Vec::new(),
+            ));
+        }
+        HostValue::Typed(kind, _) => {
+            let name = kind.name();
+            let article = if name.starts_with(['A', 'E', 'I', 'O']) { "An" } else { "A" };
+            return Err(tool_runtime_error(
+                DiagnosticKind::InvalidDataValue,
+                format!("{article} {name} cannot cross to a tool; pass plain values instead, e.g. `Array.from(values)`."),
                 Vec::new(),
             ));
         }

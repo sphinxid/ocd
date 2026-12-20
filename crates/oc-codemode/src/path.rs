@@ -216,6 +216,8 @@ fn class_name(value: &HostValue) -> String {
         HostValue::Set(_) => "Set".into(),
         HostValue::Bytes(_) => "Uint8Array".into(),
         HostValue::Buffer(_) => "Buffer".into(),
+        HostValue::Typed(kind, _) => kind.name().into(),
+        HostValue::ArrayBuffer(_) => "ArrayBuffer".into(),
         HostValue::Error { name, .. } => match crate::interp::errors::ErrorType::from_name(name) {
             Some(_) => name.clone(),
             None => "Error".into(),
@@ -257,6 +259,12 @@ fn to_js_string(value: &HostValue) -> String {
         HostValue::SearchParams(pairs) => url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish(),
         HostValue::Bytes(bytes) => bytes.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(","),
         HostValue::Buffer(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        HostValue::Typed(kind, bytes) => bytes
+            .chunks_exact(kind.size())
+            .map(|chunk| crate::interp::coerce::to_rust_string(&kind.decode(chunk)))
+            .collect::<Vec<_>>()
+            .join(","),
+        HostValue::ArrayBuffer(_) => "[object ArrayBuffer]".into(),
         HostValue::Error { name, message, .. } => match (name.is_empty(), message.is_empty()) {
             (_, true) => name.clone(),
             (true, false) => message.clone(),

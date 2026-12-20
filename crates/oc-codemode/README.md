@@ -24,7 +24,7 @@ strings match upstream byte for byte (verified by replaying upstream's recorded 
 | `interp::eval` | Evaluator (`interpreter.ts`): statements, expressions, closures, destructuring, generators, async functions |
 | `interp::runner` | The job queue (`runner.ts`): promise jobs in V8 order, promise states and reactions, `await`, host work settling through an inbox, blocking host calls, stall detection, unhandled-rejection warnings |
 | `interp::promises`, `generators`, `iteration`, `coerce`, `callback`, `errors`, `globals`, `extensions`, `modules` | Promise built-ins and combinators, generator state machines, iterator cursors and CreateAsyncFromSyncIterator, ToPrimitive, callback admission, diagnostics, global table, host-value boundary, `import`/`require` module resolution (`modules.ts`) |
-| `stdlib::*` | Standard library (`stdlib/*.ts`): Object, Array, String, RegExp (`regress`), Number, Math, Date, JSON, Map/Set/Weak*, Iterator, URL/URLSearchParams, Headers, Uint8Array, Node's Buffer (2.3.1, `stdlib/buffer.rs`; see Buffer), TextEncoder/Decoder (`decode(bytes, { stream: true })` keeps a split character for the next chunk and strips only a stream's first BOM, 2.3.0), atob/btoa, crypto, structuredClone, console |
+| `stdlib::*` | Standard library (`stdlib/*.ts`): Object, Array, String, RegExp (`regress`), Number, Math, Date, JSON, Map/Set/Weak*, Iterator, URL/URLSearchParams, Headers, Uint8Array and the other typed arrays (2.6.4, `stdlib/typed_arrays.rs`), ArrayBuffer, DataView, Node's Buffer (2.3.1, `stdlib/buffer.rs`; see Buffer), TextEncoder/Decoder (`decode(bytes, { stream: true })` keeps a split character for the next chunk and strips only a stream's first BOM, 2.3.0), atob/btoa, crypto, structuredClone, console |
 | `data` | JSON boundary (`data.ts`): `toJson`/`toBoundary`/`fromJson`, JS-compatible JSON text |
 | `tool_runtime`, `tool_schema` | Tool trie, `search`, admission/limits/hooks (`tool-runtime.ts`); JSON Schema → TypeScript signatures (`tool-schema.ts`) |
 | `codemode` | Public runtime API, limits, output bounding (`codemode.ts`, `interpreter/execute.ts`) |
@@ -164,7 +164,12 @@ asynchronous call's promise, thrown by a synchronous one), and a value deeper th
 maximum value depth of 32.` A tool then receives that copy as JSON (`tool_runtime::host_to_json`, upstream's
 `toJson`): Dates as ISO text (`null` when invalid), URLs as `href`, URLSearchParams as their query, Headers as an
 object, Sets as arrays, errors as `{name, message, ...own fields}`, Maps and RegExps as `{}`, and a Uint8Array or
-Buffer refused with `InvalidDataValue` `A Uint8Array cannot cross to a tool; pass text instead, ...`. `HostValue::Live` is a host object with
+Buffer refused with `InvalidDataValue` `A Uint8Array cannot cross to a tool; pass text instead, ...` (2.6.4: an
+ArrayBuffer and every other typed array kind too, each with its own text, `An Int32Array cannot cross to a tool; pass
+plain values instead, e.g. \`Array.from(values)\`.`). Since 2.6.4 an extension gets a typed array of another kind as a
+`HostValue::Typed(kind, bytes)` copy and an ArrayBuffer as a `HostValue::ArrayBuffer` (`arrayBuffers: "preserve"`;
+`CodeMode::with_preserved_array_buffers(false)` gives the bytes as a Uint8Array, as before), and either comes back
+as itself. `HostValue::Live` is a host object with
 accessors read from the host on every access (non-enumerable) and `Symbol.asyncIterator` methods (`HostKey`,
 `HostProperty`); `fetch` builds its streaming responses from it. A host function returns
 `HostCall::Ready`, `HostCall::Pending` or `HostCall::Block` (above).
@@ -177,7 +182,9 @@ Bun's: `{ url, status, statusText, ok, headers, redirected, body, bodyUsed, text
 `headers` is a real `Headers`; `body` is `null` for HEAD, 204, 205 and 304, else a stream with `locked`, `cancel()`,
 `getReader()` (`{ read, cancel, releaseLock }`; `getReader({ mode })` is `TypeError: Only the default stream reader is
 supported.`) and `for await` iteration; the whole-body readers consume it once (`TypeError: Body already used`, as
-are a locked or read stream's), `arrayBuffer()` gives a `Uint8Array`, and `bodyUsed` follows Bun (set by a reader too).
+are a locked or read stream's), `arrayBuffer()` gives an `ArrayBuffer` (a `Uint8Array` before 2.6.4), and `bodyUsed`
+follows Bun (set by a reader too). A body is a string, a Uint8Array, an ArrayBuffer (2.6.4), URLSearchParams or a
+`Bun.file()`.
 Bun's lock and detached-reader errors and its JSON errors for an empty body are reproduced; a timeout is
 `Error: The operation timed out.` (Bun's `TimeoutError` crossing). A body still open when the program ends is
 cancelled with the run. `web::extension_with(client, Some(authorize))` checks each call after the `file:` refusal
@@ -244,7 +251,7 @@ execution is interrupted.
   - `tests/fixtures/upstream-2.3.1/`: the 2.3.1 suite, after the language/Code Mode split. 1 873 of 1 875
     recordings match; the 2 others, in `tests/fixtures/replay-skips-2.3.1.txt`, are the 2 permanent divergences (a
     timed-out tool's uninterruptible cleanup). Its tool calls also check each argument as it reached the tool (the
-    recording's `json`), and `tests/language_2_4_6.rs` (`cases-2.3.1.json`) covers what the suite does not.
+    recording's `json`), and `tests/language_2_6_4.rs` (`cases-2.3.1.json`) covers what the suite does not.
   - `tests/fixtures/upstream/`: the 2.2.2 suite on the legacy interpreter (with 2.2.7's three changed results).
     1 771 of 1 802 recordings match; the 31 others are in `tests/fixtures/replay-skips.txt`: 2 permanent divergences,
     2 results 2.3.0 changed (BM25 `search` no longer finds `get_timezones` for "zones", and calling a namespace
@@ -263,11 +270,13 @@ execution is interrupted.
   `language/runtime.ts` and `language/runtime/{execute,extensions}.ts` (`tests/fixtures/upstream-2.3.1/README.md`).
   `OC_CODEMODE_CORPUS=2.3.0` (or `2.3.1`) points the tests that read one corpus (`fixtures()`, e.g.
   `tests/openapi.rs`) at that recording.
-- `tests/language_2_4_6.rs` — every Code Mode language program recorded for earlier versions, re-recorded through
-  upstream 2.4.6's Code Mode, which runs the language as the `psychoscript` 0.15.0 package
-  (`tests/fixtures/language-2.4.6/`, 4 926 programs, regenerated by `tests/recorder/cases-2.4.6.ts` with `TZ=UTC`;
-  `vm-cases.ts` and `modules-cases.ts` for the two files named below). Every file holds 2.4.6's results; its name says
-  where the programs come from, and all but the VM and module programs run in one runtime (`common/language.rs`): the
+- `tests/language_2_6_4.rs` — every Code Mode language program recorded for earlier versions, re-recorded through
+  upstream 2.6.4's Code Mode, which runs the language as the `psychoscript` 0.20.0 package, as TypeScript
+  (`tests/fixtures/language-2.6.4/`, 4 926 programs, regenerated by `tests/recorder/cases-2.4.6.ts` with `TZ=UTC`;
+  `vm-cases.ts` and `modules-cases.ts` for the two files named below). Every file holds 2.6.4's results (2.4.6's
+  differed only in 42 programs' parsing: the token a parse error names, its code frame, an import below the top
+  level refused as the program parses, a decorator as `UnsupportedSyntax`, a type annotation erased); its name says where the programs come from, and all but the VM and module programs run in one runtime
+  (`common/language.rs`, `runtime_2_6_4`): the
   tools `echo`, `shop.show` and `fail` (refuses with a ToolError), and the extension `host` with `echo`, `echoAsync`,
   `reject` (rejects with a host TypeError), `bytes` (a host Buffer) and `open` (throws a host Error with a cause).
   - `cases-2.3.1.json` (1 188): what 2.3.1 changed beyond its suite: arguments crossing to tools and extensions
@@ -328,6 +337,15 @@ execution is interrupted.
 - `tests/psychoscript_0_16_0.rs` — 2.5.1's move to `psychoscript` 0.16.0, whose one change to a plain run is that an
   import or `require` of `std:<name>` is a module this runtime doesn't provide (`psychoscript-0.16.0.json`, 19
   programs). The corpora above give the same results under 0.16.0 (re-run through 2.5.1's package).
+- `tests/psychoscript_0_20_0.rs` — 2.6.4's move to `psychoscript` 0.20.0 beyond TypeScript (`psychoscript-0.20.0.json`,
+  442 programs recorded with `tests/recorder/cases-2.4.6.ts`): typed arrays of every kind (construction from
+  lengths, arrays, iterables, array-likes, other kinds and views over a shared `ArrayBuffer` with their offset and
+  length errors; each kind's conversions, Float16 rounding and BigInt wrapping; every method, the callbacks, sorting,
+  searching, `set` across kinds, `join` at the string limit; the receivers each method takes; `structuredClone`,
+  `crypto.getRandomValues`, `Buffer.copyBytesFrom`, the console, JSON, freezing), the boundaries (a host function's
+  copies of each kind, an ArrayBuffer crossing as itself, the result and tool refusals), more TypeScript and parse
+  errors with their code frames. `tests/typed_arrays.rs` ports upstream's own typed array tests
+  (`extensions.test.ts`, `codemode.test.ts`).
 - `tests/repl_0_16_0.rs` — persistent sessions (`codemode_repl`) as 2.5.1 runs them (`tests/fixtures/repl-0.16.0.json`,
   182 multi-cell scripts recorded with `tests/recorder/repl-cases.ts`): cells, concurrent cells, `bindings()` with
   `lastUsedCell` and the bounded `sizeHint`, saves with their store keys, restores, `unload` and `trim`. Only save
@@ -367,7 +385,7 @@ execution is interrupted.
   snippets and `tests/fixtures/parser/ts-snippets.js`; `tests/recorder/estree-ts.ts` records them), and 43 TypeScript
   programs and parse errors run and compiled as 2.6.4's Code Mode does (`tests/recorder/ts-cases.ts`).
 - `tests/upstream_2_2_7.rs` — the 2.2.6–2.2.7 module support: the 80 programs of
-  `tests/fixtures/language-2.4.6/modules-2.2.7.json` (2.4.6's results), upstream's new `errors.test.ts`/
+  `tests/fixtures/language-2.6.4/modules-2.2.7.json` (2.6.4's results), upstream's new `errors.test.ts`/
   `extensions.test.ts` cases, and `scanTools` on module code. The two `errors.test.ts` recordings of the replay corpus
   whose behaviour 2.2.7 changed (`import x from "y"`, `export const x = 1`) carry 2.2.7's results.
 - `tests/signatures.rs` — every recorded tool signature, catalog read, schema-rendering call, `toolExpression`, and
@@ -385,15 +403,16 @@ execution is interrupted.
   iterator, string/regexp, number/math, date incl. other time zones, url/headers/bytes/web); all but the date cases
   were re-checked against 2.2.2, and all of them against 2.3.0, with `tests/recorder/stdlib-check.ts`
   (`STDLIB_DUMP=<file>` dumps them). The 11 whose result 2.3.0's VM changed carry 2.3.0's result; 2 more keep 2.2's
-  (the `gap` of `tests/fixtures/language-2.4.6/vm-2.3.0.json`).
+  (the `gap` of `tests/fixtures/language-2.6.4/vm-2.3.0.json`).
 - `tests/openapi.rs` — every recorded `OpenAPI.fromSpec` call and HTTP round trip, plus 49 extra upstream-generated
   cases.
-- `tests/fetch_stream.rs` — 118 programs reading streaming responses from a local server (readers, `for await`
+- `tests/fetch_stream.rs` — 124 programs reading streaming responses from a local server (readers, `for await`
   with a streaming `TextDecoder`, one-shot bodies, null bodies, lock and reader errors, `Headers`, the response as
   JSON, a redirect, arguments that are promises or hold functions, programs that only log; since 2.4.3 `type`,
   `clone()`, a reader's `closed` and the refused `blob()`, `formData()`, `tee`, `pipeTo` and `pipeThrough`; request
-  bodies; since 2.5.1 `redirect: "manual"` and `"error"`) with the `execute` outputs upstream core 2.5.1 gave against
-  the same routes (`tests/fixtures/fetch-2.5.1.json`, `tests/recorder/fetch-cases.ts`), plus the bodies the server
+  bodies; since 2.5.1 `redirect: "manual"` and `"error"`; since 2.6.4 ArrayBuffer bodies and `arrayBuffer()`) with the
+  `execute` outputs upstream core 2.6.4 gave against the same routes (`tests/fixtures/fetch-2.6.4.json`,
+  `tests/recorder/fetch-cases.ts`), plus the bodies the server
   sees cancelled (left open at the program's end, a cancelled reader, a `break`, a redirect's body) and a pending
   request aborted when `execute` is interrupted.
 - `tests/fetch.rs` (including the 2.2.7 fragment, credential and redirect rules), `tests/teardown.rs`, and unit
@@ -443,7 +462,7 @@ stopping at `=`), hex stops at the first pair that is not one. `console.log` sho
 most), `String(buffer)` its UTF-8 text. A Buffer crosses to an extension as a `HostValue::Buffer` and one coming back
 is a Buffer again; a tool refuses it like any Uint8Array. `structuredClone` copies it as a plain Uint8Array, as
 upstream does. Every behaviour above is checked against upstream 2.3.1, and now 2.4.5
-(`tests/fixtures/language-2.4.6/cases-2.3.1.json`).
+(`tests/fixtures/language-2.6.4/cases-2.3.1.json`).
 
 Since 2.4.1: `slice`, `subarray`, `map` and `filter` make a Buffer from a Buffer, also called through
 `Uint8Array.prototype` (#64933); `BYTES_PER_ELEMENT` is 1 on `Uint8Array`, its prototype and `Buffer` (#64930);
@@ -549,7 +568,7 @@ Not reproduced: locales outside those 20 (`nl-BE` formats as `nl-NL`, `es-AR` nu
 names for zones outside the 22, zone offsets and names before about 1970, where ICU's and the IANA database's history
 differ, and for numbers, other numbering systems' own symbols (only `arab` and `arabext` have theirs; the others
 change the digits alone). Traditional Chinese (`zh-Hant`) formats as `zh-TW`.
-`tests/fixtures/language-2.4.6/intl.json` holds 400 random formatting calls with Bun's results; all match.
+`tests/fixtures/language-2.6.4/intl.json` holds 400 random formatting calls with Bun's results; all match.
 
 ## Replaced array iterators (psychoscript 0.2.1)
 
@@ -643,7 +662,7 @@ Private class members, class static blocks, decorators, constructors other than 
 function), arbitrary `Symbol()` values and symbol-keyed properties (only `Symbol.iterator`/`asyncIterator`),
 exports and `import.meta`, `new.target`, `super()` in arrow functions, `with`, `debugger`, `eval`/`Function`, timers (`setTimeout`,
 `queueMicrotask`), `Proxy`/`Reflect`, `__defineGetter__` and friends, `for...in` skipping keys deleted during the loop,
-`ArrayBuffer`/`DataView`/typed arrays other than `Uint8Array`, `Request`/`Response`/`Blob`, `crypto.subtle`, non-UTF-8
+`Request`/`Response`/`Blob`, `crypto.subtle`, non-UTF-8
 `TextDecoder`, a global `Intl` (see Intl), `Iterator.concat`/`zip`, array methods on array-likes (`Array.prototype.slice.call(arguments)`),
 TypeScript with runtime meaning (see TypeScript). Unsupported syntax is reported lazily (when reached) as
 `UnsupportedSyntax`.

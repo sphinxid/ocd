@@ -534,7 +534,7 @@ async fn fetch_approval_saves_the_site() {
     let result = codemode::execute(&snapshot, json!({ "code": code }), ctx).await.unwrap();
     assert_eq!(
         result.output.unwrap()["output"],
-        json!("[\"TypeError\",\"A fetch body must be a string, a Uint8Array, URLSearchParams, or a file from Bun.file().\"]")
+        json!("[\"TypeError\",\"A fetch body must be a string, a Uint8Array, an ArrayBuffer, URLSearchParams, or a file from Bun.file().\"]")
     );
     assert!(host.asked.lock().unwrap().is_empty());
 }

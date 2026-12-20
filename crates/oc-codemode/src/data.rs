@@ -133,9 +133,16 @@ impl Walk<'_> {
                 }
                 _ => return Ok(Some(Json::Object(Map::new()))),
             };
-            // 2.4.5: an ArrayBuffer or a DataView as well.
+            // 2.4.5: an ArrayBuffer or a DataView as well; 2.6.4: a typed array of another kind than Uint8Array is
+            // refused as data, which it could cross as only by its values.
             if self.boundary && matches!(o.kind(), ObjKind::Bytes(_) | ObjKind::ArrayBuffer(_) | ObjKind::DataView(_)) {
-                let what = if o.array_buffer().is_some() { "An ArrayBuffer".to_string() } else { format!("A {}", o.tag()) };
+                let described = o.describe();
+                let what = format!("A{}", &described[1..]);
+                if o.typed().is_some() && o.bytes().is_none() {
+                    return Err(invalid_data(format!(
+                        "{what} cannot cross to the host as data; pass it to a host function, or its values, e.g. `Array.from(values)`."
+                    )));
+                }
                 return Err(invalid_data(format!(
                     "{what} cannot cross to the host; pass text instead, e.g. `new TextDecoder().decode(bytes)` or `bytes.toBase64()`."
                 )));

@@ -65,28 +65,6 @@ pub fn buffer_of(rt: &Rt, bytes: &BytesData) -> Obj {
     slot.get_or_insert_with(|| array_buffer(&rt.builtins.array_buffer, bytes.buffer.clone())).clone()
 }
 
-/// InitializeTypedArrayFromArrayBuffer: `new Uint8Array(buffer, offset, length)` shares the buffer's memory.
-pub fn view_of(rt: &Rt, site: Site, buffer: Obj, args: Vec<Value>, proto: Obj) -> NResult {
-    let rt = rt.clone();
-    NResult::future(async move {
-        let offset = to_index(number(&rt, &arg(&args, 1), site).await?, "typed array offset")?;
-        let length = match arg(&args, 2) {
-            Value::Undefined => None,
-            raw => Some(to_index(number(&rt, &raw, site).await?, "typed array length")?),
-        };
-        let available = buffer.array_buffer().map_or(0, |m| m.borrow().len()) as f64;
-        if length.is_none() && offset > available {
-            return Err(range_error(format!("Start offset {} is outside the bounds of the buffer", shown(offset))));
-        }
-        let bytes = length.unwrap_or(available - offset);
-        if offset + bytes > available {
-            return Err(range_error(format!("Invalid typed array length: {}", shown(bytes))));
-        }
-        let view = BytesData::over(&buffer, offset as usize, bytes as usize).expect("an ArrayBuffer");
-        Ok(Value::Object(Obj::new(Some(proto), ObjKind::Bytes(view))))
-    })
-}
-
 fn self_buffer(this: &Value, name: &str) -> JsResult<Memory> {
     receiver(this, &format!("ArrayBuffer.prototype.{name}"), |o| o.array_buffer().is_some())
         .map(|o| o.array_buffer().expect("checked").clone())
@@ -127,7 +105,7 @@ pub fn array_buffer_global(rt: &Rt) -> Value {
         &ctor,
         vec![method("isView", 1, |_, _, _, args| {
             NResult::ok(Value::Bool(
-                matches!(arg(&args, 0), Value::Object(o) if o.bytes().is_some() || o.data_view().is_some()),
+                matches!(arg(&args, 0), Value::Object(o) if o.typed().is_some() || o.data_view().is_some()),
             ))
         })],
     );
@@ -209,7 +187,7 @@ fn in_bounds(view: &DataViewData, at: usize, size: usize) -> JsResult<usize> {
 }
 
 /// A number's low 64 bits as JS integer conversion gives them (NaN and infinities are 0).
-fn to_bits(v: f64) -> u64 {
+pub fn to_bits(v: f64) -> u64 {
     if !v.is_finite() {
         return 0;
     }

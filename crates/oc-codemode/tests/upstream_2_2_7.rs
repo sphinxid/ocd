@@ -1,8 +1,8 @@
 //! The Code Mode cases upstream added in 2.2.6–2.2.7 (`packages/codemode/test`, v2.2.7): programs `import` and
 //! `require` built-in globals by Node module name (#61151), and a top-level export is a parse error.
 //!
-//! `tests/fixtures/language-2.4.6/modules-2.2.7.json` holds the programs written for 2.2.7 with the results upstream
-//! 2.4.6's Code Mode gives (`tests/recorder/modules-cases.ts` regenerates them): plain runtimes, or one with a `files`
+//! `tests/fixtures/language-2.6.4/modules-2.2.7.json` holds the programs written for 2.2.7 with the results upstream
+//! 2.6.4's Code Mode gives (`tests/recorder/modules-cases.ts` regenerates them): plain runtimes, or one with a `files`
 //! extension whose globals are `readFile(path)` (returns `text of <path>`) and async `stat(path)` (returns
 //! `{path, size: 3}`). Every recorded result must be identical.
 
@@ -16,10 +16,9 @@ use oc_codemode::host::{
 };
 use serde_json::{Value as Json, json};
 
-/// The modules corpus was recorded from Code Mode before 2.6.4, which ran plain JavaScript (2.6.4 refuses an import
-/// below the top level, as TypeScript does).
+/// A plain runtime: TypeScript, as 2.6.4 runs (which refuses an import below the top level).
 fn plain() -> CodeMode {
-    CodeMode::new(Vec::new(), Arc::new(NoTools), Vec::new(), ExecutionLimits::default()).unwrap().with_typescript(false)
+    CodeMode::new(Vec::new(), Arc::new(NoTools), Vec::new(), ExecutionLimits::default()).unwrap()
 }
 
 fn with_files() -> CodeMode {
@@ -50,12 +49,12 @@ fn with_files() -> CodeMode {
             ("stat".into(), stat as Arc<dyn HostFunction>),
         ],
     });
-    CodeMode::new(Vec::new(), Arc::new(NoTools), vec![extension], ExecutionLimits::default()).unwrap().with_typescript(false)
+    CodeMode::new(Vec::new(), Arc::new(NoTools), vec![extension], ExecutionLimits::default()).unwrap()
 }
 
 #[test]
 fn imports_and_require_match_upstream() {
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/language-2.4.6/modules-2.2.7.json");
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/language-2.6.4/modules-2.2.7.json");
     let cases: Vec<Json> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let (plain, files) = (plain(), with_files());
     let mut failures = Vec::new();

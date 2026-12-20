@@ -156,6 +156,9 @@ pub struct CodeMode {
     recorder: Option<Arc<crate::replay::Recorder>>,
     /// Programs are TypeScript, with type-only syntax erased (2.6.4's `Language.make({ typescript: true })`).
     typescript: bool,
+    /// ArrayBuffers cross to and from extensions as ArrayBuffers (2.6.4's `translate.arrayBuffers: "preserve"`), not
+    /// as Uint8Arrays.
+    preserve_array_buffers: bool,
 }
 
 /// Interpreter threads get a large stack: evaluation recursion is deep (call depth limit 10 000).
@@ -204,6 +207,7 @@ impl CodeMode {
             bindings: Arc::new(Vec::new()),
             recorder: None,
             typescript: true,
+            preserve_array_buffers: true,
         })
     }
 
@@ -268,6 +272,13 @@ impl CodeMode {
     /// the older upstream corpora replay as JavaScript.
     pub fn with_typescript(mut self, typescript: bool) -> CodeMode {
         self.typescript = typescript;
+        self
+    }
+
+    /// Whether ArrayBuffers cross to and from extensions as ArrayBuffers (the default, as 2.6.4's Code Mode translates
+    /// them) or as Uint8Arrays, as before 2.6.4; the older upstream corpora replay with the latter.
+    pub fn with_preserved_array_buffers(mut self, preserve: bool) -> CodeMode {
+        self.preserve_array_buffers = preserve;
         self
     }
 
@@ -377,6 +388,7 @@ impl CodeMode {
             console: RefCell::new(Default::default()),
             source: source.encode_utf16().collect(),
             typescript: self.typescript && !in_session,
+            preserve_array_buffers: self.preserve_array_buffers,
             array_text: RefCell::new(None),
             session,
             bound: RefCell::new(HashMap::new()),

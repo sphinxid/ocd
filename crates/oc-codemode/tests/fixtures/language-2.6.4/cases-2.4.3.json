@@ -2301,7 +2301,7 @@
    "ok": false,
    "error": {
     "kind": "ParseError",
-    "message": "SyntaxError: Private class members (#name) are not supported. Use a regular property instead.\n    at <program>:1:29",
+    "message": "SyntaxError: Private class members (#name) are not supported. Use a regular property instead.\n    at <program>:1:29\n\n> 1 | class A { m() { return this.#y } }\n    |                             ^",
     "location": {
      "line": 1,
      "column": 29
@@ -2907,7 +2907,7 @@
    "ok": false,
    "error": {
     "kind": "ParseError",
-    "message": "SyntaxError: Unexpected keyword 'super'. Code must be plain JavaScript written as a program body.\n    at <program>:1:24",
+    "message": "SyntaxError: Unexpected keyword 'super'. Code must be plain JavaScript written as a program body.\n    at <program>:1:24\n\n> 1 | class B { m() { const [super.x] = [1] } } new B().m()\n    |                        ^",
     "location": {
      "line": 1,
      "column": 24
@@ -2989,7 +2989,7 @@
   "result": {
    "ok": false,
    "error": {
-    "kind": "ParseError",
+    "kind": "UnsupportedSyntax",
     "message": "SyntaxError: Decorators are not supported.\n    at <program>:1:1",
     "location": {
      "line": 1,

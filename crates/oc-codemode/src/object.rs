@@ -108,41 +108,196 @@ pub type Memory = Rc<RefCell<Vec<u8>>>;
 /// the memory holds the same slot, so they all give the same `buffer`.
 pub type BufferSlot = Rc<RefCell<Option<Obj>>>;
 
-/// A `Uint8Array` view over a shared buffer (`subarray` shares bytes). `node` marks a Node `Buffer` (2.3.1, #64365):
-/// a Uint8Array whose text conversions default to UTF-8 and which crosses to the host as a Buffer.
+/// The typed array kinds (psychoscript 0.20.0 `typedArrayNames`, 2.6.4), in its order: each stores its elements as
+/// the host typed array of the same name would, little-endian.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum ElementKind {
+    Int8,
+    Uint8,
+    Uint8Clamped,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Float16,
+    Float32,
+    Float64,
+    BigInt64,
+    BigUint64,
+}
+
+impl ElementKind {
+    pub const ALL: [ElementKind; 12] = [
+        ElementKind::Int8,
+        ElementKind::Uint8,
+        ElementKind::Uint8Clamped,
+        ElementKind::Int16,
+        ElementKind::Uint16,
+        ElementKind::Int32,
+        ElementKind::Uint32,
+        ElementKind::Float16,
+        ElementKind::Float32,
+        ElementKind::Float64,
+        ElementKind::BigInt64,
+        ElementKind::BigUint64,
+    ];
+
+    /// The constructor's name: `Int16Array`.
+    pub fn name(self) -> &'static str {
+        match self {
+            ElementKind::Int8 => "Int8Array",
+            ElementKind::Uint8 => "Uint8Array",
+            ElementKind::Uint8Clamped => "Uint8ClampedArray",
+            ElementKind::Int16 => "Int16Array",
+            ElementKind::Uint16 => "Uint16Array",
+            ElementKind::Int32 => "Int32Array",
+            ElementKind::Uint32 => "Uint32Array",
+            ElementKind::Float16 => "Float16Array",
+            ElementKind::Float32 => "Float32Array",
+            ElementKind::Float64 => "Float64Array",
+            ElementKind::BigInt64 => "BigInt64Array",
+            ElementKind::BigUint64 => "BigUint64Array",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<ElementKind> {
+        ElementKind::ALL.into_iter().find(|k| k.name() == name)
+    }
+
+    /// The position in [`ElementKind::ALL`].
+    pub fn index(self) -> usize {
+        ElementKind::ALL.iter().position(|k| *k == self).expect("a kind")
+    }
+
+    /// `BYTES_PER_ELEMENT`.
+    pub fn size(self) -> usize {
+        match self {
+            ElementKind::Int8 | ElementKind::Uint8 | ElementKind::Uint8Clamped => 1,
+            ElementKind::Int16 | ElementKind::Uint16 | ElementKind::Float16 => 2,
+            ElementKind::Int32 | ElementKind::Uint32 | ElementKind::Float32 => 4,
+            ElementKind::Float64 | ElementKind::BigInt64 | ElementKind::BigUint64 => 8,
+        }
+    }
+
+    pub fn is_bigint(self) -> bool {
+        matches!(self, ElementKind::BigInt64 | ElementKind::BigUint64)
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, ElementKind::Float16 | ElementKind::Float32 | ElementKind::Float64)
+    }
+
+    /// The element `bytes` (little-endian) hold.
+    pub fn decode(self, bytes: &[u8]) -> Value {
+        let mut word = [0u8; 8];
+        word[..bytes.len()].copy_from_slice(bytes);
+        let raw = u64::from_le_bytes(word);
+        match self {
+            ElementKind::Int8 => Value::Number(raw as u8 as i8 as f64),
+            ElementKind::Uint8 | ElementKind::Uint8Clamped => Value::Number(raw as u8 as f64),
+            ElementKind::Int16 => Value::Number(raw as u16 as i16 as f64),
+            ElementKind::Uint16 => Value::Number(raw as u16 as f64),
+            ElementKind::Int32 => Value::Number(raw as u32 as i32 as f64),
+            ElementKind::Uint32 => Value::Number(raw as u32 as f64),
+            ElementKind::Float16 => Value::Number(crate::stdlib::typed_array::f16_value(raw as u16)),
+            ElementKind::Float32 => Value::Number(f32::from_bits(raw as u32) as f64),
+            ElementKind::Float64 => Value::Number(f64::from_bits(raw)),
+            ElementKind::BigInt64 => Value::bigint(num_bigint::BigInt::from(raw as i64)),
+            ElementKind::BigUint64 => Value::bigint(num_bigint::BigInt::from(raw)),
+        }
+    }
+
+    /// The bytes (little-endian) of a number kind's element `n`, converted as the host typed array converts it.
+    pub fn encode_number(self, n: f64) -> [u8; 8] {
+        let raw: u64 = match self {
+            ElementKind::Uint8Clamped => {
+                if n.is_nan() {
+                    0
+                } else {
+                    n.clamp(0.0, 255.0).round_ties_even() as u64
+                }
+            }
+            ElementKind::Float16 => crate::stdlib::typed_array::f16_bits(n) as u64,
+            ElementKind::Float32 => (n as f32).to_bits() as u64,
+            ElementKind::Float64 => n.to_bits(),
+            _ => crate::stdlib::typed_array::to_bits(n),
+        };
+        raw.to_le_bytes()
+    }
+
+    /// The bytes (little-endian) of a BigInt kind's element `n`, wrapped to 64 bits.
+    pub fn encode_bigint(self, n: &num_bigint::BigInt) -> [u8; 8] {
+        let mask = num_bigint::BigInt::from(u64::MAX);
+        num_traits::ToPrimitive::to_u64(&(n & &mask)).unwrap_or(0).to_le_bytes()
+    }
+
+    /// The bytes of `value` as an element of this kind (`toElement`): ToNumber for a number kind, ToBigInt for a BigInt
+    /// kind, neither running program code.
+    pub fn encode(self, value: &Value) -> JsResult<[u8; 8]> {
+        if !self.is_bigint() {
+            return Ok(self.encode_number(crate::interp::coerce::coerce_to_number(value)?));
+        }
+        let primitive = match value {
+            Value::Object(o) => match o.kind() {
+                ObjKind::Date(t) => Value::Number(t.get()),
+                _ => Value::String(crate::interp::coerce::obj_to_string(o)),
+            },
+            other => other.clone(),
+        };
+        Ok(self.encode_bigint(&crate::stdlib::number::to_bigint(&primitive)?))
+    }
+}
+
+/// A typed array (psychoscript 0.20.0's `TypedArrayObj`, 2.6.4): `length` elements of `kind` from byte `offset` of a
+/// shared memory (`subarray` shares it). A `Uint8Array` is the kind with methods of its own; `node` marks a Node
+/// `Buffer` (2.3.1, #64365): a Uint8Array whose text conversions default to UTF-8 and which crosses to the host as a
+/// Buffer.
 #[derive(Clone)]
 pub struct BytesData {
     pub buffer: Memory,
+    /// In bytes.
     pub offset: usize,
+    /// In elements.
     pub length: usize,
     pub node: bool,
+    pub kind: ElementKind,
     /// The program `ArrayBuffer` of `buffer`, shared by every view of it.
     pub array_buffer: BufferSlot,
 }
 
 impl BytesData {
     pub fn new(bytes: Vec<u8>) -> BytesData {
-        let length = bytes.len();
+        BytesData::typed(ElementKind::Uint8, bytes)
+    }
+    /// A typed array of `kind` over `bytes`, whose length must be a multiple of the element size.
+    pub fn typed(kind: ElementKind, bytes: Vec<u8>) -> BytesData {
+        let length = bytes.len() / kind.size();
         BytesData {
             buffer: Rc::new(RefCell::new(bytes)),
             offset: 0,
             length,
             node: false,
+            kind,
             array_buffer: Rc::new(RefCell::new(None)),
         }
     }
-    /// A view of `length` bytes from `offset` (in the memory) on the same memory, of this one's kind.
+    /// A view of `length` elements from byte `offset` (in the memory) on the same memory, of this one's kind.
     pub fn view(&self, offset: usize, length: usize) -> BytesData {
         BytesData { offset, length, ..self.clone() }
     }
-    /// A view of the memory an `ArrayBuffer` object holds: its `buffer` is that object.
+    /// A Uint8Array view of the memory an `ArrayBuffer` object holds: its `buffer` is that object.
     pub fn over(buffer: &Obj, offset: usize, length: usize) -> Option<BytesData> {
+        BytesData::over_as(ElementKind::Uint8, buffer, offset, length)
+    }
+    /// A view of `length` elements of `kind` from byte `offset` of an `ArrayBuffer` object's memory.
+    pub fn over_as(kind: ElementKind, buffer: &Obj, offset: usize, length: usize) -> Option<BytesData> {
         let memory = buffer.array_buffer()?.clone();
         Some(BytesData {
             buffer: memory,
             offset,
             length,
             node: false,
+            kind,
             array_buffer: Rc::new(RefCell::new(Some(buffer.clone()))),
         })
     }
@@ -150,16 +305,51 @@ impl BytesData {
     pub fn node(bytes: Vec<u8>) -> BytesData {
         BytesData { node: true, ..BytesData::new(bytes) }
     }
-    pub fn to_vec(&self) -> Vec<u8> {
-        self.buffer.borrow()[self.offset..self.offset + self.length].to_vec()
+    pub fn byte_length(&self) -> usize {
+        self.length * self.kind.size()
     }
+    /// The bytes the view covers, copied.
+    pub fn to_vec(&self) -> Vec<u8> {
+        self.buffer.borrow()[self.offset..self.offset + self.byte_length()].to_vec()
+    }
+    /// A Uint8Array's byte at `index`.
     pub fn get(&self, index: usize) -> Option<u8> {
         if index < self.length { Some(self.buffer.borrow()[self.offset + index]) } else { None }
     }
+    /// Sets a Uint8Array's byte at `index`.
     pub fn set(&self, index: usize, byte: u8) {
         if index < self.length {
             self.buffer.borrow_mut()[self.offset + index] = byte;
         }
+    }
+    /// The element at `index`, any kind.
+    pub fn element(&self, index: usize) -> Option<Value> {
+        if index >= self.length {
+            return None;
+        }
+        let size = self.kind.size();
+        let start = self.offset + index * size;
+        Some(self.kind.decode(&self.buffer.borrow()[start..start + size]))
+    }
+    /// Every element.
+    pub fn elements(&self) -> Vec<Value> {
+        let size = self.kind.size();
+        let memory = self.buffer.borrow();
+        (0..self.length).map(|i| self.kind.decode(&memory[self.offset + i * size..self.offset + (i + 1) * size])).collect()
+    }
+    /// Writes the bytes of an encoded element at `index`; out of range writes are ignored, as in JS.
+    pub fn store(&self, index: usize, encoded: &[u8; 8]) {
+        if index < self.length {
+            let size = self.kind.size();
+            let start = self.offset + index * size;
+            self.buffer.borrow_mut()[start..start + size].copy_from_slice(&encoded[..size]);
+        }
+    }
+    /// Writes `value` at `index`, converted as an element write converts it (`setElement`).
+    pub fn set_element(&self, index: usize, value: &Value) -> JsResult<()> {
+        let encoded = self.kind.encode(value)?;
+        self.store(index, &encoded);
+        Ok(())
     }
 }
 
@@ -408,7 +598,7 @@ impl Obj {
             ObjKind::URLSearchParams(_) => "URLSearchParams",
             ObjKind::Headers(_) => "Headers",
             ObjKind::URL(_) => "URL",
-            ObjKind::Bytes(_) => "Uint8Array",
+            ObjKind::Bytes(b) => b.kind.name(),
             ObjKind::ArrayBuffer(_) => "ArrayBuffer",
             ObjKind::DataView(_) => "DataView",
         }
@@ -489,7 +679,15 @@ impl Obj {
             _ => 0,
         }
     }
+    /// A `Uint8Array` (or a `Buffer`): upstream's `Bytes`, the typed array kind with methods of its own.
     pub fn bytes(&self) -> Option<&BytesData> {
+        match &self.0.kind {
+            ObjKind::Bytes(b) if b.kind == ElementKind::Uint8 => Some(b),
+            _ => None,
+        }
+    }
+    /// A typed array of any kind (upstream's `TypedArrayObj`).
+    pub fn typed(&self) -> Option<&BytesData> {
         match &self.0.kind {
             ObjKind::Bytes(b) => Some(b),
             _ => None,
@@ -508,7 +706,7 @@ impl Obj {
             _ => None,
         }
     }
-    /// The bytes an ArrayBuffer holds or a Uint8Array or DataView views, copied (upstream `binaryBytes`); `None` for
+    /// The bytes an ArrayBuffer holds or a typed array or DataView views, copied (upstream `binaryBytes`); `None` for
     /// anything else.
     pub fn binary_bytes(&self) -> Option<Vec<u8>> {
         match &self.0.kind {
@@ -626,7 +824,7 @@ pub fn own(target: &Obj, key: &PropKey) -> Option<Slot> {
         }
         ObjKind::Bytes(b) => {
             if let Some(at) = parse_array_index_key(key) {
-                return b.get(at).map(|byte| Slot::Data { value: Value::Number(byte as f64), attrs: DATA });
+                return b.element(at).map(|value| Slot::Data { value, attrs: DATA });
             }
         }
         _ => {}
@@ -760,7 +958,7 @@ fn write_element(target: &Obj, key: &PropKey, value: &Value) -> JsResult<Option<
     match &target.0.kind {
         ObjKind::Bytes(b) => {
             if let Some(at) = parse_array_index_key(key) {
-                b.set(at, to_uint8(number_for_write(value)?));
+                b.set_element(at, value)?;
                 return Ok(Some(true));
             }
             Ok(None)
@@ -1155,7 +1353,7 @@ fn define_element(target: &Obj, at: usize, current: Option<Slot>, desc: &Descrip
             "Accessor properties are not supported on array elements; store the value or use a plain object.",
         ));
     }
-    if let Some(b) = target.bytes()
+    if let Some(b) = target.typed()
         && at >= b.length
     {
         return Ok(false);
@@ -1179,7 +1377,7 @@ fn define_element(target: &Obj, at: usize, current: Option<Slot>, desc: &Descrip
     if current.is_none() || desc.value.is_some() {
         let value = desc.value.clone().unwrap_or_default();
         match &target.0.kind {
-            ObjKind::Bytes(b) => b.set(at, to_uint8(number_for_write(&value)?)),
+            ObjKind::Bytes(b) => b.set_element(at, &value)?,
             ObjKind::Array(a) => {
                 if at >= crate::interp::limits::MAX_ARRAY_LENGTH {
                     return Err(crate::interp::errors::range_error("Invalid array length"));

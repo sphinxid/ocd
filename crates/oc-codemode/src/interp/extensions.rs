@@ -175,8 +175,14 @@ fn to_host_with(
             ObjKind::URLSearchParams(p) => HostValue::SearchParams(p.pairs()),
             ObjKind::Headers(h) => HostValue::Headers(h.borrow().list()),
             ObjKind::Bytes(b) if b.node => HostValue::Buffer(b.to_vec()),
-            ObjKind::Bytes(b) => HostValue::Bytes(b.to_vec()),
-            // 2.4.5: host functions get bytes as a Uint8Array, whatever holds them.
+            ObjKind::Bytes(b) if b.kind == crate::object::ElementKind::Uint8 => HostValue::Bytes(b.to_vec()),
+            // 2.6.4: host functions get a copy of the same kind.
+            ObjKind::Bytes(b) => HostValue::Typed(b.kind, b.to_vec()),
+            // 2.6.4 (`arrayBuffers: "preserve"`): an ArrayBuffer as an ArrayBuffer.
+            ObjKind::ArrayBuffer(m) if super::current_rt().is_none_or(|rt| rt.preserve_array_buffers) => {
+                HostValue::ArrayBuffer(m.borrow().clone())
+            }
+            // 2.4.5: host functions get bytes as a Uint8Array, whatever else holds them.
             ObjKind::ArrayBuffer(_) | ObjKind::DataView(_) => HostValue::Bytes(o.binary_bytes().unwrap_or_default()),
             ObjKind::Map(m) => {
                 let entries: Vec<(Value, Value)> = m.borrow().iter().cloned().collect();
@@ -255,6 +261,19 @@ fn from_host_with(rt: &Rt, value: &HostValue, label: &str, depth: usize, install
         }
         HostValue::Bytes(bytes) => Value::Object(Obj::new(Some(b.uint8_array.clone()), ObjKind::Bytes(BytesData::new(bytes.clone())))),
         HostValue::Buffer(bytes) => Value::Object(Obj::new(Some(b.buffer.clone()), ObjKind::Bytes(BytesData::node(bytes.clone())))),
+        HostValue::Typed(kind, bytes) => {
+            let mut bytes = bytes.clone();
+            bytes.truncate(bytes.len() / kind.size() * kind.size());
+            Value::Object(Obj::new(Some(b.typed_array(*kind).clone()), ObjKind::Bytes(BytesData::typed(*kind, bytes))))
+        }
+        // An ArrayBuffer comes in as an ArrayBuffer (2.6.4, `arrayBuffers: "preserve"`), else as a Uint8Array.
+        HostValue::ArrayBuffer(bytes) if rt.preserve_array_buffers => {
+            let memory = std::rc::Rc::new(std::cell::RefCell::new(bytes.clone()));
+            Value::Object(crate::stdlib::typed_array::array_buffer(&b.array_buffer, memory))
+        }
+        HostValue::ArrayBuffer(bytes) => {
+            Value::Object(Obj::new(Some(b.uint8_array.clone()), ObjKind::Bytes(BytesData::new(bytes.clone()))))
+        }
         HostValue::Error { name, message, cause, fields } => {
             let t = ErrorType::from_name(name).unwrap_or(ErrorType::Error);
             let copied = create_error_value(b.error(t), Some(message));

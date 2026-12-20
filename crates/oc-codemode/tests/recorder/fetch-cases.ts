@@ -2,7 +2,7 @@
 // VM and `codemode/fetch.ts`) against a local server, and writes each program's `execute` output for
 // tests/fetch_stream.rs, which serves the same routes. The server's origin is written as `http://BASE`.
 //
-//   bun run fetch-cases.ts <opencode> crates/oc-codemode/tests/fixtures/fetch-2.5.1.json
+//   bun run fetch-cases.ts <opencode> crates/oc-codemode/tests/fixtures/fetch-2.6.4.json
 //
 // Every route also has to be served the same way by tests/fetch_stream.rs: keep them in sync.
 const [root, file] = process.argv.slice(2)
@@ -125,6 +125,8 @@ const programs: Array<string> = [
   `${fetchAt("/json")} const t = await res.text(); return [t, await res.json().catch(e => [e.name, e.message]), await res.bytes().catch(e => e.name)]`,
   `${fetchAt("/json")} const b = await res.bytes(); return [b instanceof Uint8Array, [...b].length, b[0]]`,
   `${fetchAt("/json")} const b = await res.arrayBuffer(); return [b instanceof Uint8Array, b.length]`,
+  // 2.6.4: an ArrayBuffer (`arrayBuffers: "preserve"`).
+  `${fetchAt("/json")} const b = await res.arrayBuffer(); return [Object.prototype.toString.call(b), b.byteLength, new TextDecoder().decode(b), new Uint8Array(b)[0]]`,
   `${fetchAt("/text")} return await res.json().catch(e => [e.name, e.message])`,
   `${fetchAt("/bad-json")} return await res.json().catch(e => [e.name, e.message])`,
   `${fetchAt("/empty")} return [res.body === null, await res.text(), res.bodyUsed, await res.text().catch(e => e.message)]`,
@@ -239,6 +241,11 @@ const programs: Array<string> = [
     `(await fetch(BASE + "/text"))`,
     `(await fetch(BASE + "/text")).body`,
     `new TextEncoder().encode("hi").buffer`,
+    `new TextEncoder().encode("abc").subarray(1).buffer`,
+    `new ArrayBuffer(0)`,
+    `new DataView(new TextEncoder().encode("dv").buffer)`,
+    `new Int16Array([1, 2])`,
+    `new Float32Array([1])`,
     `Promise.resolve("promised")`,
     `() => 1`,
   ].map(

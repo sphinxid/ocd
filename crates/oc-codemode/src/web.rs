@@ -130,11 +130,15 @@ fn refused_body(args: &[HostValue]) -> bool {
                 | HostValue::Set(_)
                 | HostValue::Error { .. }
                 | HostValue::Live(_)
+                // 2.6.4: a typed array of another kind than Uint8Array.
+                | HostValue::Typed(..)
         )
     )
 }
 
-pub const BODY_REFUSED: &str = "A fetch body must be a string, a Uint8Array, URLSearchParams, or a file from Bun.file().";
+/// 2.6.4 takes an ArrayBuffer too (#70511).
+pub const BODY_REFUSED: &str =
+    "A fetch body must be a string, a Uint8Array, an ArrayBuffer, URLSearchParams, or a file from Bun.file().";
 
 struct Fetch {
     client: Arc<dyn HttpClient>,
@@ -334,7 +338,7 @@ fn build_request(args: &[HostValue]) -> Result<HttpRequest, HostValue> {
     }
     let body = match init.and_then(|i| i.field("body")) {
         None | Some(HostValue::Undefined) | Some(HostValue::Null) => None,
-        Some(HostValue::Bytes(b) | HostValue::Buffer(b)) => Some(b.clone()),
+        Some(HostValue::Bytes(b) | HostValue::Buffer(b) | HostValue::ArrayBuffer(b)) => Some(b.clone()),
         Some(HostValue::SearchParams(pairs)) => {
             if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
                 headers.push(("content-type".into(), "application/x-www-form-urlencoded;charset=UTF-8".into()));
@@ -576,12 +580,15 @@ enum Whole {
     Text,
     Json,
     Bytes,
+    /// `arrayBuffer()`: an ArrayBuffer since 2.6.4 (`arrayBuffers: "preserve"`), a Uint8Array before.
+    ArrayBuffer,
 }
 
 fn whole_value(kind: Whole, bytes: Vec<u8>) -> Result<HostValue, HostValue> {
     Ok(match kind {
         Whole::Text => HostValue::String(decode_text(&bytes)),
         Whole::Bytes => HostValue::Bytes(bytes),
+        Whole::ArrayBuffer => HostValue::ArrayBuffer(bytes),
         // Bun reads an empty body (a null one too) as no JSON text at all.
         Whole::Json if bytes.is_empty() => return Err(HostValue::error("SyntaxError", "Unexpected end of JSON input")),
         Whole::Json => {
@@ -833,8 +840,8 @@ fn live_response(meta: Arc<Meta>, body: Arc<Body>) -> HostValue {
         (key("text"), value(whole(Whole::Text))),
         (key("json"), value(whole(Whole::Json))),
         (key("bytes"), value(whole(Whole::Bytes))),
-        // `arrayBuffer()` crosses as a `Uint8Array`.
-        (key("arrayBuffer"), value(whole(Whole::Bytes))),
+        // `arrayBuffer()` crosses as an ArrayBuffer (2.6.4; as a Uint8Array where ArrayBuffers aren't preserved).
+        (key("arrayBuffer"), value(whole(Whole::ArrayBuffer))),
         (key("blob"), value(unsupported("Response.blob()", true))),
         (key("formData"), value(unsupported("Response.formData()", true))),
         (key("clone"), value(clone)),

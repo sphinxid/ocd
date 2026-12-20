@@ -6,7 +6,7 @@
    "ok": false,
    "error": {
     "kind": "ParseError",
-    "message": "SyntaxError: Unexpected token. Code must be plain JavaScript written as a program body.\n    at <program>:1:17",
+    "message": "SyntaxError: Unexpected identifier 'regexp'. Code must be plain JavaScript written as a program body.\n    at <program>:1:17\n\n> 1 | Test262-adapted regexp split behavior\n    |                 ^",
     "location": {
      "line": 1,
      "column": 17
@@ -22,7 +22,7 @@
    "ok": false,
    "error": {
     "kind": "ParseError",
-    "message": "SyntaxError: Unexpected token. Code must be plain JavaScript written as a program body.\n    at <program>:1:17",
+    "message": "SyntaxError: Unexpected identifier 'replace'. Code must be plain JavaScript written as a program body.\n    at <program>:1:17\n\n> 1 | Test262-adapted replace behavior\n    |                 ^",
     "location": {
      "line": 1,
      "column": 17
@@ -38,7 +38,7 @@
    "ok": false,
    "error": {
     "kind": "ParseError",
-    "message": "SyntaxError: Unexpected token. Code must be plain JavaScript written as a program body.\n    at <program>:1:17",
+    "message": "SyntaxError: Unexpected identifier 'replaceAll'. Code must be plain JavaScript written as a program body.\n    at <program>:1:17\n\n> 1 | Test262-adapted replaceAll behavior\n    |                 ^",
     "location": {
      "line": 1,
      "column": 17
@@ -54,7 +54,7 @@
    "ok": false,
    "error": {
     "kind": "ParseError",
-    "message": "SyntaxError: Unexpected token. Code must be plain JavaScript written as a program body.\n    at <program>:1:17",
+    "message": "SyntaxError: Unexpected identifier 'match'. Code must be plain JavaScript written as a program body.\n    at <program>:1:17\n\n> 1 | Test262-adapted match behavior\n    |                 ^",
     "location": {
      "line": 1,
      "column": 17
@@ -70,7 +70,7 @@
    "ok": false,
    "error": {
     "kind": "ParseError",
-    "message": "SyntaxError: Unexpected token. Code must be plain JavaScript written as a program body.\n    at <program>:1:17",
+    "message": "SyntaxError: Unexpected identifier 'matchAll'. Code must be plain JavaScript written as a program body.\n    at <program>:1:17\n\n> 1 | Test262-adapted matchAll behavior\n    |                 ^",
     "location": {
      "line": 1,
      "column": 17
@@ -86,7 +86,7 @@
    "ok": false,
    "error": {
     "kind": "ParseError",
-    "message": "SyntaxError: Unexpected token. Code must be plain JavaScript written as a program body.\n    at <program>:1:17",
+    "message": "SyntaxError: Unexpected identifier 'search'. Code must be plain JavaScript written as a program body.\n    at <program>:1:17\n\n> 1 | Test262-adapted search behavior\n    |                 ^",
     "location": {
      "line": 1,
      "column": 17

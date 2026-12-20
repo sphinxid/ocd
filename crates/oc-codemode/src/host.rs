@@ -160,6 +160,11 @@ pub enum HostValue {
     /// A Node `Buffer` (2.3.1): bytes that cross into the program as a `Buffer`, and that a program's `Buffer` crosses
     /// out as.
     Buffer(Vec<u8>),
+    /// A typed array of another kind than Uint8Array (2.6.4): its kind and its elements' bytes, little-endian. It
+    /// crosses into the program as a typed array of the same kind.
+    Typed(crate::object::ElementKind, Vec<u8>),
+    /// An `ArrayBuffer` (2.6.4, `arrayBuffers: "preserve"`): it crosses into the program as an ArrayBuffer.
+    ArrayBuffer(Vec<u8>),
     /// An error: its name, message, `cause`, and own enumerable fields.
     Error { name: String, message: String, cause: Option<Box<HostValue>>, fields: Vec<(String, HostValue)> },
     /// A host function; inside results it becomes a callable program function.
@@ -214,6 +219,8 @@ impl fmt::Debug for HostValue {
             HostValue::Set(s) => write!(f, "Set({s:?})"),
             HostValue::Bytes(b) => write!(f, "Uint8Array({b:?})"),
             HostValue::Buffer(b) => write!(f, "Buffer({b:?})"),
+            HostValue::Typed(kind, b) => write!(f, "{}({b:?})", kind.name()),
+            HostValue::ArrayBuffer(b) => write!(f, "ArrayBuffer({b:?})"),
             HostValue::Error { name, message, .. } => write!(f, "{name}: {message}"),
             HostValue::Function(func) => write!(f, "[Function {}]", func.name()),
             HostValue::Unrepresentable(d) => write!(f, "<{d}>"),

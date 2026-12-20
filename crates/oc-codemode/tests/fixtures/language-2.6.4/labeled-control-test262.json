@@ -140,7 +140,7 @@
    "ok": false,
    "error": {
     "kind": "ParseError",
-    "message": "SyntaxError: Unsyntactic continue. Code must be plain JavaScript written as a program body.\n    at <program>:4:11",
+    "message": "SyntaxError: Unsyntactic continue. Code must be plain JavaScript written as a program body.\n    at <program>:4:11\n\n  3 |         target: {\n> 4 |           continue target\n    |           ^",
     "location": {
      "line": 4,
      "column": 11

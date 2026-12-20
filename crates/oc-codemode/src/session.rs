@@ -542,7 +542,7 @@ fn object_tag(o: &crate::object::Obj) -> &'static str {
         ObjKind::URLSearchParams(_) => "URLSearchParams",
         ObjKind::Headers(_) => "Headers",
         ObjKind::URL(_) => "URL",
-        ObjKind::Bytes(_) => "Uint8Array",
+        ObjKind::Bytes(b) => b.kind.name(),
         ObjKind::ArrayBuffer(_) => "ArrayBuffer",
         ObjKind::DataView(_) => "DataView",
     }
@@ -602,7 +602,7 @@ fn own_size(o: &crate::object::Obj) -> usize {
         ObjKind::Map(m) | ObjKind::Set(m) => m.borrow().live,
         ObjKind::ArrayBuffer(m) => m.borrow().len(),
         ObjKind::DataView(d) => d.length,
-        ObjKind::Bytes(b) => b.length,
+        ObjKind::Bytes(b) => b.byte_length(),
         _ => o.0.props.borrow().len(),
     }
 }

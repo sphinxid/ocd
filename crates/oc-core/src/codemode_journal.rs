@@ -330,6 +330,8 @@ pub fn encode(value: &HostValue) -> Option<Value> {
         HostValue::Set(items) => json!({ "$": "set", "v": items.iter().map(encode).collect::<Option<Vec<_>>>()? }),
         HostValue::Bytes(bytes) => json!({ "$": "bytes", "v": b64(bytes) }),
         HostValue::Buffer(bytes) => json!({ "$": "buffer", "v": b64(bytes) }),
+        HostValue::Typed(kind, bytes) => json!({ "$": "typed", "kind": kind.name(), "v": b64(bytes) }),
+        HostValue::ArrayBuffer(bytes) => json!({ "$": "arraybuffer", "v": b64(bytes) }),
         HostValue::Error { name, message, cause, fields } => json!({
             "$": "error",
             "name": name,
@@ -393,6 +395,11 @@ pub fn decode(value: &Value) -> HostValue {
                 "set" => HostValue::Set(list("v").iter().map(decode).collect()),
                 "bytes" => HostValue::Bytes(bytes(o.get("v").unwrap_or(&Value::Null))),
                 "buffer" => HostValue::Buffer(bytes(o.get("v").unwrap_or(&Value::Null))),
+                "typed" => match o.get("kind").and_then(Value::as_str).and_then(oc_codemode::object::ElementKind::from_name) {
+                    Some(kind) => HostValue::Typed(kind, bytes(o.get("v").unwrap_or(&Value::Null))),
+                    None => HostValue::Undefined,
+                },
+                "arraybuffer" => HostValue::ArrayBuffer(bytes(o.get("v").unwrap_or(&Value::Null))),
                 "error" => HostValue::Error {
                     name: o.get("name").and_then(Value::as_str).unwrap_or_default().into(),
                     message: o.get("message").and_then(Value::as_str).unwrap_or_default().into(),
@@ -722,6 +729,8 @@ mod tests {
             ("nan".into(), HostValue::Number(f64::NAN)),
             ("d".into(), HostValue::Date(1.5)),
             ("m".into(), HostValue::Map(vec![(HostValue::str("k"), HostValue::Bytes(vec![1, 2]))])),
+            ("t".into(), HostValue::Typed(oc_codemode::object::ElementKind::Float32, vec![0, 0, 128, 63])),
+            ("ab".into(), HostValue::ArrayBuffer(vec![9])),
             ("e".into(), HostValue::Error { name: "TypeError".into(), message: "x".into(), cause: None, fields: vec![("code".into(), HostValue::Number(1.0))] }),
         ]);
         let encoded = encode(&value).unwrap();

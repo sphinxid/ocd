@@ -65,8 +65,17 @@ fn open_failed() -> HostValue {
     HostValue::Error { name: "Error".into(), message: "open failed".into(), cause: Some(Box::new(cause)), fields: vec![] }
 }
 
-/// The runtime of the recordings.
+/// The runtime of the recordings before 2.6.4: plain JavaScript, and ArrayBuffers crossing as Uint8Arrays.
 pub fn runtime() -> CodeMode {
+    runtime_2_6_4()
+        // The recordings come from Code Mode before 2.6.4, which ran plain JavaScript and handed the host an
+        // ArrayBuffer's bytes as a Uint8Array.
+        .with_typescript(false)
+        .with_preserved_array_buffers(false)
+}
+
+/// The runtime of the 2.6.4 recordings: TypeScript, with ArrayBuffers crossing as themselves.
+pub fn runtime_2_6_4() -> CodeMode {
     let globals: Vec<(String, Arc<dyn HostFunction>)> = vec![
         ("echo".into(), Arc::new(Function { name: "echo", asynchronous: false, reply: |args| Ok(HostValue::Array(args)) })),
         ("echoAsync".into(), Arc::new(Function { name: "echoAsync", asynchronous: true, reply: |args| Ok(HostValue::Array(args)) })),
@@ -90,8 +99,6 @@ pub fn runtime() -> CodeMode {
         ExecutionLimits { timeout_ms: Some(5000.0), ..Default::default() },
     )
     .unwrap()
-    // The recordings come from Code Mode before 2.6.4, which ran plain JavaScript.
-    .with_typescript(false)
 }
 
 /// The transcendental `Math` functions come from the platform's libm, in JavaScriptCore as in ocd, so their last

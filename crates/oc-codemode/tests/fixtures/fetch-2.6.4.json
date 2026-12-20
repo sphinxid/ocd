@@ -190,7 +190,24 @@
   {
    "code": "const res = await fetch(BASE + \"/json\"); const b = await res.arrayBuffer(); return [b instanceof Uint8Array, b.length]",
    "output": {
-    "output": "[true,17]",
+    "output": "[false,null]",
+    "toolCalls": [
+     {
+      "tool": "fetch",
+      "status": "completed",
+      "input": {
+       "method": "GET",
+       "url": "http://BASE/json"
+      }
+     }
+    ],
+    "files": []
+   }
+  },
+  {
+   "code": "const res = await fetch(BASE + \"/json\"); const b = await res.arrayBuffer(); return [Object.prototype.toString.call(b), b.byteLength, new TextDecoder().decode(b), new Uint8Array(b)[0]]",
+   "output": {
+    "output": "[\"[object ArrayBuffer]\",17,\"{\\\"a\\\":1,\\\"b\\\":[1,2]}\",123]",
     "toolCalls": [
      {
       "tool": "fetch",
@@ -1702,7 +1719,7 @@
   {
    "code": "try { const res = await fetch(BASE + \"/echo\", { method: \"POST\", body: { a: 1 } }); return await res.text() } catch (e) { return [e.name, e.message] }",
    "output": {
-    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, URLSearchParams, or a file from Bun.file().\"]",
+    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, an ArrayBuffer, URLSearchParams, or a file from Bun.file().\"]",
     "toolCalls": [
      {
       "tool": "fetch",
@@ -1719,7 +1736,7 @@
   {
    "code": "try { const res = await fetch(BASE + \"/echo\", { method: \"POST\", body: [1, 2] }); return await res.text() } catch (e) { return [e.name, e.message] }",
    "output": {
-    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, URLSearchParams, or a file from Bun.file().\"]",
+    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, an ArrayBuffer, URLSearchParams, or a file from Bun.file().\"]",
     "toolCalls": [
      {
       "tool": "fetch",
@@ -1736,7 +1753,7 @@
   {
    "code": "try { const res = await fetch(BASE + \"/echo\", { method: \"POST\", body: {} }); return await res.text() } catch (e) { return [e.name, e.message] }",
    "output": {
-    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, URLSearchParams, or a file from Bun.file().\"]",
+    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, an ArrayBuffer, URLSearchParams, or a file from Bun.file().\"]",
     "toolCalls": [
      {
       "tool": "fetch",
@@ -1753,7 +1770,7 @@
   {
    "code": "try { const res = await fetch(BASE + \"/echo\", { method: \"POST\", body: new Date(0) }); return await res.text() } catch (e) { return [e.name, e.message] }",
    "output": {
-    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, URLSearchParams, or a file from Bun.file().\"]",
+    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, an ArrayBuffer, URLSearchParams, or a file from Bun.file().\"]",
     "toolCalls": [
      {
       "tool": "fetch",
@@ -1770,7 +1787,7 @@
   {
    "code": "try { const res = await fetch(BASE + \"/echo\", { method: \"POST\", body: new Map([[\"a\", 1]]) }); return await res.text() } catch (e) { return [e.name, e.message] }",
    "output": {
-    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, URLSearchParams, or a file from Bun.file().\"]",
+    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, an ArrayBuffer, URLSearchParams, or a file from Bun.file().\"]",
     "toolCalls": [
      {
       "tool": "fetch",
@@ -1787,7 +1804,7 @@
   {
    "code": "try { const res = await fetch(BASE + \"/echo\", { method: \"POST\", body: new Set([1]) }); return await res.text() } catch (e) { return [e.name, e.message] }",
    "output": {
-    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, URLSearchParams, or a file from Bun.file().\"]",
+    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, an ArrayBuffer, URLSearchParams, or a file from Bun.file().\"]",
     "toolCalls": [
      {
       "tool": "fetch",
@@ -1804,7 +1821,7 @@
   {
    "code": "try { const res = await fetch(BASE + \"/echo\", { method: \"POST\", body: new URL(\"http://example.com/x\") }); return await res.text() } catch (e) { return [e.name, e.message] }",
    "output": {
-    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, URLSearchParams, or a file from Bun.file().\"]",
+    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, an ArrayBuffer, URLSearchParams, or a file from Bun.file().\"]",
     "toolCalls": [
      {
       "tool": "fetch",
@@ -1821,7 +1838,7 @@
   {
    "code": "try { const res = await fetch(BASE + \"/echo\", { method: \"POST\", body: new Headers({ a: \"1\" }) }); return await res.text() } catch (e) { return [e.name, e.message] }",
    "output": {
-    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, URLSearchParams, or a file from Bun.file().\"]",
+    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, an ArrayBuffer, URLSearchParams, or a file from Bun.file().\"]",
     "toolCalls": [
      {
       "tool": "fetch",
@@ -1838,7 +1855,7 @@
   {
    "code": "try { const res = await fetch(BASE + \"/echo\", { method: \"POST\", body: /re/g }); return await res.text() } catch (e) { return [e.name, e.message] }",
    "output": {
-    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, URLSearchParams, or a file from Bun.file().\"]",
+    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, an ArrayBuffer, URLSearchParams, or a file from Bun.file().\"]",
     "toolCalls": [
      {
       "tool": "fetch",
@@ -1855,7 +1872,7 @@
   {
    "code": "try { const res = await fetch(BASE + \"/echo\", { method: \"POST\", body: new Error(\"boom\") }); return await res.text() } catch (e) { return [e.name, e.message] }",
    "output": {
-    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, URLSearchParams, or a file from Bun.file().\"]",
+    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, an ArrayBuffer, URLSearchParams, or a file from Bun.file().\"]",
     "toolCalls": [
      {
       "tool": "fetch",
@@ -1872,7 +1889,7 @@
   {
    "code": "try { const res = await fetch(BASE + \"/echo\", { method: \"POST\", body: (await fetch(BASE + \"/text\")) }); return await res.text() } catch (e) { return [e.name, e.message] }",
    "output": {
-    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, URLSearchParams, or a file from Bun.file().\"]",
+    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, an ArrayBuffer, URLSearchParams, or a file from Bun.file().\"]",
     "toolCalls": [
      {
       "tool": "fetch",
@@ -1897,7 +1914,7 @@
   {
    "code": "try { const res = await fetch(BASE + \"/echo\", { method: \"POST\", body: (await fetch(BASE + \"/text\")).body }); return await res.text() } catch (e) { return [e.name, e.message] }",
    "output": {
-    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, URLSearchParams, or a file from Bun.file().\"]",
+    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, an ArrayBuffer, URLSearchParams, or a file from Bun.file().\"]",
     "toolCalls": [
      {
       "tool": "fetch",
@@ -1927,6 +1944,91 @@
      {
       "tool": "fetch",
       "status": "completed",
+      "input": {
+       "method": "POST",
+       "url": "http://BASE/echo"
+      }
+     }
+    ],
+    "files": []
+   }
+  },
+  {
+   "code": "try { const res = await fetch(BASE + \"/echo\", { method: \"POST\", body: new TextEncoder().encode(\"abc\").subarray(1).buffer }); return await res.text() } catch (e) { return [e.name, e.message] }",
+   "output": {
+    "output": "POST  abc",
+    "toolCalls": [
+     {
+      "tool": "fetch",
+      "status": "completed",
+      "input": {
+       "method": "POST",
+       "url": "http://BASE/echo"
+      }
+     }
+    ],
+    "files": []
+   }
+  },
+  {
+   "code": "try { const res = await fetch(BASE + \"/echo\", { method: \"POST\", body: new ArrayBuffer(0) }); return await res.text() } catch (e) { return [e.name, e.message] }",
+   "output": {
+    "output": "POST  ",
+    "toolCalls": [
+     {
+      "tool": "fetch",
+      "status": "completed",
+      "input": {
+       "method": "POST",
+       "url": "http://BASE/echo"
+      }
+     }
+    ],
+    "files": []
+   }
+  },
+  {
+   "code": "try { const res = await fetch(BASE + \"/echo\", { method: \"POST\", body: new DataView(new TextEncoder().encode(\"dv\").buffer) }); return await res.text() } catch (e) { return [e.name, e.message] }",
+   "output": {
+    "output": "POST  dv",
+    "toolCalls": [
+     {
+      "tool": "fetch",
+      "status": "completed",
+      "input": {
+       "method": "POST",
+       "url": "http://BASE/echo"
+      }
+     }
+    ],
+    "files": []
+   }
+  },
+  {
+   "code": "try { const res = await fetch(BASE + \"/echo\", { method: \"POST\", body: new Int16Array([1, 2]) }); return await res.text() } catch (e) { return [e.name, e.message] }",
+   "output": {
+    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, an ArrayBuffer, URLSearchParams, or a file from Bun.file().\"]",
+    "toolCalls": [
+     {
+      "tool": "fetch",
+      "status": "error",
+      "input": {
+       "method": "POST",
+       "url": "http://BASE/echo"
+      }
+     }
+    ],
+    "files": []
+   }
+  },
+  {
+   "code": "try { const res = await fetch(BASE + \"/echo\", { method: \"POST\", body: new Float32Array([1]) }); return await res.text() } catch (e) { return [e.name, e.message] }",
+   "output": {
+    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, an ArrayBuffer, URLSearchParams, or a file from Bun.file().\"]",
+    "toolCalls": [
+     {
+      "tool": "fetch",
+      "status": "error",
       "input": {
        "method": "POST",
        "url": "http://BASE/echo"
@@ -1973,7 +2075,7 @@
   {
    "code": "try { await fetch(\"file:///etc/hosts\", { method: \"POST\", body: { a: 1 } }); return \"sent\" } catch (e) { return [e.name, e.message] }",
    "output": {
-    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, URLSearchParams, or a file from Bun.file().\"]",
+    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, an ArrayBuffer, URLSearchParams, or a file from Bun.file().\"]",
     "toolCalls": [
      {
       "tool": "fetch",
@@ -1990,7 +2092,7 @@
   {
    "code": "try { await fetch(\"opencode:///api/session\", { method: \"POST\", body: { a: 1 } }); return \"sent\" } catch (e) { return [e.name, e.message] }",
    "output": {
-    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, URLSearchParams, or a file from Bun.file().\"]",
+    "output": "[\"TypeError\",\"A fetch body must be a string, a Uint8Array, an ArrayBuffer, URLSearchParams, or a file from Bun.file().\"]",
     "toolCalls": [
      {
       "tool": "fetch",

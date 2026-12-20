@@ -1,14 +1,15 @@
 //! Streaming `fetch` responses (2.3.0, #63436) against a local HTTP server: every program of
-//! `tests/fixtures/fetch-2.5.1.json` must give the `execute` output upstream core 2.5.1 gave against the same routes
-//! (`tests/recorder/fetch-cases.ts` regenerates it), and the server must see the same bodies cancelled: a body still
-//! open when the program ends, a cancelled reader, a `break` out of `for await`, and a redirect's body. Since 2.3.1
-//! `fetch`'s arguments cross as JSON would carry them (#64513), and a program that only logs has no `null` line
-//! (#64344). Since 2.4.3 (psychoscript 0.3.0) a response has `type` and `clone()`, a reader has `closed`, and
-//! `blob()`, `formData()` and the body's `tee`, `pipeTo` and `pipeThrough` are refused. Since 2.4.5 (psychoscript
-//! 0.11.0) a Uint8Array's `buffer` is an ArrayBuffer, which a body sends as its bytes. Since 2.5.1 `redirect: "manual"`
-//! returns a redirect response itself and `redirect: "error"` fails on it (#69042).
-//! Until the corpus is re-recorded from 2.6.4, the one failing program that ran a `fetch` has 2.6.4's list of calls that
-//! already ran (#69795) added to its 2.5.1 output by hand.
+//! `tests/fixtures/fetch-2.6.4.json` must give the `execute` output upstream core 2.6.4 gave against the same routes
+//! (`tests/recorder/fetch-cases.ts` regenerates it; a case with a `gap` note, added by hand, must still differ), and
+//! the server must see the same bodies cancelled: a body still open when the program ends, a cancelled reader, a
+//! `break` out of `for await`, and a redirect's body. Since 2.3.1 `fetch`'s arguments cross as JSON would carry them
+//! (#64513), and a program that only logs has no `null` line (#64344). Since 2.4.3 (psychoscript 0.3.0) a response has
+//! `type` and `clone()`, a reader has `closed`, and `blob()`, `formData()` and the body's `tee`, `pipeTo` and
+//! `pipeThrough` are refused. Since 2.4.5 (psychoscript 0.11.0) a Uint8Array's `buffer` is an ArrayBuffer, which a
+//! body sends as its bytes. Since 2.5.1 `redirect: "manual"` returns a redirect response itself and `redirect:
+//! "error"` fails on it (#69042). Since 2.6.4 a failed program lists the calls that already ran (#69795), a body may
+//! be an ArrayBuffer, any other typed array than a Uint8Array is refused, and `arrayBuffer()` gives an ArrayBuffer
+//! (#70511).
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -243,7 +244,7 @@ async fn interrupting_execute_aborts_a_pending_request() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn streaming_fetch_matches_upstream() {
     let (base, closed) = server().await;
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fetch-2.5.1.json");
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fetch-2.6.4.json");
     let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let mut failures = Vec::new();
     for case in fixture["cases"].as_array().unwrap() {
@@ -261,8 +262,10 @@ async fn streaming_fetch_matches_upstream() {
         let ours = serde_json::to_string(&output(&result, host.rows.rows(), Vec::new())).unwrap();
         let ours: Value = serde_json::from_str(&normalize(&ours, &base)).unwrap();
         let expected = &case["output"];
-        if &ours != expected {
-            failures.push(format!("{code}\n  expected {expected}\n  got      {ours}"));
+        match (&ours == expected, case.get("gap").is_some()) {
+            (false, false) => failures.push(format!("{code}\n  expected {expected}\n  got      {ours}")),
+            (true, true) => failures.push(format!("{code}\n  now matches: delete its gap note")),
+            _ => {}
         }
     }
     assert!(failures.is_empty(), "{} differ:\n\n{}", failures.len(), failures.join("\n\n"));

@@ -121,7 +121,7 @@ impl Cursor for ArrayCursor {
                 let data = a.borrow();
                 if i >= data.items.len() { None } else { Some(data.items[i].clone().unwrap_or_default()) }
             }
-            ObjKind::Bytes(b) => b.get(i).map(|x| Value::Number(x as f64)),
+            ObjKind::Bytes(b) => b.element(i),
             _ => None,
         };
         let Some(item) = item else {

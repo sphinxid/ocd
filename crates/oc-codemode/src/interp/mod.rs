@@ -69,6 +69,9 @@ pub struct Builtins {
     pub array_buffer: Obj,
     pub data_view: Obj,
     pub uint8_array: Obj,
+    /// The prototypes of every typed array kind (2.6.4), in [`crate::object::ElementKind::ALL`]'s order: each inherits
+    /// from `Object.prototype` (there is no `%TypedArray%`), and the Uint8Array one is `uint8_array`.
+    pub typed_arrays: Vec<Obj>,
     /// `Buffer.prototype`, whose prototype is `Uint8Array.prototype` (2.3.1).
     pub buffer: Obj,
     pub text_encoder: Obj,
@@ -115,6 +118,10 @@ impl Builtins {
         let iterator = plain();
         let async_iterator = plain();
         let uint8_array = plain();
+        let typed_arrays = crate::object::ElementKind::ALL
+            .iter()
+            .map(|k| if *k == crate::object::ElementKind::Uint8 { uint8_array.clone() } else { plain() })
+            .collect();
         Builtins {
             array: Obj::array(&object, Vec::new()),
             string: plain(),
@@ -135,6 +142,7 @@ impl Builtins {
             data_view: plain(),
             buffer: Obj::ordinary(&uint8_array),
             uint8_array,
+            typed_arrays,
             text_encoder: plain(),
             text_decoder: plain(),
             promise: plain(),
@@ -150,6 +158,11 @@ impl Builtins {
             function,
             object,
         }
+    }
+
+    /// The prototype of a typed array kind.
+    pub fn typed_array(&self, kind: crate::object::ElementKind) -> &Obj {
+        &self.typed_arrays[kind.index()]
     }
 
     pub fn error(&self, t: ErrorType) -> &Obj {
@@ -391,6 +404,8 @@ pub struct Interp {
     pub source: crate::ast::Utf16,
     /// The program was parsed as TypeScript (2.6.4): a method's source then also leaves out TypeScript modifiers.
     pub typescript: bool,
+    /// ArrayBuffers cross to and from extensions as ArrayBuffers (2.6.4), not as Uint8Arrays.
+    pub preserve_array_buffers: bool,
     /// The built-in `Array.prototype.toString` and `join` (2.4.5): while an array still reaches both, its text is made
     /// natively, counting toward the string limit as it goes.
     pub array_text: RefCell<Option<(Obj, Obj)>>,

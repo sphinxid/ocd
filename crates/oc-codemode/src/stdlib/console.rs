@@ -312,10 +312,7 @@ fn inspect(o: &Obj, item: &mut dyn FnMut(&Value, &mut HashSet<usize>) -> String,
             format!("Headers {}", crate::data::stringify(&serde_json::Value::Object(map), ""))
         }
         ObjKind::Bytes(b) if b.node => crate::stdlib::buffer::inspect(&b.to_vec()),
-        ObjKind::Bytes(b) => {
-            let bytes = b.to_vec();
-            format!("Uint8Array({}) [{}]", bytes.len(), bytes.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","))
-        }
+        ObjKind::Bytes(b) => crate::stdlib::typed_arrays::inspect(b),
         ObjKind::ArrayBuffer(_) | ObjKind::DataView(_) => crate::stdlib::typed_array::inspect(o).unwrap_or_default(),
         ObjKind::Date(_) | ObjKind::RegExp(_) | ObjKind::URLSearchParams(_) | ObjKind::URL(_) => obj_to_string(o).to_rust(),
         ObjKind::Ordinary | ObjKind::Arguments => {

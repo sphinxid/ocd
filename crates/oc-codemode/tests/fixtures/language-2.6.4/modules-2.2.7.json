@@ -394,8 +394,15 @@
   "code": "if (true) { import x from \"url\" }",
   "extension": false,
   "result": {
-   "ok": true,
-   "value": null,
+   "ok": false,
+   "error": {
+    "kind": "ParseError",
+    "message": "SyntaxError: 'import' and 'export' may only appear at the top level. Code must be plain JavaScript written as a program body.\n    at <program>:1:13\n\n> 1 | if (true) { import x from \"url\" }\n    |             ^",
+    "location": {
+     "line": 1,
+     "column": 13
+    }
+   },
    "toolCalls": []
   }
  },
@@ -403,8 +410,15 @@
   "code": "function f() { import x from \"url\" }\nreturn 1",
   "extension": false,
   "result": {
-   "ok": true,
-   "value": 1,
+   "ok": false,
+   "error": {
+    "kind": "ParseError",
+    "message": "SyntaxError: 'import' and 'export' may only appear at the top level. Code must be plain JavaScript written as a program body.\n    at <program>:1:16\n\n> 1 | function f() { import x from \"url\" }\n    |                ^",
+    "location": {
+     "line": 1,
+     "column": 16
+    }
+   },
    "toolCalls": []
   }
  },
@@ -414,8 +428,8 @@
   "result": {
    "ok": false,
    "error": {
-    "kind": "ExecutionFailure",
-    "message": "SyntaxError: An import declaration may only appear at the top level of the program.\n    at f (<program>:1:16)\n    at <program>:2:8",
+    "kind": "ParseError",
+    "message": "SyntaxError: 'import' and 'export' may only appear at the top level. Code must be plain JavaScript written as a program body.\n    at <program>:1:16\n\n> 1 | function f() { import x from \"url\" }\n    |                ^",
     "location": {
      "line": 1,
      "column": 16
@@ -431,7 +445,7 @@
    "ok": false,
    "error": {
     "kind": "ParseError",
-    "message": "SyntaxError: Exports aren't available. Return the result instead.\n    at <program>:2:1",
+    "message": "SyntaxError: Exports aren't available. Return the result instead.\n    at <program>:2:1\n\n  1 | const x = 1\n> 2 | export { x }\n    | ^",
     "location": {
      "line": 2,
      "column": 1
@@ -447,7 +461,7 @@
    "ok": false,
    "error": {
     "kind": "ParseError",
-    "message": "SyntaxError: Exports aren't available. Return the result instead.\n    at <program>:1:1",
+    "message": "SyntaxError: Exports aren't available. Return the result instead.\n    at <program>:1:1\n\n> 1 | export default 1\n    | ^",
     "location": {
      "line": 1,
      "column": 1
@@ -463,7 +477,7 @@
    "ok": false,
    "error": {
     "kind": "ParseError",
-    "message": "SyntaxError: Exports aren't available. Return the result instead.\n    at <program>:1:1",
+    "message": "SyntaxError: Exports aren't available. Return the result instead.\n    at <program>:1:1\n\n> 1 | export const a = 1\n    | ^",
     "location": {
      "line": 1,
      "column": 1
@@ -479,7 +493,7 @@
    "ok": false,
    "error": {
     "kind": "ParseError",
-    "message": "SyntaxError: Exports aren't available. Return the result instead.\n    at <program>:1:1",
+    "message": "SyntaxError: Exports aren't available. Return the result instead.\n    at <program>:1:1\n\n> 1 | export * from \"url\"\n    | ^",
     "location": {
      "line": 1,
      "column": 1
@@ -495,7 +509,7 @@
    "ok": false,
    "error": {
     "kind": "ParseError",
-    "message": "SyntaxError: Exports aren't available. Return the result instead.\n    at <program>:1:1",
+    "message": "SyntaxError: Exports aren't available. Return the result instead.\n    at <program>:1:1\n\n> 1 | export function f() {}\n    | ^",
     "location": {
      "line": 1,
      "column": 1
@@ -510,15 +524,12 @@
   "result": {
    "ok": false,
    "error": {
-    "kind": "UnsupportedSyntax",
-    "message": "SyntaxError: Syntax 'ExportNamedDeclaration' is not supported. This is a restricted JavaScript-like language. Supported: plain and async functions, data literals, destructuring, standard control flow, await and Promise, and built-ins such as Array, Object, Math, JSON, Date, RegExp, Map, Set, and URL. Unsupported: private class members and custom Symbols.\n    at <program>:1:3",
+    "kind": "ParseError",
+    "message": "SyntaxError: 'import' and 'export' may only appear at the top level. Code must be plain JavaScript written as a program body.\n    at <program>:1:3\n\n> 1 | { export const a = 1 }\n    |   ^",
     "location": {
      "line": 1,
      "column": 3
-    },
-    "suggestions": [
-     "This is a restricted JavaScript-like language. Supported: plain and async functions, data literals, destructuring, standard control flow, await and Promise, and built-ins such as Array, Object, Math, JSON, Date, RegExp, Map, Set, and URL. Unsupported: private class members and custom Symbols."
-    ]
+    }
    },
    "toolCalls": []
   }
@@ -527,8 +538,15 @@
   "code": "if (false) { export const a = 1 }\nreturn 2",
   "extension": false,
   "result": {
-   "ok": true,
-   "value": 2,
+   "ok": false,
+   "error": {
+    "kind": "ParseError",
+    "message": "SyntaxError: 'import' and 'export' may only appear at the top level. Code must be plain JavaScript written as a program body.\n    at <program>:1:14\n\n> 1 | if (false) { export const a = 1 }\n    |              ^",
+    "location": {
+     "line": 1,
+     "column": 14
+    }
+   },
    "toolCalls": []
   }
  },
@@ -790,7 +808,7 @@
    "ok": false,
    "error": {
     "kind": "ParseError",
-    "message": "SyntaxError: Duplicate export 'a'. Code must be plain JavaScript written as a program body.\n    at <program>:1:24",
+    "message": "SyntaxError: Duplicate export 'a'. Code must be plain JavaScript written as a program body.\n    at <program>:1:24\n\n> 1 | export { a }; export { a }\n    |                        ^",
     "location": {
      "line": 1,
      "column": 24
@@ -806,7 +824,7 @@
    "ok": false,
    "error": {
     "kind": "ParseError",
-    "message": "SyntaxError: Duplicate export 'b'. Code must be plain JavaScript written as a program body.\n    at <program>:1:23",
+    "message": "SyntaxError: Duplicate export 'b'. Code must be plain JavaScript written as a program body.\n    at <program>:1:23\n\n> 1 | export { a as b, c as b } from \"x\"\n    |                       ^",
     "location": {
      "line": 1,
      "column": 23
@@ -822,7 +840,7 @@
    "ok": false,
    "error": {
     "kind": "ParseError",
-    "message": "SyntaxError: Binding rvalue. Code must be plain JavaScript written as a program body.\n    at <program>:1:10",
+    "message": "SyntaxError: Binding rvalue. Code must be plain JavaScript written as a program body.\n    at <program>:1:10\n\n> 1 | import { \"a\" } from \"x\"\n    |          ^",
     "location": {
      "line": 1,
      "column": 10
@@ -838,7 +856,7 @@
    "ok": false,
    "error": {
     "kind": "ParseError",
-    "message": "SyntaxError: A string literal cannot be used as an exported binding without `from`. Code must be plain JavaScript written as a program body.\n    at <program>:1:10",
+    "message": "SyntaxError: A string literal cannot be used as an exported binding without `from`. Code must be plain JavaScript written as a program body.\n    at <program>:1:10\n\n> 1 | export { \"a\" }\n    |          ^",
     "location": {
      "line": 1,
      "column": 10
@@ -854,7 +872,7 @@
    "ok": false,
    "error": {
     "kind": "ParseError",
-    "message": "SyntaxError: Duplicate export 'default'. Code must be plain JavaScript written as a program body.\n    at <program>:2:8",
+    "message": "SyntaxError: Duplicate export 'default'. Code must be plain JavaScript written as a program body.\n    at <program>:2:8\n\n  1 | export default function () {}\n> 2 | export default 2\n    |        ^",
     "location": {
      "line": 2,
      "column": 8
@@ -870,7 +888,7 @@
    "ok": false,
    "error": {
     "kind": "ParseError",
-    "message": "SyntaxError: Identifier 'a' has already been declared. Code must be plain JavaScript written as a program body.\n    at <program>:1:27",
+    "message": "SyntaxError: Identifier 'a' has already been declared. Code must be plain JavaScript written as a program body.\n    at <program>:1:27\n\n> 1 | import a from \"x\"; import a from \"y\"\n    |                           ^",
     "location": {
      "line": 1,
      "column": 27
@@ -1016,8 +1034,15 @@
   "code": "label: import x from \"url\"",
   "extension": false,
   "result": {
-   "ok": true,
-   "value": null,
+   "ok": false,
+   "error": {
+    "kind": "ParseError",
+    "message": "SyntaxError: 'import' and 'export' may only appear at the top level. Code must be plain JavaScript written as a program body.\n    at <program>:1:8\n\n> 1 | label: import x from \"url\"\n    |        ^",
+    "location": {
+     "line": 1,
+     "column": 8
+    }
+   },
    "toolCalls": []
   }
  }

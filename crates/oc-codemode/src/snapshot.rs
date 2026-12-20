@@ -794,7 +794,12 @@ impl<'a> Enc<'a> {
             ObjKind::Bytes(b) => {
                 let ab = b.array_buffer.borrow().clone();
                 let ab = ab.map(|a| self.obj(&a)).unwrap_or(Json::Null);
-                json!({ "k": "u8", "mem": self.mem(&b.buffer), "off": b.offset, "len": b.length, "node": b.node, "ab": ab })
+                let mut record = json!({ "k": "u8", "mem": self.mem(&b.buffer), "off": b.offset, "len": b.length, "node": b.node, "ab": ab });
+                // 2.6.4: a typed array of another kind names it.
+                if b.kind != crate::object::ElementKind::Uint8 {
+                    record["kind"] = json!(b.kind.name());
+                }
+                record
             }
             ObjKind::ArrayBuffer(m) => json!({ "k": "ab", "mem": self.mem(m) }),
             ObjKind::DataView(d) => {
@@ -1153,6 +1158,10 @@ impl<'a> Dec<'a> {
                         offset: json["off"].as_u64()? as usize,
                         length: json["len"].as_u64()? as usize,
                         node: json["node"].as_bool().unwrap_or(false),
+                        kind: match json["kind"].as_str() {
+                            Some(name) => crate::object::ElementKind::from_name(name)?,
+                            None => crate::object::ElementKind::Uint8,
+                        },
                         array_buffer: self.slots[m].clone(),
                     }),
                 )

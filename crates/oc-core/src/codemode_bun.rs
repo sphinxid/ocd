@@ -535,7 +535,8 @@ fn to_bytes(value: &HostValue) -> Option<Vec<u8>> {
         HostValue::String(s) => Some(s.as_bytes().to_vec()),
         HostValue::Number(n) => Some(oc_codemode::number::to_string(*n).into_bytes()),
         HostValue::Bool(b) => Some(b.to_string().into_bytes()),
-        HostValue::Bytes(b) | HostValue::Buffer(b) => Some(b.clone()),
+        // 2.6.4: an ArrayBuffer crosses as itself (`arrayBuffers: "preserve"`) and is written as its bytes.
+        HostValue::Bytes(b) | HostValue::Buffer(b) | HostValue::ArrayBuffer(b) => Some(b.clone()),
         _ => None,
     }
 }
@@ -623,7 +624,9 @@ fn writer_value(host: Arc<BunHost>, handle: Handle, mark: f64) -> HostValue {
         let (sink, flush) = (sink.clone(), flush.clone());
         HostFn::new("write", 1, move |args| {
             let bytes = match args.first() {
-                Some(chunk @ (HostValue::String(_) | HostValue::Bytes(_) | HostValue::Buffer(_))) => to_bytes(chunk).unwrap_or_default(),
+                Some(chunk @ (HostValue::String(_) | HostValue::Bytes(_) | HostValue::Buffer(_) | HostValue::ArrayBuffer(_))) => {
+                    to_bytes(chunk).unwrap_or_default()
+                }
                 _ => return HostCall::Ready(Err(type_error("A file writer takes a string or a Uint8Array."))),
             };
             let length = bytes.len();

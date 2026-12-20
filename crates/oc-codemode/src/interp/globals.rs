@@ -489,6 +489,18 @@ pub const GLOBAL_NAMES: &[&str] = &[
     "ArrayBuffer",
     "DataView",
     "Uint8Array",
+    // 2.6.4 (psychoscript 0.20.0): the other typed array kinds.
+    "Int8Array",
+    "Uint8ClampedArray",
+    "Int16Array",
+    "Uint16Array",
+    "Int32Array",
+    "Uint32Array",
+    "Float16Array",
+    "Float32Array",
+    "Float64Array",
+    "BigInt64Array",
+    "BigUint64Array",
     "Buffer",
     "TextEncoder",
     "TextDecoder",
@@ -582,6 +594,10 @@ pub fn globals(rt: &Rt) -> Vec<(&'static str, Value)> {
             "ArrayBuffer" => stdlib::typed_array::array_buffer_global(rt),
             "DataView" => stdlib::typed_array::data_view_global(rt),
             "Uint8Array" => stdlib::bytes::uint8_array_global(rt),
+            "Int8Array" | "Uint8ClampedArray" | "Int16Array" | "Uint16Array" | "Int32Array" | "Uint32Array"
+            | "Float16Array" | "Float32Array" | "Float64Array" | "BigInt64Array" | "BigUint64Array" => {
+                stdlib::typed_arrays::typed_array_global(rt, crate::object::ElementKind::from_name(name).expect("a kind"))
+            }
             "Buffer" => stdlib::buffer::buffer_global(rt),
             "TextEncoder" => stdlib::bytes::text_encoder_global(rt),
             "TextDecoder" => stdlib::bytes::text_decoder_global(rt),

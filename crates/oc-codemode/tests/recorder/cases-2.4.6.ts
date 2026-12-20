@@ -1,13 +1,15 @@
-// Re-runs the programs of a recording through an upstream 2.4.6 Code Mode package and rewrites their results (each
-// `gap` note is kept). Run from anywhere with the package's dependencies installed:
+// Re-runs the programs of a recording through an upstream Code Mode package and rewrites their results (each `gap`
+// note is kept). Run from anywhere with the package's dependencies installed:
 //
 //   TZ=UTC bun run cases-2.4.6.ts <opencode>/packages/codemode crates/oc-codemode/tests/fixtures/psychoscript-0.15.0.json
 //
-// psychoscript-0.15.0-binary.json, psychoscript-0.15.0-limits.json and every file of language-2.4.6/ but
-// vm-2.3.0.json (vm-cases.ts) and modules-2.2.7.json (modules-cases.ts) are recorded the same way; they give the same
-// results against 2.5.1's package (psychoscript 0.16.0), which psychoscript-0.16.0.json is recorded from.
+// psychoscript-0.15.0-binary.json and psychoscript-0.15.0-limits.json are recorded the same way from 2.4.6's
+// package, psychoscript-0.16.0.json from 2.5.1's (psychoscript 0.16.0); psychoscript-0.20.0.json and every file of
+// language-2.6.4/ but vm-2.3.0.json (vm-cases.ts) and modules-2.2.7.json (modules-cases.ts) from 2.6.4's
+// (psychoscript 0.20.0, which runs TypeScript and hands an extension an ArrayBuffer as itself).
 //
-// Every program runs in one runtime, which tests/common/language.rs rebuilds (`runtime`): the tools `echo`
+// Every program runs in one runtime, which tests/common/language.rs rebuilds (`runtime`, `runtime_2_6_4` for 2.6.4's
+// recordings): the tools `echo`
 // (returns its input), `shop.show` (returns nothing) and `fail` (refuses with a ToolError), and the extension `host`,
 // whose `echo` returns its arguments, `echoAsync` does the same asynchronously, `reject` rejects with a host
 // TypeError, `bytes` returns a host Buffer of "host", and `open` throws a host Error with a cause.

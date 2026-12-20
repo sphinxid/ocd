@@ -20,6 +20,7 @@ pub mod object;
 pub mod regexp;
 pub mod string;
 pub mod typed_array;
+pub mod typed_arrays;
 pub mod url;
 pub mod value;
 pub mod web;

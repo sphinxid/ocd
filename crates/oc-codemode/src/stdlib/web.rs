@@ -162,8 +162,8 @@ impl Cloner<'_> {
                 if let Some(buffer) = buffer {
                     self.clone_value(&Value::Object(buffer))?;
                 }
-                let view = BytesData { buffer: memory, offset: bytes.offset, length: bytes.length, node: false, array_buffer: slot };
-                let copy = Obj::new(Some(b.uint8_array.clone()), ObjKind::Bytes(view));
+                let view = BytesData { buffer: memory, node: false, array_buffer: slot, ..bytes.clone() };
+                let copy = Obj::new(Some(b.typed_array(bytes.kind).clone()), ObjKind::Bytes(view));
                 return Ok(self.remember(o, copy));
             }
             ObjKind::DataView(view) => {
@@ -244,20 +244,24 @@ pub fn crypto_global(rt: &Rt) -> Value {
             method("randomUUID", 0, |_, _, _, _| NResult::ok(Value::from(random_uuid()))),
             method("getRandomValues", 1, |_, _, _, args| {
                 let target = arg(&args, 0);
-                let Some(view) = target.as_object().and_then(|o| o.bytes()) else {
-                    return NResult::err(type_error(format!(
-                        "crypto.getRandomValues expects a Uint8Array, received {}.",
-                        describe_value(&target)
-                    )));
+                // 2.6.4: any integer typed array.
+                let view = match target.as_object().and_then(|o| o.typed()) {
+                    Some(view) if !view.kind.is_float() => view,
+                    found => {
+                        let expected = if found.is_some() { "an integer typed array" } else { "a Uint8Array" };
+                        return NResult::err(type_error(format!(
+                            "crypto.getRandomValues expects {expected}, received {}.",
+                            describe_value(&target)
+                        )));
+                    }
                 };
                 let bytes = crate::replay::bytes(|| {
-                    let mut bytes = vec![0u8; view.length];
+                    let mut bytes = vec![0u8; view.byte_length()];
                     rand::rng().fill_bytes(&mut bytes);
                     bytes
                 });
-                for (i, b) in bytes.into_iter().enumerate() {
-                    view.set(i, b);
-                }
+                let (start, count) = (view.offset, bytes.len().min(view.byte_length()));
+                view.buffer.borrow_mut()[start..start + count].copy_from_slice(&bytes[..count]);
                 NResult::ok(target.clone())
             }),
         ],

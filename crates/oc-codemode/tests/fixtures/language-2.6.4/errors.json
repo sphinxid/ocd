@@ -6,7 +6,7 @@
    "ok": false,
    "error": {
     "kind": "ParseError",
-    "message": "SyntaxError: Unexpected token. Code must be plain JavaScript written as a program body.\n    at <program>:1:7",
+    "message": "SyntaxError: Unexpected token '='. Code must be plain JavaScript written as a program body.\n    at <program>:1:7\n\n> 1 | const = 1\n    |       ^",
     "location": {
      "line": 1,
      "column": 7
@@ -22,7 +22,7 @@
    "ok": false,
    "error": {
     "kind": "ParseError",
-    "message": "SyntaxError: Exports aren't available. Return the result instead.\n    at <program>:2:1",
+    "message": "SyntaxError: Exports aren't available. Return the result instead.\n    at <program>:2:1\n\n  1 | const x = 1\n> 2 | export { x }\n    | ^",
     "location": {
      "line": 2,
      "column": 1
@@ -35,15 +35,8 @@
   "test": "source syntax > rejects TypeScript-only syntax",
   "code": "const value: number = 1; return value",
   "result": {
-   "ok": false,
-   "error": {
-    "kind": "ParseError",
-    "message": "SyntaxError: Unexpected token. Code must be plain JavaScript written as a program body.\n    at <program>:1:12",
-    "location": {
-     "line": 1,
-     "column": 12
-    }
-   },
+   "ok": true,
+   "value": 1,
    "toolCalls": []
   }
  },
@@ -54,7 +47,7 @@
    "ok": false,
    "error": {
     "kind": "ParseError",
-    "message": "SyntaxError: Unexpected token. Code must be plain JavaScript written as a program body.\n    at <program>:3:11",
+    "message": "SyntaxError: Unexpected token '*'. Code must be plain JavaScript written as a program body.\n    at <program>:3:11\n\n  2 | const b = 2\n> 3 | return a +* b\n    |           ^",
     "location": {
      "line": 3,
      "column": 11

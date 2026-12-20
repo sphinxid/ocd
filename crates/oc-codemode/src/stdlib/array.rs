@@ -1028,9 +1028,13 @@ pub fn array_global(rt: &Rt) -> Value {
             receiver: Rc::new(|this, name| this_array(this, name)),
             length: Rc::new(|o| o.array_len()),
             get: Rc::new(array_element),
-            wrap: Rc::new(|rt, _, items| wrap(rt, items)),
+            wrap: Rc::new(|rt, _, items| Ok(wrap(rt, items))),
         },
     ));
+    // Upstream's order: `flatMap` and `toLocaleString` come after the callback methods.
+    let (mut table, last): (Vec<Method>, Vec<Method>) =
+        table.into_iter().partition(|(name, ..)| !matches!(*name, "flatMap" | "toLocaleString"));
+    table.extend(last.into_iter().rev());
     methods(&b.function, &proto, table);
     if let (Ok(Value::Object(to_string)), Ok(Value::Object(join))) = (get_str(&proto, "toString"), get_str(&proto, "join")) {
         *rt.array_text.borrow_mut() = Some((to_string, join));
@@ -1051,7 +1055,7 @@ pub struct Elements {
     pub receiver: Rc<dyn Fn(&Value, &str) -> JsResult<Obj>>,
     pub length: Rc<dyn Fn(&Obj) -> usize>,
     pub get: Rc<dyn Fn(&Obj, usize) -> Option<Value>>,
-    pub wrap: Rc<dyn Fn(&Rt, &Obj, Vec<Option<Value>>) -> Value>,
+    pub wrap: Rc<dyn Fn(&Rt, &Obj, Vec<Option<Value>>) -> JsResult<Value>>,
 }
 
 /// One callback-method call: the receiver, its accessors, and the admitted callback.
@@ -1091,7 +1095,7 @@ async fn walk_map(w: Walk) -> JsResult<Value> {
         let Some(item) = w.at(index) else { continue };
         *slot = Some(w.visit(item, index).await?);
     }
-    Ok((w.elements.wrap)(&w.rt, &w.target, values))
+    (w.elements.wrap)(&w.rt, &w.target, values)
 }
 
 async fn walk_filter(w: Walk) -> JsResult<Value> {
@@ -1103,7 +1107,7 @@ async fn walk_filter(w: Walk) -> JsResult<Value> {
             values.push(Some(item));
         }
     }
-    Ok((w.elements.wrap)(&w.rt, &w.target, values))
+    (w.elements.wrap)(&w.rt, &w.target, values)
 }
 
 async fn walk_find(w: Walk) -> JsResult<Value> {
@@ -1248,15 +1252,16 @@ pub fn callback_methods(label: &'static str, elements: Elements) -> Vec<Method> 
         })
     };
     vec![
+        // Upstream's order (2.6.4 lists a typed array's methods in it).
         iterate("map", |w| Box::pin(walk_map(w))),
         iterate("filter", |w| Box::pin(walk_filter(w))),
+        iterate("forEach", |w| Box::pin(walk_for_each(w))),
+        iterate("some", |w| Box::pin(walk_some(w))),
+        iterate("every", |w| Box::pin(walk_every(w))),
         iterate("find", |w| Box::pin(walk_find(w))),
         iterate("findIndex", |w| Box::pin(walk_find_index(w))),
         iterate("findLast", |w| Box::pin(walk_find_last(w))),
         iterate("findLastIndex", |w| Box::pin(walk_find_last_index(w))),
-        iterate("some", |w| Box::pin(walk_some(w))),
-        iterate("every", |w| Box::pin(walk_every(w))),
-        iterate("forEach", |w| Box::pin(walk_for_each(w))),
         iterate("reduce", |w| Box::pin(walk_reduce(w))),
         iterate("reduceRight", |w| Box::pin(walk_reduce_right(w))),
     ]

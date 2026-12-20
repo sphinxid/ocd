@@ -1223,19 +1223,21 @@ fn buffer_object(into: Obj, bytes: Vec<u8>) -> Value {
 }
 
 /// `Buffer.copyBytesFrom(view, offset, length)`: Node's checks on the offset and length, then a copy of that part.
-fn copy_bytes_from(bytes: &[u8], offset: &Value, length: &Value) -> JsResult<Vec<u8>> {
+fn copy_bytes_from(view: &BytesData, offset: &Value, length: &Value) -> JsResult<Vec<u8>> {
+    let (bytes, size) = (view.to_vec(), view.kind.size());
+    let count = view.length;
     let check = |value: &Value, name: &str| -> JsResult<Option<usize>> {
         if value.is_undefined() {
             return Ok(None);
         }
         integer_arg(&argument(value), name, 0.0, 9007199254740991.0).map(|n| Some(n as usize))
     };
-    let start = check(offset, "offset")?.unwrap_or(0).min(bytes.len());
+    let start = check(offset, "offset")?.unwrap_or(0).min(count);
     let end = match check(length, "length")? {
-        Some(n) => start.saturating_add(n).min(bytes.len()),
-        None => bytes.len(),
+        Some(n) => start.saturating_add(n).min(count),
+        None => count,
     };
-    Ok(bytes[start..end].to_vec())
+    Ok(bytes[start * size..end * size].to_vec())
 }
 
 /// Upstream's `coerceToNumber`, which throws for a symbol (the host's `Number(symbol)`).
@@ -1306,8 +1308,9 @@ pub fn buffer_global(rt: &Rt) -> Value {
             }),
             method("copyBytesFrom", 3, |rt, _, _, args| {
                 let view = arg(&args, 0);
-                let bytes = match &view {
-                    Value::Object(o) if o.bytes().is_some() => o.bytes().unwrap().to_vec(),
+                // 2.6.4: any typed array; the offset and length count its elements.
+                let typed = match &view {
+                    Value::Object(o) if o.typed().is_some() => o.typed().unwrap().clone(),
                     other => {
                         return NResult::err(fail(
                             ErrorType::TypeError,
@@ -1316,7 +1319,7 @@ pub fn buffer_global(rt: &Rt) -> Value {
                         ));
                     }
                 };
-                result(copy_bytes_from(&bytes, &arg(&args, 1), &arg(&args, 2)).map(|b| buffer_value(rt, b)))
+                result(copy_bytes_from(&typed, &arg(&args, 1), &arg(&args, 2)).map(|b| buffer_value(rt, b)))
             }),
             method("from", 3, |rt, _, _, args| NResult::from(make(rt.builtins.buffer.clone(), &args))),
             method("alloc", 3, |rt, _, _, args| {
