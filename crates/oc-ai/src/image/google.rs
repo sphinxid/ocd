@@ -192,10 +192,29 @@ impl ImageProtocol for GoogleImages {
                     format!("{} withheld its images (finish reasons: {})", IDENTITY.name, reasons.join(", ")),
                 ));
             }
+            // A blocked prompt is a content refusal (2.6.4, #69491).
+            let feedback = decoded.prompt_feedback.as_ref();
+            if let Some(reason) = feedback.and_then(|f| f.get("blockReason")).and_then(Value::as_str) {
+                let detail = feedback.and_then(|f| f.get("blockReasonMessage")).and_then(Value::as_str);
+                return Err(IDENTITY.content_policy(
+                    response,
+                    format!("{} blocked the request ({reason}){}", IDENTITY.name, detail.map(|m| format!(": {m}")).unwrap_or_default()),
+                ));
+            }
+            // A text-only answer is usually the model explaining why it made no image.
+            let reply = candidates
+                .iter()
+                .flat_map(|c| c.content.as_ref().map(|c| c.parts.as_slice()).unwrap_or_default())
+                .find(|p| p.thought != Some(true) && p.text.as_deref().is_some_and(|t| !t.trim().is_empty()))
+                .and_then(|p| p.text.as_deref());
             return Err(invalid(format!(
-                "{} returned no final images{}; inspect body for prompt feedback and candidate details",
+                "{} returned no final images{}{}",
                 IDENTITY.name,
-                if reasons.is_empty() { String::new() } else { format!(" (finish reasons: {})", reasons.join(", ")) }
+                if reasons.is_empty() { String::new() } else { format!(" (finish reasons: {})", reasons.join(", ")) },
+                match reply {
+                    Some(text) => format!(": {}", text.trim()),
+                    None => "; inspect body for prompt feedback and candidate details".into(),
+                }
             )));
         }
         let usage = decoded.usage_metadata.as_ref().and_then(|u| {
@@ -221,7 +240,7 @@ impl ImageProtocol for GoogleImages {
         ]);
         let mut metadata = Object::new();
         metadata.insert("google".into(), google);
-        Ok(ImageResponse { images, usage, provider_metadata: Some(metadata) })
+        Ok(ImageResponse { images, usage, provider_metadata: Some(metadata), ..Default::default() })
     }
 }
 

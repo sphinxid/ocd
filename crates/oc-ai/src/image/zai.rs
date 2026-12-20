@@ -56,10 +56,17 @@ impl ImageProtocol for ZAIImages {
     }
 
     fn unsupported(&self) -> &'static [&'static str] {
-        &["images", "n"]
+        &["images"]
     }
 
     fn body(&self, request: &ImageRequest) -> Result<MediaBody, AIError> {
+        // Z.ai has no n on the wire and returns one image, so n=1 asks for exactly what the route already does (2.6.4).
+        if let Some(n) = request.n.filter(|n| *n != 1) {
+            return Err(IDENTITY.unsupported(
+                "media.n",
+                format!("{} returns one image per request; call it once per image instead of n={n}", IDENTITY.name),
+            ));
+        }
         let size = sizing::exact(&IDENTITY, shape(request), limits(&request.model.id))?;
         let mut base = Object::new();
         base.insert("model".into(), json!(request.model.id));
@@ -98,6 +105,7 @@ impl ImageProtocol for ZAIImages {
             images: decoded.data.iter().map(|item| expiring_url(&item.url, OUTPUT_RETENTION_MS)).collect(),
             usage: None,
             provider_metadata: Some(metadata),
+            ..Default::default()
         })
     }
 }

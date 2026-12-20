@@ -22,7 +22,7 @@ type Result<T> = std::result::Result<T, ProviderConfigurationError>;
 
 /// The image entrypoints (`@opencode/ai/providers/<P>/images`).
 pub fn is_image_package(package: &str) -> bool {
-    package.strip_prefix(PREFIX).is_some_and(|n| n.ends_with("/images"))
+    package.strip_prefix(PREFIX).is_some_and(|n| n.ends_with("/images") || n.ends_with("/interactions-images"))
 }
 
 /// The decision entrypoints (`@opencode/ai/providers/<P>/decisions`).
@@ -64,8 +64,11 @@ pub fn image_model(package: &str, model_id: &str, settings: &Object) -> Option<R
         "openrouter/images" => openrouter(model_id, &mut s),
         "vercel-ai-gateway/images" => vercel(model_id, &mut s),
         "digitalocean/images" => digitalocean(model_id, &mut s),
+        "deepinfra/images" => deepinfra(model_id, &mut s),
         "google/images" => google(model_id, &mut s),
         "google-vertex/images" => vertex(model_id, &mut s),
+        "google/interactions-images" => google_interactions(model_id, &mut s),
+        "google-vertex/interactions-images" => vertex_interactions(model_id, &mut s),
         "xai/images" => simple(model_id, &mut s, &["XAI_API_KEY"], image::xai::model),
         "zai/images" => simple(model_id, &mut s, &["ZAI_API_KEY"], image::zai::model),
         "minimax/images" => simple(model_id, &mut s, &["MINIMAX_API_KEY"], image::minimax::model),
@@ -257,6 +260,20 @@ fn digitalocean(model_id: &str, s: &mut Settings) -> Result<ImageModel> {
     Ok(image::openai::model(model_id, &deployment, Some("digitalocean"), Some(po), None, None))
 }
 
+/// `DeepInfra.image` (2.6.4, #69444): OpenAI Images at DeepInfra, whose edits take each input image in an `image`
+/// field (`image[]` fails as missing).
+fn deepinfra(model_id: &str, s: &mut Settings) -> Result<ImageModel> {
+    // DeepInfra serves the OpenAI API under `/openai`, which a custom `baseURL` gets when it lacks it.
+    if let Some(Value::String(b)) = s.peek("baseURL").cloned() {
+        let root = b.trim_end_matches('/').to_string();
+        let fixed = if root.ends_with("/openai") { root } else { format!("{root}/openai") };
+        s.rest.insert("baseURL".into(), json!(fixed));
+    }
+    let deployment = standard(s, &["DEEPINFRA_API_KEY"], Some("https://api.deepinfra.com/v1/openai"));
+    let po = take_rest(s);
+    Ok(image::openai::model_with_field(model_id, &deployment, Some("deepinfra"), Some(po), None, None, "image"))
+}
+
 fn google(model_id: &str, s: &mut Settings) -> Result<ImageModel> {
     let api_key = s.string("apiKey");
     let base = s.string("baseURL");
@@ -291,6 +308,45 @@ fn vertex(model_id: &str, s: &mut Settings) -> Result<ImageModel> {
     };
     let deployment = Deployment::new(auth, Some(base), headers, body);
     Ok(image::google::model(model_id, &deployment, Some(take_rest(s))))
+}
+
+/// `Google.image(id, {api: "interactions-images"})` (2.6.4, #69944): image models on the Interactions API.
+fn google_interactions(model_id: &str, s: &mut Settings) -> Result<ImageModel> {
+    let api_key = s.string("apiKey");
+    let base = s.string("baseURL");
+    let headers = s.headers();
+    let body = s.body();
+    let credential = super::google_credential(api_key);
+    let deployment = Deployment::new(auth::header("x-goog-api-key", credential), base, headers, body);
+    Ok(image::google_interactions::model(model_id, &deployment, "google", "google", Some(take_rest(s))))
+}
+
+/// `GoogleVertex.image(id, {api: "interactions-images"})`: the Interactions base URL of the language API (Express
+/// Mode keys on the global host, otherwise the project's region), `vertex` metadata.
+fn vertex_interactions(model_id: &str, s: &mut Settings) -> Result<ImageModel> {
+    let access_token = s.string("accessToken");
+    let api_key = s.string("apiKey");
+    let base = s.string("baseURL");
+    let body = s.body();
+    let headers = s.headers();
+    let location = s.string("location");
+    let project = s.string("project");
+    if api_key.is_some() && access_token.is_some() {
+        return Err(ProviderConfigurationError::new("google-vertex", "Google Vertex apiKey cannot be combined with accessToken or auth"));
+    }
+    let key = gemini::vertex_api_key(api_key.as_deref(), access_token.as_deref(), false, project.as_deref(), location.as_deref())?;
+    let location = gemini::vertex_location(location.as_deref());
+    let project = gemini::vertex_project(project.as_deref());
+    let base = match base {
+        Some(b) => b,
+        None => crate::protocols::google_interactions::vertex_base_url(&location, project.clone(), key.is_some())?,
+    };
+    let auth = match key {
+        Some(k) => auth::header("x-goog-api-key", Credential::value(k)),
+        None => gemini::vertex_oauth(access_token.as_deref(), project),
+    };
+    let deployment = Deployment::new(auth, Some(base), headers, body);
+    Ok(image::google_interactions::model(model_id, &deployment, "google-vertex", "vertex", Some(take_rest(s))))
 }
 
 fn meta(model_id: &str, s: &mut Settings) -> Result<ImageModel> {
@@ -393,6 +449,10 @@ pub fn video_model(package: &str, model_id: &str, settings: &Object) -> Option<R
             // H3 is under /v2 and Hailuo under /v1, so video drops the version a shared `baseURL` carries.
             deployment.base_url = deployment.base_url.map(|b| video::minimax::video_base_url(&b));
             video::minimax::model(model_id, &deployment, Some(take_rest(&mut s)))
+        }
+        "meta/videos" => {
+            let deployment = video_deployment(&mut s, bearer_env("META_API_KEY"));
+            video::meta::model(model_id, &deployment, Some(take_rest(&mut s)))
         }
         "openrouter/videos" => {
             let deployment = video_deployment(&mut s, bearer_env("OPENROUTER_API_KEY"));

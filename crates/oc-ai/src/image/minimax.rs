@@ -208,7 +208,7 @@ impl ImageProtocol for MiniMaxImages {
         }
         let mut metadata = Object::new();
         metadata.insert("minimax".into(), Value::Object(minimax));
-        Ok(ImageResponse { images, usage: None, provider_metadata: Some(metadata) })
+        Ok(ImageResponse { images, usage: None, provider_metadata: Some(metadata), ..Default::default() })
     }
 }
 

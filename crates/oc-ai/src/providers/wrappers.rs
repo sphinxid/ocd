@@ -212,7 +212,7 @@ impl Protocol for OpenRouter {
         let replay = request.compat().reasoning_field.as_deref() == Some("reasoning_content");
         let body = body_fields(
             request,
-            &ChatOptions { cache_control: true, assistant: Some(Arc::new(openrouter_assistant)), replay_reasoning_details: replay },
+            &ChatOptions { cache_control: true, assistant: Some(Arc::new(openrouter_assistant)), replay_reasoning_details: replay, ..Default::default() },
         )?;
         let po = request.provider_options.clone().unwrap_or_default();
         // Untyped options are sent as written by `with_native` (2.6.4, #69839).

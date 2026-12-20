@@ -44,6 +44,8 @@ pub struct ChatOptions {
     /// Replay `reasoning_details` even when the model declares another scalar reasoning field (OpenRouter with
     /// `reasoning_content`, 2.6.4 #71261).
     pub replay_reasoning_details: bool,
+    /// Send inline audio as a data URL rather than bare base64 (Alibaba, 2.6.4 #70699).
+    pub audio_data_url: bool,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -120,6 +122,7 @@ struct Lowering<'a> {
     model_lower: String,
     mistral: bool,
     replay_reasoning_details: bool,
+    audio_data_url: bool,
     request: &'a LLMRequest,
 }
 
@@ -157,8 +160,15 @@ fn text_content(text: &str, cc: Option<Value>) -> Value {
     Value::Object(o)
 }
 
-fn lower_media(part: &MediaPart) -> Result<Value, AIError> {
+fn lower_media(part: &MediaPart, audio_data_url: bool) -> Result<Value, AIError> {
     let media_type = part.media.media_type();
+    // Inline audio goes as `input_audio` with Chat's format name (2.6.4, #70699).
+    if part.media.kind() == crate::media::MediaKind::Audio {
+        let inline = shared::require_inline_media(NAME, &part.media)?;
+        let format = audio_format(&inline.mime);
+        let data = if audio_data_url { inline.data_url } else { inline.base64 };
+        return Ok(json!({"type": "input_audio", "input_audio": {"data": data, "format": format}}));
+    }
     if media_type.to_lowercase() == "application/pdf" {
         let inline = shared::require_inline_media(NAME, &part.media)?;
         return Ok(json!({"type": "file", "file": {"filename": part.filename.clone().unwrap_or_else(|| "document.pdf".into()), "file_data": inline.data_url}}));
@@ -175,6 +185,18 @@ fn lower_media(part: &MediaPart) -> Result<Value, AIError> {
         return Ok(json!({"type": "video_url", "video_url": {"url": url}}));
     }
     Ok(json!({"type": "image_url", "image_url": {"url": url}}))
+}
+
+/// Chat uses format names, not MIME types. Compatible hosts accept additional formats beyond WAV and MP3.
+fn audio_format(mime: &str) -> String {
+    let rest = mime.get("audio/".len()..).unwrap_or("");
+    let subtype = rest.split(';').next().unwrap_or("").trim();
+    let subtype = subtype.strip_prefix("x-").unwrap_or(subtype);
+    match subtype {
+        "mpeg" => "mp3".into(),
+        "wave" | "vnd.wave" => "wav".into(),
+        other => other.into(),
+    }
 }
 
 fn is_kimi_detail(detail: &Value) -> bool {
@@ -269,7 +291,7 @@ fn lower_user(message: &Message, l: &mut Lowering) -> Result<Value, AIError> {
                 let cc = l.cache(t.cache.as_ref());
                 content.push(text_content(&t.text, cc));
             }
-            ContentPart::Media(m) => content.push(lower_media(m)?),
+            ContentPart::Media(m) => content.push(lower_media(m, l.audio_data_url)?),
             _ => return Err(unsupported_content(NAME, Role::User, &["text", "media"])),
         }
     }
@@ -407,7 +429,7 @@ fn lower_tool_messages(message: &Message, l: &mut Lowering) -> Result<(Vec<Value
                 // Image, video and audio parts have no wire filename field, so a hoisted attachment is labelled
                 // with its name (2.6.4, #72418); PDFs already carry `file.filename`.
                 for (uri, mime, name) in files {
-                    let lowered = lower_media(&tool_file_media(uri, mime, name))?;
+                    let lowered = lower_media(&tool_file_media(uri, mime, name), l.audio_data_url)?;
                     if let Some(name) = name.filter(|n| !n.is_empty())
                         && lowered.get("type").and_then(Value::as_str) != Some("file")
                     {
@@ -615,6 +637,7 @@ pub fn body_fields(request: &LLMRequest, opts: &ChatOptions) -> Result<Fields, A
         custom: freeform::tools(request),
         mistral: MISTRAL_FAMILIES.iter().any(|f| model_lower.contains(f)),
         replay_reasoning_details: opts.replay_reasoning_details,
+        audio_data_url: opts.audio_data_url,
         model_lower,
         request,
     };

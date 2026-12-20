@@ -26,6 +26,7 @@ const STATUS: &[(&str, State)] = &[
     ("succeeded", State::Completed),
     ("failed", State::Failed),
     ("cancelled", State::Cancelled),
+    ("expired", State::Expired),
 ];
 
 

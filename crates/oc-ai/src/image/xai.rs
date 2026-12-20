@@ -83,8 +83,18 @@ impl ImageProtocol for XAIImages {
     fn decode(&self, response: &MediaResponse, _request: &ImageRequest, _body: &MediaBody) -> Result<ImageResponse, AIError> {
         let decoded: Document = IDENTITY.decode_json(response)?;
         let invalid = |message: String| IDENTITY.invalid(response, message);
+        // xAI marks an image it withheld for moderation with `respect_moderation: false`. The rest of the batch is
+        // returned, with a warning naming the withheld ones (2.6.4, #69491).
+        let withheld: Vec<usize> =
+            decoded.data.iter().enumerate().filter(|(_, item)| item.respect_moderation == Some(false)).map(|(i, _)| i + 1).collect();
+        if !decoded.data.is_empty() && withheld.len() == decoded.data.len() {
+            return Err(IDENTITY.content_policy(response, format!("{} withheld every image for content moderation", IDENTITY.name)));
+        }
         let mut images = vec![];
         for (index, item) in decoded.data.iter().enumerate() {
+            if item.respect_moderation == Some(false) {
+                continue;
+            }
             let mut asset = input::image_output(
                 &invalid,
                 &format!("{} result {index}", IDENTITY.name),
@@ -112,7 +122,16 @@ impl ImageProtocol for XAIImages {
             out.insert("xai".into(), json!({ "usage": u }));
             out
         });
-        Ok(ImageResponse { images, usage: None, provider_metadata })
+        let warnings = (!withheld.is_empty()).then(|| {
+            let list = match withheld.as_slice() {
+                [one] => one.to_string(),
+                [rest @ .., last] => format!("{} and {last}", rest.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")),
+                [] => String::new(),
+            };
+            let (noun, verb) = if withheld.len() == 1 { ("Image", "was") } else { ("Images", "were") };
+            vec![format!("{noun} {list} of {} {verb} withheld by xAI moderation", decoded.data.len())]
+        });
+        Ok(ImageResponse { images, usage: None, provider_metadata, warnings, ..Default::default() })
     }
 }
 
@@ -126,6 +145,8 @@ struct Item {
     revised_prompt: Option<String>,
     #[serde(default)]
     mime_type: Option<String>,
+    #[serde(default)]
+    respect_moderation: Option<bool>,
 }
 
 #[derive(Deserialize)]

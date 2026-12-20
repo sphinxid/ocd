@@ -28,6 +28,8 @@ const LEADER: &str = "video-leader";
 const TTL_MS: i64 = 60 * 1000;
 
 /// `Generate.VideoErrorReason`.
+/// Download failures worth another try (`RETRYABLE`).
+const RETRYABLE: [&str; 3] = ["provider", "overloaded", "rate_limit"];
 pub const REASONS: [&str; 4] = ["failed", "cancelled", "expired", "unknown"];
 
 /// `StartOptions.sessionID` and `.name` (2.4.5): the session and file name a job's video blobs are labelled with;
@@ -369,27 +371,34 @@ impl VideoGeneration {
     }
 
     /// All or nothing: a job never reports only some of its videos.
-    async fn download(&self, job: &Record) -> Result<Vec<String>, String> {
-        let engine = self.engine().ok_or("The server is shutting down")?;
+    /// The finished videos as blobs. A failure says whether another try could succeed: only a provider request
+    /// error of reason `provider`, `overloaded` or `rate_limit` is worth one (2.6.4, #69491); a refused or invalid
+    /// request fails the same way again.
+    async fn download(&self, job: &Record) -> Result<Vec<String>, (String, bool)> {
+        fn failure(error: GenerateError) -> (String, bool) {
+            let retryable = matches!(&error, GenerateError::ProviderRequest { reason, .. } if RETRYABLE.contains(reason));
+            (error.to_string(), retryable)
+        }
+        let engine = self.engine().ok_or(("The server is shutting down".to_string(), false))?;
         let store = crate::blob::Store::new(engine.app.db.clone(), engine.app.global.data.clone());
         let remote = job.remote.clone().unwrap_or_default();
-        let videos = engine.generate_video_result(&job.location.directory, &job.model, &remote).await.map_err(|e| e.to_string())?;
+        let videos = engine.generate_video_result(&job.location.directory, &job.model, &remote).await.map_err(failure)?;
         let mut written: Vec<String> = vec![];
         for (index, video) in videos.iter().enumerate() {
             let result = async {
-                let stream = engine.generate_video_open(&job.model, video).await.map_err(|e| e.to_string())?;
+                let stream = engine.generate_video_open(&job.model, video).await.map_err(failure)?;
                 let options = crate::blob::WriteOptions {
                     session_id: job.session_id.clone(),
                     name: job.name.as_deref().map(|name| oc_tools::tools::video_generate::video_path(name, index)),
                     mime: None,
                 };
                 let info = store.write(stream, options).await.map_err(|e| match e {
-                    crate::blob::WriteError::Stream(e) => e.to_string(),
-                    crate::blob::WriteError::Unavailable(m) => m,
+                    crate::blob::WriteError::Stream(e) => failure(e),
+                    crate::blob::WriteError::Unavailable(m) => (m, false),
                 })?;
                 written.push(info.id.clone());
                 if info.bytes == 0 {
-                    return Err("The provider returned an empty video".to_string());
+                    return Err(("The provider returned an empty video".to_string(), true));
                 }
                 Ok(())
             }
@@ -439,16 +448,16 @@ impl VideoGeneration {
                 self.finish(id, job, Outcome::Error { reason, error }).await;
             }
             VideoStatus::Completed => {
-                // Two retries, exponential from 1 second.
+                // Two retries, exponential from 1 second, of a failure another try could fix.
                 let mut attempt = 0;
                 let outcome = loop {
                     match self.download(job).await {
                         Ok(written) => break Outcome::Completed(written),
-                        Err(_) if attempt < 2 => {
+                        Err((_, true)) if attempt < 2 => {
                             tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
                             attempt += 1;
                         }
-                        Err(error) => break Outcome::Error { reason: "failed".into(), error },
+                        Err((error, _)) => break Outcome::Error { reason: "failed".into(), error },
                     }
                 };
                 self.finish(id, job, outcome).await;

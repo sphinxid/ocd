@@ -66,6 +66,11 @@ fn input_mcp(item: &Value) -> Value {
 }
 
 fn image_result(route: &str, item: &Value) -> Result<ToolResultValue, AIError> {
+    // The item is checked before decoding (2.6.4, #70192): `result` and `output_format` are strings or null.
+    let string_or_null = |key: &str| item.get(key).is_none_or(|v| v.is_string() || v.is_null());
+    if !item.is_object() || !string_or_null("result") || !string_or_null("output_format") {
+        return Err(AIError::invalid_output(route, "OpenAI Responses returned a malformed image_generation_call item").with_body(crate::json::encode(item)));
+    }
     if let Some(result) = item.get("result").and_then(Value::as_str).filter(|s| !s.is_empty()) {
         base64::engine::general_purpose::STANDARD
             .decode(result)
@@ -108,8 +113,25 @@ pub fn adapter() -> Adapter {
             hosted("mcp_call", "mcp", input_mcp),
         ],
         meta: false,
-        lower_media: None,
+        lower_media: Some(lower_audio),
     }
+}
+
+/// Inline audio goes as an `input_audio` data URL; headerless PCM also needs its sample rate (2.6.4, #70188).
+fn lower_audio(part: &MediaPart) -> Option<Value> {
+    if part.media.kind() != crate::media::MediaKind::Audio {
+        return None;
+    }
+    let inline = part.media.inline()?;
+    if inline.mime != "audio/pcm" {
+        return Some(json!({"type": "input_audio", "audio_url": inline.data_url}));
+    }
+    let mut format = crate::json::Object::new();
+    format.insert("type".into(), json!("audio/pcm"));
+    if let Some(rate) = part.media.info.as_ref().and_then(|i| i.sample_rate) {
+        format.insert("sample_rate".into(), crate::json::num(rate));
+    }
+    Some(json!({"type": "input_audio", "audio_url": inline.data_url, "format": format}))
 }
 
 static GPT_MAJOR: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(?:^|/)gpt-(\d+)(?:\.\d+)?(?:-|$)").unwrap());

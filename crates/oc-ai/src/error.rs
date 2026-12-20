@@ -504,6 +504,8 @@ const CONTENT_POLICY_CODES: &[&str] = &[
     "refusal",
     "datainspectionfailed",
     "moderation_blocked",
+    // xAI Imagine's answer to a poll of a video its moderation rejected (2.6.4, #69488).
+    "imagine:content-moderated",
     // Gemini Decisions rejects blocked input with these `error.code` strings on a 400.
     "safety",
     "prohibited_content",
@@ -538,7 +540,7 @@ fn quota_text(text: &str) -> bool {
         || LIMIT_EXHAUSTED_TEXT.find_iter(text).any(|m| !RATE_BEFORE.is_match(&text[..m.start()]))
 }
 static CONTENT_POLICY_TEXT: Lazy<Regex> = Lazy::new(|| {
-    re(r"(?i)violating our usage policy|blocked by content filtering policy|content[-_\s]?policy|rejected (?:as a result of our|by the) safety system|detected potentially unsafe or sensitive content|rejected in accordance with our terms of use")
+    re(r"(?i)violating our usage policy|blocked by content filtering policy|content[-_\s]?policy|rejected (?:as a result of our|by the) safety system|detected potentially unsafe or sensitive content|rejected in accordance with our terms of use|contains sensitive content")
 });
 // Anthropic: "messages.1.content.0: Invalid `signature` in `thinking` block".
 static THINKING_SIGNATURE_TEXT: Lazy<Regex> = Lazy::new(|| re(r"(?i)invalid \W?signature\W? in \W?thinking\W? block"));

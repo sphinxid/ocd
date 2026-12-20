@@ -130,8 +130,12 @@ impl VideoProtocol for OpenRouterVideo {
 
     fn decode_start(&self, response: &MediaResponse) -> Result<String, AIError> {
         let value = decode_doc(&IDENTITY, response, |v| v.get("id").is_some_and(Value::is_string) && null_or(v, "status", Value::is_string))?;
-        // A status the table doesn't know fails the start (2.5.1, #69276).
-        job_status(&IDENTITY, response, STATUS, value["status"].as_str().unwrap_or("pending"), || failed(response, None))?;
+        // OpenRouter has already started (and charges for) a job it gave an ID, so a status the table doesn't know
+        // keeps the ID; the next status read decides (2.6.4, #70194).
+        let raw = value["status"].as_str().unwrap_or("pending");
+        if STATUS.iter().any(|(k, _)| *k == raw) {
+            job_status(&IDENTITY, response, STATUS, raw, || failed(response, None))?;
+        }
         Ok(value["id"].as_str().unwrap_or_default().to_string())
     }
 

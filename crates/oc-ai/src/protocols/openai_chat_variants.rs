@@ -161,7 +161,7 @@ impl Protocol for AlibabaChat {
             .po("searchOptions")
             .map(|v| pick(v, &[("forced_search", is_bool), ("search_strategy", is_str), ("enable_search_extension", is_bool)], R, "searchOptions"))
             .transpose()?;
-        let mut f = body_fields(request, &ChatOptions { cache_control: true, ..Default::default() })?;
+        let mut f = body_fields(request, &ChatOptions { cache_control: true, audio_data_url: true, ..Default::default() })?;
         let max_tokens = request.generation.as_ref().and_then(|g| g.max_tokens);
         f.insert("enable_thinking".into(), enable_thinking);
         f.insert(

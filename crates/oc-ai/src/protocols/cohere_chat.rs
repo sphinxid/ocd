@@ -21,6 +21,17 @@ fn invalid_option() -> AIError {
     AIError::invalid_request("Invalid Cohere Chat provider option `thinking`")
 }
 
+fn lower_image(media: &crate::media::MediaAsset) -> Result<Value, AIError> {
+    if media.kind() != crate::media::MediaKind::Image {
+        return Err(AIError::invalid_request(format!("Cohere Chat does not support media type {}", media.media_type())));
+    }
+    let url = match media.url_value() {
+        Some(u) => u.to_string(),
+        None => shared::require_inline_media(NAME, media)?.data_url,
+    };
+    Ok(json!({"type": "image_url", "image_url": {"url": url}}))
+}
+
 pub fn body(request: &LLMRequest) -> Result<Value, AIError> {
     // Upstream `Protocol.make` flattens tool namespaces once before `body.from` for protocols without native ones.
     let flat_request = shared::flatten_request(request);
@@ -62,12 +73,23 @@ pub fn body(request: &LLMRequest) -> Result<Value, AIError> {
                     let ContentPart::ToolResult(r) = part else {
                         return Err(unsupported_content(NAME, Role::Tool, &["tool-result"]));
                     };
-                    if let ToolResultValue::Content(items) = &r.result {
-                        if items.iter().any(|i| matches!(i, ToolContent::File { .. })) {
-                            return Err(AIError::invalid_request("Cohere Chat does not support file content in tool results"));
+                    let items = match &r.result {
+                        ToolResultValue::Content(items) if items.iter().any(|i| matches!(i, ToolContent::File { .. })) => items,
+                        _ => {
+                            messages.push(json!({"role": "tool", "tool_call_id": r.id, "content": tool_result_text(&r.result)}));
+                            continue;
                         }
+                    };
+                    // Command A+ accepts image_url in tool messages, even though the v2 schema only lists text and
+                    // documents (2.6.4, #70718).
+                    let mut content = vec![];
+                    for item in items {
+                        content.push(match item {
+                            ToolContent::Text { text } => json!({"type": "text", "text": text}),
+                            ToolContent::File { uri, mime, name } => lower_image(&shared::tool_file_media(uri, mime, name.as_deref()).media)?,
+                        });
                     }
-                    messages.push(json!({"role": "tool", "tool_call_id": r.id, "content": tool_result_text(&r.result)}));
+                    messages.push(json!({"role": "tool", "tool_call_id": r.id, "content": content}));
                 }
             }
             Role::User | Role::Assistant => {
@@ -88,13 +110,7 @@ pub fn body(request: &LLMRequest) -> Result<Value, AIError> {
                         ContentPart::ToolCall(c) if message.role == Role::Assistant => {
                             calls.push(json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": encode(&if c.input.is_null() { json!({}) } else { c.input.clone() })}}));
                         }
-                        ContentPart::Media(m) if message.role == Role::User && m.media.media_type().starts_with("image/") => {
-                            let url = match m.media.url_value() {
-                                Some(u) => u.to_string(),
-                                None => shared::require_inline_media(NAME, &m.media)?.data_url,
-                            };
-                            content.push(json!({"type": "image_url", "image_url": {"url": url}}));
-                        }
+                        ContentPart::Media(m) if message.role == Role::User => content.push(lower_image(&m.media)?),
                         _ => {
                             let types: &[&str] = if message.role == Role::User { &["text", "media"] } else { &["text", "reasoning", "tool-call"] };
                             return Err(unsupported_content(NAME, message.role, types));

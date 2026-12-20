@@ -146,6 +146,21 @@ async fn hosted_tools_and_errors() {
     assert!(out.last().unwrap().as_ref().unwrap_err().is_context_overflow());
 }
 
+// openai-responses.test.ts: "fails with AIError instead of dying on a malformed image_generation_call result" (2.6.4,
+// #70192).
+#[tokio::test]
+async fn fails_on_a_malformed_image_generation_call_result() {
+    let req = LLMRequest::new(model("gpt-5"));
+    let sse = concat!(
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"image_generation_call\",\"id\":\"ig_bad\",\"status\":\"completed\",\"result\":{\"b64_json\":\"aGk=\"}}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{}}\n\n",
+    );
+    let out = decode(&req, sse.as_bytes());
+    let error = out.iter().find_map(|e| e.as_ref().err()).expect("an error event");
+    assert_eq!(error.tag(), "InvalidProviderOutput");
+    assert!(error.message.contains("malformed image_generation_call"), "{}", error.message);
+}
+
 #[tokio::test]
 async fn effort_updates_freeze_top_level_effort() {
     let mut req = LLMRequest::new(model("gpt-6")).prompt("a");

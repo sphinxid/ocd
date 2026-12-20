@@ -132,15 +132,20 @@ fn reference(asset: &MediaAsset, provider: &str) -> Result<Value, AIError> {
     })
 }
 
-/// The OpenAI Images protocol with a host's sizing and image input.
+/// The multipart field each uploaded edit image goes in: OpenAI's `image[]`, or `image` for hosts that take only that
+/// (2.6.4, #69444).
+pub type ImageField = &'static str;
+
+/// The OpenAI Images protocol with a host's sizing, image input and upload field.
 pub struct OpenAIImages {
     pub sizing: Sizing,
     pub image_input: ImageInput,
+    pub image_field: ImageField,
 }
 
 impl OpenAIImages {
     pub const fn new(sizing: Sizing, image_input: ImageInput) -> Self {
-        Self { sizing, image_input }
+        Self { sizing, image_input, image_field: "image[]" }
     }
 }
 
@@ -157,6 +162,10 @@ impl ImageProtocol for OpenAIImages {
         }
         if mask.is_some() && images.is_empty() {
             return Err(invalid_request("An OpenAI image mask requires at least one input image"));
+        }
+        // A single upload field keeps only one of several images (FastAPI reads the last), so the rest would be dropped.
+        if self.image_field == "image" && images.len() > 1 {
+            return Err(IDENTITY.unsupported("media.images", format!("{} image edits take one input image", request.model.provider)));
         }
         if request.option("size").is_some() && sizing::is_requested(shape(request)) {
             return Err(invalid_request("OpenAI providerOptions.size replaces aspect and resolution; set one or the other"));
@@ -200,7 +209,7 @@ impl ImageProtocol for OpenAIImages {
             append_fields(&mut form, base.as_object().unwrap(), Some(&fields), RESERVED_FORM_FIELDS, None);
             for (index, image) in images.iter().enumerate() {
                 let data = input::inline_bytes(&IDENTITY.id, image)?;
-                form.append_file("image[]", data, image.media_type(), format!("image-{index}"));
+                form.append_file(self.image_field, data, image.media_type(), format!("image-{index}"));
             }
             if let Some(mask) = &mask {
                 let data = input::inline_bytes(&IDENTITY.id, mask)?;
@@ -272,7 +281,7 @@ impl ImageProtocol for OpenAIImages {
         }
         let mut metadata = Object::new();
         metadata.insert(provider, Value::Object(settings));
-        Ok(ImageResponse { images, usage, provider_metadata: Some(metadata) })
+        Ok(ImageResponse { images, usage, provider_metadata: Some(metadata), ..Default::default() })
     }
 }
 
@@ -335,8 +344,22 @@ pub fn model(
     sizing: Option<Sizing>,
     image_input: Option<ImageInput>,
 ) -> super::ImageModel {
+    model_with_field(id, deployment, provider, provider_options, sizing, image_input, "image[]")
+}
+
+/// [`model`] for a host whose edits upload each image in `image_field`.
+pub fn model_with_field(
+    id: &str,
+    deployment: &Deployment,
+    provider: Option<&str>,
+    provider_options: Option<Object>,
+    sizing: Option<Sizing>,
+    image_input: Option<ImageInput>,
+    image_field: ImageField,
+) -> super::ImageModel {
     let image_input = image_input.unwrap_or(ImageInput::Edits);
-    let protocol: Arc<dyn ImageProtocol> = Arc::new(OpenAIImages::new(sizing.unwrap_or(pixel_size), image_input));
+    let protocol: Arc<dyn ImageProtocol> =
+        Arc::new(OpenAIImages { image_field, ..OpenAIImages::new(sizing.unwrap_or(pixel_size), image_input) });
     let path = MediaPath::Dynamic(Arc::new(move |request: &ImageRequest| {
         if image_input != ImageInput::References && !request.images.is_empty() { EDIT_PATH.to_string() } else { PATH.to_string() }
     }));

@@ -193,9 +193,11 @@ fn modality_name(kind: MediaKind) -> &'static str {
 /// xAI rejects any other image type (e.g. GIF) with invalid_image, and the stored image would fail every later turn.
 const XAI_IMAGE_MIMES: [&str; 3] = ["image/png", "image/jpeg", "image/webp"];
 
-/// Only Gemini's protocols carry audio and video; other protocols reject them, even for a model that lists the
-/// modality (e.g. a Gemini model behind an OpenAI Chat-compatible route).
-const AUDIO_VIDEO_APIS: [&str; 2] = ["generate-content", "interactions"];
+/// Which APIs can carry audio and video at all; whether a model accepts them comes from its input modalities. Other
+/// APIs reject them, even for a model that lists the modality (e.g. a Gemini model behind an OpenAI Chat-compatible
+/// route). Responses carries audio since 2.6.4 (#70188).
+const AUDIO_APIS: [&str; 3] = ["generate-content", "interactions", "responses"];
+const VIDEO_APIS: [&str; 2] = ["generate-content", "interactions"];
 
 /// What `replaceMedia`'s callback does with an item: replace it with text, or relabel it.
 enum MediaUpdate {
@@ -257,7 +259,11 @@ fn unsupported_media(media: &MediaItem, capabilities_input: &[String], provider:
     }
     let name = modality_name(md);
     let unsupported = if !capabilities_input.iter().any(|c| c.starts_with(name))
-        || (matches!(md, MediaKind::Audio | MediaKind::Video) && api.is_some_and(|api| !AUDIO_VIDEO_APIS.contains(&api)))
+        || match md {
+            MediaKind::Audio => api.is_some_and(|api| !AUDIO_APIS.contains(&api)),
+            MediaKind::Video => api.is_some_and(|api| !VIDEO_APIS.contains(&api)),
+            _ => false,
+        }
     {
         Some(name.to_string())
     } else if provider == "xai" && md == MediaKind::Image && !XAI_IMAGE_MIMES.contains(&mime.as_str()) {
@@ -777,6 +783,29 @@ mod tests {
         assert_eq!(
             values(&sent[0].content[0])[1],
             text("ERROR: Cannot read \"clip.m4a\" (this model does not support audio input). Inform the user.")
+        );
+    }
+
+    /// session-model-request.test.ts (2.6.4, #70188): "carries audio but not video on Responses, as the model's
+    /// modalities allow".
+    #[test]
+    fn carries_audio_but_not_video_on_responses() {
+        let audio = vec![Message::user(vec![media("AAAA", "audio/wav", "clip.wav")])];
+        let video = vec![Message::user(vec![media("AAAA", "video/mp4", "clip.mp4")])];
+        let mut sent = audio.clone();
+        unsupported_parts(&mut sent, &caps(&["text", "audio/wav"]), "openai", Some("responses"));
+        assert_eq!(sent, audio);
+        let mut refused = audio.clone();
+        unsupported_parts(&mut refused, &caps(&["text", "image"]), "openai", Some("responses"));
+        assert_eq!(
+            refused[0].content,
+            vec![ContentPart::text("ERROR: Cannot read \"clip.wav\" (this model does not support audio input). Inform the user.")]
+        );
+        let mut refused = video.clone();
+        unsupported_parts(&mut refused, &caps(&["text", "video"]), "openai", Some("responses"));
+        assert_eq!(
+            refused[0].content,
+            vec![ContentPart::text("ERROR: Cannot read \"clip.mp4\" (this model does not support video input). Inform the user.")]
         );
     }
 

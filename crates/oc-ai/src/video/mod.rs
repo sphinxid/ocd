@@ -7,6 +7,7 @@
 //! transient failures; a submit or cancel never does.
 
 pub mod google;
+pub mod meta;
 pub mod minimax;
 pub mod openrouter;
 pub mod seedance;
@@ -142,6 +143,8 @@ pub fn failure(table: &[(&str, Failure)], code: Option<&str>) -> Failure {
 pub enum VideoUsage {
     Tokens(TokenUsage),
     Seconds(f64),
+    /// Seconds of video in and out, input images, and the USD a host reported it charged (Meta Video, 2.6.4).
+    Metered { input_seconds: Option<f64>, output_seconds: Option<f64>, input_images: Option<f64>, cost: Option<f64> },
 }
 
 /// One finished video, with the headers a download of a `url` source sends (`Media.url(url, {headers})`).
@@ -273,6 +276,15 @@ pub trait VideoProtocol: Send + Sync {
     }
 }
 
+/// What a job's follow-up calls (status, result, cancel, downloads) are addressed and authenticated with: the route's
+/// base URL and fixed query, and its auth. Image and video jobs share it.
+#[derive(Clone)]
+pub struct JobRoute {
+    pub base_url: Option<String>,
+    pub query: IndexMap<String, String>,
+    pub auth: Arc<dyn Auth>,
+}
+
 /// A protocol composed with one deployment (`MediaRoute.queued`).
 pub struct VideoRoute {
     pub protocol: Arc<dyn VideoProtocol>,
@@ -379,14 +391,20 @@ fn exchange(model: &VideoModel) -> Option<HttpOptions> {
     HttpOptions::merge(&[route_http.as_ref(), model.http.as_ref()])
 }
 
-fn base_url(route: &VideoRoute, path: &str) -> Result<url::Url, AIError> {
-    let base = route.endpoint.base_url.as_deref().unwrap_or("").trim_end_matches('/');
+impl VideoRoute {
+    pub fn job(&self) -> JobRoute {
+        JobRoute { base_url: self.endpoint.base_url.clone(), query: self.endpoint.query.clone(), auth: self.auth.clone() }
+    }
+}
+
+fn base_url(route: &JobRoute, path: &str) -> Result<url::Url, AIError> {
+    let base = route.base_url.as_deref().unwrap_or("").trim_end_matches('/');
     url::Url::parse(&format!("{base}{path}")).map_err(|_| AIError::invalid_request(format!("Invalid URL: {base}{path}")))
 }
 
 /// A bodiless follow-up call (status, result, cancel) with the same auth and headers as the submit. Provider-issued
 /// absolute URLs are used as-is; everything else resolves against the base.
-async fn call(client: &reqwest::Client, route: &VideoRoute, method: &'static str, path: &str, http: Option<&HttpOptions>) -> Result<MediaResponse, AIError> {
+pub(crate) async fn call(client: &reqwest::Client, route: &JobRoute, method: &'static str, path: &str, http: Option<&HttpOptions>) -> Result<MediaResponse, AIError> {
     let absolute = path.len() >= 7 && (path[..7].eq_ignore_ascii_case("http://") || path.len() >= 8 && path[..8].eq_ignore_ascii_case("https://"));
     let mut url = if absolute {
         url::Url::parse(path).map_err(|_| AIError::invalid_request(format!("Invalid URL: {path}")))?
@@ -394,9 +412,9 @@ async fn call(client: &reqwest::Client, route: &VideoRoute, method: &'static str
         base_url(route, path)?
     };
     media::with_query(&mut url, media::string_query(http.and_then(|h| h.query.as_ref())).as_ref());
-    if !route.endpoint.query.is_empty() {
+    if !route.query.is_empty() {
         let mut pairs: Vec<(String, String)> = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
-        for (k, v) in &route.endpoint.query {
+        for (k, v) in &route.query {
             pairs.retain(|(key, _)| key != k);
             pairs.push((k.clone(), v.clone()));
         }
@@ -435,7 +453,7 @@ pub fn read_retry_delay(attempt: u32, error: &AIError) -> Duration {
 }
 
 /// A GET that retries transient failures (`READ_RETRY`, `while: isRetryable`), at most 8 times.
-async fn get(client: &reqwest::Client, route: &VideoRoute, path: &str, http: Option<&HttpOptions>) -> Result<MediaResponse, AIError> {
+pub(crate) async fn get(client: &reqwest::Client, route: &JobRoute, path: &str, http: Option<&HttpOptions>) -> Result<MediaResponse, AIError> {
     let mut attempt = 0;
     loop {
         match call(client, route, "GET", path, http).await {
@@ -453,15 +471,22 @@ async fn get(client: &reqwest::Client, route: &VideoRoute, path: &str, http: Opt
 /// headers, and the credentials a download from the provider's host needs.
 pub struct PollContext<'a> {
     pub token: &'a str,
-    client: &'a reqwest::Client,
-    route: &'a VideoRoute,
-    http: Option<&'a HttpOptions>,
+    /// The polling model's provider, for protocols one API serves under several providers (metadata keys, refs).
+    pub provider: &'a str,
+    pub(crate) client: &'a reqwest::Client,
+    pub(crate) route: &'a JobRoute,
+    pub(crate) http: Option<&'a HttpOptions>,
 }
 
 impl PollContext<'_> {
     /// A further GET, retried like the poll itself (MiniMax v1's file lookup).
     pub async fn get(&self, path: &str) -> Result<MediaResponse, AIError> {
         get(self.client, self.route, path, self.http).await
+    }
+
+    /// The absolute URL of `path` on the route's base URL, for results a provider serves at a path it doesn't return.
+    pub fn url(&self, path: &str) -> Result<String, AIError> {
+        base_url(self.route, path).map(|u| u.to_string())
     }
 
     /// The headers a GET of `url` sends (deployment headers plus auth), for result URLs that only download with the
@@ -482,7 +507,7 @@ impl PollContext<'_> {
 pub async fn status(client: &reqwest::Client, model: &VideoModel, id: &str) -> Result<VideoStatus, AIError> {
     let http = exchange(model);
     let protocol = &model.route.protocol;
-    let response = get(client, &model.route, &protocol.status_path(id), http.as_ref()).await?;
+    let response = get(client, &model.route.job(), &protocol.status_path(id), http.as_ref()).await?;
     protocol.decode_status(&response, id)
 }
 
@@ -491,8 +516,9 @@ pub async fn status(client: &reqwest::Client, model: &VideoModel, id: &str) -> R
 pub async fn result(client: &reqwest::Client, model: &VideoModel, id: &str) -> Result<VideoResponse, AIError> {
     let http = exchange(model);
     let protocol = &model.route.protocol;
-    let response = get(client, &model.route, &protocol.result_path(id), http.as_ref()).await?;
-    let context = PollContext { token: id, client, route: &model.route, http: http.as_ref() };
+    let route = model.route.job();
+    let response = get(client, &route, &protocol.result_path(id), http.as_ref()).await?;
+    let context = PollContext { token: id, provider: &model.provider, client, route: &route, http: http.as_ref() };
     protocol.decode_result(&response, &context).await
 }
 
@@ -507,7 +533,7 @@ pub async fn cancel(client: &reqwest::Client, model: &VideoModel, id: &str) -> R
         ));
     };
     let http = exchange(model);
-    call(client, &model.route, method, &path, http.as_ref()).await.map(|_| ())
+    call(client, &model.route.job(), method, &path, http.as_ref()).await.map(|_| ())
 }
 
 /// The bytes of a finished video as a stream (`asset.stream()`): a `url` source streams from the network with its
@@ -528,15 +554,44 @@ pub async fn open(
         }
         MediaSource::Ref { provider, id, .. } => Err(AIError::invalid_request(format!("Cannot materialize provider ref {provider}:{id}"))),
         MediaSource::Url { url, .. } => {
-            let mut builder = client.get(url);
-            for (k, v) in output.headers.iter().flatten() {
-                builder = builder.header(k, v);
-            }
-            let response = builder.send().await.map_err(|e| {
-                let mut error = crate::route::transport::send_error(&e, url);
-                error.cause = None;
-                error
-            })?;
+            let send = |client: &reqwest::Client, target: &str, headers: Option<&IndexMap<String, String>>| {
+                let mut builder = client.get(target);
+                for (k, v) in headers.into_iter().flatten() {
+                    builder = builder.header(k, v);
+                }
+                let target = target.to_string();
+                async move {
+                    builder.send().await.map_err(|e| {
+                        let mut error = crate::route::transport::send_error(&e, &target);
+                        error.cause = None;
+                        error
+                    })
+                }
+            };
+            // Download headers only reach the origin they were issued for: their hops are followed by hand, and a hop
+            // to another origin goes without them (2.6.4, #70088).
+            let response = match output.headers.as_ref().filter(|h| !h.is_empty()) {
+                None => send(client, url, None).await?,
+                Some(headers) => {
+                    let manual = oc_util::http::manual_client();
+                    let mut current = url.clone();
+                    let mut redirects = 0;
+                    loop {
+                        if !media::same_origin(url, &current) {
+                            break send(client, &current, None).await?;
+                        }
+                        let response = send(&manual, &current, Some(headers)).await?;
+                        let location = response.headers().get("location").and_then(|v| v.to_str().ok());
+                        match media::next_hop(url, &current, response.status().as_u16(), location, redirects)? {
+                            None => break response,
+                            Some(next) => {
+                                current = next;
+                                redirects += 1;
+                            }
+                        }
+                    }
+                }
+            };
             let status = response.status().as_u16();
             let final_url = response.url().to_string();
             let mut headers = IndexMap::new();

@@ -22,8 +22,14 @@ static IDENTITY: Lazy<Identity> = Lazy::new(|| Identity::new("xai-video", "xAI V
 
 const STATUS: &[(&str, State)] = &[
     ("pending", State::Running),
+    ("queued", State::Running),
+    ("running", State::Running),
+    ("processing", State::Running),
+    ("in_progress", State::Running),
     ("done", State::Completed),
     ("completed", State::Completed),
+    ("cancelled", State::Cancelled),
+    ("canceled", State::Cancelled),
     ("failed", State::Failed),
     ("expired", State::Expired),
 ];
@@ -33,6 +39,7 @@ const FAILURE: &[(&str, Failure)] = &[
     ("invalid_argument", Failure::InvalidRequest),
     ("failed_precondition", Failure::InvalidRequest),
     ("permission_denied", Failure::Authentication),
+    ("imagine:content-moderated", Failure::ContentPolicy),
 ];
 
 fn media_input(asset: &MediaAsset) -> Result<Value, AIError> {
@@ -52,8 +59,13 @@ fn fraction(progress: Option<f64>) -> Option<f64> {
     progress.filter(|p| (0.0..=100.0).contains(p)).map(|p| p / 100.0)
 }
 
-/// `jobStatus`: the job's state, with the provider's failure for a failed job.
+/// `jobStatus`: the job's state, with the provider's failure for a failed job. A cancelled job reads as `expired`
+/// with phase `cancelled` (2.6.4, #71338).
 fn status(response: &MediaResponse, value: &Value) -> Result<VideoStatus, AIError> {
+    let phase = opt_str(value, "phase").map(|p| p.to_lowercase());
+    if value["status"].as_str() == Some("expired") && matches!(phase.as_deref(), Some("cancelled" | "canceled")) {
+        return Ok(VideoStatus::Cancelled);
+    }
     job_status(&IDENTITY, response, STATUS, value["status"].as_str().unwrap_or_default(), || {
         let error = value.get("error").cloned().unwrap_or(Value::Null);
         let code = opt_str(&error, "code");
@@ -72,6 +84,7 @@ fn decode_video_status(response: &MediaResponse) -> Result<Value, AIError> {
     decode_doc(&IDENTITY, response, |v| {
         v.get("status").is_some_and(Value::is_string)
             && null_or(v, "progress", Value::is_number)
+            && ["queue_position", "queue_wait_s", "step", "total_steps"].iter().all(|k| null_or(v, k, Value::is_number))
             && null_or(v, "model", Value::is_string)
             && null_or(v, "video", Value::is_object)
             && null_or(v, "error", Value::is_object)
@@ -157,6 +170,10 @@ impl VideoProtocol for XAIVideo {
         let list = value.get("preview_urls").and_then(Value::as_array).map(|urls| urls.iter().filter_map(Value::as_str).map(String::from).collect());
         Ok(VideoStatus::Running(super::VideoProgress {
             progress: fraction(opt_num(&value, "progress")),
+            queue_position: opt_num(&value, "queue_position"),
+            queue_wait_seconds: opt_num(&value, "queue_wait_s"),
+            step: opt_num(&value, "step"),
+            total_steps: opt_num(&value, "total_steps"),
             window: opt_num(&value, "window"),
             total_windows: opt_num(&value, "total_windows"),
             rendered_seconds: opt_num(&value, "rendered_s"),
@@ -165,8 +182,12 @@ impl VideoProtocol for XAIVideo {
             refine_step: opt_num(&value, "refine_step"),
             refine_total: opt_num(&value, "refine_total"),
             preview_urls: list,
-            ..Default::default()
         }))
+    }
+
+    /// `DELETE /videos/:id` (2.6.4, #71338).
+    fn cancel(&self, token: &str) -> Option<(&'static str, String)> {
+        Some(("DELETE", self.status_path(token)))
     }
 
     async fn decode_result(&self, response: &MediaResponse, context: &PollContext<'_>) -> Result<VideoResponse, AIError> {
@@ -178,7 +199,7 @@ impl VideoProtocol for XAIVideo {
         let video = decoded.get("video").cloned().unwrap_or(Value::Null);
         // `respect_moderation: false` marks a filtered result; a URL may still be present, so only a missing one fails.
         let respect = video.get("respect_moderation").and_then(Value::as_bool);
-        let url = opt_str(&video, "url");
+        let url = opt_str(&video, "url").filter(|u| !u.is_empty());
         let Some(url) = url else {
             if respect == Some(false) {
                 return Err(IDENTITY.content_policy(response, format!("{} withheld the video for moderation", IDENTITY.name)));

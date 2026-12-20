@@ -280,12 +280,61 @@ fn is_builtin_hosted(value: &Value) -> bool {
     }
 }
 
-/// A call's output only follows the whole assistant turn, and Meta's Muse models, directly or through a gateway,
-/// reject a commentary message replayed while a call is waiting for it. Text after a call keeps its place without
-/// the phase there; other providers accept it and keep the phase.
-fn rejects_pending_commentary(request: &LLMRequest) -> bool {
+/// Meta's Muse models share Meta's Responses quirks directly or through a gateway (OpenCode Zen, OpenRouter). The
+/// model carries no lab or family, and a gateway's base URL isn't Meta's, so the provider and model ID are the signal.
+fn served_by_meta(request: &LLMRequest) -> bool {
     static MUSE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| regex::Regex::new(r"(?i)(?:^|/)muse-").unwrap());
     request.model.provider == "meta" || MUSE.is_match(&request.model.id)
+}
+
+/// Workaround: Meta's Responses API takes media only in user messages and can't see video or audio in a tool output
+/// (it rejects audio with "input[N].output[M] did not match any supported type"). Moves both to a user message after
+/// the complete result batch; the output keeps its text (2.6.4, #70234).
+fn attach_tool_media(items: Vec<Value>) -> Vec<Value> {
+    fn moved_media(part: &Value) -> bool {
+        match part.get("type").and_then(Value::as_str) {
+            Some("input_video" | "input_audio") => true,
+            Some("input_file") => {
+                part.get("file_data").and_then(Value::as_str).is_some_and(|d| d.to_lowercase().starts_with("data:audio/"))
+            }
+            _ => false,
+        }
+    }
+    let mut input = vec![];
+    let mut media: Vec<Value> = vec![];
+    let flush = |input: &mut Vec<Value>, media: &mut Vec<Value>| {
+        if !media.is_empty() {
+            input.push(json!({"type": "message", "role": "user", "content": std::mem::take(media)}));
+        }
+    };
+    for mut item in items {
+        let kind = item.get("type").and_then(Value::as_str);
+        if kind != Some("function_call_output") && kind != Some("custom_tool_call_output") {
+            flush(&mut input, &mut media);
+            input.push(item);
+            continue;
+        }
+        if let Some(Value::Array(output)) = item.get_mut("output") {
+            let (moved, kept): (Vec<Value>, Vec<Value>) = output.drain(..).partition(moved_media);
+            let video = |p: &Value| p.get("type").and_then(Value::as_str) == Some("input_video");
+            item["output"] = if kept.is_empty() && !moved.is_empty() {
+                let what = if moved.iter().all(video) {
+                    "Video"
+                } else if moved.iter().any(video) {
+                    "Media"
+                } else {
+                    "Audio"
+                };
+                json!(format!("{what} attached in the following user message."))
+            } else {
+                Value::Array(kept)
+            };
+            media.extend(moved);
+        }
+        input.push(item);
+    }
+    flush(&mut input, &mut media);
+    input
 }
 
 fn lower_messages(request: &LLMRequest, adapter: &Adapter) -> Result<Vec<Value>, AIError> {
@@ -294,7 +343,9 @@ fn lower_messages(request: &LLMRequest, adapter: &Adapter) -> Result<Vec<Value>,
     let custom = freeform::tools(request);
     // A call replays as the type its tool is declared with now.
     let custom_tool = |name: &str, namespace: &Option<String>| if namespace.is_none() { custom.get(name) } else { None };
-    let pending_commentary_rejected = rejects_pending_commentary(request);
+    // A call's output only follows the whole assistant turn, and Meta rejects a commentary message replayed while a
+    // call is waiting for it. Text after a call keeps its place without the phase there; other providers keep it.
+    let pending_commentary_rejected = served_by_meta(request);
     for message in &request.messages {
         let metadata = match message.provider_metadata.as_ref().and_then(|pm| pm.get(&key)) {
             None => None,
@@ -561,7 +612,8 @@ pub fn lower_conversation(request: &LLMRequest, adapter: &Adapter) -> Result<Fie
     if !system.is_empty() {
         input.push(json!({"type": "message", "role": "developer", "content": system}));
     }
-    input.extend(lower_messages(request, adapter)?);
+    let messages = lower_messages(request, adapter)?;
+    input.extend(if served_by_meta(request) { attach_tool_media(messages) } else { messages });
     let mut f = Fields::new();
     f.insert("model".into(), Some(json!(request.model.id)));
     f.insert("input".into(), Some(Value::Array(input)));

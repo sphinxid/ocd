@@ -213,6 +213,8 @@ pub enum Failure {
     Authentication,
     RateLimit,
     ProviderInternal,
+    /// The provider refused the content (upstream's `ContentFilter`, ocd's `ContentPolicy`).
+    ContentPolicy,
 }
 
 /// One protocol's route id, display name and provider, with the decoders and errors that carry them
@@ -251,6 +253,7 @@ impl Identity {
             Failure::Authentication => ErrorKind::Authentication,
             Failure::RateLimit => ErrorKind::RateLimit { retry_after_ms: None, rate_limit: None },
             Failure::ProviderInternal => ErrorKind::ProviderInternal { retry_after_ms: None },
+            Failure::ContentPolicy => ErrorKind::ContentPolicy,
         };
         let mut e = AIError::new(kind, message);
         e.body = Some(response.text());
@@ -514,16 +517,60 @@ pub async fn download_with(
     headers: Option<&IndexMap<String, String>>,
     timeouts: super::transport::Timeouts,
 ) -> Result<Vec<u8>, AIError> {
-    let call = MediaCall {
+    let headers = headers.map(super::normalize_headers).unwrap_or_default();
+    let call = |url: &str, headers: IndexMap<String, String>| MediaCall {
         method: "GET".into(),
         url: url.to_string(),
-        headers: headers.map(super::normalize_headers).unwrap_or_default(),
+        headers,
         body: None,
         tls: None,
         timeouts,
     };
-    let response = execute(client, &call).await?;
-    Ok(response.body.to_vec())
+    if headers.is_empty() {
+        return Ok(execute(client, &call(url, headers)).await?.body.to_vec());
+    }
+    // Download headers only reach the origin they were issued for (2.6.4, #70088).
+    let manual = oc_util::http::manual_client();
+    let mut current = url.to_string();
+    let mut redirects = 0;
+    loop {
+        if !same_origin(url, &current) {
+            return Ok(execute(client, &call(&current, IndexMap::new())).await?.body.to_vec());
+        }
+        let response = execute(&manual, &call(&current, headers.clone())).await?;
+        match next_hop(url, &current, response.http.status, response.http.headers.get("location").map(String::as_str), redirects)? {
+            None => return Ok(response.body.to_vec()),
+            Some(next) => {
+                current = next;
+                redirects += 1;
+            }
+        }
+    }
+}
+
+/// The most redirects a credentialed media download follows (`MAX_DOWNLOAD_REDIRECTS`).
+pub const MAX_DOWNLOAD_REDIRECTS: usize = 10;
+const REDIRECT_STATUSES: [u16; 5] = [301, 302, 303, 307, 308];
+
+/// Whether two URLs share an origin.
+pub fn same_origin(a: &str, b: &str) -> bool {
+    match (url::Url::parse(a), url::Url::parse(b)) {
+        (Ok(a), Ok(b)) => a.origin() == b.origin(),
+        _ => false,
+    }
+}
+
+/// Where a credentialed download goes after one hop's answer: `None` when the answer is not a redirect with a
+/// location. `url` is the download's own URL, for the messages.
+pub fn next_hop(url: &str, current: &str, status: u16, location: Option<&str>, redirects: usize) -> Result<Option<String>, AIError> {
+    let Some(location) = location.filter(|_| REDIRECT_STATUSES.contains(&status)) else { return Ok(None) };
+    if redirects == MAX_DOWNLOAD_REDIRECTS {
+        return Err(AIError::invalid_request(format!("Media download from {url} exceeded {MAX_DOWNLOAD_REDIRECTS} redirects")));
+    }
+    let next = url::Url::parse(current)
+        .and_then(|base| base.join(location))
+        .map_err(|_| AIError::invalid_request(format!("Media download from {url} redirected to invalid location {location}")))?;
+    Ok(Some(next.to_string()))
 }
 
 /// `ProviderShared.mediaReference`: the one string a provider can address an asset by.

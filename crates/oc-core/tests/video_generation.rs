@@ -22,6 +22,10 @@ struct Provider {
     submitted: usize,
     status: HashMap<String, &'static str>,
     bodies: Vec<Value>,
+    /// GETs of each remote job (status and result reads).
+    reads: HashMap<String, usize>,
+    /// Remote jobs the server cancelled (`DELETE /videos/:id`, 2.6.4).
+    cancelled: Vec<String>,
 }
 
 type Shared = Arc<Mutex<Provider>>;
@@ -45,13 +49,22 @@ async fn serve(provider: Shared) -> String {
             get(move |State(p): State<Shared>, Path(id): Path<String>| {
                 let origin = origin.clone();
                 async move {
-                    let status = p.lock().status.get(&id).copied().unwrap_or("pending");
+                    let status = {
+                        let mut p = p.lock();
+                        *p.reads.entry(id.clone()).or_default() += 1;
+                        p.status.get(&id).copied().unwrap_or("pending")
+                    };
                     Json(match status {
                         "done" => json!({ "status": "done", "video": { "url": format!("{origin}/files/{id}.mp4"), "duration": 2 } }),
+                        "moderated" => json!({ "status": "done", "video": { "respect_moderation": false } }),
                         "failed_detail" => json!({ "status": "failed", "error": { "code": "invalid_argument", "message": "Prompt cannot be empty." } }),
                         other => json!({ "status": other }),
                     })
                 }
+            })
+            .delete(|State(p): State<Shared>, Path(id): Path<String>| async move {
+                p.lock().cancelled.push(id.clone());
+                Json(json!({ "request_id": id, "status": "expired", "phase": "cancelled" }))
             }),
         )
         .route("/files/{name}", get(|| async { MP4.to_vec() }))
@@ -197,6 +210,8 @@ async fn waits_for_a_job_to_finish_and_cancels_a_running_one() {
         videos.wait(&slow).await.unwrap(),
         VideoJob::Error { id: slow.clone(), reason: "cancelled".into(), error: "The video generation was cancelled".into() }
     );
+    // xAI cancels with `DELETE /videos/:id` (2.6.4, #71338).
+    assert_eq!(h.provider.lock().cancelled, ["remote_2"]);
     // A provider failure ends the job with the provider's own message (2.5.1, #69276).
     let failed = videos.start(input("a dog"), None, Label::default()).await.unwrap();
     h.provider.lock().status.insert("remote_3".into(), "failed");
@@ -232,6 +247,15 @@ async fn waits_for_a_job_to_finish_and_cancels_a_running_one() {
             error: "xAI Video reported an unknown job status: \"warming_up\"".into()
         }
     );
+    // A refusal won't change on a second download, so it isn't retried (2.6.4, #69491): one status read, one result
+    // read.
+    h.provider.lock().status.insert("remote_7".into(), "moderated");
+    let refused = videos.start(input("a riot"), None, Label::default()).await.unwrap();
+    assert_eq!(
+        settled(&videos, &refused).await,
+        VideoJob::Error { id: refused.clone(), reason: "failed".into(), error: "xAI Video withheld the video for moderation".into() }
+    );
+    assert_eq!(h.provider.lock().reads.get("remote_7"), Some(&2));
     assert_eq!(videos.cancel("video_0123456789abABCDEFGHIJKLMN").await.unwrap_err().message, "Video not found: video_0123456789abABCDEFGHIJKLMN");
 }
 

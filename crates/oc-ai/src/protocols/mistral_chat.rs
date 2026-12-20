@@ -42,6 +42,10 @@ fn native_thinking(part: &ReasoningPart) -> Option<&Value> {
 }
 
 fn lower_media(part: &MediaPart) -> Result<Value, AIError> {
+    // Inline audio goes as bare base64 (2.6.4, #70699).
+    if part.media.kind() == crate::media::MediaKind::Audio {
+        return Ok(json!({"type": "input_audio", "input_audio": shared::require_inline_media(NAME, &part.media)?.base64}));
+    }
     let media_type = part.media.media_type();
     let mime = media_type.to_lowercase();
     let url = match part.media.url_value() {

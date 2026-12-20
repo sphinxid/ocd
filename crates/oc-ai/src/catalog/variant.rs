@@ -83,6 +83,11 @@ pub fn resolve(model: &ModelInfo, supports: &[Support]) -> Variants {
         // Toggle-only Interactions models (Gemma 4) switch thinking with levels. Budget models such as Gemini 2.5
         // do not accept "minimal" as an off switch.
         toggle(settings(json!({"thinkingLevel": "minimal"})), settings(json!({"thinkingLevel": "high", "thinkingSummaries": "auto"})))
+    } else if interactions_images(model) && supports.iter().all(|s| matches!(s, Support::Toggle)) {
+        toggle(
+            settings(json!({"generation_config": {"thinking_level": "minimal"}})),
+            settings(json!({"generation_config": {"thinking_level": "high"}})),
+        )
     } else {
         protocol(model, &Support::Toggle)
     };
@@ -216,6 +221,20 @@ fn open_responses(_: &ModelInfo, support: &Support) -> Variants {
 fn google_interactions_toggle_only(model: &ModelInfo, supports: &[Support]) -> bool {
     matches!(model.package.as_deref(), Some("@opencode/ai/providers/google/interactions" | "@opencode/ai/providers/google-vertex/interactions"))
         && supports.iter().all(|s| matches!(s, Support::Toggle))
+}
+
+/// The Interactions image entrypoints (2.6.4, #69944).
+fn interactions_images(model: &ModelInfo) -> bool {
+    matches!(
+        model.package.as_deref(),
+        Some("@opencode/ai/providers/google/interactions-images" | "@opencode/ai/providers/google-vertex/interactions-images")
+    )
+}
+
+/// `googleInteractionsImages`: thinking levels under the Interactions body's `generation_config`.
+fn google_interactions_images(_: &ModelInfo, support: &Support) -> Variants {
+    let Support::Effort { values } = support else { return vec![] };
+    efforts(&values.clone().unwrap_or_else(|| strs(EFFORTS)), |e| settings(json!({"generation_config": {"thinking_level": e}})))
 }
 
 fn google_interactions(_: &ModelInfo, support: &Support) -> Variants {
@@ -871,6 +890,9 @@ fn protocol_for(package: &str) -> Option<Protocol> {
         "@opencode/ai/providers/google/images" => gemini,
         "@opencode/ai/providers/google-vertex/images" => gemini,
         "@opencode/ai/providers/google/interactions" | "@opencode/ai/providers/google-vertex/interactions" => google_interactions,
+        "@opencode/ai/providers/google/interactions-images" | "@opencode/ai/providers/google-vertex/interactions-images" => {
+            google_interactions_images
+        }
 
         "@opencode/ai/providers/amazon-bedrock" => bedrock_converse,
         "@opencode/ai/providers/cohere" => cohere,

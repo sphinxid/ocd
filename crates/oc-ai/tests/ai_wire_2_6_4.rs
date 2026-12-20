@@ -294,7 +294,7 @@ async fn openai_chat_omits_reasoning_only_assistant_messages() {
 }
 
 // openai-chat.test.ts: "labels named hoisted tool media while skipping unnamed, empty-named, and PDF attachments" (the
-// audio attachment waits for audio input on Chat).
+// audio attachment since S6 brought audio input on Chat).
 #[tokio::test]
 async fn openai_chat_labels_named_hoisted_tool_media() {
     let file = |uri: &str, mime: &str, name: Option<&str>| {
@@ -309,6 +309,7 @@ async fn openai_chat_labels_named_hoisted_tool_media() {
         .message(message(json!({"role": "assistant", "content": [
             {"type": "tool-call", "id": "call_1", "name": "read", "input": {"path": "first.png"}},
             {"type": "tool-call", "id": "call_2", "name": "read", "input": {"path": "second.jpg"}},
+            {"type": "tool-call", "id": "call_3", "name": "read", "input": {"path": "clip.mp3"}},
             {"type": "tool-call", "id": "call_4", "name": "read", "input": {"path": "clip.mp4"}},
             {"type": "tool-call", "id": "call_5", "name": "read", "input": {"path": "report.pdf"}},
         ]})))
@@ -323,6 +324,7 @@ async fn openai_chat_labels_named_hoisted_tool_media() {
                 file("data:image/jpeg;base64,/9j/", "image/jpeg", Some("second.jpg")),
                 file("data:image/webp;base64,UklG", "image/webp", None),
             ]),
+            result("call_3", vec![file("data:audio/mpeg;base64,SUQz", "audio/mpeg", Some("clip.mp3"))]),
             result("call_4", vec![file("https://example.com/clip.mp4", "video/mp4", Some("clip.mp4"))]),
             result("call_5", vec![file("data:application/pdf;base64,JVBERi0=", "application/pdf", Some("report.pdf"))]),
         ]})));
@@ -337,6 +339,8 @@ async fn openai_chat_labels_named_hoisted_tool_media() {
             {"type": "text", "text": "second.jpg"},
             {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/"}},
             {"type": "image_url", "image_url": {"url": "data:image/webp;base64,UklG"}},
+            {"type": "text", "text": "clip.mp3"},
+            {"type": "input_audio", "input_audio": {"data": "SUQz", "format": "mp3"}},
             {"type": "text", "text": "clip.mp4"},
             {"type": "video_url", "video_url": {"url": "https://example.com/clip.mp4"}},
             {"type": "file", "file": {"filename": "report.pdf", "file_data": "data:application/pdf;base64,JVBERi0="}},

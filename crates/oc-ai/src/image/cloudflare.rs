@@ -66,7 +66,7 @@ impl ImageProtocol for CloudflareWorkersAIImages {
     // Phoenix answer with the raw image, whose declared content type does not always match the bytes.
     fn decode(&self, response: &MediaResponse, _request: &ImageRequest, _body: &MediaBody) -> Result<ImageResponse, AIError> {
         if !response.header("content-type").is_some_and(|t| t.starts_with("application/json")) {
-            return Ok(ImageResponse { images: vec![MediaAsset::bytes(response.body.to_vec(), None)], usage: None, provider_metadata: None });
+            return Ok(ImageResponse { images: vec![MediaAsset::bytes(response.body.to_vec(), None)], ..Default::default() });
         }
         let decoded: Document = IDENTITY.decode_json(response)?;
         let invalid = |message: String| IDENTITY.invalid(response, message);
@@ -79,7 +79,7 @@ impl ImageProtocol for CloudflareWorkersAIImages {
             out.insert("cloudflare-workers-ai".into(), json!({ "usage": usage }));
             out
         });
-        Ok(ImageResponse { images: vec![asset], usage: None, provider_metadata })
+        Ok(ImageResponse { images: vec![asset], usage: None, provider_metadata, ..Default::default() })
     }
 }
 

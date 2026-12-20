@@ -107,7 +107,7 @@ impl ImageProtocol for MetaImages {
         });
         let mut metadata = Object::new();
         metadata.insert("meta".into(), json!({ "outputFormat": format }));
-        Ok(ImageResponse { images, usage, provider_metadata: Some(metadata) })
+        Ok(ImageResponse { images, usage, provider_metadata: Some(metadata), ..Default::default() })
     }
 }
 

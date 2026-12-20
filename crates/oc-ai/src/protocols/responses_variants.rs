@@ -313,8 +313,16 @@ pub fn meta_adapter() -> Adapter {
             HostedTool { item_type: "image_generation_call", name: "image_generation", input: empty, result: Some(meta_image_result) },
         ],
         meta: true,
-        lower_media: None,
+        lower_media: Some(meta_audio),
     }
+}
+
+/// Meta takes inline audio as an `input_audio` data URL (2.6.4, #70699).
+fn meta_audio(part: &MediaPart) -> Option<Value> {
+    if part.media.kind() != crate::media::MediaKind::Audio {
+        return None;
+    }
+    Some(json!({"type": "input_audio", "audio_url": part.media.inline()?.data_url}))
 }
 
 pub struct MetaResponses;
@@ -340,11 +348,7 @@ impl Protocol for MetaResponses {
                 }
             }
         }
-        let mut f = base::body_fields(&req, &meta_adapter())?;
-        if let Some(Some(Value::Array(input))) = f.get_mut("input") {
-            *input = attach_tool_videos(std::mem::take(input));
-        }
-        Ok(finalize(f))
+        Ok(finalize(base::body_fields(&req, &meta_adapter())?))
     }
     fn parser(&self, request: &LLMRequest) -> Box<dyn StreamParser> {
         Box::new(ResponsesParser::new(request, &meta_adapter()))
@@ -356,37 +360,4 @@ impl Protocol for MetaResponses {
 
 pub fn meta_protocol() -> Arc<dyn Protocol> {
     Arc::new(MetaResponses)
-}
-
-/// Meta cannot see video nested in tool results; attach it after the complete result batch.
-fn attach_tool_videos(items: Vec<Value>) -> Vec<Value> {
-    let mut input = vec![];
-    let mut videos: Vec<Value> = vec![];
-    let flush = |input: &mut Vec<Value>, videos: &mut Vec<Value>| {
-        if !videos.is_empty() {
-            input.push(json!({"type": "message", "role": "user", "content": std::mem::take(videos)}));
-        }
-    };
-    for mut item in items {
-        let kind = item.get("type").and_then(Value::as_str);
-        if kind != Some("function_call_output") && kind != Some("custom_tool_call_output") {
-            flush(&mut input, &mut videos);
-            input.push(item);
-            continue;
-        }
-        if let Some(Value::Array(output)) = item.get_mut("output") {
-            let total = output.len();
-            let (moved, kept): (Vec<Value>, Vec<Value>) =
-                output.drain(..).partition(|part| part.get("type").and_then(Value::as_str) == Some("input_video"));
-            videos.extend(moved);
-            item["output"] = if kept.is_empty() && total > 0 {
-                json!("Video attached in the following user message.")
-            } else {
-                Value::Array(kept)
-            };
-        }
-        input.push(item);
-    }
-    flush(&mut input, &mut videos);
-    input
 }

@@ -461,6 +461,14 @@ pub fn client() -> reqwest::Client {
     client_builder().build().expect("reqwest client")
 }
 
+static MANUAL: LazyLock<reqwest::Client> =
+    LazyLock::new(|| client_builder().redirect(reqwest::redirect::Policy::none()).build().expect("reqwest client"));
+
+/// A shared [`client`] that follows no redirects, for callers that follow them by hand (`redirect: "manual"`).
+pub fn manual_client() -> reqwest::Client {
+    MANUAL.clone()
+}
+
 /// Reads the certificates on a background thread (server start), so that the first handshake does not wait the few
 /// milliseconds the system store takes.
 pub fn preload() {

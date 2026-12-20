@@ -98,6 +98,7 @@ impl ImageProtocol for AlibabaImages {
             images: urls.into_iter().map(|u| expiring_url(u, OUTPUT_RETENTION_MS)).collect(),
             usage: None,
             provider_metadata: Some(metadata),
+            ..Default::default()
         })
     }
 }

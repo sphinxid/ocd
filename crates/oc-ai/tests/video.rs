@@ -431,6 +431,11 @@ mod xai {
                 "InvalidRequest",
                 "xAI Video generation failed (failed_precondition): Extension is not supported.",
             ),
+            (
+                failed("imagine:content-moderated", "Generated video rejected by content moderation."),
+                "ContentPolicy",
+                "xAI Video generation failed (imagine:content-moderated): Generated video rejected by content moderation.",
+            ),
             (failed("permission_denied", "Team lacks access."), "Authentication", "xAI Video generation failed (permission_denied): Team lacks access."),
             (failed("service_unavailable", "Overloaded."), "ProviderInternal", "xAI Video generation failed (service_unavailable): Overloaded."),
             (failed("constructor", "Future code."), "ProviderInternal", "xAI Video generation failed (constructor): Future code."),
@@ -448,19 +453,45 @@ mod xai {
         let server = reply(json!({ "status": "done", "video": { "url": "https://vidgen.x.ai/o.mp4", "respect_moderation": false } })).await;
         let flagged = result(&model(&server.base), "req_1").await.unwrap();
         assert_eq!(flagged.provider_metadata, Some(obj(json!({ "xai": { "requestId": "req_1", "respectModeration": false } }))));
-        let server = reply(json!({ "status": "done", "video": { "respect_moderation": false } })).await;
-        let withheld = result(&model(&server.base), "req_1").await.unwrap_err();
-        assert_eq!(withheld.tag(), "ContentPolicy");
+        for video in [json!({ "respect_moderation": false }), json!({ "url": "", "respect_moderation": false })] {
+            let server = reply(json!({ "status": "done", "video": video })).await;
+            let withheld = result(&model(&server.base), "req_1").await.unwrap_err();
+            assert_eq!(withheld.tag(), "ContentPolicy");
+        }
     }
 
-    // video.test.ts: "fails cancel as unsupported without sending a request, since xAI has no cancel endpoint"
+    // video.test.ts (2.6.4, #71338): "sends DELETE /videos/:id on cancel and treats expired with phase=cancelled as
+    // cancelled"
     #[tokio::test]
-    async fn fails_cancel_as_unsupported_without_sending_a_request_since_xai_has_no_cancel_endpoint() {
-        let server = untouched().await;
-        let error = video::cancel(&client(), &model(&server.base), "req_1").await.unwrap_err();
-        assert_eq!(error.tag(), "UnsupportedOperation");
-        assert!(error.message.contains("cancel"), "{}", error.message);
-        assert!(server.requests().is_empty());
+    async fn sends_delete_on_cancel_and_treats_expired_with_phase_cancelled_as_cancelled() {
+        let server = reply(json!({ "request_id": "req_1", "status": "expired", "phase": "cancelled" })).await;
+        video::cancel(&client(), &model(&server.base), "req_1").await.unwrap();
+        assert_eq!(lines(&server), ["DELETE /v1/videos/req_1"]);
+        let server = reply(json!({ "status": "expired", "phase": "cancelled" })).await;
+        assert_eq!(status(&model(&server.base), "req_1").await.unwrap(), VideoStatus::Cancelled);
+        let server = reply(json!({ "status": "expired" })).await;
+        assert_eq!(status(&model(&server.base), "req_1").await.unwrap(), VideoStatus::Expired);
+    }
+
+    // xai-video.ts (2.6.4, #71338): queued and stepped renders report their place and step, and the new states map.
+    #[tokio::test]
+    async fn reports_queue_and_step_progress_and_maps_the_new_states() {
+        let server = reply(json!({ "status": "queued", "queue_position": 2, "queue_wait_s": 14.4 })).await;
+        assert_eq!(
+            status(&model(&server.base), "req_1").await.unwrap(),
+            VideoStatus::Running(video::VideoProgress { queue_position: Some(2.0), queue_wait_seconds: Some(14.4), ..Default::default() })
+        );
+        let server = reply(json!({ "status": "running", "phase": "rendering", "step": 5, "total_steps": 20 })).await;
+        assert_eq!(
+            status(&model(&server.base), "req_1").await.unwrap(),
+            VideoStatus::Running(video::VideoProgress { phase: Some("rendering".into()), step: Some(5.0), total_steps: Some(20.0), ..Default::default() })
+        );
+        let mut seen = vec![];
+        for raw in ["processing", "in_progress", "cancelled", "canceled"] {
+            let server = reply(json!({ "status": raw })).await;
+            seen.push(outcome(&status(&model(&server.base), "req_1").await.unwrap()));
+        }
+        assert_eq!(seen, ["running", "running", "cancelled", "cancelled"]);
     }
 }
 
@@ -714,12 +745,12 @@ mod minimax {
         let raw: String = serde_json::from_value(json!("task_1")).unwrap();
         let mut statuses = vec![];
         let mut paths = vec![];
-        for s in ["queued", "running", "succeeded", "failed", "cancelled"] {
+        for s in ["queued", "running", "succeeded", "failed", "cancelled", "expired"] {
             let server = reply(task(json!({ "status": s }))).await;
             statuses.push(outcome(&status(&h3(&server.base), &raw).await.unwrap()));
             paths.extend(lines(&server));
         }
-        assert_eq!(statuses, ["running", "running", "completed", "failed ProviderInternal", "cancelled"]);
+        assert_eq!(statuses, ["running", "running", "completed", "failed ProviderInternal", "cancelled", "expired"]);
         assert_eq!(paths[0], "GET /v2/query/video_generation/task_1");
     }
 
@@ -950,12 +981,16 @@ mod openrouter {
             statuses.push(outcome(&status(&model(&server.base), ID).await.unwrap()));
         }
         assert_eq!(statuses, ["running", "running", "completed", "failed ProviderInternal", "cancelled", "expired"]);
-        // An unknown status fails the read, and a start that reports one fails too.
+        // An unknown status fails the read.
         let server = reply(json!({ "id": ID, "status": "warming_up" })).await;
         assert_eq!(status(&model(&server.base), ID).await.unwrap_err().tag(), "InvalidProviderOutput");
-        let server = reply(json!({ "id": ID, "status": "warming_up" })).await;
-        let error = start(request(&model(&server.base), "x")).await.unwrap_err();
-        assert_eq!(error.message, "OpenRouter Video reported an unknown job status: \"warming_up\"");
+    }
+
+    // openrouter-video.test.ts (2.6.4, #70194): "keeps the job ID when start returns an unknown status"
+    #[tokio::test]
+    async fn keeps_the_job_id_when_start_returns_an_unknown_status() {
+        let server = reply(json!({ "id": "job-1", "status": "queued" })).await;
+        assert_eq!(start(request(&model(&server.base), "p")).await.unwrap(), "job-1");
     }
 
     // openrouter-video.test.ts: "returns the content URL with the API key to download it, its expiry and the cost"
@@ -1614,17 +1649,53 @@ mod google {
         assert_eq!(video.media_type(), "video/mp4");
         assert_eq!(video.asset.inline().unwrap().base64, "AAAAIGZ0eXBpc29t");
         let Some(VideoUsage::Tokens(usage)) = &response.usage else { panic!("token usage: {:?}", response.usage) };
-        assert_eq!((usage.input, usage.output, usage.total), (Some(17.0), Some(5793.0), Some(6171.0)));
+        // `total_output_tokens` leaves out the 361 thinking tokens, which the output includes.
+        assert_eq!((usage.input, usage.output, usage.total), (Some(17.0), Some(6154.0), Some(6171.0)));
+        assert_eq!(usage.details.as_ref().and_then(|d| d.get("reasoningTokens")), Some(&json!(361)));
         assert_eq!(
             response.provider_metadata,
             Some(obj(json!({ "google": { "interactionId": "v1_abc", "model": "gemini-omni-1.2-flash", "status": "completed" } })))
         );
     }
 
-    // google-interactions-video.test.ts: "keeps a Files API video URI as a Google reference"
+    // google-interactions-video.test.ts: "downloads a Files API video URI with the API key and sends it back as a uri"
+    // (2.6.4, #69887)
     #[tokio::test]
-    async fn keeps_a_files_api_video_uri_as_a_google_reference() {
-        let uri = "https://generativelanguage.googleapis.com/v1beta/files/out:download?alt=media";
+    async fn downloads_a_files_api_video_uri_with_the_api_key_and_sends_it_back_as_a_uri() {
+        let uri = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let shared = uri.clone();
+        let server = mock(move |req, _| {
+            if req.path.ends_with("/files/out:download") {
+                return Resp { status: 200, headers: vec![("content-type".into(), "video/mp4".into())], body: "\u{1}\u{2}\u{3}".into() };
+            }
+            let uri = shared.lock().unwrap().clone();
+            Resp::json(200, json!({
+                "id": "v1_abc",
+                "status": "completed",
+                "steps": [{ "type": "model_output", "content": [{ "type": "video", "mime_type": "video/mp4", "uri": uri }] }],
+            }))
+        })
+        .await;
+        let file = format!("{}/v1beta/files/out:download?alt=media", server.base.trim_end_matches("/v1beta"));
+        *uri.lock().unwrap() = file.clone();
+        let model = model(&server.base);
+        let response = result(&model, ID).await.unwrap();
+        assert_eq!(response.videos[0].asset.source, url_source(&file, "video/mp4"));
+        assert_eq!(collect(&response.videos[0]).await.concat(), vec![1, 2, 3]);
+        let requests = server.requests();
+        assert_eq!(requests.iter().map(line).collect::<Vec<_>>(), ["GET /v1beta/interactions/v1_abc", "GET /v1beta/files/out:download?alt=media"]);
+        assert_eq!(requests[1].header("x-goog-api-key"), Some("test"));
+        let mut again = request(&model, "x");
+        again.references = vec![response.videos[0].asset.clone()];
+        let body = video::body(&again).unwrap();
+        let oc_ai::route::media::MediaBody::Json { value, .. } = body else { panic!("a JSON body") };
+        assert_eq!(value["input"][0], json!({ "type": "video", "uri": file, "mime_type": "video/mp4" }));
+    }
+
+    // A URI that isn't http(s), such as a Cloud Storage one, stays a Google reference.
+    #[tokio::test]
+    async fn keeps_a_non_http_video_uri_as_a_google_reference() {
+        let uri = "gs://bucket/out.mp4";
         let server = reply(json!({
             "id": "v1_abc",
             "status": "completed",

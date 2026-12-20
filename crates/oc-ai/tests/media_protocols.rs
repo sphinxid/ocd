@@ -283,6 +283,39 @@ async fn decodes_xai_url_images_and_rejects_items_without_data() {
     assert!(error.message.contains("xAI Images result 0 has neither image data nor a URL"));
 }
 
+// image.test.ts: "... and reports moderated images" (2.6.4, #69491): an all-withheld batch is a content-policy
+// refusal; a partly withheld one returns the rest and says which were withheld.
+#[tokio::test]
+async fn reports_xai_moderated_images() {
+    let server = mock(|_, n| {
+        if n == 0 {
+            Resp::json(200, json!({ "data": [{ "respect_moderation": false }, { "respect_moderation": false }] }))
+        } else {
+            Resp::json(200, json!({ "data": [
+                { "url": "https://xai.test/a.png", "mime_type": "image/png" },
+                { "b64_json": "", "respect_moderation": false },
+                { "url": "https://xai.test/c.png", "mime_type": "image/png", "respect_moderation": true },
+                { "respect_moderation": false },
+            ] }))
+        }
+    })
+    .await;
+    let xai = || image_model("xai/images", "future-model", json!({ "apiKey": "test", "baseURL": format!("{}/v1", server.base) }));
+    let moderated = generate(request(xai(), "A kite", |_| {})).await.unwrap_err();
+    assert_eq!(moderated.tag(), "ContentPolicy");
+    assert!(moderated.message.contains("xAI Images withheld every image for content moderation"), "{}", moderated.message);
+    let partial = generate(request(xai(), "A kite", |_| {})).await.unwrap();
+    let urls: Vec<_> = partial.images.iter().map(|i| i.source.clone()).collect();
+    assert_eq!(
+        urls,
+        [
+            MediaSource::Url { url: "https://xai.test/a.png".into(), media_type: Some("image/png".into()), expires_at: None },
+            MediaSource::Url { url: "https://xai.test/c.png".into(), media_type: Some("image/png".into()), expires_at: None },
+        ]
+    );
+    assert_eq!(partial.warnings, Some(vec!["Images 2 and 4 of 4 were withheld by xAI moderation".to_string()]));
+}
+
 #[tokio::test]
 async fn lowers_google_image_inputs_into_parts() {
     let server = mock(|_, _| {
@@ -332,6 +365,34 @@ async fn reports_a_google_safety_stop_as_a_content_policy_refusal() {
     let error = generate(request(model, "x", |_| {})).await.unwrap_err();
     assert_eq!(error.tag(), "ContentPolicy");
     assert_eq!(error.message, "Google Images withheld its images (finish reasons: IMAGE_SAFETY)");
+}
+
+// image.test.ts: "reports a Google safety stop as a content policy refusal, with its diagnostics" (2.6.4): a blocked
+// prompt has no candidates at all; a model that declines in text says so.
+#[tokio::test]
+async fn reports_a_blocked_google_prompt_and_a_declined_image() {
+    let server = mock(|_, n| {
+        if n == 0 {
+            Resp::json(200, json!({ "promptFeedback": { "blockReason": "PROHIBITED_CONTENT" } }))
+        } else {
+            Resp::json(200, json!({ "candidates": [{
+                "content": { "parts": [{ "text": "Drafting a refusal", "thought": true }, { "text": "I can't make that image." }] },
+                "finishReason": "STOP",
+            }] }))
+        }
+    })
+    .await;
+    let model = || image_model("google/images", "gemini-3.1-flash-image", json!({ "apiKey": "test", "baseURL": format!("{}/v1beta", server.base) }));
+    let blocked = generate(request(model(), "A robot tending a rooftop garden", |_| {})).await.unwrap_err();
+    assert_eq!(blocked.tag(), "ContentPolicy");
+    assert!(blocked.message.contains("Google Images blocked the request (PROHIBITED_CONTENT)"), "{}", blocked.message);
+    let declined = generate(request(model(), "A robot tending a rooftop garden", |_| {})).await.unwrap_err();
+    assert_eq!(declined.tag(), "InvalidProviderOutput");
+    assert!(
+        declined.message.contains("Google Images returned no final images (finish reasons: STOP): I can't make that image."),
+        "{}",
+        declined.message
+    );
 }
 
 #[tokio::test]

@@ -46,6 +46,24 @@ fn classifies_alibaba_model_studio_data_inspection_failures() {
     assert_eq!(classify(alibaba["message"].as_str().unwrap(), Some(400), &alibaba).tag(), "ContentPolicy");
 }
 
+// 2.6.4 (#69488): "... and xAI Imagine and MiniMax video moderation".
+#[test]
+fn classifies_xai_imagine_and_minimax_video_moderation() {
+    // What xAI answers a poll of a video job its moderation rejected.
+    let xai = json!({
+        "code": "imagine:content-moderated",
+        "error": "Generated video rejected by content moderation.",
+        "usage": { "cost_in_usd_ticks": 400000000 },
+    });
+    // What MiniMax's V2 video API answers a refused prompt with: an HTTP 422 naming the code only in the message.
+    let minimax = json!({
+        "type": "error",
+        "error": { "type": "unprocessable_entity_error", "message": "video description contains sensitive content (1026)", "http_code": "422" },
+    });
+    assert_eq!(classify(xai["error"].as_str().unwrap(), Some(400), &xai).tag(), "ContentPolicy");
+    assert_eq!(classify(minimax["error"]["message"].as_str().unwrap(), Some(422), &minimax).tag(), "ContentPolicy");
+}
+
 #[test]
 fn classifies_openai_image_moderation_blocks_directly_and_through_the_vercel_ai_gateway() {
     let message = "Your request was rejected by the safety system. If you believe this is an error, contact us at help.openai.com and include the request ID req_123.";

@@ -385,14 +385,25 @@ impl Engine {
         request.aspect = input.get("aspect").and_then(Value::as_str).map(String::from);
         request.resolution = input.get("resolution").and_then(Value::as_str).map(String::from);
         let http = self.client.http().clone();
-        let response = crate::retry::one_shot(|| oc_ai::image::generate(&http, request.clone()))
-            .await
-            .map_err(|e| provider_error(&model, &e))?;
+        // Queued routes submit once and then poll; once a second HTTP request starts inside an attempt, the one-shot
+        // retry never resubmits the initial request and double-bills the background job (2.6.4, #70299).
+        let response = crate::retry::one_shot(|| async {
+            let requests = std::sync::atomic::AtomicUsize::new(0);
+            match oc_ai::image::generate_with(&http, request.clone(), Default::default(), Some(&requests)).await {
+                Ok(response) => Ok(Ok(response)),
+                Err(error) if requests.load(std::sync::atomic::Ordering::SeqCst) > 1 => Ok(Err(error)),
+                Err(error) => Err(error),
+            }
+        })
+        .await
+        .and_then(|outcome| outcome)
+        .map_err(|e| provider_error(&model, &e))?;
         // URL results are downloaded so every image comes back inline, like the request's own files. Materializing
         // also detects the type of a downloaded image from its bytes when the URL didn't say.
         let mut images = vec![];
-        for asset in &response.images {
-            let (data, mime) = oc_ai::image::materialize(&http, asset).await.map_err(|e| provider_error(&model, &e))?;
+        for (index, asset) in response.images.iter().enumerate() {
+            let headers = response.headers.get(index).and_then(Option::as_ref);
+            let (data, mime) = oc_ai::image::materialize_with(&http, asset, headers).await.map_err(|e| provider_error(&model, &e))?;
             images.push(json!({ "type": "image", "data": data, "mime": mime }));
         }
         let mut out = Map::new();
@@ -404,6 +415,9 @@ impl Engine {
         }
         if let Some(native) = response.provider_metadata {
             out.insert("native".into(), Value::Object(native));
+        }
+        if let Some(warnings) = response.warnings.filter(|w| !w.is_empty()) {
+            out.insert("warnings".into(), json!(warnings));
         }
         Ok(Value::Object(out))
     }
@@ -512,8 +526,8 @@ impl Engine {
     pub async fn generate_video_status(self: &Arc<Self>, directory: &str, model: &ModelRef, id: &str) -> Result<oc_ai::video::VideoStatus, GenerateError> {
         let video = self.video_model(directory, model).await?;
         match oc_ai::video::status(self.client.http(), &video, id).await {
-            // An unreadable job state won't become readable on the next poll (2.5.1, #69276).
-            Err(error) if matches!(error.kind, ErrorKind::InvalidProviderOutput { .. }) && !error.is_retryable() => {
+            // A read the provider refuses fails the same way on the next poll; a timed-out one may not (2.6.4, #69488).
+            Err(error) if !error.is_retryable() && !matches!(error.kind, ErrorKind::Timeout { .. }) => {
                 Ok(oc_ai::video::VideoStatus::Failed(error))
             }
             other => other.map_err(|e| provider_error(model, &e)),
