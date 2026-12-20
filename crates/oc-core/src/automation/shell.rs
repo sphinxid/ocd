@@ -175,8 +175,7 @@ pub async fn start(automations: &Automations, owner: &SessionInfo, project_id: &
     let program = select::resolve(select::Priority::Compat, env.shell.as_deref(), Some(&env.bin));
     let mut vars: std::collections::HashMap<String, String> =
         app.environments.lock().get(&owner.id).cloned().unwrap_or_else(|| std::env::vars().collect());
-    vars.insert("TERM".into(), "xterm-256color".into());
-    vars.insert("OPENCODE_TERMINAL".into(), "1".into());
+    oc_tools::shell::non_interactive(&mut vars);
     let mut invocation = ShellInvocation { command: command.to_string(), cwd: directory.to_string(), timeout: 0, shell: program.clone(), env: vars };
     app.plugins.shell_before(&env.location.key, &mut invocation).await.map_err(AutomationError::Other)?;
     // Hooks can set the environment, but the stored command and its working directory are fixed.

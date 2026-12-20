@@ -318,8 +318,52 @@ mod xai {
         let m = model(&server.base);
         let id = start(request(&m, "x")).await.unwrap();
         let statuses = [status(&m, &id).await.unwrap(), status(&m, &id).await.unwrap()];
-        assert_eq!(statuses, [VideoStatus::Running { progress: Some(0.4) }, completed()]);
+        assert_eq!(statuses, [VideoStatus::Running(oc_ai::video::VideoProgress { progress: Some(0.4), ..Default::default() }), completed()]);
         assert_eq!(lines(&server), ["POST /v1/videos/generations", "GET /v1/videos/req_1", "GET /v1/videos/req_1"]);
+    }
+
+    // video.test.ts (2.6.0, #69772): "parses optional segment render progress and accepts completed status"
+    #[tokio::test]
+    async fn parses_optional_segment_render_progress_and_accepts_completed_status() {
+        let server = mock(|_, n| {
+            if n == 0 {
+                Resp::json(
+                    200,
+                    json!({
+                        "status": "pending",
+                        "progress": 43.5,
+                        "window": 2,
+                        "total_windows": 5,
+                        "rendered_s": 13,
+                        "eta_s": 82,
+                        "phase": "refining",
+                        "refine_step": 2,
+                        "refine_total": 4,
+                        "preview_urls": ["https://video.test/window-1.mp4", "https://video.test/window-2.mp4"],
+                    }),
+                )
+            } else {
+                Resp::json(200, json!({ "status": "completed", "video": done()["video"] }))
+            }
+        })
+        .await;
+        let m = model(&server.base);
+        assert_eq!(
+            status(&m, "req_1").await.unwrap(),
+            VideoStatus::Running(video::VideoProgress {
+                progress: Some(0.435),
+                window: Some(2.0),
+                total_windows: Some(5.0),
+                rendered_seconds: Some(13.0),
+                eta_seconds: Some(82.0),
+                phase: Some("refining".into()),
+                refine_step: Some(2.0),
+                refine_total: Some(4.0),
+                preview_urls: Some(vec!["https://video.test/window-1.mp4".into(), "https://video.test/window-2.mp4".into()]),
+                ..Default::default()
+            })
+        );
+        assert_eq!(status(&m, "req_1").await.unwrap(), completed());
     }
 
     // video.test.ts: "encodes the job ID into the request path"

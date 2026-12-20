@@ -982,6 +982,23 @@ fn append_path_finds_the_variable_whatever_its_case() {
     assert_eq!(empty["PATH"], "/opt/rg");
 }
 
+/// shell.test.ts (2.6.4, #72433): a pipe shell runs with `NON_INTERACTIVE_ENV` over the base environment.
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_tool_runs_non_interactively() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(MockHost::default());
+    let mut ctx = context(dir.path(), host.clone());
+    ctx.config = Arc::new(ToolConfig { shell: Some("/bin/sh".into()), ..ToolConfig::default() });
+    let service = crate::shell::service::ShellService::new(dir.path().join(".data"), None);
+    let tool = tools::shell::ShellTool::new(service.clone());
+    let names: Vec<&str> = crate::shell::NON_INTERACTIVE_ENV.iter().map(|(k, _)| *k).collect();
+    let command = names.iter().map(|n| format!("printf '%s=%s;' {n} \"${{{n}-unset}}\"")).collect::<Vec<_>>().join("; ");
+    let ok = run(&tool, json!({ "command": command }), ctx.clone()).await.unwrap();
+    let expected: String = crate::shell::NON_INTERACTIVE_ENV.iter().map(|(k, v)| format!("{k}={v};")).collect();
+    assert_eq!(ok.output.unwrap()["output"], json!(expected));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn shell_tool_flow() {
@@ -995,7 +1012,7 @@ async fn shell_tool_flow() {
     assert_eq!(ok.content, vec![ToolContent::Text { text: "hello\n".into() }, ToolContent::Text { text: "Exit code: 2".into() }]);
     // tool-shell.test.ts (2.3.0, #63647): the structured output has the exit code and the elapsed time.
     let output = ok.output.clone().unwrap();
-    assert_eq!(output.as_object().unwrap().keys().collect::<Vec<_>>(), ["exitCode", "wallTimeSeconds", "output"]);
+    assert_eq!(output.as_object().unwrap().keys().collect::<Vec<_>>(), ["exitCode", "truncated", "wallTimeSeconds", "output"]);
     assert_eq!((output["output"].clone(), output["exitCode"].clone()), (json!("hello\n"), json!(2)));
     assert!(output["wallTimeSeconds"].as_f64().unwrap() >= 0.0);
     let request = host.requests.lock()[0].clone();
@@ -1013,7 +1030,7 @@ async fn shell_tool_flow() {
     assert!(metadata.get("timeout").is_none());
     let output = ok.output.clone().unwrap();
     let file = output["fullOutputPath"].as_str().unwrap().to_string();
-    assert_eq!(output.as_object().unwrap().keys().collect::<Vec<_>>(), ["shellID", "exitCode", "fullOutputPath", "pid", "wallTimeSeconds", "output"]);
+    assert_eq!(output.as_object().unwrap().keys().collect::<Vec<_>>(), ["shellID", "exitCode", "truncated", "fullOutputPath", "pid", "wallTimeSeconds", "output"]);
     assert!(output["wallTimeSeconds"].as_f64().unwrap() >= 0.01);
     assert_eq!(
         ok.content,
@@ -1051,7 +1068,7 @@ async fn shell_tool_flow() {
     assert_eq!(service.get(&moved).unwrap().metadata.get("background"), None);
     let output = ok.output.clone().unwrap();
     let file = output["fullOutputPath"].as_str().unwrap().to_string();
-    assert_eq!(output.as_object().unwrap().keys().collect::<Vec<_>>(), ["shellID", "exitCode", "fullOutputPath", "pid", "wallTimeSeconds", "output"]);
+    assert_eq!(output.as_object().unwrap().keys().collect::<Vec<_>>(), ["shellID", "exitCode", "truncated", "fullOutputPath", "pid", "wallTimeSeconds", "output"]);
     assert_eq!((output["exitCode"].clone(), output["pid"].clone(), output["shellID"].clone()), (json!(null), json!(pid), metadata["shellID"].clone()));
     assert_eq!(
         ok.content[0],
@@ -1255,7 +1272,7 @@ async fn code_mode_shell_has_no_timeout_or_background() {
     // A `background` key is not part of the input either: the command runs in the foreground.
     let ok = run(tool.as_ref(), json!({"command": "printf fore", "background": true}), code_ctx.clone()).await.unwrap();
     let output = ok.output.unwrap();
-    assert_eq!(output.as_object().unwrap().keys().collect::<Vec<_>>(), ["exitCode", "wallTimeSeconds", "output"]);
+    assert_eq!(output.as_object().unwrap().keys().collect::<Vec<_>>(), ["exitCode", "truncated", "wallTimeSeconds", "output"]);
     assert_eq!(output["output"], json!("fore"));
     assert_eq!(*host.shell_timeouts.lock(), [0, 0, 0]);
     // A Code Mode call saves no durable data.
@@ -1282,10 +1299,12 @@ async fn automation_shell_has_no_job_and_fails_at_its_timeout() {
     let service = crate::shell::service::ShellService::new(dir.path().join(".data"), None);
     let shell = tools::shell::ShellTool::new(service.clone());
     let error = run(&shell, json!({"command": "sleep 5", "timeout": 50}), ctx.clone()).await.unwrap_err();
-    assert!(
-        error.message.contains("Command timed out after 0.05 seconds. ") && error.message.contains("\nExit code: "),
-        "{}",
-        error.message
+    // 2.6.4 (#69797): the call fails with `timedOut`'s text, naming the command and its timeout.
+    assert_eq!(error.message, "`sleep 5` was stopped at its 0.05-second timeout. If it needs longer, pass a larger timeout.\n\nIt printed nothing.");
+    let error = run(&shell, json!({"command": "printf 'partial\\n'; sleep 5", "timeout": 1_000}), ctx.clone()).await.unwrap_err();
+    assert_eq!(
+        error.message,
+        "`printf 'partial\\n'; sleep 5` was stopped at its 1-second timeout. If it needs longer, pass a larger timeout.\n\nOutput so far:\npartial"
     );
     assert!(service.list().iter().all(|info| info.status != oc_schema::message::ShellStatus::Running));
     let ok = run(&shell, json!({"command": "printf done", "timeout": 10_000}), ctx.clone()).await.unwrap();

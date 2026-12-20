@@ -25,6 +25,7 @@ pub fn signal_name(signal: i32) -> String {
     super::result::signal_name(signal)
 }
 use crate::host::ShellInvocation;
+use crate::tool_output::{Split, split_character};
 
 pub const EXITED_LIMIT: usize = 25;
 pub const RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -1076,42 +1077,6 @@ fn page_bounds(bytes: &[u8], offset: u64, start: u64, limit: u64, running: bool)
         None => to,
     };
     (first, end)
-}
-
-/// A UTF-8 character crossing a byte offset: where it starts, and where it ends (none for a valid prefix at a live
-/// end of output).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Split {
-    pub(super) start: usize,
-    pub(super) end: Option<usize>,
-}
-
-/// `splitCharacter`: the character crossing `cut`, if a well-formed one does.
-pub(super) fn split_character(bytes: &[u8], cut: usize, running: bool) -> Option<Split> {
-    for start in (cut.saturating_sub(3)..cut).rev() {
-        let lead = bytes[start];
-        if lead & 0xc0 == 0x80 {
-            continue;
-        }
-        if !(0xc2..=0xf4).contains(&lead) {
-            return None;
-        }
-        let end = start + if lead < 0xe0 { 2 } else if lead < 0xf0 { 3 } else { 4 };
-        if end <= cut {
-            return None;
-        }
-        if end <= bytes.len() {
-            return std::str::from_utf8(&bytes[start..end]).is_ok().then_some(Split { start, end: Some(end) });
-        }
-        // A valid prefix of a character: what a streaming decoder holds back without a replacement.
-        let prefix = &bytes[start..];
-        let valid = match std::str::from_utf8(prefix) {
-            Ok(_) => true,
-            Err(error) => error.valid_up_to() == 0 && error.error_len().is_none(),
-        };
-        return (running && valid).then_some(Split { start, end: None });
-    }
-    None
 }
 
 /// `path.resolve(directory, cwd)`: lexical, no symlinks resolved.

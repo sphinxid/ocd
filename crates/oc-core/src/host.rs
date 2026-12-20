@@ -459,6 +459,11 @@ impl ToolHost for CoreHost {
         crate::worktree::list(&self.app.bus, project_id).map(Value::Array).map_err(|e| e.to_string())
     }
 
+    async fn worktree_refresh(&self, project_id: &str) -> Result<(), String> {
+        let strategies = crate::worktree::strategies(&self.app.plugins, &self.app.bus, project_id).await;
+        crate::worktree::refresh(&self.app.bus, project_id, &strategies).await.map_err(|e| e.to_string())
+    }
+
     async fn worktree_remove(&self, project_id: &str, directory: &str, force: bool) -> Result<(), WorktreeRemoveError> {
         let strategies = crate::worktree::strategies(&self.app.plugins, &self.app.bus, project_id).await;
         crate::worktree::remove(&self.app.bus, project_id, directory, force, &strategies).await.map_err(|e| match e {

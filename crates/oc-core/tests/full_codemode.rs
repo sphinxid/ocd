@@ -255,7 +255,9 @@ async fn full_codemode_end_to_end() {
             .flat_map(|n| n.entries)
             .collect();
     let builtins: Vec<&str> = pinned.iter().map(|l| l.path.as_str()).filter(|p| !p.contains('.')).collect();
-    assert_eq!(builtins, ["edit", "read", "shell", "websearch", "write"]);
+    // 2.6.4 pins `generate_image` and `generate_video` too (tool-image-generate.test.ts,
+    // tool-video-generate.test.ts).
+    assert_eq!(builtins, ["edit", "generate_image", "generate_video", "read", "shell", "websearch", "write"]);
     // tool-shell.test.ts "gives Code Mode shells no timeout or background parameter".
     let shell = pinned.iter().find(|l| l.path == "shell").unwrap();
     assert!(shell.line.contains("Commands run until they exit."), "{}", shell.line);

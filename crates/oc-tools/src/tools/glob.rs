@@ -79,7 +79,8 @@ impl Tool for GlobTool {
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
         let input: Input = decode(input)?;
         let leaf = format!("Unable to find files matching {}", input.pattern);
-        let search_path = input.path.clone().filter(|p| p != "undefined" && p != "null");
+        // A directory literally named `null` or `undefined` is searched like any other (2.6.4, #70866).
+        let search_path = input.path.clone();
         let shown = search_path.clone().unwrap_or_else(|| ".".into());
         let target = file_access::resolve_at(&ctx, &shown, Some(Kind::Directory), None).await.map_err(|e| e.into_tool_error(leaf.clone()))?;
         // A search needs a ripgrep the target's environment can start; a machine has none (`ToolSearch.available`).

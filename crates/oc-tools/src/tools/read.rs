@@ -649,7 +649,9 @@ pub fn to_model_content(path: &str, offset: Option<i64>, output: &ReadOutput) ->
     let continuation = |next: &Option<usize>| next.map(|next| format!("[Output truncated. Continue reading with offset: {next}]"));
     match output {
         ReadOutput::Media { mime, bytes, .. } => vec![
-            ToolContent::Text { text: format!("{} read successfully", media_kind(mime)) },
+            // The path and type go with the bytes, so a model that sees only the text still knows what it read (2.6.4,
+            // #72418).
+            ToolContent::Text { text: format!("{} read successfully: {path} [{mime}]", media_kind(mime)) },
             ToolContent::File {
                 uri: format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)),
                 mime: mime.clone(),
@@ -1722,7 +1724,7 @@ mod tests {
         std::fs::write(&png, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2]).unwrap();
         let out = read(&png, "i.png", Page::default()).unwrap();
         let content = to_model_content("i.png", None, &out);
-        assert_eq!(content[0], ToolContent::Text { text: "Image read successfully".into() });
+        assert_eq!(content[0], ToolContent::Text { text: "Image read successfully: i.png [image/png]".into() });
         assert!(matches!(&content[1], ToolContent::File { mime, name: Some(n), .. } if mime == "image/png" && n == "i.png"));
     }
 
@@ -2007,7 +2009,7 @@ mod tests {
         std::fs::write(&file, "%PDF-1.7\ncontent").unwrap();
         let out = read(&file, "document.pdf", Page::default()).unwrap();
         assert_eq!(out.to_json(), json!({"type": "media", "uri": file_uri(&file), "mime": "application/pdf", "name": "document.pdf"}));
-        assert_eq!(to_model_content("document.pdf", None, &out)[0], ToolContent::Text { text: "PDF read successfully".into() });
+        assert_eq!(to_model_content("document.pdf", None, &out)[0], ToolContent::Text { text: "PDF read successfully: document.pdf [application/pdf]".into() });
         // A directory page lists names only.
         std::fs::create_dir(dir.path().join("folder")).unwrap();
         let listing = read(dir.path(), "dir", Page::default()).unwrap();
@@ -2031,7 +2033,7 @@ mod tests {
         assert_eq!(
             to_model_content("clip.m4a", None, &out),
             vec![
-                ToolContent::Text { text: "Audio read successfully".into() },
+                ToolContent::Text { text: "Audio read successfully: clip.m4a [audio/mp4]".into() },
                 ToolContent::File {
                     uri: format!("data:audio/mp4;base64,{}", base64::engine::general_purpose::STANDARD.encode(&m4a)),
                     mime: "audio/mp4".into(),
@@ -2043,7 +2045,7 @@ mod tests {
         let file = dir.path().join("clip.webm");
         std::fs::write(&file, webm).unwrap();
         let out = read(&file, "clip.webm", Page::default()).unwrap();
-        assert_eq!(to_model_content("clip.webm", None, &out)[0], ToolContent::Text { text: "Video read successfully".into() });
+        assert_eq!(to_model_content("clip.webm", None, &out)[0], ToolContent::Text { text: "Video read successfully: clip.webm [video/webm]".into() });
         let mkv = [0x1a, 0x45, 0xdf, 0xa3, 0xa3, 0x42, 0x86, 0x81, 0x01, 0x42, 0x82, 0x88, b'm', b'a', b't', b'r', b'o', b's', b'k', b'a', 0];
         let file = dir.path().join("clip.mkv");
         std::fs::write(&file, mkv).unwrap();

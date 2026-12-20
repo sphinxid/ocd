@@ -76,14 +76,15 @@ pub struct FindInput<'a> {
     pub follow: bool,
 }
 
-/// `normalizePath`: strip leading `./`, leading slashes, `\` → `/`.
+/// `normalizePath`: strip leading `./` and slashes; `\` becomes `/` only where it is the separator (Windows). A POSIX
+/// file name may hold backslashes, which stay (2.6.4, #70867).
 pub fn normalize_path(value: &str) -> String {
-    let mut v = value;
-    while let Some(rest) = v.strip_prefix("./").or_else(|| v.strip_prefix(".\\")) {
+    let path = if cfg!(windows) { value.replace('\\', "/") } else { value.to_string() };
+    let mut v = path.as_str();
+    while let Some(rest) = v.strip_prefix("./") {
         v = rest;
     }
-    let v = v.trim_start_matches(['/', '\\']);
-    v.replace('\\', "/")
+    v.trim_start_matches('/').to_string()
 }
 
 fn is_invalid_pattern(stderr: &str) -> bool {
@@ -597,7 +598,8 @@ mod tests {
     #[test]
     fn paths_and_json() {
         assert_eq!(normalize_path("././a/b"), "a/b");
-        assert_eq!(normalize_path(".\\a\\b"), "a/b");
+        assert_eq!(normalize_path(".\\a\\b"), if cfg!(windows) { "a/b" } else { ".\\a\\b" });
+        assert_eq!(normalize_path("\\actual\\name.txt"), if cfg!(windows) { "actual/name.txt" } else { "\\actual\\name.txt" });
         assert_eq!(normalize_path("//x"), "x");
         let line = r#"{"type":"match","data":{"path":{"text":"./src/a.ts"},"lines":{"text":"let x = 1\n"},"line_number":3,"absolute_offset":10,"submatches":[{"match":{"text":"x"},"start":4,"end":5}]}}"#;
         let m = parse_grep_line(line).unwrap().unwrap();
@@ -756,6 +758,22 @@ mod tests {
             std::os::unix::fs::symlink("missing", tree.path().join("broken")).unwrap();
             let files = ripgrep.glob(GlobInput { cwd: tree.path(), pattern: "*.ts", limit: 10, hidden: false, follow: true }).await.unwrap();
             assert_eq!(files, vec!["visible.ts"]);
+            // ripgrep.test.ts (2.6.4, #70867): leading and embedded backslashes in a POSIX file name are kept.
+            let names = tempfile::tempdir().unwrap();
+            let file = "\\actual\\name.txt";
+            std::fs::write(names.path().join(file), "needle\n").unwrap();
+            let files = ripgrep.glob(GlobInput { cwd: names.path(), pattern: "*.txt", limit: 10, hidden: false, follow: false }).await.unwrap();
+            assert_eq!(files, vec![file]);
+            let entries = ripgrep
+                .find(FindInput { cwd: names.path(), pattern: "*.txt", limit: 10, exclude: &[], hidden: false, follow: false })
+                .await
+                .unwrap();
+            assert_eq!(entries, vec![file]);
+            let matches = ripgrep
+                .grep(GrepInput { cwd: names.path(), pattern: "needle", file: None, include: None, literal: false, case_sensitive: None, limit: 10 })
+                .await
+                .unwrap();
+            assert_eq!(matches.iter().map(|m| m.path.as_str()).collect::<Vec<_>>(), vec![file]);
         }
     }
 }

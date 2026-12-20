@@ -200,7 +200,7 @@ fn model(package: &str, id: &str, base_url: &str) -> VideoModel {
 /// A running status's progress.
 fn progress(status: &VideoStatus) -> Option<f64> {
     match status {
-        VideoStatus::Running { progress } => *progress,
+        VideoStatus::Running(running) => running.progress,
         _ => None,
     }
 }

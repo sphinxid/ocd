@@ -41,6 +41,61 @@ struct Active {
     recovery: Option<JobRecovery>,
     /// `info.metadata.sessionID`, which `matchesSession` checks first.
     metadata_session: Option<String>,
+    /// `info.progress` (2.6.0, #69772): the latest live progress of a running job, kept once it ends.
+    progress: Option<Progress>,
+}
+
+/// `Job.Progress` (2.6.0, #69772): generic live progress of a running job, in the schema's key order.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Progress {
+    /// Completed units of work: a 0..1 fraction without `total`, else out of `total`.
+    pub progress: Option<f64>,
+    pub total: Option<f64>,
+    /// A human-readable label for the current step.
+    pub message: Option<String>,
+    /// A coarse phase, such as rendering, refining or finalizing.
+    pub phase: Option<String>,
+    pub eta_seconds: Option<f64>,
+    /// Preview URLs or URIs produced while the job runs.
+    pub previews: Option<Vec<String>>,
+}
+
+impl Progress {
+    pub fn is_empty(&self) -> bool {
+        *self == Progress::default()
+    }
+
+    pub fn to_value(&self) -> Value {
+        let mut out = serde_json::Map::new();
+        if let Some(progress) = self.progress {
+            out.insert("progress".into(), number(progress));
+        }
+        if let Some(total) = self.total {
+            out.insert("total".into(), number(total));
+        }
+        if let Some(message) = &self.message {
+            out.insert("message".into(), Value::from(message.clone()));
+        }
+        if let Some(phase) = &self.phase {
+            out.insert("phase".into(), Value::from(phase.clone()));
+        }
+        if let Some(eta) = self.eta_seconds {
+            out.insert("etaSeconds".into(), number(eta));
+        }
+        if let Some(previews) = &self.previews {
+            out.insert("previews".into(), json!(previews));
+        }
+        Value::Object(out)
+    }
+}
+
+/// A JS number as JSON: a whole number has no fraction.
+fn number(value: f64) -> Value {
+    if value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0 {
+        Value::from(value as i64)
+    } else {
+        json!(value)
+    }
 }
 
 /// `Job.start` input (`StartInput`).
@@ -244,6 +299,26 @@ impl Jobs {
         self.jobs.lock().get(id).map(|j| j.info.clone())
     }
 
+    /// The live progress of a job (`info.progress`).
+    pub fn progress_of(&self, id: &str) -> Option<Progress> {
+        self.jobs.lock().get(id).and_then(|j| j.progress.clone())
+    }
+
+    /// `Job.progress` (2.6.0, #69772): records a running job's live progress and, when it changed, publishes its
+    /// updated listing. A job that is gone or no longer running keeps what it had.
+    pub fn progress(&self, id: &str, progress: Progress) -> Option<JobInfo> {
+        let mut jobs = self.jobs.lock();
+        let job = jobs.get_mut(id).filter(|job| job.info.status == JobStatus::Running)?;
+        if job.progress.as_ref() == Some(&progress) {
+            return Some(job.info.clone());
+        }
+        job.progress = Some(progress);
+        let (info, changed) = (job.info.clone(), listed(&job.info, &job.recovery, &job.progress));
+        drop(jobs);
+        self.publish_updated(changed);
+        Some(info)
+    }
+
     pub fn start(
         self: &Arc<Self>,
         id: String,
@@ -309,12 +384,13 @@ impl Jobs {
             cancelled_by_caller: false,
             recovery,
             metadata_session,
+            progress: None,
         };
         // Background work becomes durable before its run starts, so no drain can observe an unmarked period.
         if job.is_bg {
             self.persist(&job);
         }
-        let started = job.is_bg.then(|| listed(&job.info, &job.recovery)).flatten();
+        let started = job.is_bg.then(|| listed(&job.info, &job.recovery, &job.progress)).flatten();
         jobs.insert(id.clone(), job);
         drop(jobs);
         self.publish_updated(started);
@@ -364,7 +440,7 @@ impl Jobs {
         job.blocking.clear();
         terminal(&mut job.info);
         let snapshot = job.info.clone();
-        let ended = listed(&snapshot, &job.recovery);
+        let ended = listed(&snapshot, &job.recovery, &job.progress);
         if job.consumed {
             // A consumed job's notification row is gone; persisting here would resurrect it.
             jobs.shift_remove(id);
@@ -467,7 +543,7 @@ impl Jobs {
         }
         self.mark_background(job);
         let _ = job.backgrounded.send_replace(Some(job.info.clone()));
-        let (info, moved) = (job.info.clone(), listed(&job.info, &job.recovery));
+        let (info, moved) = (job.info.clone(), listed(&job.info, &job.recovery, &job.progress));
         drop(jobs);
         self.publish_updated(moved);
         Some(info)
@@ -484,7 +560,7 @@ impl Jobs {
             self.mark_background(job);
             let _ = job.backgrounded.send_replace(Some(job.info.clone()));
             out.push(job.info.clone());
-            moved.push(listed(&job.info, &job.recovery));
+            moved.push(listed(&job.info, &job.recovery, &job.progress));
         }
         drop(jobs);
         for listed in moved {
@@ -522,7 +598,7 @@ impl Jobs {
             self.persist(job);
         }
         let (done, cancel) = (job.done.clone(), job.cancel.clone());
-        let ended = listed(&info, &job.recovery);
+        let ended = listed(&info, &job.recovery, &job.progress);
         drop(jobs);
         let _ = done.send_replace(Some(info.clone()));
         self.publish_updated_at(ended, located);
@@ -547,7 +623,7 @@ impl Jobs {
         job.info.completed_at = Some(now());
         let info = job.info.clone();
         let (done, cancel, generation) = (job.done.clone(), job.cancel.clone(), job.generation);
-        let ended = listed(&info, &job.recovery);
+        let ended = listed(&info, &job.recovery, &job.progress);
         self.quiet.lock().insert((id.to_string(), generation));
         jobs.shift_remove(id);
         drop(jobs);
@@ -668,14 +744,14 @@ impl Jobs {
             let Some(recovery) = decode_recovery(&recovery) else { continue };
             seen.insert(notification_id.clone());
             let live = jobs.get(&id).filter(|live| live.info.notification_id.as_deref() == Some(notification_id.as_str()));
-            let (status, completed, title) = match live {
-                Some(live) => (live.info.status, live.info.completed_at, live.info.title.clone().or(title)),
+            let (status, completed, title, progress) = match live {
+                Some(live) => (live.info.status, live.info.completed_at, live.info.title.clone().or(title), live.progress.clone()),
                 None => {
                     let status = parse_status(&status);
-                    (status, (status != JobStatus::Running).then_some(updated as u64), title)
+                    (status, (status != JobStatus::Running).then_some(updated as u64), title, None)
                 }
             };
-            items.push(ListedJob { id, status, title, started: created as u64, completed, recovery });
+            items.push(ListedJob { id, status, title, started: created as u64, completed, progress, recovery });
         }
         for live in jobs.values() {
             if live.consumed || live.settling {
@@ -691,6 +767,7 @@ impl Jobs {
                 title: live.info.title.clone(),
                 started: live.info.started_at,
                 completed: live.info.completed_at,
+                progress: live.progress.clone(),
                 recovery,
             });
         }
@@ -831,13 +908,14 @@ fn decode_recovery(text: &str) -> Option<JobRecovery> {
 }
 
 /// `JobList.item(info, recovery)`: the listed shape of one live job; none without a recovery.
-fn listed(info: &JobInfo, recovery: &Option<JobRecovery>) -> Option<ListedJob> {
+fn listed(info: &JobInfo, recovery: &Option<JobRecovery>, progress: &Option<Progress>) -> Option<ListedJob> {
     Some(ListedJob {
         id: info.id.clone(),
         status: info.status,
         title: info.title.clone(),
         started: info.started_at,
         completed: info.completed_at,
+        progress: progress.clone(),
         recovery: recovery.clone()?,
     })
 }
@@ -850,6 +928,8 @@ pub struct ListedJob {
     pub title: Option<String>,
     pub started: u64,
     pub completed: Option<u64>,
+    /// `progress` (2.6.0): the job's live progress, while the listing shows its own generation.
+    pub progress: Option<Progress>,
     pub recovery: JobRecovery,
 }
 
@@ -879,6 +959,9 @@ impl ListedJob {
             time.insert("completed".into(), Value::from(completed));
         }
         out.insert("time".into(), Value::Object(time));
+        if let Some(progress) = &self.progress {
+            out.insert("progress".into(), progress.to_value());
+        }
         match &self.recovery {
             JobRecovery::Shell { shell_id, command, .. } => {
                 out.insert("shellID".into(), Value::from(shell_id.clone()));

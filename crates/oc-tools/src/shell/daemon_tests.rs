@@ -107,7 +107,7 @@ async fn runs_a_command_with_the_servers_environment_an_absolute_cwd_and_its_met
     let service = env.server();
     let mut run = invocation("echo hi", 60_000);
     run.cwd = "sub".into();
-    run.env = [("TERM".to_string(), "xterm-256color".to_string()), ("OPENCODE_TERMINAL".to_string(), "1".to_string())].into();
+    run.env = [("TERM".to_string(), "dumb".to_string()), ("OPENCODE_TERMINAL".to_string(), "1".to_string())].into();
     let metadata: Metadata = json!({"sessionID": "ses_test"}).as_object().cloned().unwrap();
     let info = service.create(&run, metadata, &env.placement(&env.directory)).await.unwrap();
     let request = env.created().pop().unwrap();
@@ -117,7 +117,7 @@ async fn runs_a_command_with_the_servers_environment_an_absolute_cwd_and_its_met
     assert_eq!(request["cwd"], cwd);
     assert_eq!(request["output_path"], info.file);
     assert_eq!(request["group_id"], "proj");
-    assert_eq!(request["env"], json!({"TERM": "xterm-256color", "OPENCODE_TERMINAL": "1"}));
+    assert_eq!(request["env"], json!({"TERM": "dumb", "OPENCODE_TERMINAL": "1"}));
     let stored = &request["metadata"];
     assert_eq!(
         (stored["id"].as_str(), stored["command"].as_str(), stored["shell"].as_str()),

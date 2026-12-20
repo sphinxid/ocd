@@ -2139,8 +2139,7 @@ impl Backend for Engine {
             Some(_) => Default::default(),
             None => session_env.unwrap_or_else(|| std::env::vars().collect()),
         };
-        env.insert("TERM".into(), "xterm-256color".into());
-        env.insert("OPENCODE_TERMINAL".into(), "1".into());
+        oc_tools::shell::non_interactive(&mut env);
         let mut invocation = oc_tools::host::ShellInvocation {
             command: b.command,
             cwd,

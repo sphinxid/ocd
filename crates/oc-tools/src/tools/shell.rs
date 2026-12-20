@@ -21,6 +21,8 @@ use crate::shell::{parse, select};
 use crate::tool::{DefinitionContext, ErrorCause, Tool, ToolContext, ToolDefinition, ToolError, ToolOptions, ToolResult, decode, meta};
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 2 * 60 * 1_000;
+/// The longest a direct call waits in the foreground before its command moves to the background (2.6.4, #70287).
+pub const MAX_TIMEOUT_MS: u64 = 10 * 60 * 1_000;
 /// How long a call the user interrupted waits for its stopped command to exit before settling with the output so
 /// far (`INTERRUPT_WAIT`).
 pub const INTERRUPT_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
@@ -124,6 +126,8 @@ fn structured(output: &ShellOutput) -> Value {
     if let Some(killed) = &output.base.killed {
         value.insert("killed".into(), json!(killed));
     }
+    // Whether the output was cut, on every result since 2.6.4 (#69788).
+    value.insert("truncated".into(), json!(output.base.truncated));
     if let Some(path) = &output.full_output_path {
         value.insert("fullOutputPath".into(), json!(path));
     }
@@ -135,6 +139,37 @@ fn structured(output: &ShellOutput) -> Value {
     value.insert("wallTimeSeconds".into(), if seconds.fract() == 0.0 { json!(seconds as i64) } else { json!(seconds) });
     value.insert("output".into(), json!(output.base.output));
     Value::Object(value)
+}
+
+/// `timedOut`: the error a Code Mode or automation call fails with once its timeout stopped the command (2.6.4,
+/// #69797). The capped wording belongs to `codemode_shell_timeout`.
+fn timed_out_error(command: &str, timeout: u64, output: &ShellOutput) -> ToolError {
+    let line = command.trim().split('\n').next().unwrap_or_default();
+    // `line.slice(0, 80)` counts UTF-16 units; a cut never splits a character here.
+    let units: usize = line.chars().map(char::len_utf16).sum();
+    let shown = if units > 80 {
+        let mut taken = 0;
+        let cut: String = line.chars().take_while(|c| {
+            taken += c.len_utf16();
+            taken <= 80
+        }).collect();
+        format!("{cut}…")
+    } else {
+        line.to_string()
+    };
+    let seconds = timeout as f64 / 1_000.0;
+    let seconds = if seconds.fract() == 0.0 { format!("{}", seconds as u64) } else { format!("{seconds}") };
+    let mut parts = vec![format!("`{shown}` was stopped at its {seconds}-second timeout. If it needs longer, pass a larger timeout.")];
+    let printed = &output.base.output;
+    parts.push(if printed.is_empty() {
+        "It printed nothing.".to_string()
+    } else {
+        format!("Output so far:\n{}", printed.strip_suffix('\n').unwrap_or(printed))
+    });
+    if let Some(path) = &output.full_output_path {
+        parts.push(format!("Full output: {path}"));
+    }
+    ToolError::new(parts.join("\n\n"))
 }
 
 fn tool_result(output: ShellOutput, timeout: Option<u64>) -> ToolResult {
@@ -604,7 +639,12 @@ impl Tool for ShellTool {
         // the script's own timeout moves the script, with the command, to the background (2.4.5).
         let stops = background || ctx.codemode;
         // A direct call's foreground timeout of 0 falls back to the default, so it can't block until the command exits.
-        let timeout = if stops { input.timeout.unwrap_or(0) } else { input.timeout.filter(|t| *t > 0).unwrap_or(DEFAULT_TIMEOUT_MS) };
+        // It is capped at ten minutes (2.6.4, #70287).
+        let timeout = if stops {
+            input.timeout.unwrap_or(0)
+        } else {
+            input.timeout.filter(|t| *t > 0).unwrap_or(DEFAULT_TIMEOUT_MS).min(MAX_TIMEOUT_MS)
+        };
         // An automation's code has nobody to hear how a backgrounded command ends. There a timeout stops the command
         // and fails the call, and the command gets no job (2.4.3, #65626).
         let automation = ctx.host.automation();
@@ -651,8 +691,7 @@ impl Tool for ShellTool {
             shell,
             env: base_env,
         };
-        invocation.env.insert("TERM".into(), "xterm-256color".into());
-        invocation.env.insert("OPENCODE_TERMINAL".into(), "1".into());
+        crate::shell::non_interactive(&mut invocation.env);
         ctx.host.shell_create_before(&mut invocation).await.map_err(|m| ToolError::with_cause(leaf.clone(), ErrorCause::Error(m)))?;
         invocation.env.insert("AGENT".into(), "1".into());
         invocation.env.insert("OPENCODE".into(), "1".into());
@@ -786,7 +825,7 @@ impl ShellTool {
             let timeout = Some(final_timeout.load(Ordering::SeqCst));
             return match (ran, output) {
                 (Ok(_), Some(output)) if output.base.timeout == Some(true) => {
-                    Err(ToolError::new(result_messages(&output, timeout).join("\n\n")))
+                    Err(timed_out_error(&info.command, timeout.unwrap_or_default(), &output))
                 }
                 (Ok(_), Some(output)) => Ok(tool_result(output, timeout)),
                 (Err(m), _) => Err(ToolError::with_cause(leaf, ErrorCause::Error(m))),
@@ -875,7 +914,12 @@ impl ShellTool {
                 _ = ctx.cancel.cancelled() => return Err(self.interrupted(&ctx, &job.id, &info).await),
             }
         };
-        Ok(tool_result(output, Some(final_timeout.load(Ordering::SeqCst))))
+        let timeout = final_timeout.load(Ordering::SeqCst);
+        // A Code Mode command its timeout stopped fails the call; the script may catch it.
+        if ctx.codemode && output.base.timeout == Some(true) {
+            return Err(timed_out_error(&info.command, timeout, &output));
+        }
+        Ok(tool_result(output, Some(timeout)))
     }
 
     /// An interrupt (other than the user's stop) cancels the job, which stops the command, unless the server is
@@ -951,7 +995,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&result.metadata).unwrap(), r#"{"status":"running","truncated":false,"shellID":"sh_1","pid":4242}"#);
         assert_eq!(
             serde_json::to_string(&result.output).unwrap(),
-            r#"{"shellID":"sh_1","exitCode":null,"fullOutputPath":"/d/sh_1.out","pid":4242,"wallTimeSeconds":2.5,"output":"Command moved to the background (shell ID: sh_1).\nPID: 4242\nOutput is streaming to: /d/sh_1.out"}"#
+            r#"{"shellID":"sh_1","exitCode":null,"truncated":false,"fullOutputPath":"/d/sh_1.out","pid":4242,"wallTimeSeconds":2.5,"output":"Command moved to the background (shell ID: sh_1).\nPID: 4242\nOutput is streaming to: /d/sh_1.out"}"#
         );
         let without = tool_result(background_result(&info(None), 500, None), None);
         assert_eq!(
@@ -976,7 +1020,7 @@ mod tests {
         let result = tool_result(output, Some(120_000));
         assert_eq!(result.content, vec![ToolContent::Text { text: "x".into() }, ToolContent::Text { text: "Exit code: 1".into() }]);
         assert_eq!(serde_json::to_string(&result.metadata).unwrap(), r#"{"status":"completed","truncated":false,"exit":1}"#);
-        assert_eq!(serde_json::to_string(&result.output).unwrap(), r#"{"exitCode":1,"wallTimeSeconds":2,"output":"x"}"#);
+        assert_eq!(serde_json::to_string(&result.output).unwrap(), r#"{"exitCode":1,"truncated":false,"wallTimeSeconds":2,"output":"x"}"#);
     }
 
     /// A signalled command has no exit code; a cut output names its file.
@@ -990,7 +1034,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&tool_result(output, None).output).unwrap(),
-            r#"{"exitCode":null,"signal":"SIGTERM","fullOutputPath":"/d/sh_1.out","wallTimeSeconds":0.25,"output":"y"}"#
+            r#"{"exitCode":null,"signal":"SIGTERM","truncated":true,"fullOutputPath":"/d/sh_1.out","wallTimeSeconds":0.25,"output":"y"}"#
         );
     }
 
@@ -1004,7 +1048,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&tool_result(output, None).output).unwrap(),
-            r#"{"exitCode":null,"killed":"Command was killed: the process daemon stopped","wallTimeSeconds":1,"output":"partial"}"#
+            r#"{"exitCode":null,"killed":"Command was killed: the process daemon stopped","truncated":false,"wallTimeSeconds":1,"output":"partial"}"#
         );
         let finished = ShellOutput { base: Output { output: "local".into(), exit: Some(0), ..Default::default() }, ..Default::default() };
         assert!(tool_result(finished, None).output.unwrap().get("killed").is_none());

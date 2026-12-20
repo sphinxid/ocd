@@ -2,8 +2,10 @@
 
 use std::collections::HashMap;
 
-/// Effectively "full file" context; adapters use it when no context is requested.
-pub const PATCH_CONTEXT_LINES: u64 = 2_147_483_647;
+/// Effectively "full file" context; adapters use it when no context is requested. Git doubles this value when
+/// merging nearby hunks, in a C `long` that is 32-bit on Windows: from 2^30 up it overflows and git emits the whole
+/// file once per change, so it stays well below that (2.6.4, #70516).
+pub const PATCH_CONTEXT_LINES: u64 = 1_000_000;
 pub const MAX_PATCH_BYTES: usize = 10_000_000;
 pub const MAX_TOTAL_PATCH_BYTES: usize = 10_000_000;
 

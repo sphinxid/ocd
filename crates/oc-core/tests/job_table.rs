@@ -536,3 +536,67 @@ async fn a_session_wide_background_request_moves_the_script_and_not_its_nested_w
     jobs.cancel(&nested.id);
     assert!(matches!(nested_wait.await.unwrap(), Some(oc_tools::host::JobBlockResult::Finished(_))));
 }
+
+/// job.test.ts (2.6.0, #69772): "publishes generic Job.Progress on experimental.job.updated and backgroundJobs with
+/// dedup".
+#[tokio::test]
+async fn publishes_generic_job_progress_on_updates_and_listings_with_dedup() {
+    let db = Database::memory().unwrap();
+    let jobs = Arc::new(Jobs::new(db.clone()));
+    let seen: Arc<parking_lot::Mutex<Vec<Value>>> = Arc::default();
+    let sink = seen.clone();
+    jobs.on_updated(Arc::new(move |listed, _| sink.lock().push(listed.to_value())));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let video_id = oc_schema::id::descending("video");
+    let recovery = JobRecovery::Video { session_id: "ses_progress".into(), path: "/tmp/waves.mp4".into(), video_id: video_id.clone() };
+    let job = jobs.start_input(oc_core::job::StartInput {
+        id: video_id.clone(),
+        kind: "generate_video".into(),
+        title: Some("Ocean waves".into()),
+        metadata_session: Some("ses_progress".into()),
+        recovery: Some(recovery),
+        notification_id: None,
+        background: true,
+        run: Box::pin(async move {
+            let _ = rx.await;
+            Ok("done".to_string())
+        }),
+    });
+    let step = oc_core::job::Progress {
+        progress: Some(0.4),
+        message: Some("12s rendered · Window 2/5".into()),
+        phase: Some("rendering".into()),
+        eta_seconds: Some(45.0),
+        previews: Some(vec!["https://cdn.example/p0.mp4".into()]),
+        ..Default::default()
+    };
+    assert!(jobs.progress(&job.id, step.clone()).is_some());
+    // An identical snapshot doesn't publish again.
+    jobs.progress(&job.id, step);
+    let refining = oc_core::job::Progress {
+        progress: Some(2.0),
+        total: Some(4.0),
+        message: Some("Refining 2 of 4".into()),
+        phase: Some("refining".into()),
+        eta_seconds: Some(15.0),
+        ..Default::default()
+    };
+    jobs.progress(&job.id, refining);
+    let listed: Vec<Value> = jobs.background_jobs().iter().map(|job| job.to_value()).collect();
+    assert_eq!(listed.len(), 1);
+    assert_eq!((listed[0]["kind"].clone(), listed[0]["id"].clone()), (json!("video"), json!(video_id)));
+    assert_eq!(
+        listed[0]["progress"],
+        json!({ "progress": 2, "total": 4, "message": "Refining 2 of 4", "phase": "refining", "etaSeconds": 15 })
+    );
+    // In the schema's key order: after the time.
+    let keys: Vec<String> = listed[0].as_object().unwrap().keys().cloned().collect();
+    assert_eq!(keys, ["kind", "id", "sessionID", "status", "title", "time", "progress", "path"]);
+    assert_eq!(seen.lock().iter().filter(|item| item["id"] == json!(video_id) && item.get("progress").is_some()).count(), 2);
+    tx.send(()).unwrap();
+    let ended = jobs.wait(&job.id).await.unwrap();
+    assert_eq!(ended.status, JobStatus::Completed);
+    // A job that ended keeps its last progress, and takes no more.
+    assert!(jobs.progress(&job.id, oc_core::job::Progress { progress: Some(1.0), ..Default::default() }).is_none());
+    assert_eq!(jobs.progress_of(&job.id).unwrap().progress, Some(2.0));
+}

@@ -409,8 +409,15 @@ fn compare(kind: u8, left: &str, right: &str) -> bool {
         0 => left == right,
         1 => js::trim_end(left) == js::trim_end(right),
         2 => js::trim(left) == js::trim(right),
-        _ => normalize_unicode(js::trim(left)) == normalize_unicode(js::trim(right)),
+        // Canonically equivalent text matches too (NFC, 2.6.4, #70876); only the comparison sees it.
+        _ => normalize_patch(js::trim(left)) == normalize_patch(js::trim(right)),
     }
+}
+
+/// `normalize` in `util/patch.ts`: NFC, then the punctuation map.
+fn normalize_patch(value: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    normalize_unicode(&value.nfc().collect::<String>())
 }
 
 fn matches_at(lines: &[String], pattern: &[String], offset: usize, kind: u8) -> bool {
@@ -570,6 +577,14 @@ mod tests {
         // CRLF keeps \r on untouched lines
         let chunk = UpdateFileChunk { old_lines: s(&["b"]), new_lines: s(&["B"]), change_context: None, end_of_file: false };
         assert_eq!(derive("f", &[chunk], "a\r\nb\r\nc\r\n").unwrap().content, "a\r\nB\nc\r\n");
+    }
+
+    /// patch.test.ts "matches canonically equivalent context and old lines without rewriting the rest of the file"
+    /// (2.6.4, #70876).
+    #[test]
+    fn derive_matches_canonically_equivalent_unicode() {
+        let chunk = UpdateFileChunk { old_lines: s(&["the\u{301}"]), new_lines: s(&["tea"]), change_context: Some("café".into()), end_of_file: false };
+        assert_eq!(derive("coffee.txt", &[chunk], "cafe\u{301}\nthé\n").unwrap().content, "cafe\u{301}\ntea\n");
     }
 
     /// patch.test.ts "preserves a trailing blank line" (2.4.5, #68106).

@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 
-use oc_ai::video::VideoStatus;
+use oc_ai::video::{VideoProgress, VideoStatus};
 use oc_schema::types::{LocationRef, ModelRef};
 
 use crate::generate::{GenerateError, VideoInput};
@@ -188,6 +188,73 @@ fn now_ms() -> i64 {
     oc_schema::id::now_ms() as i64
 }
 
+/// JS `Math.round`: halves round up.
+fn round(value: f64) -> f64 {
+    (value + 0.5).floor()
+}
+
+/// `formatVideoMessage`: the label of a running video's current step.
+fn video_message(status: &VideoProgress) -> Option<String> {
+    if let Some(position) = status.queue_position.filter(|p| *p > 0.0) {
+        let mut parts = vec![format!("Queued (#{})", round(position))];
+        if let Some(wait) = status.queue_wait_seconds.filter(|w| *w > 0.0) {
+            parts.push(format!("~{}s wait", round(wait)));
+        }
+        return Some(parts.join(" · "));
+    }
+    let refining = status.phase.as_deref().is_some_and(|phase| phase.to_lowercase() == "refining");
+    if refining {
+        if let (Some(step), Some(total)) = (status.refine_step, status.refine_total) {
+            return Some(format!("Refining {} of {}", round(step), round(total)));
+        }
+        return Some("Refining".into());
+    }
+    let mut parts = vec![];
+    if let Some(seconds) = status.rendered_seconds {
+        parts.push(format!("{}s rendered", round(seconds)));
+    }
+    if let (Some(window), Some(total)) = (status.window, status.total_windows) {
+        parts.push(format!("Window {}/{}", round(window), round(total)));
+    }
+    if let (Some(step), Some(total)) = (status.step, status.total_steps.filter(|t| *t > 0.0)) {
+        parts.push(format!("Step {}/{}", round(step), round(total)));
+    }
+    if !parts.is_empty() {
+        return Some(parts.join(" · "));
+    }
+    let phase = status.phase.as_deref().filter(|phase| !phase.is_empty())?;
+    let mut chars = phase.chars();
+    let first = chars.next()?;
+    Some(first.to_uppercase().chain(chars).collect())
+}
+
+/// `VideoGeneration.toJobProgress` (2.6.0, #69772): a running video's status as the generic `Job.Progress` of its
+/// job, or none when the provider reported nothing.
+pub fn to_job_progress(status: &VideoProgress) -> Option<crate::job::Progress> {
+    let queued = status.queue_position.is_some_and(|p| p > 0.0);
+    let refining = status.phase.as_deref().is_some_and(|phase| phase.to_lowercase() == "refining");
+    let mut progress = status.progress;
+    let mut total = None;
+    if progress.is_none() {
+        if let (true, Some(step), Some(steps)) = (refining, status.refine_step, status.refine_total.filter(|t| *t > 0.0)) {
+            (progress, total) = (Some(step), Some(steps));
+        } else if let (Some(window), Some(windows)) = (status.window, status.total_windows.filter(|t| *t > 0.0)) {
+            (progress, total) = (Some(window), Some(windows));
+        } else if let (Some(step), Some(steps)) = (status.step, status.total_steps.filter(|t| *t > 0.0)) {
+            (progress, total) = (Some(step), Some(steps));
+        }
+    }
+    let out = crate::job::Progress {
+        progress,
+        total,
+        message: video_message(status),
+        phase: status.phase.clone().or_else(|| queued.then(|| "queued".to_string())),
+        eta_seconds: status.eta_seconds,
+        previews: status.preview_urls.clone().filter(|urls| !urls.is_empty()),
+    };
+    (!out.is_empty()).then_some(out)
+}
+
 /// `VideoGeneration.Service`.
 pub struct VideoGeneration {
     engine: Weak<Engine>,
@@ -357,7 +424,12 @@ impl VideoGeneration {
             }
         };
         match status {
-            VideoStatus::Running { .. } => {}
+            // The job tracking it lists what the provider reports as it renders (2.6.0, #69772).
+            VideoStatus::Running(running) => {
+                if let Some(progress) = to_job_progress(&running) {
+                    engine.app.jobs.progress(id, progress);
+                }
+            }
             VideoStatus::Failed(error) => {
                 self.finish(id, job, Outcome::Error { reason: "failed".into(), error: error.message }).await;
             }
@@ -597,6 +669,53 @@ mod tests {
         // A record that can't be read is dropped.
         assert_eq!(Record::decode(&json!({ "status": "completed", "blobs": ["../x"] })), None);
         assert_eq!(Record::decode(&json!({ "status": "nope" })), None);
+    }
+
+    /// video-generation.test.ts (2.6.0, #69772): "toJobProgress maps rendering windows and refining steps onto
+    /// generic Job.Progress", and (2.6.0, #71338) a queued job's place in the queue.
+    #[test]
+    fn to_job_progress_maps_rendering_windows_and_refining_steps() {
+        assert_eq!(to_job_progress(&VideoProgress::default()), None);
+        let rendering = VideoProgress {
+            progress: Some(0.45),
+            window: Some(3.0),
+            total_windows: Some(6.0),
+            rendered_seconds: Some(15.2),
+            eta_seconds: Some(42.0),
+            phase: Some("rendering".into()),
+            preview_urls: Some(vec!["https://cdn.example/p0.mp4".into()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            to_job_progress(&rendering).unwrap().to_value(),
+            json!({
+                "progress": 0.45,
+                "message": "15s rendered · Window 3/6",
+                "phase": "rendering",
+                "etaSeconds": 42,
+                "previews": ["https://cdn.example/p0.mp4"],
+            })
+        );
+        let refining = VideoProgress {
+            phase: Some("refining".into()),
+            refine_step: Some(2.0),
+            refine_total: Some(4.0),
+            eta_seconds: Some(18.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            to_job_progress(&refining).unwrap().to_value(),
+            json!({ "progress": 2, "total": 4, "message": "Refining 2 of 4", "phase": "refining", "etaSeconds": 18 })
+        );
+        let queued = VideoProgress { queue_position: Some(3.0), queue_wait_seconds: Some(41.6), ..Default::default() };
+        assert_eq!(to_job_progress(&queued).unwrap().to_value(), json!({ "message": "Queued (#3) · ~42s wait", "phase": "queued" }));
+        let stepping = VideoProgress { phase: Some("rendering".into()), step: Some(5.0), total_steps: Some(20.0), ..Default::default() };
+        assert_eq!(
+            to_job_progress(&stepping).unwrap().to_value(),
+            json!({ "progress": 5, "total": 20, "message": "Step 5/20", "phase": "rendering" })
+        );
+        let phase = VideoProgress { phase: Some("finalizing".into()), ..Default::default() };
+        assert_eq!(to_job_progress(&phase).unwrap().to_value(), json!({ "message": "Finalizing", "phase": "finalizing" }));
     }
 
     #[test]

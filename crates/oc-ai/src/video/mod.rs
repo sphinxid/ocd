@@ -30,17 +30,40 @@ use std::time::Duration;
 /// error `result` fails with; `Cancelled` and `Expired` jobs will never have a result.
 #[derive(Debug, Clone, PartialEq)]
 pub enum VideoStatus {
-    /// `progress`: 0..1, only when the provider reports it.
-    Running { progress: Option<f64> },
+    /// What the provider reports of a job still running.
+    Running(VideoProgress),
     Completed,
     Failed(AIError),
     Cancelled,
     Expired,
 }
 
+/// A running status's progress (`Generation.Status` `running`, 2.6.4): each field only when the provider reports it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VideoProgress {
+    /// Normalized 0..1.
+    pub progress: Option<f64>,
+    /// The render window, when a result is produced in segments.
+    pub window: Option<f64>,
+    pub total_windows: Option<f64>,
+    pub rendered_seconds: Option<f64>,
+    pub eta_seconds: Option<f64>,
+    /// The queue position and the estimated wait while queued.
+    pub queue_position: Option<f64>,
+    pub queue_wait_seconds: Option<f64>,
+    /// The render phase (such as `"refining"`), its step and the refinement step.
+    pub phase: Option<String>,
+    pub step: Option<f64>,
+    pub total_steps: Option<f64>,
+    pub refine_step: Option<f64>,
+    pub refine_total: Option<f64>,
+    /// Progressive previews safe to play while the final result still renders.
+    pub preview_urls: Option<Vec<String>>,
+}
+
 impl VideoStatus {
     pub fn running() -> Self {
-        Self::Running { progress: None }
+        Self::Running(VideoProgress::default())
     }
     pub fn as_str(&self) -> &'static str {
         match self {

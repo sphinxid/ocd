@@ -23,6 +23,7 @@ static IDENTITY: Lazy<Identity> = Lazy::new(|| Identity::new("xai-video", "xAI V
 const STATUS: &[(&str, State)] = &[
     ("pending", State::Running),
     ("done", State::Completed),
+    ("completed", State::Completed),
     ("failed", State::Failed),
     ("expired", State::Expired),
 ];
@@ -153,7 +154,19 @@ impl VideoProtocol for XAIVideo {
         if !matches!(status, VideoStatus::Running { .. }) {
             return Ok(status);
         }
-        Ok(VideoStatus::Running { progress: fraction(opt_num(&value, "progress")) })
+        let list = value.get("preview_urls").and_then(Value::as_array).map(|urls| urls.iter().filter_map(Value::as_str).map(String::from).collect());
+        Ok(VideoStatus::Running(super::VideoProgress {
+            progress: fraction(opt_num(&value, "progress")),
+            window: opt_num(&value, "window"),
+            total_windows: opt_num(&value, "total_windows"),
+            rendered_seconds: opt_num(&value, "rendered_s"),
+            eta_seconds: opt_num(&value, "eta_s"),
+            phase: opt_str(&value, "phase"),
+            refine_step: opt_num(&value, "refine_step"),
+            refine_total: opt_num(&value, "refine_total"),
+            preview_urls: list,
+            ..Default::default()
+        }))
     }
 
     async fn decode_result(&self, response: &MediaResponse, context: &PollContext<'_>) -> Result<VideoResponse, AIError> {
@@ -172,8 +185,9 @@ impl VideoProtocol for XAIVideo {
             }
             return Err(IDENTITY.invalid(response, format!("{} completed without a video URL", IDENTITY.name)));
         };
-        let duration = opt_num(&video, "duration");
-        let info = duration.map(|d| MediaInfo { duration_seconds: Some(d), ..Default::default() });
+        let (duration, width, height) = (opt_num(&video, "duration"), opt_num(&video, "width"), opt_num(&video, "height"));
+        let info = (duration.is_some() || width.is_some() || height.is_some())
+            .then(|| MediaInfo { duration_seconds: duration, width, height, ..Default::default() });
         let mut metadata = Object::new();
         metadata.insert("requestId".into(), json!(context.token));
         if let Some(model) = opt_str(&decoded, "model") {

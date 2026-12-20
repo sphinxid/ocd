@@ -108,11 +108,14 @@ fn valid_aspect(value: &str) -> bool {
     RATIO.is_match(value)
 }
 
-/// The preferred model from `experimental.video_generate.model`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The preferred model from `experimental.video_generate.model`, and the default `duration` that goes with it
+/// (2.6.4, #70616).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfiguredModel {
     pub provider_id: String,
     pub model: String,
+    pub variant: Option<String>,
+    pub duration: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -131,6 +134,11 @@ struct Input {
 
 /// `Model.Ref.parse`: `providerID/modelID[#variant]`.
 pub(crate) fn parse_ref(input: &str) -> Option<(String, String)> {
+    parse_variant_ref(input).map(|(provider, id, _)| (provider, id))
+}
+
+/// `Model.Ref.parse` with its variant.
+fn parse_variant_ref(input: &str) -> Option<(String, String, Option<String>)> {
     let provider_end = input.find('/').filter(|i| *i > 0)?;
     let provider = &input[..provider_end];
     let rest = &input[provider_end + 1..];
@@ -141,33 +149,47 @@ pub(crate) fn parse_ref(input: &str) -> Option<(String, String)> {
     if id.is_empty() || provider.contains('#') || variant.is_some_and(|v| v.is_empty() || v.contains('#')) {
         return None;
     }
-    Some((provider.to_string(), id.to_string()))
+    Some((provider.to_string(), id.to_string(), variant.map(String::from)))
 }
 
 pub struct VideoGenerateTool;
 
 impl VideoGenerateTool {
-    async fn resolve_model(&self, ctx: &ToolContext, input: Option<&str>) -> Result<ModelSummary, ToolError> {
+    /// The model and variant to use (2.6.4: a variant in the configured default or the agent's `model`).
+    async fn resolve_model(&self, ctx: &ToolContext, input: Option<&str>) -> Result<(ModelSummary, Option<String>), ToolError> {
         let available = ctx.host.models_list(&["video".to_string()]).await.map_err(|m| ToolError::caused_by(LEAF, m))?;
         let Some(input) = input else {
-            // A configured default that isn't available falls back to the automatic pick.
-            let configured = ctx.config.video_model.as_ref().and_then(|c| available.iter().find(|m| m.provider_id == c.provider_id && m.id == c.model));
-            if let Some(model) = configured {
-                return Ok(model.clone());
+            // A configured default that isn't available, or lacks its variant, falls back to the automatic pick.
+            let configured = ctx.config.video_model.as_ref();
+            let preferred = configured.and_then(|c| available.iter().find(|m| m.provider_id == c.provider_id && m.id == c.model));
+            if let (Some(c), Some(model)) = (configured, preferred)
+                && c.variant.as_ref().is_none_or(|v| model.variants.contains(v))
+            {
+                return Ok((model.clone(), c.variant.clone()));
             }
             let session = ctx.host.session_get(&ctx.session_id).await.map_err(|m| ToolError::caused_by(LEAF, m))?;
             let provider_id = session.model.map(|m| m.provider_id);
             let model = available.iter().find(|m| Some(&m.provider_id) == provider_id.as_ref()).or(available.first());
-            return model.cloned().ok_or_else(|| ToolError::new("No video model is available."));
+            return model.map(|m| (m.clone(), None)).ok_or_else(|| ToolError::new("No video model is available."));
         };
-        let Some((provider_id, id)) = parse_ref(input) else {
-            return Err(ToolError::new(format!("Invalid model \"{input}\". Use \"providerID/modelID\".")));
+        let Some((provider_id, id, variant)) = parse_variant_ref(input) else {
+            return Err(ToolError::new(format!("Invalid model \"{input}\". Use \"providerID/modelID\" or \"providerID/modelID#variant\".")));
         };
-        available.iter().find(|m| m.provider_id == provider_id && m.id == id).cloned().ok_or_else(|| {
-            ToolError::new(format!(
+        let Some(model) = available.iter().find(|m| m.provider_id == provider_id && m.id == id) else {
+            return Err(ToolError::new(format!(
                 "Model \"{provider_id}/{id}\" is not an available video model. Use the models tool with type: \"video\" to see what is available."
-            ))
-        })
+            )));
+        };
+        if let Some(v) = &variant
+            && !model.variants.contains(v)
+        {
+            return Err(ToolError::new(if model.variants.is_empty() {
+                format!("Model \"{provider_id}/{id}\" has no variants. Omit the variant.")
+            } else {
+                format!("Variant \"{v}\" is not available for \"{provider_id}/{id}\". Available: {}.", model.variants.join(", "))
+            }));
+        }
+        Ok((model.clone(), variant))
     }
 
     /// `readMedia`: URLs go to the provider as they are, which most video APIs prefer; local files are read and sent
@@ -222,9 +244,9 @@ impl Tool for VideoGenerateTool {
         NAME
     }
 
-    // A Code Mode tool since 2.4.3 (#66465): it leaves the direct list for the Code Mode catalog.
+    // A Code Mode tool since 2.4.3 (#66465), pinned to the catalog since 2.6.4 (`codemode: {pinned: true}`).
     fn options(&self) -> ToolOptions {
-        ToolOptions { codemode: true, ..ToolOptions::default() }
+        ToolOptions { codemode: true, pinned: true, ..ToolOptions::default() }
     }
 
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
@@ -233,13 +255,18 @@ impl Tool for VideoGenerateTool {
 
     async fn execute(&self, raw: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
         let input: Input = decode(raw.clone())?;
-        let model = self.resolve_model(&ctx, input.model.as_deref()).await?;
-        let reference = format!("{}/{}", model.provider_id, model.id);
+        let (model, variant) = self.resolve_model(&ctx, input.model.as_deref()).await?;
+        let reference = format!("{}/{}{}", model.provider_id, model.id, variant.as_ref().map(|v| format!("#{v}")).unwrap_or_default());
         if let Some(aspect) = &input.aspect
             && !valid_aspect(aspect)
         {
             return Err(ToolError::new(format!("Invalid aspect \"{aspect}\". Use \"width:height\", such as \"16:9\", or \"auto\".")));
         }
+        // The configured default length only goes with the configured model, so a fallback or agent-picked model with a
+        // shorter limit never gets a duration it would reject.
+        let duration = input.duration.or_else(|| {
+            ctx.config.video_model.as_ref().filter(|c| c.provider_id == model.provider_id && c.model == model.id).and_then(|c| c.duration)
+        });
         let target = input.path.as_deref().map(|p| file_access::resolve(&ctx, p, Some(Kind::File)));
 
         let mut metadata = raw.as_object().cloned().unwrap_or_default();
@@ -270,7 +297,11 @@ impl Tool for VideoGenerateTool {
 
         // Submitting runs in the foreground so a rejected request fails the call; the wait runs as a job.
         let mut request = serde_json::Map::new();
-        request.insert("model".into(), json!({ "providerID": model.provider_id, "id": model.id }));
+        let mut model_ref = json!({ "providerID": model.provider_id, "id": model.id });
+        if let Some(v) = &variant {
+            model_ref["variant"] = json!(v);
+        }
+        request.insert("model".into(), model_ref);
         request.insert("prompt".into(), json!(input.prompt));
         if let Some(v) = start {
             request.insert("start".into(), v);
@@ -281,7 +312,7 @@ impl Tool for VideoGenerateTool {
         if input.references.is_some() {
             request.insert("references".into(), Value::Array(references));
         }
-        if let Some(d) = input.duration {
+        if let Some(d) = duration {
             request.insert("duration".into(), json!(d));
         }
         if let Some(a) = &input.aspect {
@@ -550,7 +581,7 @@ mod tests {
     async fn defaults_to_the_session_temp_folder_and_names_only_a_picked_model() {
         let fake = Arc::new(Fake::default());
         *fake.models.lock() = vec![model("other", "reel"), model("test", "director")];
-        let (_dir, ctx) = setup(fake.clone(), Some(ConfiguredModel { provider_id: "test".into(), model: "director".into() }));
+        let (_dir, ctx) = setup(fake.clone(), Some(ConfiguredModel { provider_id: "test".into(), model: "director".into(), ..Default::default() }));
         let result = run(&ctx, json!({ "prompt": "waves" })).await.unwrap();
         let file = ctx.global.tmp.join("videos").join("ses_test").join("video_0123456789abABCDEFGHIJKLMN.mp4").display().to_string();
         assert_eq!(result.metadata.as_ref().unwrap()["path"], json!(file));
@@ -565,7 +596,7 @@ mod tests {
         let (dir, ctx) = setup(fake.clone(), None);
         assert_eq!(run(&ctx, json!({ "prompt": "x" })).await.unwrap_err().message, "No video model is available.");
         *fake.models.lock() = vec![model("test", "director")];
-        assert_eq!(run(&ctx, json!({ "prompt": "x", "model": "director" })).await.unwrap_err().message, "Invalid model \"director\". Use \"providerID/modelID\".");
+        assert_eq!(run(&ctx, json!({ "prompt": "x", "model": "director" })).await.unwrap_err().message, "Invalid model \"director\". Use \"providerID/modelID\" or \"providerID/modelID#variant\".");
         assert_eq!(
             run(&ctx, json!({ "prompt": "x", "model": "test/nope" })).await.unwrap_err().message,
             "Model \"test/nope\" is not an available video model. Use the models tool with type: \"video\" to see what is available."
@@ -587,6 +618,53 @@ mod tests {
         let rejected = run(&ctx, json!({ "prompt": "x" })).await.unwrap_err();
         assert_eq!(rejected.message, LEAF);
         assert!(fake.tracks.lock().is_empty());
+    }
+
+    // tool-video-generate.test.ts: "sends experimental.video_generate.duration only with the configured model, unless
+    // the call sets one" (2.6.4, #70616).
+    #[tokio::test]
+    async fn sends_the_configured_duration_only_with_the_configured_model() {
+        let fake = Arc::new(Fake::default());
+        *fake.models.lock() = vec![model("test", "director"), model("test", "short")];
+        let director = |duration| ConfiguredModel { provider_id: "test".into(), model: "director".into(), variant: None, duration };
+        let (_dir, ctx) = setup(fake.clone(), Some(director(None)));
+        run(&ctx, json!({ "prompt": "no default" })).await.unwrap();
+        assert_eq!(fake.starts.lock()[0].get("duration"), None);
+        let (_dir, ctx) = setup(fake.clone(), Some(director(Some(30))));
+        fake.starts.lock().clear();
+        run(&ctx, json!({ "prompt": "ocean sunset" })).await.unwrap();
+        assert_eq!(fake.starts.lock()[0]["duration"], 30);
+        fake.starts.lock().clear();
+        run(&ctx, json!({ "prompt": "short clip", "duration": 8 })).await.unwrap();
+        assert_eq!(fake.starts.lock()[0]["duration"], 8);
+        fake.starts.lock().clear();
+        run(&ctx, json!({ "prompt": "other model", "model": "test/short" })).await.unwrap();
+        assert_eq!(fake.starts.lock()[0].get("duration"), None);
+    }
+
+    // 2.6.4: a variant in the agent's model or the configured default reaches the request and the reference.
+    #[tokio::test]
+    async fn takes_a_model_variant_from_the_call_or_the_configured_default() {
+        let fake = Arc::new(Fake::default());
+        *fake.models.lock() = vec![ModelSummary { variants: vec!["fast".into()], ..model("test", "director") }, model("test", "short")];
+        let (_dir, ctx) = setup(fake.clone(), None);
+        let result = run(&ctx, json!({ "prompt": "x", "model": "test/director#fast" })).await.unwrap();
+        assert_eq!(result.metadata.as_ref().unwrap()["model"], "test/director#fast");
+        assert_eq!(fake.starts.lock()[0]["model"], json!({ "providerID": "test", "id": "director", "variant": "fast" }));
+        assert_eq!(
+            run(&ctx, json!({ "prompt": "x", "model": "test/director#slow" })).await.unwrap_err().message,
+            "Variant \"slow\" is not available for \"test/director\". Available: fast."
+        );
+        assert_eq!(
+            run(&ctx, json!({ "prompt": "x", "model": "test/short#fast" })).await.unwrap_err().message,
+            "Model \"test/short\" has no variants. Omit the variant."
+        );
+        let configured = |variant: &str| ConfiguredModel { provider_id: "test".into(), model: "director".into(), variant: Some(variant.into()), duration: None };
+        let (_dir, ctx) = setup(fake.clone(), Some(configured("fast")));
+        assert_eq!(run(&ctx, json!({ "prompt": "x" })).await.unwrap().metadata.unwrap()["model"], "test/director#fast");
+        // A configured variant the model lacks falls back to the automatic pick.
+        let (_dir, ctx) = setup(fake.clone(), Some(configured("bogus")));
+        assert_eq!(run(&ctx, json!({ "prompt": "x" })).await.unwrap().metadata.unwrap()["model"], "test/director");
     }
 
     #[test]

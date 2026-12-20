@@ -190,7 +190,7 @@ async fn runs_do_not_stop_early() {
         provider_metadata_key: "mock".into(),
         cost: vec![],
         request,
-        tool_choice_none: false,
+        last_step: false,
         tools: Arc::new(PanickingTools),
         snapshots: None,
         recover_continuation: true,
@@ -295,7 +295,7 @@ async fn runs_do_not_stop_early() {
         provider_metadata_key: "mock".into(),
         cost: vec![],
         request,
-        tool_choice_none: false,
+        last_step: false,
         tools: tools.clone(),
         snapshots: None,
         recover_continuation: true,
@@ -346,6 +346,64 @@ async fn runs_do_not_stop_early() {
     assert_eq!(settled, ["session.tool.failed call_x", "session.tool.success call_y"], "{order:#?}");
     assert_eq!(order.last().map(String::as_str), Some("session.step.ended"));
 
+    // 4b. The last step of an agent's step allowance keeps its tools and the request's cached prefix, with no
+    //     `toolChoice`, and only says it is the last step (2.6.4, #70023); there a call to any tool but the
+    //     turn-ending one is refused, and the turn ends.
+    let s = session("last").await;
+    cases.lock().insert(s.id.clone(), "case-order");
+    let selected = engine.select(&s.id).await.unwrap();
+    oc_core::instruction_state::prepare(&app.bus, &selected.sources, &s.id).unwrap();
+    let loaded = engine.load(selected).await.unwrap();
+    let (normal, _) = engine.request(&loaded, false);
+    let (request, _) = engine.request(&loaded, true);
+    assert!(request.tool_choice.is_none());
+    assert_eq!(format!("{:?}", request.tools), format!("{:?}", normal.tools));
+    assert_eq!(request.messages.len(), normal.messages.len() + 1);
+    assert_eq!(format!("{:?}", &request.messages[..normal.messages.len()]), format!("{:?}", normal.messages));
+    let last = format!("{:?}", request.messages.last().unwrap());
+    assert!(last.contains("This is your last step: tools won't run. Reply with what you did, what's left, and what to do next."), "{last}");
+    assert!(!last.contains("MAXIMUM STEPS"));
+    let mut policy = oc_core::retry::Policy::default();
+    let tools = Arc::new(InstantTools { rx: Mutex::new(app.bus.subscribe()), seen: Mutex::default(), log: Mutex::default() });
+    let outcome = step::attempt(step::Input {
+        bus: app.bus.clone(),
+        client: engine.client.clone(),
+        session_id: s.id.clone(),
+        assistant_message_id: oc_schema::id::message(),
+        agent: loaded.sel.agent.id.clone(),
+        model: loaded.resolved.model_ref(),
+        provider_metadata_key: "mock".into(),
+        cost: vec![],
+        request,
+        last_step: true,
+        tools: tools.clone(),
+        snapshots: None,
+        recover_continuation: true,
+        retry: &mut policy,
+        cancel: CancellationToken::new(),
+        location_closed: Arc::new(|| false),
+        interruption: None,
+        stop_reason: None,
+        retry_hook: None,
+        http_hook: None,
+        web_socket: None,
+        recover_overflow: Box::new(|| Box::pin(async { false })),
+        recover_media: Box::new(|_, _| false),
+        recover_signature: Box::new(|| false),
+        handing_off: None,
+        // `read` stands in for `structured_output`, the one tool a structured child's last step still runs.
+        ends_turn_tool: Some("read".into()),
+    })
+    .await;
+    assert!(matches!(outcome, Ok(Outcome::Completed { needs_continuation: false })), "{:?}", outcome.is_ok());
+    let msgs = messages(&app, &s.id);
+    match tool_state(&msgs, "call_x") {
+        Some(ToolState::Error { error, .. }) => assert_eq!(error.message, "Tools are disabled on the last step."),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(tool_state(&msgs, "call_y"), Some(ToolState::Completed { .. })), "{:?}", tool_state(&msgs, "call_y"));
+    assert_eq!(tools.log.lock().len(), 1, "only the turn-ending tool runs");
+
     // 5. A content-filter finish goes through the retry policy and hooks as a `ContentPolicyError` (2.4.5, #67757):
     //    a hook can retry it, on the same message before output started and into a fresh one after; unretried, the
     //    step fails with the filter's own error.
@@ -373,7 +431,7 @@ async fn runs_do_not_stop_early() {
             provider_metadata_key: "mock".into(),
             cost: vec![],
             request,
-            tool_choice_none: false,
+            last_step: false,
             tools: Arc::new(PanickingTools),
             snapshots: None,
             recover_continuation: true,
@@ -445,7 +503,7 @@ async fn runs_do_not_stop_early() {
         provider_metadata_key: "mock".into(),
         cost: vec![],
         request,
-        tool_choice_none: false,
+        last_step: false,
         tools: Arc::new(PanickingTools),
         snapshots: None,
         recover_continuation: true,

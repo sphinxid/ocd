@@ -91,7 +91,9 @@ pub struct Input<'a> {
     pub provider_metadata_key: String,
     pub cost: Vec<Cost>,
     pub request: LLMRequest,
-    pub tool_choice_none: bool,
+    /// The last step of the agent's step allowance (`lastStep`, 2.6.4): other tool calls than `ends_turn_tool` are
+    /// refused, and the turn ends.
+    pub last_step: bool,
     pub tools: Arc<dyn ToolRunner>,
     pub snapshots: Option<Arc<dyn Snapshotter>>,
     pub recover_continuation: bool,
@@ -308,14 +310,14 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
                 let tools = input.tools.clone();
                 let c = cancel.clone();
                 let st = stop.clone();
-                let none = input.tool_choice_none;
+                let refused = input.last_step && input.ends_turn_tool.as_deref() != Some(name.as_str());
                 let p = publisher.clone();
                 let ends_turn = (input.ends_turn_tool.as_deref() == Some(name.as_str())).then(|| ends_turn.clone());
                 // Each tool publishes its terminal event as soon as it settles, concurrently with the stream.
                 let task = async move {
-                    let run = if none {
+                    let run = if refused {
                         ToolRun::Failed {
-                            error: SessionError::new("tool.execution", "Tools are disabled after the maximum agent steps"),
+                            error: SessionError::new("tool.execution", "Tools are disabled on the last step."),
                             metadata: None,
                         }
                     } else {
@@ -695,7 +697,7 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
         return Err(StepError::Interrupted);
     }
     let ends_turn = ends_turn.load(std::sync::atomic::Ordering::SeqCst);
-    let needs_continuation = !ends_turn && !input.tool_choice_none && record.needs_continuation;
+    let needs_continuation = !ends_turn && !input.last_step && record.needs_continuation;
     if record.finish.as_ref().is_some_and(|f| f.finish == oc_schema::types::FinishReason::Length) {
         return Ok(Outcome::OutputLimit { needs_continuation });
     }

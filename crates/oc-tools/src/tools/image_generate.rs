@@ -35,8 +35,23 @@ fn extension(mime: &str) -> Option<&'static str> {
         "image/jpeg" => Some(".jpg"),
         "image/webp" => Some(".webp"),
         "image/gif" => Some(".gif"),
+        "image/svg+xml" => Some(".svg"),
+        "image/avif" => Some(".avif"),
+        "image/heic" => Some(".heic"),
+        "image/heif" => Some(".heif"),
+        "image/bmp" => Some(".bmp"),
+        "image/tiff" => Some(".tiff"),
         _ => None,
     }
+}
+
+/// `FORMAT_LIST`: every extension an image can be saved with, for the start notice.
+const FORMAT_LIST: &str = ".png, .jpg, .webp, .gif, .svg, .avif, .heic, .heif, .bmp or .tiff";
+
+/// `Generate.ImageAspect`: `width:height`, such as `16:9`, without signs or exponents.
+fn valid_aspect(value: &str) -> bool {
+    static RATIO: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^\d+(?:\.\d+)?:\d+(?:\.\d+)?$").unwrap());
+    RATIO.is_match(value)
 }
 
 /// `ImageNotice.text`: the completion notice of a background image job, tagged with its job ID like
@@ -57,6 +72,8 @@ pub struct ConfiguredModel {
 struct Input {
     prompt: String,
     images: Option<Vec<String>>,
+    aspect: Option<String>,
+    resolution: Option<String>,
     model: Option<String>,
     path: Option<String>,
 }
@@ -242,7 +259,38 @@ fn permission_message(error: PermissionError) -> String {
     }
 }
 
-/// The background generation: call the image model, then save the image with the extension of its real format.
+/// Where one image goes and the bytes it holds.
+struct Output {
+    file: PathBuf,
+    bytes: Vec<u8>,
+}
+
+/// Write one image. The edit prompt covered the requested path: re-check the deny rules once the background call
+/// finishes, and ask before replacing a different existing file.
+async fn save(host: &Arc<dyn ToolHost>, ctx: &ToolContext, target: Option<&Target>, output: &Output) -> Result<PathBuf, String> {
+    let file = &output.file;
+    if let Some(target) = target
+        && *file != target.absolute
+    {
+        let actual = file_access::resolve(ctx, &file.to_string_lossy(), Some(Kind::File));
+        let replaces = tokio::fs::metadata(file).await.is_ok();
+        let request = ctx.permission("edit", vec![actual.resource], None, None);
+        let result = if replaces {
+            host.ask_permission(crate::host::PermissionRequest { save: Some(vec!["*".into()]), ..request }).await
+        } else {
+            host.check_permission(request).await
+        };
+        result.map_err(permission_message)?;
+    }
+    if let Some(parent) = file.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
+    }
+    tokio::fs::write(file, &output.bytes).await.map_err(|e| e.to_string())?;
+    Ok(file.clone())
+}
+
+/// The background generation: call the image model, then save every image it returns with the extension of its real
+/// format: the first at the stem, the others next to it with -1, -2, … (`VideoGeneration.videoPath`).
 #[allow(clippy::too_many_arguments)]
 async fn run(
     host: Arc<dyn ToolHost>,
@@ -255,31 +303,57 @@ async fn run(
     let generated = tokio::time::timeout(GENERATE_TIMEOUT, host.generate_image(request))
         .await
         .map_err(|_| "Image generation timed out after 30 minutes.".to_string())??;
-    let Some(image) = generated.get("images").and_then(Value::as_array).and_then(|a| a.first()) else {
+    let images = generated.get("images").and_then(Value::as_array).cloned().unwrap_or_default();
+    if images.is_empty() {
         return Err(format!("{reference} returned no image."));
-    };
-    let bytes = base64::engine::general_purpose::STANDARD.decode(image["data"].as_str().unwrap_or_default()).unwrap_or_default();
-    let file = PathBuf::from(format!("{}{}", stem.display(), extension(crate::mime::detect_media(&bytes).unwrap_or("image/png")).unwrap_or(".png")));
-    // The edit prompt covered the requested path. Replacing a different existing file needs its own approval; a new
-    // file only has to pass the deny rules.
-    if let Some(target) = &target
-        && file != target.absolute
-    {
-        let actual = file_access::resolve(&ctx, &file.to_string_lossy(), Some(Kind::File));
-        let replaces = tokio::fs::metadata(&file).await.is_ok();
-        let request = ctx.permission("edit", vec![actual.resource], None, None);
-        let result = if replaces {
-            host.ask_permission(crate::host::PermissionRequest { save: Some(vec!["*".into()]), ..request }).await
-        } else {
-            host.check_permission(request).await
-        };
-        result.map_err(permission_message)?;
     }
-    if let Some(parent) = file.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
+    let stem = stem.display().to_string();
+    let outputs: Vec<Output> = images
+        .iter()
+        .enumerate()
+        .map(|(index, image)| {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(image["data"].as_str().unwrap_or_default()).unwrap_or_default();
+            // Detected bytes win over a provider's label; a declared type covers formats the bytes don't show (SVG).
+            let declared = image.get("mime").and_then(Value::as_str).map(crate::mime::essence);
+            let ext = crate::mime::detect_media(&bytes)
+                .and_then(extension)
+                .or_else(|| declared.as_deref().and_then(extension))
+                .unwrap_or(".png");
+            let file = super::video_generate::video_path(&format!("{stem}{ext}"), index);
+            Output { file: PathBuf::from(file), bytes }
+        })
+        .collect();
+    // The first image failing fails the request; a later one stops saving and keeps what was saved.
+    let mut written = vec![save(&host, &ctx, target.as_ref(), &outputs[0]).await?.display().to_string()];
+    let mut failed = None;
+    for output in &outputs[1..] {
+        match save(&host, &ctx, target.as_ref(), output).await {
+            Ok(file) => written.push(file.display().to_string()),
+            Err(reason) => {
+                failed = Some((output.file.display().to_string(), reason));
+                break;
+            }
+        }
     }
-    tokio::fs::write(&file, &bytes).await.map_err(|e| e.to_string())?;
-    Ok(format!("Image request finished. Saved image: {} ({reference}).\nUse the read tool on this path to view the image.", file.display()))
+    let list = written.join(", ");
+    let mut lines = vec![match &failed {
+        Some((file, reason)) => format!("Saved {} of {} images: {list} ({reference}); stopped at {file}: {reason}.", written.len(), outputs.len()),
+        None if written.len() == 1 => format!("Image request finished. Saved image: {list} ({reference})."),
+        None => format!("Image request finished. Saved {} images: {list} ({reference}).", written.len()),
+    }];
+    for warning in generated.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        lines.push(format!("Note: {warning}."));
+    }
+    lines.push(
+        match (&failed, written.len()) {
+            (Some(_), 1) => "Use the read tool on the saved path to view the image.",
+            (Some(_), _) => "Use the read tool on the saved paths to view the images.",
+            (None, 1) => "Use the read tool on this path to view the image.",
+            (None, _) => "Use the read tool on these paths to view the images.",
+        }
+        .to_string(),
+    );
+    Ok(lines.join("\n"))
 }
 
 /// `notifyWhenDone`: the job's outcome as an `<image>` notice in the session, then the background record settles.
@@ -317,9 +391,9 @@ impl Tool for ImageGenerateTool {
         NAME
     }
 
-    // A Code Mode tool since 2.4.3 (#66465): it leaves the direct list for the Code Mode catalog.
+    // A Code Mode tool since 2.4.3 (#66465), pinned to the catalog since 2.6.4 (`codemode: {pinned: true}`).
     fn options(&self) -> ToolOptions {
-        ToolOptions { codemode: true, ..ToolOptions::default() }
+        ToolOptions { codemode: true, pinned: true, ..ToolOptions::default() }
     }
 
     fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
@@ -330,6 +404,11 @@ impl Tool for ImageGenerateTool {
         let input: Input = decode(raw)?;
         let resolved = self.resolve_model(&ctx, input.model.as_deref(), input.images.is_some()).await?;
         let model = &resolved.model;
+        if let Some(aspect) = &input.aspect
+            && !valid_aspect(aspect)
+        {
+            return Err(ToolError::new(format!("Invalid aspect \"{aspect}\". Use \"width:height\", such as \"16:9\" or \"1:1\".")));
+        }
         let variant = resolved.variant.clone();
         let reference = reference(model, variant.as_deref());
         let target = input.path.as_deref().map(|p| file_access::resolve(&ctx, p, Some(Kind::File)));
@@ -354,6 +433,12 @@ impl Tool for ImageGenerateTool {
         metadata.insert("prompt".into(), json!(input.prompt));
         if let Some(images) = &input.images {
             metadata.insert("images".into(), json!(images));
+        }
+        if let Some(aspect) = &input.aspect {
+            metadata.insert("aspect".into(), json!(aspect));
+        }
+        if let Some(resolution) = &input.resolution {
+            metadata.insert("resolution".into(), json!(resolution));
         }
         if input.model.is_some() {
             metadata.insert("model".into(), json!(reference));
@@ -392,6 +477,12 @@ impl Tool for ImageGenerateTool {
         if !images.is_empty() || input.images.is_some() {
             request.insert("images".into(), Value::Array(images));
         }
+        if let Some(aspect) = &input.aspect {
+            request.insert("aspect".into(), json!(aspect));
+        }
+        if let Some(resolution) = &input.resolution {
+            request.insert("resolution".into(), json!(resolution));
+        }
         let stem_text = stem.display().to_string();
         let host = ctx.host.clone();
         let failed = stem_text.clone();
@@ -414,7 +505,7 @@ impl Tool for ImageGenerateTool {
         notify_when_done(host, ctx.session_id.clone(), id.clone(), stem_text.clone());
         let content = [
             format!(
-                "Image job {id} started in the background with {reference}. It will be saved as {stem_text} with the extension of its real format (.png, .jpg, .webp or .gif); the notice gives the exact path.{}",
+                "Image job {id} started in the background with {reference}. It will be saved as {stem_text} with the extension of its real format ({FORMAT_LIST}); the notice gives the exact path.{}",
                 resolved.note.unwrap_or_default()
             ),
             "You will be notified automatically when it finishes or fails.".to_string(),
@@ -629,7 +720,7 @@ mod tests {
         assert_eq!(
             result.text_content(),
             [
-                format!("Image job {id} started in the background with test/painter. It will be saved as {stem} with the extension of its real format (.png, .jpg, .webp or .gif); the notice gives the exact path."),
+                format!("Image job {id} started in the background with test/painter. It will be saved as {stem} with the extension of its real format (.png, .jpg, .webp, .gif, .svg, .avif, .heic, .heif, .bmp or .tiff); the notice gives the exact path."),
                 "You will be notified automatically when it finishes or fails.".into(),
                 "DO NOT sleep, poll, check whether the file exists, or request the same image again while it runs.".into(),
                 "Work on other tasks, or briefly tell the user what you started and end your response.".into(),
@@ -667,20 +758,122 @@ mod tests {
         assert_eq!(Path::new(&path).parent().unwrap(), ctx.global.tmp.join("images").join("ses_test"));
         assert!(notice_of(&fake, &result).await.contains(&format!("Saved image: {path}.jpg (test/painter).")));
         assert!(Path::new(&format!("{path}.jpg")).exists());
+        // An explicit path's extension is replaced too, every returned image is saved, and the notice gives the real
+        // paths and any provider warning (2.6.4, #69782).
+        *fake.result.lock() = Some(Ok(json!({
+            "images": [{ "type": "image", "data": JPEG, "mime": "image/jpeg" }, { "type": "image", "data": JPEG, "mime": "image/jpeg" }],
+            "warnings": ["Image 2 of 3 was withheld by xAI moderation"],
+        })));
         let explicit = run(&ctx, json!({ "prompt": "a cat", "path": "cat.png" })).await.unwrap();
-        assert!(notice_of(&fake, &explicit).await.contains(&format!("Saved image: {} (test/painter).", dir.path().join("cat.jpg").display())));
+        assert!(notice_of(&fake, &explicit).await.contains(&format!(
+            "Saved 2 images: {}, {} (test/painter).\nNote: Image 2 of 3 was withheld by xAI moderation.\nUse the read tool on these paths",
+            dir.path().join("cat.jpg").display(),
+            dir.path().join("cat-1.jpg").display()
+        )));
+        assert!(dir.path().join("cat.jpg").exists());
+        assert!(dir.path().join("cat-1.jpg").exists());
         let edits = |list: &Mutex<Vec<PermissionRequest>>| -> Vec<Vec<String>> {
             list.lock().iter().filter(|r| r.action == "edit").map(|r| r.resources.clone()).collect()
         };
+        // The edit prompt covered cat.png; the files actually written are still checked against deny rules.
         assert_eq!(edits(&fake.asked), [vec!["cat.png".to_string()]]);
-        assert_eq!(edits(&fake.checked), [vec!["cat.jpg".to_string()]]);
+        assert_eq!(edits(&fake.checked), [vec!["cat.jpg".to_string()], vec!["cat-1.jpg".to_string()]]);
         // Replacing an existing file under the real extension asks for its own edit approval.
         fake.asked.lock().clear();
         fake.checked.lock().clear();
         let again = run(&ctx, json!({ "prompt": "a cat", "path": "cat.png" })).await.unwrap();
         notice_of(&fake, &again).await;
-        assert_eq!(edits(&fake.asked), [vec!["cat.png".to_string()], vec!["cat.jpg".to_string()]]);
+        assert_eq!(edits(&fake.asked), [vec!["cat.png".to_string()], vec!["cat.jpg".to_string()], vec!["cat-1.jpg".to_string()]]);
         assert!(fake.checked.lock().is_empty());
+
+        // A later image that can't be written stops saving, keeps the earlier ones and says which failed.
+        std::fs::create_dir(dir.path().join("dog-1.jpg")).unwrap();
+        *fake.result.lock() = Some(Ok(json!({
+            "images": [
+                { "type": "image", "data": JPEG, "mime": "image/jpeg" },
+                { "type": "image", "data": JPEG, "mime": "image/jpeg" },
+                { "type": "image", "data": JPEG, "mime": "image/jpeg" },
+            ],
+            "warnings": ["Image 4 of 4 was withheld by xAI moderation"],
+        })));
+        let partial = run(&ctx, json!({ "prompt": "a dog", "path": "dog.png" })).await.unwrap();
+        let partial = notice_of(&fake, &partial).await;
+        assert!(partial.contains(&format!(
+            "state=\"completed\">\nSaved 1 of 3 images: {} (test/painter); stopped at {}: ",
+            dir.path().join("dog.jpg").display(),
+            dir.path().join("dog-1.jpg").display()
+        )));
+        assert!(!partial.contains("dog-1.jpg: ."), "{partial}");
+        assert!(partial.contains(".\nNote: Image 4 of 4 was withheld by xAI moderation.\nUse the read tool on the saved path to view the image."));
+        assert!(dir.path().join("dog.jpg").exists());
+        assert!(!dir.path().join("dog-2.jpg").exists());
+    }
+
+    const SVG: &str = "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxIiBoZWlnaHQ9IjEiPjwvc3ZnPg==";
+
+    #[tokio::test]
+    async fn saves_svg_outputs_by_their_declared_type_and_keeps_png_naming() {
+        let fake = Arc::new(Fake::default());
+        *fake.models.lock() = vec![image_model("test", "painter", &["text"], &[])];
+        let (dir, ctx) = setup(fake.clone(), None);
+        // An SVG can't be sniffed as a raster, so its declared type (parameters ignored) chooses .svg.
+        *fake.result.lock() = Some(Ok(json!({ "images": [{ "type": "image", "data": SVG, "mime": "image/svg+xml; charset=utf-8" }] })));
+        let single = run(&ctx, json!({ "prompt": "a vector logo", "path": "logo.png" })).await.unwrap();
+        let logo = dir.path().join("logo.svg");
+        assert!(notice_of(&fake, &single).await.contains(&format!("Image request finished. Saved image: {} (test/painter).", logo.display())));
+        assert!(logo.exists());
+        assert!(!dir.path().join("logo.png").exists());
+        // Mixed SVG and PNG layers save as stem.svg and stem-1.png.
+        *fake.result.lock() = Some(Ok(json!({
+            "images": [{ "type": "image", "data": SVG, "mime": "image/svg+xml" }, { "type": "image", "data": PNG, "mime": "image/png" }],
+        })));
+        let layered = run(&ctx, json!({ "prompt": "layers", "path": "layers.png" })).await.unwrap();
+        let (svg, png) = (dir.path().join("layers.svg"), dir.path().join("layers-1.png"));
+        assert!(notice_of(&fake, &layered).await.contains(&format!("Saved 2 images: {}, {} (test/painter).", svg.display(), png.display())));
+        assert!(svg.exists() && png.exists());
+        // Detected bytes still win when a provider mislabels a raster.
+        *fake.result.lock() = Some(Ok(json!({ "images": [{ "type": "image", "data": JPEG, "mime": "image/svg+xml" }] })));
+        let mislabeled = run(&ctx, json!({ "prompt": "photo", "path": "photo.png" })).await.unwrap();
+        let photo = dir.path().join("photo.jpg");
+        assert!(notice_of(&fake, &mislabeled).await.contains(&format!("Image request finished. Saved image: {} (test/painter).", photo.display())));
+        assert!(photo.exists());
+    }
+
+    #[tokio::test]
+    async fn accepts_up_to_16_reference_images_and_forwards_aspect_and_resolution() {
+        let fake = Arc::new(Fake::default());
+        *fake.models.lock() = vec![image_model("test", "painter", &["text", "image"], &[])];
+        let (dir, ctx) = setup(fake.clone(), None);
+        let mut refs = vec![];
+        for i in 0..16 {
+            let name = format!("ref-{i}.png");
+            std::fs::write(dir.path().join(&name), base64::engine::general_purpose::STANDARD.decode(PNG).unwrap()).unwrap();
+            refs.push(name);
+        }
+        let started =
+            run(&ctx, json!({ "prompt": "Combine all references in native 4K", "images": refs, "aspect": "16:9", "resolution": "4K" })).await.unwrap();
+        notice_of(&fake, &started).await;
+        let requests = fake.requests.lock();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["images"].as_array().unwrap().len(), 16);
+        assert_eq!(requests[0]["aspect"], "16:9");
+        assert_eq!(requests[0]["resolution"], "4K");
+        drop(requests);
+        // A 17th is over the schema's limit.
+        let mut more: Vec<String> = (0..16).map(|i| format!("ref-{i}.png")).collect();
+        more.push("ref-0.png".into());
+        assert!(run(&ctx, json!({ "prompt": "x", "images": more })).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_an_invalid_aspect_before_starting_a_job() {
+        let fake = Arc::new(Fake::default());
+        *fake.models.lock() = vec![image_model("test", "painter", &["text"], &[])];
+        let (_dir, ctx) = setup(fake.clone(), None);
+        let error = run(&ctx, json!({ "prompt": "bad aspect", "aspect": "wide" })).await.unwrap_err();
+        assert!(error.message.contains("Invalid aspect \"wide\""), "{}", error.message);
+        assert!(fake.requests.lock().is_empty());
+        assert!(fake.jobs.lock().is_empty());
     }
 
     #[tokio::test]

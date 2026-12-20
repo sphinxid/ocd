@@ -362,6 +362,24 @@ async fn continues_after_output_limits() {
     assert!(sent.contains("raw-malformed-marker"));
     assert!(!sent.contains("omitted-marker"));
 
+    // session-step.test.ts (2.6.4, #69535): a failed tool's message is cut to the tool output limits like its
+    // output, keeping its start and end around the cut note.
+    h.requests.lock().clear();
+    let lines: Vec<String> = (1..=2400).map(|index| format!("line {index}")).collect();
+    let args = json!({ "filePath": 1, "lines": lines }).to_string();
+    h.push(vec![tool_args(&args, "tool_calls"), text("Recovered", "stop")]);
+    h.prompt("Fail with a long message").await;
+    let error = tool_error(&h.messages()).expect("failed tool");
+    let cut = regex::Regex::new(r"\n\n\[lines (\d+)-(\d+) of (\d+) cut \(.+\); full output saved to (.+)\]\n\n").unwrap();
+    let found = cut.captures(&error.message).unwrap_or_else(|| panic!("{}", error.message));
+    assert!(error.message.lines().count() <= 2_000 + 4, "{}", error.message);
+    assert!(error.message.contains("\"line 1\""));
+    assert!(error.message.contains("\"line 2400\""));
+    assert!(!error.message.contains("\"line 1200\""));
+    let saved = std::fs::read_to_string(&found[4]).unwrap();
+    assert!(saved.contains("\"line 1200\""));
+    assert_eq!(saved.lines().count().to_string(), found[3].to_string());
+
     // A session without a model uses its agent's configured model before the default (4d30794bc); a session
     // model still wins.
     for (model, expected) in [(None, "m2"), (Some("m1"), "m1")] {

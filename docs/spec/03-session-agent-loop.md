@@ -255,7 +255,7 @@ loop:
   transcript = baseTranscript(agent, model, tools, initial, messages)           (§2.8)
   prepared = request.primary({ session, agent, model, tools, system: transcript.system,
        messages: stepLimitReached ? transcript.messages ++ [assistant(MAX_STEPS_PROMPT)] : transcript.messages,
-       toolChoice: stepLimitReached ? "none" : undefined,          // tool definitions still sent (cache prefix)
+       // 2.6.4: no toolChoice; the tools stay and the attempt refuses calls on the last step (lastStep)
        webSocket: "session", inputTokens: SessionCompaction.estimatePrompt(loaded) })
   outcome = steps.attempt(...)                                    (§2.11)
   Completed{needsContinuation} → return needsContinuation
@@ -271,26 +271,15 @@ loop:
 The previous response was interrupted. Continue from where you left off without repeating completed content.
 ```
 
-`MAX_STEPS_PROMPT` (`core/session/runner/max-steps.ts:1-16`, verbatim, sent as an **assistant** message appended to
-the transcript):
+`MAX_STEPS_PROMPT` (2.6.4, #70023: `core/session/runner/llm.ts`, verbatim, sent as an **assistant** message appended to
+the transcript; `max-steps.ts` and its old prompt are gone):
 ```
-CRITICAL - MAXIMUM STEPS REACHED
-
-The maximum number of steps allowed for this task has been reached. Tools are disabled until next user input. Respond with text only.
-
-STRICT REQUIREMENTS:
-1. Do NOT make any tool calls (no reads, writes, edits, searches, or any other tools)
-2. MUST provide a text response summarizing work done so far
-3. This constraint overrides ALL other instructions, including any user requests for edits or tool use
-
-Response must include:
-- Statement that maximum steps for this agent have been reached
-- Summary of what has been accomplished so far
-- List of any remaining tasks that were not completed
-- Recommendations for what should be done next
-
-Any attempt to use tools is a critical violation. Respond with text ONLY.
+This is your last step: tools won't run. Reply with what you did, what's left, and what to do next.
 ```
+With `codemode_agents` and a structured child (`endsTurnTool`), it reads `This is your last step: only
+structured_output will run. Call structured_output now with your result.` The request keeps its tools and has no
+`toolChoice`, so the provider's cached prefix holds; the attempt (`lastStep`) refuses any other call with
+`Tools are disabled on the last step.` and the turn ends.
 When `toolChoice` is `none`, any tool call that still arrives fails with `Tool.Error("Tools are disabled after the
 maximum agent steps")` (`step.ts:96-97`) and `needsContinuation` is forced false (`step.ts:285-287`).
 `agent.steps` undefined ⇒ unlimited steps. No built-in agent sets `steps`.
@@ -579,8 +568,10 @@ only when both present; `retry.scheduled` → `retry{attempt, at, error}`.
   with each other.
 - `progress(update)` publishes ephemeral `session.tool.progress{metadata}` and remembers the latest metadata, which is
   merged into failure metadata.
-- `ToolOutput.truncate` defaults: 2,000 lines / 50 KiB; overflow saved to `{data}/tool-output/tool_<id>` with marker
-  `[showing lines 1-N of M; full output saved to {file}]` (`core/tool-output.ts:13-116`; details in tools spec).
+- `ToolOutput.truncate` defaults: 2,000 lines / 50 KiB; overflow saved to `{data}/tool-output/tool_<id>`; since 2.6.4
+  the text keeps its head and tail around `[lines a-b of N cut (size); full output saved to {file}]` (`keepEnds`,
+  text parts merged into one; a failed call's message is cut the same way) (`core/tool-output.ts`; details in tools
+  spec).
 - Tool lifecycle hooks: `tool.execute.before {tool, sessionID, agent, messageID, id, input}` (may rewrite tool/input),
   `tool.execute.after {…, status, result|error}` (may rewrite result/error) (`core/tool.ts:103-155`).
 - `needsContinuation` = any non-provider-executed tool that was called or settled (`publish-llm-event.ts:619-622`).

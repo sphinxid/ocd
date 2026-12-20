@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use oc_ai::types::{ContentPart, GenerationOptions, HttpOptions, Message as LlmMessage, ToolChoice, ToolDefinition, ToolEntry};
+use oc_ai::types::{ContentPart, GenerationOptions, HttpOptions, Message as LlmMessage, ToolDefinition, ToolEntry};
 use oc_ai::{Client, LLMRequest};
 use oc_schema::event::{InterruptReason, SessionEvent};
 use oc_schema::message::{CompactionStatus, ToolState};
@@ -27,7 +27,7 @@ use crate::instructions::{self, Source};
 use crate::location::Location;
 use crate::models::Models;
 use crate::permission::evaluate;
-use crate::retry::{Policy, MAX_STEPS_PROMPT};
+use crate::retry::Policy;
 use crate::step::{self, Outcome, StepError, ToolCall, ToolRun, ToolRunner};
 
 /// How many times a step trims older media and retries after a media-count or payload-too-large rejection.
@@ -1241,8 +1241,14 @@ impl Engine {
         );
         let key = model.language_model.route.provider_metadata_key.clone().unwrap_or_else(|| model.language_model.provider.clone());
         let mut messages = crate::lower::to_request_messages(&loaded.messages, &model_ref, Some(&key));
+        // The last step keeps its tools, so the provider's cached prefix holds; only the turn-ending tool runs
+        // (2.6.4, #70023).
         if step_limit {
-            messages.push(LlmMessage::assistant(vec![ContentPart::text(MAX_STEPS_PROMPT)]));
+            let prompt = match ends_turn_tool(loaded) {
+                None => MAX_STEPS_PROMPT.to_string(),
+                Some(tool) => format!("This is your last step: only {tool} will run. Call {tool} now with your result."),
+            };
+            messages.push(LlmMessage::assistant(vec![ContentPart::text(prompt)]));
         }
         crate::prompt::unsupported_parts(&mut messages, &model.capabilities().input, &model.model.provider_id, Some(model.language_model.route.api_name()));
         crate::prompt::bound_media(&mut messages, crate::media_limit::bounds(&loaded.sel.session.id, model).as_ref());
@@ -1250,9 +1256,6 @@ impl Engine {
         req.system = crate::prompt::system_request(system, &loaded.initial, &loaded.rendered);
         req.messages = messages;
         req.tools = defs.into_iter().map(|d| ToolEntry::Tool(request_tool(d))).collect();
-        if step_limit {
-            req.tool_choice = Some(ToolChoice::from_str("none"));
-        }
         let estimate = crate::compaction::estimate_prompt(loaded, &self.estimate_tools(loaded));
         let max = crate::prompt::output_limit(model.output_limit().max(0) as u64, model.context_limit().max(0) as u64, Some(estimate), crate::prompt::WINDOW_HEADROOM);
         req.generation = Some(GenerationOptions { max_tokens: Some(max as f64), ..Default::default() });
@@ -1367,8 +1370,13 @@ impl Engine {
                 _ => None,
             },
             video_model: match oc_config::fold::video_generate(entries) {
-                Some(oc_config::schema::VideoGenerate::Settings { model: Some(m) }) => {
-                    Some(oc_tools::tools::video_generate::ConfiguredModel { provider_id: m.provider_id.clone(), model: m.model.clone() })
+                Some(oc_config::schema::VideoGenerate::Settings { model: Some(m), duration }) => {
+                    Some(oc_tools::tools::video_generate::ConfiguredModel {
+                        provider_id: m.provider_id.clone(),
+                        model: m.model.clone(),
+                        variant: m.variant.clone(),
+                        duration: *duration,
+                    })
                 }
                 _ => None,
             },
@@ -1691,7 +1699,7 @@ impl Engine {
                 provider_metadata_key: key,
                 cost,
                 request,
-                tool_choice_none: step_limit,
+                last_step: step_limit,
                 tools: self.tool_runner(&loaded, &assistant, shaped.tools),
                 retry_hook,
                 http_hook: shaped.http,
@@ -1774,10 +1782,7 @@ impl Engine {
                 }),
                 // `codemode_agents`: a child that must answer with a schema ends its turn once `structured_output`
                 // accepts the result.
-                ends_turn_tool: (oc_config::flag::enabled(&loaded.sel.location.entries, "codemode_agents")
-                    && crate::codemode_agents::session_marker(&loaded.sel.session.id, loaded.sel.session.metadata.as_ref())
-                        .is_some_and(|m| m.structured))
-                .then(|| crate::codemode_agents::OUTPUT_TOOL.to_string()),
+                ends_turn_tool: ends_turn_tool(&loaded),
             })
             .await;
             match outcome {
@@ -2435,7 +2440,19 @@ impl ToolRunner for LocalTools {
             Err(e) => match e.kind {
                 ToolErrorKind::Failure => {
                     let s = e.to_session_error();
-                    ToolRun::Failed { error: SessionError::new(s.kind, s.message), metadata: e.metadata.clone() }
+                    // A failed tool's message reaches the model like its output does, so it gets the same limits
+                    // (2.6.0, #69535).
+                    let bounded = oc_tools::tool_output::truncate(oc_tools::ToolResult::text(s.message), max_lines, max_bytes, &data);
+                    let message = bounded
+                        .content
+                        .iter()
+                        .filter_map(|item| match item {
+                            oc_schema::ToolContent::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ToolRun::Failed { error: SessionError::new(s.kind, message), metadata: e.metadata.clone() }
                 }
                 ToolErrorKind::Declined | ToolErrorKind::LocationClosed => ToolRun::Declined { question: None },
                 ToolErrorKind::QuestionDismissed => ToolRun::Declined { question: Some(e.message.clone()) },
@@ -2946,4 +2963,15 @@ mod freeform_tests {
         // The shared definitions keep their encoding.
         assert!(definitions.iter().all(|d| d.freeform.is_some()));
     }
+}
+
+/// What the last step of an agent's step allowance tells the model (`MAX_STEPS_PROMPT`, 2.6.4).
+const MAX_STEPS_PROMPT: &str = "This is your last step: tools won't run. Reply with what you did, what's left, and what to do next.";
+
+/// `endsTurnTool`: with `codemode_agents`, a child that must answer with a schema ends its turn once
+/// `structured_output` accepts the result.
+fn ends_turn_tool(loaded: &Loaded) -> Option<String> {
+    (oc_config::flag::enabled(&loaded.sel.location.entries, "codemode_agents")
+        && crate::codemode_agents::session_marker(&loaded.sel.session.id, loaded.sel.session.metadata.as_ref()).is_some_and(|m| m.structured))
+    .then(|| crate::codemode_agents::OUTPUT_TOOL.to_string())
 }

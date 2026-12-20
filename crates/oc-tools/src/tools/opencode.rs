@@ -296,6 +296,8 @@ impl Tool for OpenCodeTool {
                 Ok(ToolResult::text(format!("Created worktree in {directory}.")).with_output(output))
             }
             Kind2::WorktreeList => {
+                // Worktrees added or removed outside opencode show up as they are now (2.6.4, #71322).
+                host.worktree_refresh(&ctx.project_id).await.map_err(|m| err("Unable to list worktrees".into(), m))?;
                 let worktrees = host.worktree_list(&ctx.project_id).await.map_err(|m| err("Unable to list worktrees".into(), m))?;
                 Ok(ToolResult { output: Some(json!({"worktrees": worktrees})), content: Vec::new(), metadata: None })
             }

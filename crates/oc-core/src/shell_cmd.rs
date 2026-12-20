@@ -54,8 +54,7 @@ impl Engine {
         } else {
             self.app.environments.lock().get(session_id).cloned().unwrap_or_else(|| std::env::vars().collect())
         };
-        env.insert("TERM".into(), "xterm-256color".into());
-        env.insert("OPENCODE_TERMINAL".into(), "1".into());
+        oc_tools::shell::non_interactive(&mut env);
         let directory = cwd.as_ref().map_or_else(|| session.location.directory.clone(), |cwd| cwd.absolute.clone());
         let mut invocation = ShellInvocation { command: command.into(), cwd: directory, timeout: 0, shell, env };
         self.app.plugins.shell_before(&location.key, &mut invocation).await.map_err(|e| anyhow::anyhow!(e))?;

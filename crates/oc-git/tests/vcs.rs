@@ -354,6 +354,23 @@ fn append(path: impl AsRef<std::path::Path>, text: &str) {
     std::fs::OpenOptions::new().append(true).open(path).unwrap().write_all(text.as_bytes()).unwrap();
 }
 
+/// vcs.test.ts "emits a file once when changes are far apart" (2.6.4, #70516): the full-file context stays below
+/// the size at which git's hunk merging overflows on Windows.
+#[tokio::test]
+async fn emits_a_file_once_when_changes_are_far_apart() {
+    let root = tmp();
+    let project = real(root.path()).join("far");
+    init_repo(&project);
+    let body = (0..200).map(|index| format!("line-{index}")).collect::<Vec<_>>().join("\n") + "\n";
+    write(project.join("file.txt"), &body);
+    commit_all(&project, "initial");
+    write(project.join("file.txt"), body.replace("line-20\n", "changed-20\n").replace("line-180\n", "changed-180\n"));
+    let vcs = GitVcs::new(&project, &project);
+    let diff = vcs.diff(Mode::Working, &DiffOptions::default()).await.unwrap();
+    assert_eq!(diff[0].patch.lines().filter(|l| l.starts_with("@@ ")).count(), 1, "{}", diff[0].patch);
+    assert_eq!(summary(&diff), vec![row("file.txt", FileStatus::Modified, 2, 2)]);
+}
+
 /// vcs.test.ts (2.4.1, #64884): the user's checkout keeps its own line-ending conversion.
 #[tokio::test]
 async fn respects_the_repositorys_line_ending_conversion() {

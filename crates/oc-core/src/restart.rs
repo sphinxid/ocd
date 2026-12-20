@@ -185,6 +185,10 @@ impl Engine {
         notification_id: Option<String>,
         limits: (usize, usize),
     ) {
+        // Reattaching is idempotent per shell (2.6.4, #71479): a shell that already has a job keeps its one watcher.
+        if self.app.jobs.get(&info.id).is_some() {
+            return;
+        }
         let key = self.app.sessions.get(session_id).ok().map(|s| s.location.directory).unwrap_or_default();
         let redaction = crate::env_secret::redaction(&self.app.plugins, &key);
         let job = oc_tools::tools::shell::job(self.shell.clone(), info.clone(), limits.0, limits.1, None, Some(redaction));
@@ -372,11 +376,15 @@ impl Engine {
     /// its `<background-result kind="video">` notice.
     async fn recover_video(self: &Arc<Self>, bg: &Background) {
         let JobRecovery::Video { session_id, path, video_id } = &bg.recovery else { return };
-        if bg.status == JobStatus::Running
-            && let Ok(session) = self.app.sessions.get(session_id)
-            && session.location.workspace_id.is_none()
-            && std::path::Path::new(&session.location.directory).is_dir()
-        {
+        // Why a still-running job could not be recovered, reported instead of guessing a cause (2.6.4, #71647).
+        let session = self.app.sessions.get(session_id).ok();
+        let failure = match &session {
+            None => "its session no longer exists",
+            Some(session) if !std::path::Path::new(&session.location.directory).is_dir() => "its project folder no longer exists",
+            Some(session) if session.location.workspace_id.is_some() => "an unexpected recovery error",
+            Some(_) => "",
+        };
+        if bg.status == JobStatus::Running && failure.is_empty() {
             self.track_video(oc_tools::host::VideoTrack {
                 session_id: session_id.clone(),
                 video_id: video_id.clone(),
@@ -388,7 +396,7 @@ impl Engine {
         }
         let body = match bg.status {
             JobStatus::Running => {
-                format!("Video request for {path} couldn't be saved after the server restarted: its project folder no longer exists.")
+                format!("Video request for {path} couldn't be saved after the server restarted: {failure}.")
             }
             JobStatus::Completed => bg.output.clone().unwrap_or_else(|| format!("Video request finished. Saved video: {path}.")),
             JobStatus::Error => bg.error.clone().unwrap_or_else(|| format!("Video request failed for {path}.")),

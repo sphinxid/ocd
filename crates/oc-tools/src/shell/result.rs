@@ -4,6 +4,8 @@ use oc_schema::Metadata;
 use oc_schema::message::{ShellInfo, ShellStatus};
 use serde_json::{Value, json};
 
+use crate::tool_output::{cut_note, keep_ends, newlines_in};
+
 pub const MISSING: &str = "Shell command output is no longer available.";
 
 /// `ShellResult.noOutput`: what the model reads for a command that printed nothing; the output itself stays empty
@@ -208,6 +210,15 @@ pub struct Notification {
 }
 
 /// `ShellResult.notification`.
+/// `ShellResult.backgroundMetadata` (2.6.4, #70665): where the command's own text ends in a background notice, as
+/// a JavaScript string length, since a command can print text that looks like the exit notice after it.
+pub fn background_metadata(output: &Output) -> Metadata {
+    let text = if output.output.is_empty() { no_output(output.exit) } else { output.output.as_str() };
+    let mut meta = Metadata::new();
+    meta.insert("outputLength".into(), json!(text.encode_utf16().count()));
+    meta
+}
+
 pub fn notification(shell_id: &str, job_id: Option<&str>, command: &str, state: &str, text: &str, output: Option<&Output>) -> Notification {
     let mut meta = Metadata::new();
     meta.insert("source".into(), json!("shell"));
@@ -219,6 +230,11 @@ pub fn notification(shell_id: &str, job_id: Option<&str>, command: &str, state: 
     if let Some(output) = output {
         for (k, v) in metadata(output) {
             meta.insert(k, v);
+        }
+        if job_id.is_some() {
+            for (k, v) in background_metadata(output) {
+                meta.insert(k, v);
+            }
         }
     }
     Notification {
@@ -269,26 +285,6 @@ pub struct Store<'a> {
     pub redactor: Option<&'a crate::redact::Redactor>,
 }
 
-/// `formatSize`: bytes under 1 KB, whole KB, or MB with one decimal (JS `toFixed(1)`, which rounds ties up).
-fn format_size(bytes: u64) -> String {
-    let kb = bytes as f64 / 1024.0;
-    if kb < 1.0 {
-        return if bytes == 1 { "1 byte".into() } else { format!("{bytes} bytes") };
-    }
-    if kb > 1024.0 {
-        let mb = kb / 1024.0;
-        // Rust rounds an exact tie (x.x5, only exact for quarters) to even, toFixed upwards; other values round alike.
-        let tie = (mb * 4.0).fract() == 0.0 && (mb * 2.0).fract() != 0.0;
-        if tie { format!("{:.1} MB", (mb * 10.0).ceil() / 10.0) } else { format!("{mb:.1} MB") }
-    } else {
-        format!("{} KB", (kb + 0.5).floor())
-    }
-}
-
-fn newlines_in(bytes: &[u8]) -> u64 {
-    bytes.iter().filter(|b| **b == b'\n').count() as u64
-}
-
 /// `countNewlines`: only when nothing reported the line count. Gives up on files over [`COUNT_NEWLINES_LIMIT`].
 fn count_newlines(read: &dyn Fn(u64, u64) -> Vec<u8>, size: u64) -> Option<u64> {
     if size == 0 {
@@ -325,7 +321,7 @@ pub fn capture(store: &Store<'_>, max_lines: usize, max_bytes: usize, file: &str
             Some(all) => all.clone(),
             None => read(written.saturating_sub(4), written.min(4)),
         };
-        let kept = super::service::split_character(&ending, ending.len(), true).map_or(ending.len(), |split| split.start);
+        let kept = crate::tool_output::split_character(&ending, ending.len(), true).map_or(ending.len(), |split| split.start);
         (written + kept as u64).saturating_sub(ending.len() as u64)
     } else {
         written
@@ -378,113 +374,8 @@ pub fn capture(store: &Store<'_>, max_lines: usize, max_bytes: usize, file: &str
         start_text = redactor.window("", &start_text, &String::from_utf8_lossy(&start_suffix), true);
         end_text = redactor.window(&String::from_utf8_lossy(&end_prefix), &end_text, "", true);
     }
-    let output = [start_text, cut_note(&ends, total, file), end_text]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            let part = part.strip_suffix('\n').map_or(part.as_str(), |rest| rest.strip_suffix('\r').unwrap_or(rest));
-            part.to_string()
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let output = crate::tool_output::join_ends(start_text, cut_note(&ends, total, &format!("full output saved to {file}")), end_text);
     Capture { output: output + &stopped_early, truncated: true, killed: None }
-}
-
-/// The kept ends of an output too long for the limits (`keepEnds`).
-struct Ends<'a> {
-    start: &'a [u8],
-    end: &'a [u8],
-    /// Whether the end starts inside a line, part of which was cut.
-    end_cuts_line: bool,
-    /// The bytes cut between them.
-    cut: u64,
-}
-
-/// `keepEnds`: the start and end of an output too long for the limits, each up to half of both. `head` holds its first
-/// bytes and `tail` its last ones from `tail_from`.
-fn keep_ends<'a>(head: &'a [u8], tail: &'a [u8], tail_from: u64, size: u64, max_bytes: u64, max_lines: u64) -> Ends<'a> {
-    let head_size = size.min(max_bytes.div_ceil(2));
-    let tail_start = size.saturating_sub(max_bytes / 2);
-    let start = &head[..start_end(head, head_size as usize, max_lines.div_ceil(2), head_size == size, tail_start as usize)];
-    let from = end_start(tail, tail_start.saturating_sub(tail_from) as usize, max_lines / 2);
-    let end = &tail[from..];
-    let end_cuts_line = !end.is_empty() && tail_from + from as u64 > 0 && (from == 0 || tail[from - 1] != b'\n');
-    Ends { start, end, end_cuts_line, cut: size.saturating_sub((start.len() + end.len()) as u64) }
-}
-
-/// `cutNote`: "[lines 1001-2000 of 3000 cut (10 KB); …]", "part of …" when a cut falls inside a line, or only the size
-/// when the line count is unknown.
-fn cut_note(ends: &Ends<'_>, total: Option<u64>, file: &str) -> String {
-    let size = format_size(ends.cut);
-    let Some(total) = total else { return format!("[{size} cut; full output saved to {file}]") };
-    let first = newlines_in(ends.start) as i64 + 1;
-    let end_lines = newlines_in(ends.end) as i64 + i64::from(!ends.end.is_empty() && ends.end.last() != Some(&b'\n'));
-    let last = total as i64 - end_lines + i64::from(ends.end_cuts_line);
-    let partly = (!ends.start.is_empty() && ends.start.last() != Some(&b'\n')) || ends.end_cuts_line;
-    let range = if first == last { format!("line {first}") } else { format!("lines {first}-{last}") };
-    format!("[{}{range} of {total} cut ({size}); full output saved to {file}]", if partly { "part of " } else { "" })
-}
-
-/// `startEnd`: where the kept start of an output ends: after its first `count` lines, within `limit` bytes of `bytes`.
-/// A longer start ends after a line break, or a whole character when that would drop more than half of it.
-/// `tail_start` is where the kept end can start, so a line break just past the limit can join the start without
-/// overlapping it.
-fn start_end(bytes: &[u8], limit: usize, count: u64, whole: bool, tail_start: usize) -> usize {
-    let bound = limit.min(bytes.len());
-    if bound == 0 {
-        return 0;
-    }
-    let mut end = 0;
-    for _ in 0..count {
-        let next = bytes.get(end..).and_then(|rest| rest.iter().position(|b| *b == b'\n')).map(|index| end + index);
-        match next {
-            Some(next) if next < bound => end = next + 1,
-            _ => {
-                if whole {
-                    return bound;
-                }
-                if bytes.get(bound) == Some(&b'\n') && bound + 1 < tail_start {
-                    return bound + 1;
-                }
-                let line_end = bytes[..bound].iter().rposition(|b| *b == b'\n').map_or(0, |index| index + 1);
-                if line_end as f64 > bound as f64 / 2.0 {
-                    return line_end;
-                }
-                if bytes[bound - 1] == b'\r' && bytes.get(bound) == Some(&b'\n') {
-                    return bound - 1;
-                }
-                return super::service::split_character(bytes, bound, false).map_or(bound, |split| split.start);
-            }
-        }
-    }
-    end
-}
-
-/// `endStart`: where the kept end of an output starts, at `from` or later in `bytes`: before its last `count` lines. A
-/// longer end starts after a line break, or a whole character when that would drop more than half of it.
-fn end_start(bytes: &[u8], from: usize, count: u64) -> usize {
-    let min_from = from.min(bytes.len());
-    if count == 0 || min_from >= bytes.len() {
-        return bytes.len();
-    }
-    let mut start = bytes.len() as i64 - i64::from(bytes.last() == Some(&b'\n'));
-    for _ in 0..count {
-        let previous = if start > 0 { bytes[..start as usize].iter().rposition(|b| *b == b'\n').map_or(-1, |i| i as i64) } else { -1 };
-        if previous < min_from as i64 - 1 {
-            if min_from == 0 || bytes[min_from - 1] == b'\n' {
-                return min_from;
-            }
-            if let Some(index) = bytes[min_from..].iter().position(|b| *b == b'\n') {
-                let line_start = min_from + index + 1;
-                if line_start < bytes.len() && ((line_start - min_from) as f64) < (bytes.len() - min_from) as f64 / 2.0 {
-                    return line_start;
-                }
-            }
-            return super::service::split_character(bytes, min_from, false).and_then(|split| split.end).unwrap_or(min_from);
-        }
-        start = previous;
-    }
-    (start + 1) as usize
 }
 
 pub fn value(output: &Output) -> Value {
@@ -504,6 +395,7 @@ pub fn value(output: &Output) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tool_output::format_size;
 
     /// The capture of a whole file `content` of an exited command, as the service reads it.
     fn capture_of(content: &[u8], max_lines: usize, max_bytes: usize) -> Capture {
@@ -672,7 +564,7 @@ mod tests {
 
     #[test]
     fn interrupted_keeps_a_truncated_tails_own_notice() {
-        let output = "tail\n\n[showing lines 9-10 of 10; full output saved to /tmp/sh_result.out]";
+        let output = "head\n\n[lines 2-9 of 10 cut (16 bytes); full output saved to /tmp/sh_result.out]\n\ntail";
         let result = ShellResult { info: stopped_info(ShellStatus::Killed), capture: Some(Capture { output: output.into(), truncated: true, killed: None }) };
         assert_eq!(
             interrupted(&result),

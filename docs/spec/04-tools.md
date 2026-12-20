@@ -599,6 +599,8 @@ text   = lines.length > maxLines ? lines.slice(-maxLines).join("\n") : page
 total  = newlineCount + (page ends with "\n" ? 0 : 1)
 shown  = min(lines.length, maxLines)
 notice = truncated ? `\n\n[showing lines ${total-shown+1}-${total} of ${total}; full output saved to ${file}]` : ""
+// 2.6.4 (and 2.4.5 for shell): the text keeps its first and last lines (`keepEnds`) around
+// `[lines a-b of N cut (size); full output saved to ${file}]`, "part of" when a cut falls inside a line
 output = `${text || "(no output)"}${notice}`
 ```
 If the shell record vanished: output `Shell command output is no longer available.`, truncated false.

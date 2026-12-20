@@ -2096,9 +2096,31 @@ impl Decode for ImageGenerate {
     }
 }
 
-/// `experimental.video_generate` (2.4.1): `boolean | {model?: Config.ModelSelection}`, the same shape as
-/// `image_generate`.
-pub type VideoGenerate = ImageGenerate;
+/// `experimental.video_generate` (2.4.1): `boolean | {model?: Config.ModelSelection, duration?: PositiveInt}`.
+/// `duration` (2.6.4, #70616) is the default length in seconds while the tool uses the configured model.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum VideoGenerate {
+    Enabled(bool),
+    Settings {
+        /// Default model for the tool when the agent doesn't choose one, as providerID/modelID.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model: Option<ModelSelection>,
+        /// Default video length in seconds when the tool uses the configured model and the agent doesn't set one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        duration: Option<u64>,
+    },
+}
+
+impl Decode for VideoGenerate {
+    fn decode(value: &Value) -> Option<Self> {
+        if let Value::Bool(b) = value {
+            return Some(VideoGenerate::Enabled(*b));
+        }
+        let o = record(value)?;
+        Some(VideoGenerate::Settings { model: opt(o, "model")?, duration: opt_with(o, "duration", positive_int)? })
+    }
+}
 
 /// `Schema.Union([Schema.DurationFromString, Schema.Literal(false)])`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]

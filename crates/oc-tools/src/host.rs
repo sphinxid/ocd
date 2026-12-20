@@ -659,6 +659,12 @@ pub trait ToolHost: Send + Sync {
         Err(unsupported("worktrees"))
     }
 
+    /// `Worktree.refresh`: reconcile the project's worktrees with git's, before `worktree_list` lists them (2.6.4,
+    /// #71322).
+    async fn worktree_refresh(&self, _project_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     async fn worktree_remove(&self, _project_id: &str, _directory: &str, _force: bool) -> Result<(), WorktreeRemoveError> {
         Err(WorktreeRemoveError::Other(unsupported("worktrees")))
     }
