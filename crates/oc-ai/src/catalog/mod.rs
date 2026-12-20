@@ -24,7 +24,9 @@
 
 pub mod config;
 pub mod copilot;
+pub mod gateway;
 pub mod google_ai_plan;
+pub mod kong;
 pub mod litellm;
 pub mod local;
 pub mod models_dev;

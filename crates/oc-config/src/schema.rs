@@ -1711,8 +1711,47 @@ pub struct Provider {
     /// drops "Requires the identities flag.")
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
+    /// "Discover the provider's models from its gateway's model list." (2.6.4 #70197)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discovery: Option<ProviderDiscovery>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub models: Option<IndexMap<String, ProviderModel>>,
+}
+
+literal_enum!(
+    /// `Config.Provider.DiscoveryFormat`: "How to read the gateway's model list: `openai` reads model IDs,
+    /// `openrouter` also limits, modalities, tool and reasoning support and prices, `litellm` reads LiteLLM's
+    /// `/v1/model/info`."
+    DiscoveryFormat { Openai = "openai", Openrouter = "openrouter", Litellm = "litellm" }
+);
+
+/// `Config.Provider.Discovery` (2.6.4 #70197).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProviderDiscovery {
+    pub format: DiscoveryFormat,
+    /// "The model list's URL path on the host of `settings.baseURL`, such as `/v1/models`. It isn't appended to the
+    /// base URL's path. Defaults to the base URL's path plus `/models`, or for `litellm` that path without a trailing
+    /// `/v1` plus `/v1/model/info`."
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// The path's pattern, `^/(?![/\\])[^\\\s]*$`: a path on the base URL's host, never one URL parsing reads as another
+/// host's (`//host`, `/\host`, or with whitespace it drops).
+pub fn discovery_path(value: &Value) -> Option<String> {
+    let path = value.as_str()?;
+    let rest = path.strip_prefix('/')?;
+    if rest.starts_with('/') || rest.starts_with('\\') || path.chars().any(|c| c == '\\' || c.is_whitespace() || c == '\u{feff}') {
+        return None;
+    }
+    Some(path.to_string())
+}
+
+impl Decode for ProviderDiscovery {
+    fn decode(value: &Value) -> Option<Self> {
+        let o = record(value)?;
+        Some(ProviderDiscovery { format: req(o, "format")?, path: opt_with(o, "path", discovery_path)? })
+    }
 }
 
 impl Decode for Provider {
@@ -1728,6 +1767,7 @@ impl Decode for Provider {
             headers: opt(o, "headers")?,
             body: opt(o, "body")?,
             identity: opt(o, "identity")?,
+            discovery: opt(o, "discovery")?,
             models: opt(o, "models")?,
         })
     }

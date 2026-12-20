@@ -7,33 +7,37 @@
 //! variables (`LITELLM_API_KEY`, `LITELLM_PROXY_API_KEY`). Both forms ask for the proxy URL unless the provider's
 //! configured `baseURL` or `LITELLM_BASE_URL`/`LITELLM_PROXY_URL` names it.
 //!
-//! Discovery (`ProviderRefresh.start`) loads in the background when the location's catalog is first built, every 10
-//! minutes measured from when the previous load finished, on every `credential.switched` of the integration (the
-//! cached list at once, then a forced load), and when what it authenticates with changes. It authenticates as chat
-//! requests do: a provider that names an identity sends that identity's token (and `{identity:<id>}` header values
-//! filled in); otherwise the integration's active connection, which renews a sign-in about to expire, else a
-//! configured env variable or `apiKey`; with the provider's headers under the key's `Authorization`. The proxy is the
-//! configured `baseURL`, else the connection's, else the env variable's. A renewal LiteLLM refused marks the
-//! connection `needs_auth`; a failed load keeps the models it had. Lists are shared across locations through the
-//! process-wide [`SharedCache`].
+//! Discovery ([`crate::provider_refresh`]) loads in the background when the location's catalog is first built, every
+//! 10 minutes measured from when the previous load finished, on every `credential.switched` of the integration (the
+//! cached list at once, then a forced load), when the provider's identity signs in or out, and when what it
+//! authenticates with changes. It authenticates as chat requests do: a provider that names an identity sends what
+//! `Identity.requestHeaders` gives chat (#71244); otherwise the integration's active connection, which renews a
+//! sign-in about to expire, else a configured env variable or `apiKey`; with the provider's headers under the key's
+//! `Authorization`. The proxy is the configured `baseURL`, else the connection's, else the env variable's. Since 2.6.4
+//! the list is read by gateway discovery's `litellm` format (#71652). A renewal LiteLLM refused marks the connection
+//! `needs_auth`; a key it refuses (401 or 403) does too, and its models go (#71237); an identity nobody signed in to
+//! drops them until someone does (#69623); any other failure keeps the models it had. Lists are shared across
+//! locations through the process-wide [`SharedCache`].
 
-use std::collections::HashMap;
-use std::sync::{Arc, Weak};
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
-use oc_ai::catalog::litellm::{self as catalog, Deployment, Discovered, Discovery, BASE_URL_ENV, KEY_ENV};
-use oc_ai::catalog::types::{headers_from_value, merge_headers, merge_overlay, HeaderMap, ProviderInfo};
+use oc_ai::catalog::gateway::Format;
+use oc_ai::catalog::litellm::{self as catalog, Discovery, BASE_URL_ENV, KEY_ENV};
+use oc_ai::catalog::types::{HeaderMap, ProviderInfo};
 use oc_ai::credentials::flows::litellm::{renewal_refused, LiteLlmBrowser, KEY_LABEL, METHOD_ID};
 use oc_ai::credentials::http::FlowContext;
 use oc_ai::credentials::integration::{ConnectionInfo, ConnectionStatus};
 use oc_ai::credentials::{CredentialValue, EnvSource, Integrations, Method};
 use oc_config::schema::Entry;
-use parking_lot::{Mutex, RwLock};
-use serde_json::{json, Map, Value};
+use parking_lot::RwLock;
+use serde_json::Value;
 
 use crate::bus::Bus;
-use crate::identity::Identities;
-use crate::shared_cache::{fingerprint, LoadError, SharedCache, FOREVER, INTERVAL};
+use crate::gateway::{configured_api_key, fingerprint, fold_provider, signed_out};
+use crate::provider_refresh::{Load, Loaded, Location, Refresher};
+use crate::shared_cache::SharedCache;
 
 pub use oc_ai::catalog::litellm::{INTEGRATION_ID, PLUGIN_ID, PROVIDER_ID};
 
@@ -48,10 +52,8 @@ pub struct Inputs {
     pub headers: HeaderMap,
     /// A configured env variable's value, else the provider's or the configured `settings.apiKey`.
     pub api_key: Option<String>,
-}
-
-fn configured_api_key(settings: Option<&Map<String, Value>>) -> Option<String> {
-    settings?.get("apiKey")?.as_str().filter(|k| !k.is_empty()).map(String::from)
+    /// The models config names, and the ones they point at.
+    pub models: HashSet<String>,
 }
 
 impl Inputs {
@@ -59,44 +61,36 @@ impl Inputs {
     /// until the catalog has the provider they come from config directly. A provider names an identity through
     /// `experimental.identity`, or its configured `identity` (2.6.4: no `identities` flag any more).
     pub fn read(entries: &[Entry], provider: Option<&ProviderInfo>, env: &dyn Fn(&str) -> Option<String>) -> Inputs {
-        let mut settings: Option<Map<String, Value>> = None;
-        let mut headers: Option<HeaderMap> = None;
-        let mut names: Vec<String> = vec![];
-        let mut identity: Option<String> = None;
-        for entry in entries {
-            let Entry::Document { info, .. } = entry else { continue };
-            let Some(item) = info.providers.as_ref().and_then(|p| serde_json::to_value(p).ok()).and_then(|p| p.get(PROVIDER_ID).cloned()) else {
-                continue;
-            };
-            settings = merge_overlay(settings.as_ref(), item.get("settings").and_then(Value::as_object));
-            headers = merge_headers(headers.as_ref(), item.get("headers").and_then(headers_from_value).as_ref());
-            names.extend(item.get("env").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from));
-            if let Some(named) = item.get("identity").and_then(Value::as_str).filter(|i| !i.is_empty()) {
-                identity = Some(named.to_string());
-            }
-        }
+        let folded = fold_provider(entries, PROVIDER_ID);
         Inputs {
-            configured_base_url: settings.as_ref().and_then(|s| s.get("baseURL")).cloned(),
-            identity: provider
-                .and_then(|p| p.experimental.as_ref())
-                .and_then(|e| e.identity.clone())
-                .or(identity),
-            headers: provider.and_then(|p| p.headers.clone()).or(headers).unwrap_or_default(),
-            api_key: names
+            configured_base_url: folded.settings.as_ref().and_then(|s| s.get("baseURL")).cloned(),
+            identity: provider.and_then(|p| p.experimental.as_ref()).and_then(|e| e.identity.clone()).or(folded.identity.clone()),
+            headers: provider.and_then(|p| p.headers.clone()).or(folded.headers.clone()).unwrap_or_default(),
+            api_key: folded
+                .env
                 .iter()
                 .find_map(|name| env(name).filter(|v| !v.is_empty()))
                 .or_else(|| configured_api_key(provider.and_then(|p| p.settings.as_ref())))
-                .or_else(|| configured_api_key(settings.as_ref())),
+                .or_else(|| configured_api_key(folded.settings.as_ref())),
+            models: folded.models.iter().flat_map(|(id, target)| [id.clone(), target.clone()]).collect(),
         }
     }
 
-    fn headers_key(&self) -> String {
-        fingerprint(&serde_json::to_string(&self.headers).unwrap_or_default())
+    /// What discovery authenticates with (`inputs`), to refresh when it changes.
+    pub fn watched(&self, connection: Option<&ConnectionInfo>) -> String {
+        [
+            catalog::resolve_root(self.configured_base_url.as_ref()).unwrap_or_default(),
+            self.identity.clone().unwrap_or_default(),
+            connection.map(|c| c.key()).unwrap_or_default(),
+            fingerprint(self.api_key.as_deref()),
+            self.headers_key(),
+        ]
+        .join(":")
     }
-}
 
-fn secret(value: Option<&str>) -> String {
-    value.filter(|v| !v.is_empty()).map(fingerprint).unwrap_or_default()
+    fn headers_key(&self) -> String {
+        fingerprint(Some(&serde_json::to_string(&self.headers).unwrap_or_default()))
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ integration
@@ -134,261 +128,83 @@ pub fn register(integrations: &Integrations, ctx: FlowContext, env: EnvSource, c
 
 // ------------------------------------------------------------------------------------------------ discovery
 
-/// What one load found: the connection it was made for, the discovery, and whether to keep polling.
-struct Loaded {
-    connection: Option<String>,
-    value: Option<Arc<Discovery>>,
-    poll: bool,
-}
-
-struct Location {
-    key: String,
-    integrations: Arc<Integrations>,
-    identities: Arc<Identities>,
-    inputs: RwLock<Inputs>,
-    /// `inputs()`: what discovery authenticates with, to refresh when it changes.
-    watched: Mutex<String>,
-    current: RwLock<Option<Arc<Discovery>>>,
-    applying: tokio::sync::Mutex<()>,
-    loading: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    polling: Mutex<Option<tokio::task::JoinHandle<()>>>,
-}
-
-impl Drop for Location {
-    fn drop(&mut self) {
-        for task in [self.loading.get_mut().take(), self.polling.get_mut().take()].into_iter().flatten() {
-            task.abort();
-        }
-    }
+/// `LiteLLMPlugin.load`.
+pub struct LiteLlmLoad {
+    http: reqwest::Client,
+    user_agent: String,
+    cache: Arc<SharedCache>,
+    env: RwLock<EnvSource>,
 }
 
 /// The plugin across locations.
-pub struct LiteLlm {
-    locations: Mutex<HashMap<String, Arc<Location>>>,
-    http: reqwest::Client,
-    user_agent: String,
-    bus: Bus,
-    cache: Arc<SharedCache>,
-    interval: RwLock<Duration>,
-    env: RwLock<EnvSource>,
-    subscribed: std::sync::Once,
-    me: Weak<LiteLlm>,
-}
+pub type LiteLlm = Refresher<LiteLlmLoad>;
 
-impl LiteLlm {
-    pub fn new(bus: Bus, version: &str) -> Arc<LiteLlm> {
-        Arc::new_cyclic(|me| LiteLlm {
-            locations: Mutex::new(HashMap::new()),
+impl LiteLlmLoad {
+    pub fn new(version: &str) -> Self {
+        LiteLlmLoad {
             http: oc_util::http::client(),
             user_agent: crate::copilot::user_agent(version),
-            bus,
             cache: crate::shared_cache::GLOBAL.clone(),
-            interval: RwLock::new(INTERVAL),
             env: RwLock::new(oc_ai::credentials::process_env()),
-            subscribed: std::sync::Once::new(),
-            me: me.clone(),
-        })
-    }
-
-    /// Test-only: the refresh interval (10 minutes).
-    pub fn set_interval(&self, interval: Duration) {
-        *self.interval.write() = interval;
-    }
-
-    /// The location's discovery, starting it the first time (`None` until a load found models). `inputs` are read on
-    /// every catalog build; a change of them, or of the integration's active connection, loads again.
-    pub async fn discovery(&self, key: &str, integrations: &Arc<Integrations>, identities: &Arc<Identities>, inputs: Inputs) -> Option<Arc<Discovery>> {
-        let connection = integrations.active(INTEGRATION_ID).await.ok().flatten();
-        let watched = [
-            catalog::resolve_root(inputs.configured_base_url.as_ref()).unwrap_or_default(),
-            inputs.identity.clone().unwrap_or_default(),
-            connection.as_ref().map(|c| c.key()).unwrap_or_default(),
-            secret(inputs.api_key.as_deref()),
-            inputs.headers_key(),
-        ]
-        .join(":");
-        let (location, created) = {
-            let mut locations = self.locations.lock();
-            match locations.get(key) {
-                Some(location) => (location.clone(), false),
-                None => {
-                    let location = Arc::new(Location {
-                        key: key.to_string(),
-                        integrations: integrations.clone(),
-                        identities: identities.clone(),
-                        inputs: RwLock::new(inputs.clone()),
-                        watched: Mutex::new(watched.clone()),
-                        current: RwLock::new(None),
-                        applying: tokio::sync::Mutex::new(()),
-                        loading: Mutex::new(None),
-                        polling: Mutex::new(None),
-                    });
-                    locations.insert(key.to_string(), location.clone());
-                    (location, true)
-                }
-            }
-        };
-        let Some(me) = self.me.upgrade() else { return None };
-        if created {
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                me.subscribe(&runtime);
-            }
-            me.run(&location, true);
-        } else {
-            *location.inputs.write() = inputs;
-            let changed = {
-                let mut current = location.watched.lock();
-                let changed = *current != watched;
-                *current = watched;
-                changed
-            };
-            if changed {
-                me.run(&location, false);
-            }
-        }
-        location.current.read().clone()
-    }
-
-    /// The plugin stops at a location: it closed, or its flag went off.
-    pub fn close(&self, key: &str) {
-        self.locations.lock().remove(key);
-    }
-
-    /// `FiberHandle.run(loading, refresh)`: a refresh, replacing a waiting one unless `only_if_missing`.
-    fn run(self: &Arc<Self>, location: &Arc<Location>, only_if_missing: bool) {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
-        let mut loading = location.loading.lock();
-        if only_if_missing && loading.as_ref().is_some_and(|task| !task.is_finished()) {
-            return;
-        }
-        let (me, target) = (self.clone(), location.clone());
-        let interval = *self.interval.read();
-        if let Some(previous) = loading.replace(runtime.spawn(async move { me.refresh(&target, interval, false).await })) {
-            previous.abort();
         }
     }
+}
 
-    async fn refresh(self: &Arc<Self>, location: &Arc<Location>, interval: Duration, force: bool) {
-        let loaded = self.load(location, interval, force).await;
-        self.apply(location, loaded).await;
+/// The plugin, with its refresher.
+pub fn new(bus: Bus, version: &str) -> Arc<LiteLlm> {
+    Refresher::new(LiteLlmLoad::new(version), bus)
+}
+
+/// The location's discovery, starting it the first time (`None` until a load found models).
+pub async fn discovery(plugin: &LiteLlm, key: &str, integrations: &Arc<Integrations>, identities: &Arc<crate::identity::Identities>, inputs: Inputs) -> Option<Arc<Discovery>> {
+    let connection = integrations.active(INTEGRATION_ID).await.ok().flatten();
+    let watched = inputs.watched(connection.as_ref());
+    plugin.discovery(key, integrations, identities, inputs, watched).await
+}
+
+#[async_trait::async_trait]
+impl Load for LiteLlmLoad {
+    type Inputs = Inputs;
+    type Value = Discovery;
+
+    fn integration_id(&self) -> &'static str {
+        INTEGRATION_ID
     }
 
-    /// `ProviderRefresh.switched`: the cached list at once, however old, while a forced load runs alongside.
-    fn switched(self: &Arc<Self>, location: &Arc<Location>) {
-        let (me, target) = (self.clone(), location.clone());
-        let interval = *self.interval.read();
-        let task = tokio::spawn(async move {
-            let forced = {
-                let (me, target) = (me.clone(), target.clone());
-                tokio::spawn(async move { me.load(&target, interval, true).await })
-            };
-            me.refresh(&target, FOREVER, false).await;
-            if let Ok(fresh) = forced.await {
-                me.apply(&target, fresh).await;
-            }
-        });
-        if let Some(previous) = location.loading.lock().replace(task) {
-            previous.abort();
-        }
+    fn identity(inputs: &Inputs) -> Option<String> {
+        inputs.identity.clone()
     }
 
-    /// Takes a load unless its connection is no longer the active one; keeps polling while the load asks to, and
-    /// reloads the providers when the discovery changed.
-    async fn apply(self: &Arc<Self>, location: &Arc<Location>, loaded: Loaded) {
-        let _permit = location.applying.lock().await;
-        let active = location.integrations.active(INTEGRATION_ID).await.ok().flatten().map(|c| c.key());
-        if loaded.connection != active {
-            return;
-        }
-        if loaded.poll {
-            self.start_polling(location);
-        } else if let Some(polling) = location.polling.lock().take() {
-            polling.abort();
-        }
-        if *location.current.read() == loaded.value {
-            return;
-        }
-        *location.current.write() = loaded.value;
-        if !self.locations.lock().get(&location.key).is_some_and(|l| Arc::ptr_eq(l, location)) {
-            return;
-        }
-        let at = Some(oc_schema::types::LocationRef { directory: location.key.clone(), workspace_id: None });
-        self.bus.publish("provider.updated", json!({}), at.clone());
-        self.bus.publish("model.updated", json!({}), at);
-    }
-
-    /// Every interval, a refresh unless one already runs, then waits for it.
-    fn start_polling(&self, location: &Arc<Location>) {
-        let mut polling = location.polling.lock();
-        if polling.as_ref().is_some_and(|task| !task.is_finished()) {
-            return;
-        }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
-        let me = self.me.clone();
-        let weak = Arc::downgrade(location);
-        let interval = *self.interval.read();
-        *polling = Some(runtime.spawn(async move {
-            loop {
-                tokio::time::sleep(interval).await;
-                let (Some(this), Some(location)) = (me.upgrade(), weak.upgrade()) else { return };
-                this.run(&location, true);
-                crate::account_models::settle(&location.loading).await;
-            }
-        }));
-    }
-
-    fn subscribe(&self, runtime: &tokio::runtime::Handle) {
-        let me = self.me.clone();
-        let bus = self.bus.clone();
-        self.subscribed.call_once(|| {
-            let mut events = bus.subscribe();
-            runtime.spawn(async move {
-                loop {
-                    let event = match events.recv().await {
-                        Ok(event) => event,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(_) => return,
-                    };
-                    if event.kind != "credential.switched" || event.data.get("integrationID").and_then(Value::as_str) != Some(INTEGRATION_ID) {
-                        continue;
-                    }
-                    let Some(this) = me.upgrade() else { return };
-                    let targets: Vec<Arc<Location>> = this.locations.lock().values().cloned().collect();
-                    for location in targets {
-                        this.switched(&location);
-                    }
-                }
-            });
-        });
-    }
-
-    /// `LiteLLMPlugin.load`.
-    async fn load(&self, location: &Location, interval: Duration, force: bool) -> Loaded {
+    async fn load(&self, location: &Location<Self>, current: Option<Arc<Discovery>>, interval: Duration, force: bool) -> Loaded<Discovery> {
         let integrations = &location.integrations;
         // The connection is the one requests use: a saved key or sign-in first, then the integration's env variables.
         // Resolving it renews a sign-in that is about to expire.
         let connection = integrations.active(INTEGRATION_ID).await.ok().flatten();
         let connection_key = connection.as_ref().map(ConnectionInfo::key);
         let request = location.inputs.read().clone();
-        let current = location.current.read().clone();
         // A provider that names an identity sends that identity's token instead, as chat does.
         let named = request.identity.clone();
-        let resolved: Result<Option<CredentialValue>, String> = match (&named, &connection) {
-            (Some(named), _) => location.identities.token(named).await.map(|token| Some(CredentialValue::key(token))).map_err(|e| e.to_string()),
-            (None, Some(connection)) => integrations.resolve(connection).await.map_err(|e| e.to_string()),
+        let resolved: Result<Option<CredentialValue>, ResolveError> = match (&named, &connection) {
+            (Some(named), _) => location.identities.token(named).await.map(|token| Some(CredentialValue::key(token))).map_err(ResolveError::Identity),
+            (None, Some(connection)) => integrations.resolve(connection).await.map_err(|e| ResolveError::Other(e.to_string())),
             (None, None) => Ok(None),
         };
-        if let (Some(connection), None) = (&connection, &named) {
-            let refused = match &resolved {
-                Err(message) if renewal_refused(message) => Some(ConnectionStatus::needs_auth(message.clone(), None)),
-                _ => None,
-            };
-            integrations.set_status(INTEGRATION_ID, connection, refused);
+        // Cleared once the connection's models load again.
+        if let (Some(connection), None, Err(ResolveError::Other(message))) = (&connection, &named, &resolved)
+            && renewal_refused(message)
+        {
+            integrations.set_status(INTEGRATION_ID, connection, Some(ConnectionStatus::needs_auth(message.clone(), None)));
+        }
+        // Without a sign-in for the identity, chat asks for one, so the discovered models go until it signs in again.
+        if let Err(ResolveError::Identity(error)) = &resolved
+            && signed_out(error)
+        {
+            return Loaded { connection: connection_key, value: None, poll: true };
         }
         // Its requests will fail too, so the list stays as it was rather than showing an empty provider. Chat also
         // fills `{identity:<id>}` in header values with that identity's token.
         let headers = location.identities.headers(Some(&request.headers)).await;
-        let (credential, headers) = match (resolved, headers) {
+        let (credential, filled) = match (resolved, headers) {
             (Ok(credential), Ok(headers)) => (credential, headers.unwrap_or_default()),
             _ => return Loaded { connection: connection_key, value: current, poll: true },
         };
@@ -408,75 +224,72 @@ impl LiteLlm {
         let secret = match &named {
             Some(named) => format!("identity:{named}"),
             None if signed_in => "sign-in".into(),
-            None => secret(api_key.as_deref()),
+            None => fingerprint(api_key.as_deref()),
         };
         let key = format!("litellm:{}:{secret}:{}:{root}", connection_key.as_deref().unwrap_or("settings"), request.headers_key());
+        // Like a chat request: the provider's headers, then the key's Authorization over them.
+        let sent: HeaderMap = match (&named, &credential, api_key.as_deref().filter(|k| !k.is_empty())) {
+            (Some(named), Some(CredentialValue::Key { key: token, .. }), _) => {
+                crate::identity::request_headers(named, token, Some(&request.headers), Some(&filled)).unwrap_or_default()
+            }
+            (_, _, Some(api_key)) => crate::identity::bearer(Some(&filled), api_key),
+            _ => filled,
+        };
         let previous = current.filter(|c| c.key == key);
-        let (http, user_agent, base) = (self.http.clone(), self.user_agent.clone(), root.clone());
-        let models = self
+        let base = url::Url::parse(&format!("{root}/v1")).ok();
+        let Some(base) = base else { return Loaded { connection: connection_key, value: None, poll: false } };
+        let (http, user_agent, url) = (self.http.clone(), self.user_agent.clone(), format!("{root}/v1/model/info"));
+        let loaded = self
             .cache
-            .get(&key, interval, force, move || fetch_models(http.clone(), base.clone(), api_key.clone(), headers.clone(), user_agent.clone()))
-            .await
-            .ok()
-            .or_else(|| previous.as_ref().map(|p| p.models.clone()));
-        let Some(models) = models else { return Loaded { connection: connection_key, value: previous, poll: true } };
-        Loaded { connection: connection_key, value: Some(Arc::new(Discovery { key, base_url: format!("{root}/v1"), models })), poll: true }
+            .get_keeping(
+                &key,
+                interval,
+                force,
+                move || {
+                    let (http, user_agent, url, base, sent) = (http.clone(), user_agent.clone(), url.clone(), base.clone(), sent.clone());
+                    async move { crate::gateway::fetch_models(&http, Format::Litellm, &url, &base, &sent, &user_agent).await }
+                },
+                |error: &crate::shared_cache::LoadError| error.rejected.is_none(),
+            )
+            .await;
+        // A rejected key asks for a new one in /connect; an unreachable proxy leaves the connection as it was.
+        let rejected = loaded.as_ref().err().and_then(|e| e.rejected.clone());
+        if let Some(connection) = &connection
+            && named.is_none()
+            && (loaded.is_ok() || rejected.is_some())
+        {
+            let status = rejected.as_ref().map(|r| {
+                let reason = r.reason.as_deref().map(|reason| format!(": {reason}")).unwrap_or_default();
+                ConnectionStatus::needs_auth(format!("LiteLLM rejected the credential (HTTP {}){reason}", r.status), None)
+            });
+            integrations.set_status(INTEGRATION_ID, connection, status);
+        }
+        match loaded {
+            // A rejected key's models go until a new one works.
+            Err(_) => Loaded { connection: connection_key, value: if rejected.is_some() { None } else { previous }, poll: true },
+            Ok(models) => Loaded {
+                connection: connection_key,
+                value: Some(Arc::new(Discovery {
+                    key,
+                    base_url: format!("{root}/v1"),
+                    models: models.into_iter().filter(|item| item.chat != Some(false)).collect(),
+                })),
+                poll: true,
+            },
+        }
     }
 }
 
-/// `GET <root><path>` (15 s), like a chat request: the provider's headers, then the key's `Authorization` over them.
-async fn get(http: &reqwest::Client, url: String, api_key: Option<&str>, headers: &HeaderMap, user_agent: &str) -> Result<Vec<Value>, LoadError> {
-    use reqwest::header::{HeaderName, HeaderValue};
-    let mut map = reqwest::header::HeaderMap::new();
-    map.insert(reqwest::header::ACCEPT, HeaderValue::from_static("application/json"));
-    if let Ok(value) = HeaderValue::from_str(user_agent) {
-        map.insert(reqwest::header::USER_AGENT, value);
-    }
-    for (name, value) in headers {
-        if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value)) {
-            map.insert(name, value);
-        }
-    }
-    if let Some(key) = api_key.filter(|k| !k.is_empty())
-        && let Ok(value) = HeaderValue::from_str(&format!("Bearer {key}"))
-    {
-        map.insert(reqwest::header::AUTHORIZATION, value);
-    }
-    let exchange = async {
-        let response = http.get(url).headers(map).send().await.map_err(|e| LoadError::request(&e))?;
-        if !response.status().is_success() {
-            return Err(LoadError::status(response.status().as_u16()));
-        }
-        let body: Value = response.json().await.map_err(|e| LoadError::new(e.to_string(), false))?;
-        catalog::list_data(&body).cloned().ok_or_else(|| LoadError::new("Expected a LiteLLM model list", false))
-    };
-    tokio::time::timeout(Duration::from_secs(15), exchange).await.map_err(|_| LoadError::new("TimeoutError", true))?
-}
-
-/// `fetchModels`: the deployments `/v1/model/info` lists, else the models `/v1/models` names, grouped.
-async fn fetch_models(http: reqwest::Client, root: String, api_key: Option<String>, headers: HeaderMap, user_agent: String) -> Result<Vec<Discovered>, LoadError> {
-    let listed = || async {
-        let data = get(&http, format!("{root}/v1/models"), api_key.as_deref(), &headers, &user_agent).await?;
-        Ok::<Vec<Deployment>, LoadError>(data.iter().filter_map(catalog::decode_listed).collect())
-    };
-    let deployments = match get(&http, format!("{root}/v1/model/info"), api_key.as_deref(), &headers, &user_agent).await {
-        Ok(data) => {
-            let deployments: Vec<Deployment> = data.iter().filter_map(catalog::decode_deployment).collect();
-            // A gateway in front of the proxy may answer every path with a plain model list.
-            if deployments.is_empty() && !data.is_empty() { listed().await? } else { deployments }
-        }
-        // A key limited to inference routes can't read model info, but its model list still names what it can call.
-        // An unreachable proxy fails both, so it is left to the shared cache's retries.
-        Err(error) if !error.transient => listed().await?,
-        Err(error) => return Err(error),
-    };
-    Ok(catalog::group(&deployments))
+enum ResolveError {
+    Identity(crate::identity::IdentityError),
+    Other(String),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use oc_config::schema::Info;
+    use serde_json::json;
 
     fn entries(config: Value) -> Vec<Entry> {
         vec![Entry::document(None, Info::from_value(&config).unwrap())]

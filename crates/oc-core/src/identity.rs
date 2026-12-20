@@ -134,6 +134,14 @@ pub fn bearer(headers: Option<&HeaderMap>, token: &str) -> HeaderMap {
     out
 }
 
+/// `Identity.requestHeaders` (2.6.4 #71244): what a request to a provider that names `identity` sends: `filled`, its
+/// `headers` with each `{identity:<id>}` filled in, and the identity's `token` as the bearer token unless one of those
+/// headers already carries it. Chat and gateway discovery both send these, so a gateway lists models with the same
+/// credentials chat uses.
+pub fn request_headers(identity: &str, token: &str, headers: Option<&HeaderMap>, filled: Option<&HeaderMap>) -> Option<HeaderMap> {
+    if referenced(headers).contains(identity) { filled.cloned() } else { Some(bearer(filled, token)) }
+}
+
 fn trim_slashes(value: &str) -> &str {
     value.trim_end_matches('/')
 }
@@ -215,13 +223,26 @@ fn due(credential: &OAuthValue, now: f64) -> bool {
     credential.expires != 0 && (credential.expires as f64) <= now + REFRESH_AHEAD_MS
 }
 
+/// Whether an identity's sign-in needs renewing: the credential is about to expire, or (2.6.4) the identity sends the
+/// ID token and it is: an ID token can expire before the credential does, as one saved while the identity sent the
+/// access token does.
+fn identity_due(identity: &IdentityOidc, credential: &OAuthValue, now: f64) -> bool {
+    due(credential, now)
+        || (identity.token == Some(IdentityToken::Id)
+            && credential.meta_str("idToken").is_some_and(|token| expiry(token).unwrap_or(0.0) <= now + REFRESH_AHEAD_MS))
+}
+
 /// The status a provider shows for an identity's saved sign-in: one that can't be used needs a new one, which
 /// replaces it.
 pub fn sign_in_status(identity: &IdentityOidc, credential: &CredentialValue) -> Option<ConnectionStatus> {
     let Some(value) = credential.as_oauth().filter(|value| owns(identity, value)) else {
         return Some(ConnectionStatus::needs_auth("The saved sign-in is for a different identity provider", None));
     };
-    rejected(&value).then(|| ConnectionStatus::needs_auth("The sign-in expired", None))
+    if rejected(&value) {
+        return Some(ConnectionStatus::needs_auth("The sign-in expired", None));
+    }
+    (identity.token == Some(IdentityToken::Id) && value.meta_str("idToken").is_none())
+        .then(|| ConnectionStatus::needs_auth("The identity provider returned no ID token", None))
 }
 
 /// `Identity.signIn`: the sign-in a provider or MCP server that uses an `oidc` identity offers, as
@@ -410,10 +431,10 @@ impl Identities {
         if !owns(identity, &current) {
             return Err(sign_in(Some("The saved sign-in is for a different identity provider")));
         }
-        let value = if due(&current, now_ms()) {
+        let value = if identity_due(identity, &current, now_ms()) {
             let owner = identity.clone();
             let stale: Stale = Arc::new(move |current: &OAuthValue, now: u64| {
-                owns(&owner, current) && !rejected(current) && due(current, now as f64)
+                owns(&owner, current) && !rejected(current) && identity_due(&owner, current, now as f64)
             });
             let renewal: Arc<dyn OAuthMethod> = Arc::new(Renewal { id: id.to_string(), identity: identity.clone() });
             self.integrations
@@ -460,18 +481,28 @@ impl Identities {
         if code != 0 {
             return Err(fail(&format!("the command exited with status {code}")));
         }
+        if output.2 {
+            return Err(fail("the command printed more than 1 MiB"));
+        }
         let Some((token, expires)) = parse_output(&String::from_utf8_lossy(&output.1)) else {
             return Err(fail("the command printed no token"));
         };
-        let expires = expires.unwrap_or(now + COMMAND_TTL_MS);
+        if expires.is_some_and(f64::is_nan) {
+            return Err(fail("the command printed an expires_at that is neither ISO 8601 nor Unix seconds"));
+        }
+        let ran = now_ms();
+        if expires.is_some_and(|expires| expires <= ran) {
+            return Err(fail("the command printed a token that has already expired"));
+        }
+        let expires = expires.unwrap_or(ran + COMMAND_TTL_MS);
         self.cache.lock().insert(id.to_string(), Cached { command: key, token: token.clone(), expires });
         Ok(token)
     }
 }
 
-/// Runs a command identity's program with this process's environment and no input, for at most 60 seconds and 1 MiB
-/// of output: its exit code (`None` when a signal ended it) and what it printed.
-async fn run(program: &str, args: &[String]) -> std::io::Result<(Option<i32>, Vec<u8>)> {
+/// Runs a command identity's program with this process's environment and no input, for at most 60 seconds: its exit
+/// code (`None` when a signal ended it), the first 1 MiB it printed, and whether it printed more.
+async fn run(program: &str, args: &[String]) -> std::io::Result<(Option<i32>, Vec<u8>, bool)> {
     use tokio::io::AsyncReadExt;
     let mut command = oc_util::command::command(program, args, None, std::iter::empty::<(String, String)>())?;
     command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
@@ -481,19 +512,19 @@ async fn run(program: &str, args: &[String]) -> std::io::Result<(Option<i32>, Ve
     let mut stdout = child.stdout.take().ok_or_else(|| std::io::Error::other("no stdout"))?;
     let work = async {
         let mut buffer = Vec::new();
+        let mut truncated = false;
         let mut chunk = [0u8; 8192];
         loop {
             let read = stdout.read(&mut chunk).await?;
             if read == 0 {
                 break;
             }
-            buffer.extend_from_slice(&chunk[..read]);
-            if buffer.len() > COMMAND_MAX_OUTPUT {
-                return Err(std::io::Error::other("output too large"));
-            }
+            let room = COMMAND_MAX_OUTPUT.saturating_sub(buffer.len());
+            buffer.extend_from_slice(&chunk[..read.min(room)]);
+            truncated |= read > room;
         }
         let status = child.wait().await?;
-        Ok::<_, std::io::Error>((status.code(), buffer))
+        Ok::<_, std::io::Error>((status.code(), buffer, truncated))
     };
     match tokio::time::timeout(COMMAND_TIMEOUT, work).await {
         Ok(result) => result,
@@ -501,7 +532,8 @@ async fn run(program: &str, args: &[String]) -> std::io::Result<(Option<i32>, Ve
     }
 }
 
-/// A command prints a bare token, or JSON with `token` and an optional `expires_at` in ISO 8601 or Unix seconds.
+/// A command prints a bare token, or JSON with `token` and an optional `expires_at` in ISO 8601 or Unix seconds. An
+/// `expires_at` that is neither comes back as NaN (2.6.4 #71252).
 fn parse_output(stdout: &str) -> Option<(String, Option<f64>)> {
     let text = stdout.trim();
     if !text.starts_with('{') {
@@ -515,9 +547,9 @@ fn parse_output(stdout: &str) -> Option<(String, Option<f64>)> {
     };
     let expires = match object.get("expires_at") {
         None => None,
-        Some(Value::Number(at)) => at.as_f64().map(|at| at * 1000.0),
-        Some(Value::String(at)) => parse_date(at),
-        Some(_) => return None,
+        Some(Value::Number(at)) => Some(at.as_f64().map(|at| at * 1000.0).unwrap_or(f64::NAN)),
+        Some(Value::String(at)) => Some(parse_date(at).unwrap_or(f64::NAN)),
+        Some(_) => Some(f64::NAN),
     };
     if token.is_empty() {
         return None;
@@ -571,7 +603,9 @@ mod tests {
             parse_output(r#"{"token":"t","expires_at":"2030-01-01T00:00:00.000Z"}"#),
             Some(("t".into(), Some(1_893_456_000_000.0)))
         );
-        assert_eq!(parse_output(r#"{"token":"t","expires_at":"soon"}"#), Some(("t".into(), None)));
+        assert!(parse_output(r#"{"token":"t","expires_at":"soon"}"#).unwrap().1.unwrap().is_nan());
+        assert!(parse_output(r#"{"token":"t","expires_at":true}"#).unwrap().1.unwrap().is_nan());
+        assert!(parse_output(r#"{"token":"t","expires_at":null}"#).unwrap().1.unwrap().is_nan());
         assert_eq!(parse_output(r#"{"token":""}"#), None);
         assert_eq!(parse_output(r#"{"access":"x"}"#), None);
         assert_eq!(parse_output(r#"{"token":5}"#), None);

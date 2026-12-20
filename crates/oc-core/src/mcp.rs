@@ -89,6 +89,10 @@ impl oc_mcp::oauth::McpIdentities for crate::identity::Identities {
         self.get(id).map(|identity| identity.name().to_string())
     }
 
+    fn definition(&self, id: &str) -> Option<String> {
+        self.get(id).map(|identity| format!("{identity:?}"))
+    }
+
     async fn token(&self, id: &str) -> Result<String, oc_mcp::oauth::IdentityFailure> {
         crate::identity::Identities::token(self, id).await.map_err(|error| match error {
             crate::identity::IdentityError::SignInRequired { .. } => oc_mcp::oauth::IdentityFailure::SignIn(error.to_string()),

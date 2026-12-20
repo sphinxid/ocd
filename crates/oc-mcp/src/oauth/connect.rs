@@ -46,6 +46,11 @@ pub trait McpIdentities: Send + Sync {
     fn name(&self, id: &str) -> Option<String>;
     /// A current token, renewed when it is about to expire. Asked again for every request.
     async fn token(&self, id: &str) -> Result<String, IdentityFailure>;
+    /// The identity's definition, to tell when it changes under the same ID (2.6.4 #71235); `None` when none is
+    /// defined.
+    fn definition(&self, _id: &str) -> Option<String> {
+        None
+    }
 }
 
 /// `identityProvider`: bearer tokens from an identity, read per request.

@@ -28,6 +28,8 @@ fn setup() {
         // SAFETY: set once, before any test of this binary reads the environment.
         unsafe {
             std::env::set_var("OPENCODE_DISABLE_MODELS_FETCH", "1");
+            // Google's default credentials, which an identity replaces, are never read from the real home.
+            std::env::set_var("CLOUDSDK_CONFIG", home.join("gcloud"));
             std::env::set_var("OPENCODE_TEST_HOME", home);
         }
     });
@@ -299,9 +301,9 @@ async fn offers_the_identity_sign_in_under_each_provider_that_uses_it_and_no_ent
     let acme_ai = integrations.get("acme-ai").await.unwrap().unwrap();
     assert_eq!(acme_ai.name, "Acme AI");
     assert_eq!(method_json(&acme_ai.methods), vec![sign_in_method()]);
-    // One with its own methods gets it first.
+    // One with its own methods offers only the identity's: its token is what the provider sends.
     let gateway = integrations.get("gateway").await.unwrap().unwrap();
-    assert_eq!(method_json(&gateway.methods), vec![sign_in_method(), json!({"type": "key", "label": "API key"})]);
+    assert_eq!(method_json(&gateway.methods), vec![sign_in_method()]);
     let provider = catalog.provider("acme-ai").unwrap();
     assert_eq!(provider.experimental.as_ref().and_then(|e| e.identity.as_deref()), Some("acme"));
     assert_eq!(provider.integration_id, None);
@@ -512,9 +514,16 @@ async fn asks_to_sign_in_again_when_a_refresh_brings_no_id_token_and_the_old_one
         idp.id_on_refresh = false;
     }
     sign_in(&models, "acme-ai").await;
+    let (selected, _) = saved(&models).await;
     let refused = token(&models, "acme").await.unwrap_err();
-    assert!(refused.contains("The identity provider returned no ID token. Sign in to Acme SSO in /connect."), "{refused}");
+    assert!(refused.contains("The sign-in expired. Sign in to Acme SSO in /connect."), "{refused}");
     assert_eq!(idp.lock().unwrap().tokens.last().unwrap().get("grant_type").map(String::as_str), Some("refresh_token"));
+    // The connection now needs a new sign-in, and the refresh token is not tried again.
+    let listed = connections(&models, "acme-ai").await;
+    assert_eq!((listed[0]["id"].as_str(), listed[0]["status"].clone()), (Some(selected.as_str()), json!({"status": "needs_auth", "message": "The sign-in expired"})));
+    let tokens = idp.lock().unwrap().tokens.len();
+    assert!(token(&models, "acme").await.unwrap_err().contains("The sign-in expired"));
+    assert_eq!(idp.lock().unwrap().tokens.len(), tokens);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -837,4 +846,182 @@ async fn never_sends_an_identity_token_for_a_provider_that_does_not_name_the_ide
     // Its own key, never the identity's token.
     assert_eq!(header(&requests[0].1, "authorization").as_deref(), Some("Bearer configured-key"));
     assert_eq!(count(&runs), 0);
+}
+
+/// #70208: Azure and Google Vertex take `apiKey: false` as "the caller's `authorization` header is the credential", so
+/// a provider that names an identity sends its token there instead of an Azure key or Google's default credentials.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sends_the_identitys_token_to_azure_and_google_vertex_instead_of_their_own_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = dir.path().join("runs");
+    let (captured, origin) = gateway().await;
+    let models = models();
+    let chat = json!({"chat": {"name": "Chat"}});
+    let azure = |package: &str| json!({"identity": "corp", "package": package, "settings": {"baseURL": format!("{origin}/azure")}, "models": chat});
+    let vertex = |package: &str| json!({"identity": "corp", "package": package, "settings": {"project": "p", "baseURL": format!("{origin}/vertex")}, "models": chat});
+    let mut in_header = vertex("@opencode/ai/providers/google-vertex");
+    in_header["headers"] = json!({"authorization": "Bearer {identity:corp}"});
+    let config = document(json!({
+        "identities": {"corp": {"type": "command", "name": "Corp", "command": script(dir.path(), "corp", &runs, "corp-token", None, 0)}},
+        "providers": {
+            "azure-openai": azure("@opencode/ai/providers/azure"),
+            "azure-claude": azure("@opencode/ai/providers/azure/messages"),
+            "vertex-gemini": vertex("@opencode/ai/providers/google-vertex"),
+            "vertex-claude": vertex("@opencode/ai/providers/google-vertex/messages"),
+            "vertex-header": in_header,
+        },
+    }));
+    let catalog = configure(&models, &[config]).await;
+    for id in ["azure-openai", "azure-claude", "vertex-gemini", "vertex-claude", "vertex-header"] {
+        send(&models, &catalog, id, "chat").await.unwrap();
+    }
+    let requests = captured.lock().unwrap().requests.clone();
+    let paths: Vec<&str> = requests.iter().map(|(path, _)| path.split('/').nth(1).unwrap_or_default()).collect();
+    assert_eq!(paths, ["azure", "azure", "vertex", "vertex", "vertex"]);
+    for (path, headers) in &requests {
+        assert_eq!(header(headers, "authorization").as_deref(), Some("Bearer corp-token"), "{path}");
+        for name in ["api-key", "x-api-key", "x-goog-api-key"] {
+            assert_eq!(header(headers, name), None, "{path} {name}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keeps_connections_made_with_a_providers_own_methods_while_it_offers_only_the_identitys() {
+    let (_idp, issuer) = identity_provider().await;
+    let models = models();
+    let value = CredentialValue::Key { key: "sk".into(), metadata: None };
+    let input = CreateCredential { id: None, integration_id: "gateway".into(), value, label: Some("Old key".into()), activate: Some(true) };
+    integrations(&models).store().create(input).await.unwrap();
+    with_gateway(&models, &issuer).await;
+
+    let gateway = integrations(&models).get("gateway").await.unwrap().unwrap();
+    assert_eq!(method_json(&gateway.methods), vec![sign_in_method()]);
+    let listed = connections(&models, "gateway").await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!((listed[0]["type"].clone(), listed[0]["label"].clone(), listed[0]["method"].clone()), (json!("credential"), json!("Old key"), json!("key")));
+}
+
+/// #69657: a gateway's discovered models go with the sign-out, so the session's model asks for the sign-in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn asks_to_sign_in_to_the_identity_when_the_selected_model_went_with_the_sign_out() {
+    let (_idp, issuer) = identity_provider().await;
+    let models = models();
+    let catalog = with_gateway(&models, &issuer).await;
+    let select = |provider: &'static str, catalog: oc_ai::catalog::Catalog| {
+        let models = models.clone();
+        async move {
+            let model = oc_schema::types::ModelRef { id: "chat".into(), provider_id: provider.into(), variant: None };
+            models
+                .resolve_for_session(Some(KEY), &catalog, "ses_identity", Some(&model), None, oc_core::plugin_request::Kind::Primary, "build")
+                .await
+                .map(|_| ())
+                .unwrap_err()
+                .to_string()
+        }
+    };
+    let asked = select("acme-ai", catalog.clone()).await;
+    assert!(asked.contains("Sign in to Acme SSO in /connect."), "{asked}");
+    let other = select("openai", catalog.clone()).await;
+    assert!(other.contains("Model unavailable: openai/chat"), "{other}");
+    assert!(complete(&sign_in(&models, "acme-ai").await.2));
+    let signed = select("acme-ai", catalog).await;
+    assert!(signed.contains("Model unavailable: acme-ai/chat"), "{signed}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn asks_for_no_sign_in_for_a_command_identity_which_needs_none() {
+    let models = models();
+    let integrations = integrations(&models);
+    integrations.update("gateway", |r| r.name = "Gateway".into());
+    integrations.register_method("gateway", Method::Key { label: Some("API key".into()), form: None });
+    configure(
+        &models,
+        &[document(json!({
+            "identities": {"acme": {"type": "command", "name": "Acme SSO", "command": ["acme-token"]}},
+            "providers": {"gateway": {"package": "@opencode/ai/providers/openai-compatible", "identity": "acme"}},
+        }))],
+    )
+    .await;
+    // The command's token is what the provider sends, so a key entered in /connect would go unused.
+    assert!(integrations.get("gateway").await.unwrap().unwrap().methods.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn renews_an_id_token_that_expires_before_its_credential() {
+    let (idp, issuer) = identity_provider().await;
+    let models = models();
+    configure(&models, &[document(oidc(&issuer, json!({"token": "id"})))]).await;
+
+    // Saved while the identity sent the access token, the credential outlives its ID token.
+    idp.lock().unwrap().id_expires_in = -10;
+    sign_in(&models, "acme-ai").await;
+    let (id, mut value) = saved(&models).await;
+    value.expires = oc_ai::credentials::now_ms() + 3_600_000;
+    integrations(&models).store().update(&id, CredentialUpdate { label: None, value: Some(value.into_value()) }).await.unwrap();
+
+    idp.lock().unwrap().id_expires_in = 3600;
+    assert_eq!(claims(&token(&models, "acme").await.unwrap())["n"], 2);
+    assert_eq!(idp.lock().unwrap().tokens.last().unwrap().get("grant_type").map(String::as_str), Some("refresh_token"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shows_a_sign_in_without_an_id_token_as_needing_a_new_one() {
+    let (_idp, issuer) = identity_provider().await;
+    let models = models();
+    configure(&models, &[document(oidc(&issuer, json!({"token": "id"})))]).await;
+
+    // As an earlier release saved a refresh that brought no ID token.
+    sign_in(&models, "acme-ai").await;
+    let (id, mut value) = saved(&models).await;
+    if let Some(metadata) = value.metadata.as_mut() {
+        metadata.remove("idToken");
+    }
+    integrations(&models).store().update(&id, CredentialUpdate { label: None, value: Some(value.into_value()) }).await.unwrap();
+
+    let listed = connections(&models, "acme-ai").await;
+    assert_eq!((listed[0]["id"].as_str(), listed[0]["status"].clone()), (Some(id.as_str()), json!({"status": "needs_auth", "message": "The identity provider returned no ID token"})));
+}
+
+/// A command that prints `output` as is, with no trailing newline.
+#[cfg(not(windows))]
+fn printing(dir: &std::path::Path, name: &str, body: &str) -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(format!("{name}.sh"));
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    vec![path.display().to_string()]
+}
+
+#[cfg(not(windows))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refuses_a_commands_token_that_is_cut_off_already_expired_or_has_an_expiry_it_cant_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let json_of = |name: &str, expires_at: Value| {
+        let text = json!({"token": "t", "expires_at": expires_at}).to_string();
+        printing(dir.path(), name, &format!("printf '%s' '{text}'"))
+    };
+    let models = models();
+    configure(
+        &models,
+        &[document(json!({"identities": {
+            "huge": {"type": "command", "name": "Huge", "command": printing(dir.path(), "huge", "head -c 1048577 /dev/zero | tr '\\0' x")},
+            "expired": {"type": "command", "name": "Expired", "command": json_of("expired", json!(now_s() - 60))},
+            "expiredISO": {"type": "command", "name": "ExpiredISO", "command": json_of("expired-iso", json!("2020-01-01T00:00:00Z"))},
+            "unreadable": {"type": "command", "name": "Unreadable", "command": json_of("unreadable", json!("soon"))},
+            "wrongType": {"type": "command", "name": "WrongType", "command": json_of("wrong-type", json!(true))},
+        }}))],
+    )
+    .await;
+
+    let huge = token(&models, "huge").await.unwrap_err();
+    assert!(huge.contains("Could not get a token for Huge: the command printed more than 1 MiB"), "{huge}");
+    for id in ["expired", "expiredISO"] {
+        let error = token(&models, id).await.unwrap_err();
+        assert!(error.contains("the command printed a token that has already expired"), "{id}: {error}");
+    }
+    for id in ["unreadable", "wrongType"] {
+        let error = token(&models, id).await.unwrap_err();
+        assert!(error.contains("the command printed an expires_at that is neither ISO 8601 nor Unix seconds"), "{id}: {error}");
+    }
 }

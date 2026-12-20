@@ -423,3 +423,66 @@ async fn signs_in_through_the_identity_shared_sign_in_offered_alike_by_the_serve
     }
     assert!(connections("acme-ai".to_string()).await.is_empty());
 }
+
+/// 2.6.4 (#71235): an identity's definition isn't part of a server's config, but the sign-in the server offers follows
+/// it; the connection stays up, as it reads the identity's token as it goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn follows_a_change_to_its_identity_definition_reconnecting_only_when_its_own_config_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = serve(bearer("t1")).await;
+    let config = remote(&server.url, "vault", json!({}));
+    let command = |name: &str| json!({"vault": {"type": "command", "name": name, "command": script(dir.path(), "t1", "t1", 0)}});
+    let oidc = |name: &str| json!({"vault": {"type": "oidc", "name": name, "issuer": "https://sso.acme.test", "client_id": "opencode"}});
+    let mut place = open(Options::new(command("Old"), config.clone())).await;
+    assert_eq!(place.settled().await, Status::Connected);
+    let discovers = *server.discovers.lock();
+    let methods = |place: &Place| {
+        let (integrations, id) = (place.integrations.clone(), place.integration_id());
+        async move {
+            let Some(id) = id else { return vec![] };
+            integrations.get(&id).await.unwrap().map(|i| i.methods.iter().map(|m| m.to_json()["label"].as_str().unwrap_or_default().to_string()).collect()).unwrap_or_default()
+        }
+    };
+    assert!(methods(&place).await.is_empty());
+
+    // Becoming an `oidc` identity, it offers that identity's sign-in.
+    place.configure(oidc("Old"), &config).await;
+    assert_eq!(methods(&place).await, ["Sign in with Old"]);
+
+    // Renamed, it offers the sign-in under the new name.
+    place.configure(oidc("New"), &config).await;
+    assert_eq!(methods(&place).await, ["Sign in with New"]);
+
+    // Back to a command identity, it offers no sign-in at all.
+    place.configure(command("New"), &config).await;
+    assert!(methods(&place).await.is_empty());
+    assert_eq!(place.integration_id(), None);
+
+    // Its own config never changed, so it was never reconnected.
+    assert_eq!(place.manager.status("jira"), Some(Status::Connected));
+    assert_eq!(*server.discovers.lock(), discovers);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retries_a_server_waiting_for_sign_in_when_its_identity_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = serve(bearer("t1")).await;
+    let config = remote(&server.url, "vault", json!({}));
+    let oidc = |name: &str| json!({"vault": {"type": "oidc", "name": name, "issuer": "https://sso.acme.test", "client_id": "opencode"}});
+    let mut place = open(Options::new(oidc("Old"), config.clone())).await;
+    match place.settled().await {
+        Status::NeedsAuth { error } => assert!(error.contains("Sign in to Old"), "{error}"),
+        other => panic!("{other:?}"),
+    }
+
+    place.configure(oidc("New"), &config).await;
+    match place.until(|status| matches!(status, Status::NeedsAuth { error } if error.contains("New"))).await {
+        Status::NeedsAuth { error } => assert!(error.contains("Sign in to New"), "{error}"),
+        _ => unreachable!(),
+    }
+
+    // A command identity needs no sign-in, so the server connects with its token.
+    let command = json!({"vault": {"type": "command", "name": "New", "command": script(dir.path(), "t1", "t1", 0)}});
+    place.configure(command, &config).await;
+    assert_eq!(place.until(|status| *status == Status::Connected).await, Status::Connected);
+}

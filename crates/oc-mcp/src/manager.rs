@@ -333,7 +333,10 @@ struct Entry {
     /// Set when a remote server is registered as an OAuth integration; for a server that uses an identity, only an
     /// OpenID Connect identity's sign-in registers one, and its credential lives under the identity's integration
     /// (see [`Entry::credentials_of`]).
-    integration_id: Option<String>,
+    /// The integration it signs in with; registered again when its identity's definition changes (2.6.4 #71235).
+    integration_id: Mutex<Option<String>>,
+    /// That identity's definition when the server's sign-in was registered, to register it again when it changes.
+    definition: Mutex<Option<String>>,
     /// The identity whose token this server is sent instead of its own OAuth (2.5.1).
     identity: Option<String>,
     /// Why the config can't be used as written (`MCP.InvalidConfigError`).
@@ -356,18 +359,12 @@ impl Entry {
         // Only a remote server whose config parsed can sign in.
         let invalid = crate::config::invalid_reason(&config);
         let identity = config.as_remote().and_then(|remote| remote.identity.clone());
-        let integration_id = match &config {
-            // A server that uses an identity signs in only through it: an OpenID Connect identity's shared sign-in, or
-            // none for a command identity, which needs no sign-in.
-            ServerConfig::Remote(remote) if invalid.is_none() => match &identity {
-                Some(id) => identities.filter(|i| i.oidc(id)).map(|_| oauth::integration_id(name, &remote.url)),
-                None => (!remote.oauth_disabled()).then(|| oauth::integration_id(name, &remote.url)),
-            },
-            _ => None,
-        };
+        let integration_id = Self::integration_for(name, &config, invalid.as_deref(), identity.as_deref(), identities);
+        let definition = identity.as_deref().and_then(|id| identities.and_then(|i| i.definition(id)));
         Arc::new(Self {
             config,
-            integration_id,
+            integration_id: Mutex::new(integration_id),
+            definition: Mutex::new(definition),
             identity,
             invalid,
             phase: Mutex::new(Phase::Starting(Starting::new(started))),
@@ -444,11 +441,33 @@ impl Entry {
         self.credential.lock().clone().flatten()
     }
 
+    /// A server that uses an identity signs in only through it: an OpenID Connect identity's shared sign-in, or none
+    /// for a command identity, which needs no sign-in.
+    fn integration_for(
+        name: &str,
+        config: &ServerConfig,
+        invalid: Option<&str>,
+        identity: Option<&str>,
+        identities: Option<&Arc<dyn oauth::McpIdentities>>,
+    ) -> Option<String> {
+        match config {
+            ServerConfig::Remote(remote) if invalid.is_none() => match identity {
+                Some(id) => identities.filter(|i| i.oidc(id)).map(|_| oauth::integration_id(name, &remote.url)),
+                None => (!remote.oauth_disabled()).then(|| oauth::integration_id(name, &remote.url)),
+            },
+            _ => None,
+        }
+    }
+
+    fn integration(&self) -> Option<String> {
+        self.integration_id.lock().clone()
+    }
+
     /// Where the server's credentials live: its identity's for a server that uses one, otherwise its own integration's.
     fn credentials_of(&self) -> Option<String> {
         match &self.identity {
             Some(identity) => Some(format!("identity:{identity}")),
-            None => self.integration_id.clone(),
+            None => self.integration(),
         }
     }
 
@@ -953,6 +972,13 @@ impl McpManager {
             let before = previous.get(&name);
             let after = servers.get(&name);
             if before == after {
+                if let Some(entry) = self.entry(&name)
+                    && let Some(identity) = entry.identity.clone()
+                    && *entry.definition.lock() != self.inner.options.identities.as_ref().and_then(|i| i.definition(&identity))
+                {
+                    let _guard = self.inner.locks.lock(&name).await;
+                    self.reregister(&name, &entry).await;
+                }
                 continue;
             }
             let _guard = self.inner.locks.lock(&name).await;
@@ -962,6 +988,26 @@ impl McpManager {
             }
         }
         *self.inner.applied.lock() = Some(servers);
+    }
+
+    /// `reregister` (2.6.4 #71235): an identity's definition isn't part of the server's config. When it changes, the
+    /// sign-in the server offers is registered again. A connection reads the identity's token as it goes, so it stays
+    /// up; only a server waiting for sign-in tries again, as the changed identity may now give it a token.
+    async fn reregister(&self, name: &str, entry: &Arc<Entry>) {
+        let identities = self.inner.options.identities.as_ref();
+        let previous = entry.integration();
+        let next = Entry::integration_for(name, &entry.config, entry.invalid.as_deref(), entry.identity.as_deref(), identities);
+        *entry.integration_id.lock() = next.clone();
+        *entry.definition.lock() = entry.identity.as_deref().and_then(|id| identities.and_then(|i| i.definition(id)));
+        if entry.needs_auth() {
+            entry.advance(Transition::Reset(entry.snapshot(None)));
+            entry.conn().stop().await;
+            entry.conn().start().await;
+            return;
+        }
+        if next != previous {
+            self.publish(McpEvent::StatusChanged { server: name.to_string() });
+        }
     }
 
     /// `disposeServer`.
@@ -1025,7 +1071,7 @@ impl McpManager {
                     let identities = identities.clone().unwrap_or_else(|| Arc::new(NoIdentities));
                     return Some(Arc::new(crate::oauth::ConnectAuth::identity(&server, identity, identities)));
                 }
-                let (ServerConfig::Remote(remote), Some(_)) = (&entry.config, &entry.integration_id) else { return None };
+                let (ServerConfig::Remote(remote), Some(_)) = (&entry.config, entry.integration()) else { return None };
                 Some(Arc::new(oauth::connect_provider(
                     remote,
                     credential,
@@ -1286,7 +1332,7 @@ impl McpManager {
                 name: name.clone(),
                 status: entry.status(),
                 title: entry.connection().and_then(|c| server_title(c.client().server_info())),
-                integration_id: entry.integration_id.clone(),
+                integration_id: entry.integration(),
             })
             .collect();
         servers.sort_by(|a, b| locale_cmp(&a.name, &b.name));
@@ -1299,7 +1345,7 @@ impl McpManager {
 
     /// The OAuth integration id of a remote server (`None` for local servers or `oauth: false`).
     pub fn integration_id(&self, server: &str) -> Option<String> {
-        self.entry(server).and_then(|e| e.integration_id.clone())
+        self.entry(server).and_then(|e| e.integration())
     }
 
     /// Waits until the server's first connect attempt has settled.
@@ -2057,7 +2103,7 @@ impl McpManager {
     /// Starts the interactive OAuth flow for a remote server (`authorize`).
     pub async fn auth_start(&self, server: &str) -> Result<AuthorizeHandle, ManagerError> {
         let entry = self.require(server)?;
-        let (ServerConfig::Remote(remote), Some(integration_id)) = (&entry.config, &entry.integration_id) else {
+        let (ServerConfig::Remote(remote), Some(integration_id)) = (&entry.config, entry.integration()) else {
             return Err(ManagerError::Other(format!("MCP server \"{server}\" is not an OAuth-capable remote server")));
         };
         oauth::authorize(AuthorizeOptions {
@@ -2076,7 +2122,7 @@ impl McpManager {
     /// reconnects the server. Returns the new credential id.
     pub async fn auth_finish(&self, server: &str, credential: Value) -> Result<String, ManagerError> {
         let entry = self.require(server)?;
-        let Some(integration_id) = entry.integration_id.clone() else {
+        let Some(integration_id) = entry.integration() else {
             return Err(ManagerError::Other(format!("MCP server \"{server}\" is not an OAuth-capable remote server")));
         };
         let Some(store) = self.inner.options.credentials.clone() else {
@@ -2095,7 +2141,7 @@ impl McpManager {
     /// Removes every stored credential of the server's integration; returns how many were removed.
     pub async fn logout(&self, server: &str) -> Result<usize, ManagerError> {
         let entry = self.require(server)?;
-        let (Some(integration_id), Some(store)) = (entry.integration_id.clone(), self.inner.options.credentials.clone())
+        let (Some(integration_id), Some(store)) = (entry.integration(), self.inner.options.credentials.clone())
         else {
             return Ok(0);
         };

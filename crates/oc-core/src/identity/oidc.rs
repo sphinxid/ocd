@@ -227,12 +227,14 @@ pub async fn authorize(id: &str, identity: &IdentityOidc, scope_token: Cancellat
         use oc_ai::credentials::redirect::Params;
         Received { code, iss: params.param("iss"), responder: None }
     });
-    Ok(AuthorizeResult::auto(url.to_string(), format!("Sign in to {name} in your browser. This window will close automatically."), callback)
+    Ok(AuthorizeResult::auto(url.to_string(), // Some identity providers (Okta) show their own error page for a refused user and never redirect back.
+        format!("Sign in to {name} in your browser. This window will close automatically. If the browser shows an error instead, cancel here and contact your administrator."), callback)
         .with_submit(submit))
 }
 
 /// `IdentityOidc.refresh`: renews a credential with its refresh token. Fails with [`RefreshError::Rejected`] when
-/// only a new sign-in helps.
+/// only a new sign-in helps, which includes a refresh that leaves an identity that sends the ID token without a valid
+/// one (2.6.4).
 pub async fn refresh(identity: &IdentityOidc, current: &OAuthValue) -> Result<OAuthValue, RefreshError> {
     // Never sends a refresh token to an issuer or client other than the one that issued it.
     if !crate::identity::owns(identity, current) {
@@ -252,7 +254,11 @@ pub async fn refresh(identity: &IdentityOidc, current: &OAuthValue) -> Result<OA
             }
             _ => RefreshError::Other(error.to_string()),
         })?;
-    Ok(to_credential(&current.method_id, identity, &tokens, Some(current)))
+    let renewed = to_credential(&current.method_id, identity, &tokens, Some(current));
+    if identity.token == Some(IdentityToken::Id) && renewed.meta_str("idToken").is_none_or(str::is_empty) {
+        return Err(RefreshError::Rejected("the refresh returned no ID token and the previous one expired".into()));
+    }
+    Ok(renewed)
 }
 
 /// The credential an exchange or a refresh leaves.

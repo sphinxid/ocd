@@ -650,6 +650,12 @@ async fn refresh_stored(
         return Ok(Some(latest.value));
     }
     store.update(id, CredentialUpdate { label: None, value: Some(value.clone()) }).await.map_err(|e| e.to_string())?;
+    // A routine renewal changes nothing clients show, but one that leaves no token, such as a refresh the issuer
+    // refused, turns the connection into one that needs a new sign-in (2.6.4).
+    let renewed = value.as_oauth();
+    if renewed.as_ref().is_some_and(|v| v.access.is_empty() && v.refresh.is_empty()) && (!oauth.access.is_empty() || !oauth.refresh.is_empty()) {
+        store.announce(super::store::CredentialEvent::Updated { integration_id: current.integration_id.clone(), credential_id: id.to_string() }).await;
+    }
     Ok(Some(value))
 }
 
@@ -666,6 +672,9 @@ pub struct Integrations {
     attempts: Mutex<HashMap<String, OAuthAttempt>>,
     command_attempts: Mutex<HashMap<String, CommandAttemptState>>,
     statuses: Mutex<HashMap<String, ConnectionStatus>>,
+    /// Integrations whose provider sends an identity's token instead of a credential of their own (2.6.4); see
+    /// [`Integrations::offered`].
+    identities: RwLock<std::collections::HashSet<String>>,
     events: broadcast::Sender<IntegrationEvent>,
     /// Root of the cross-process file locks around OAuth refreshes (`<state>/locks`); unset, refreshes are
     /// coordinated within this process only.
@@ -709,6 +718,7 @@ impl Integrations {
             attempts: Mutex::new(HashMap::new()),
             command_attempts: Mutex::new(HashMap::new()),
             statuses: Mutex::new(HashMap::new()),
+            identities: RwLock::new(std::collections::HashSet::new()),
             events: broadcast::channel(64).0,
             lock_root: Mutex::new(None),
             refresh_timeout: Mutex::new(REFRESH_TIMEOUT),
@@ -907,7 +917,34 @@ impl Integrations {
         format!("{integration_id}:{}", connection.key())
     }
 
+    /// Marks the integrations whose provider sends an identity's token, so they offer only the identity's sign-in,
+    /// if any (`editor.identity`). Replaces the previous set, as upstream's registry is rebuilt on every reload.
+    pub fn set_identities(&self, ids: std::collections::HashSet<String>) {
+        let changed = *self.identities.read() != ids;
+        if changed {
+            *self.identities.write() = ids;
+            self.changed();
+        }
+    }
+
+    /// `offered`: an integration whose provider sends an identity's token offers only the identity's shared sign-in,
+    /// or nothing for a command identity, which needs none: whatever its other methods saved would go unused.
+    /// Connections made with them stay listed, so they can still be removed.
+    fn offered(&self, id: &str, methods: Vec<Method>) -> Vec<Method> {
+        let shared: Vec<Method> = {
+            let registry = self.registry.read();
+            let Some(entry) = registry.get(id) else { return methods };
+            methods
+                .iter()
+                .filter(|m| matches!(m, Method::Oauth { .. }) && m.id().and_then(|mid| entry.oauth.get(mid)).is_some_and(|i| i.shared().is_some()))
+                .cloned()
+                .collect()
+        };
+        if !shared.is_empty() || self.identities.read().contains(id) { shared } else { methods }
+    }
+
     fn project(&self, reference: &IntegrationRef, methods: Vec<Method>, connections: Vec<ConnectionInfo>) -> IntegrationInfo {
+        let methods = self.offered(&reference.id, methods);
         let statuses = self.statuses.lock();
         IntegrationInfo {
             id: reference.id.clone(),

@@ -120,6 +120,10 @@ impl DbCredentials {
 
 #[async_trait]
 impl CredentialStore for DbCredentials {
+    async fn announce(&self, event: CredentialEvent) {
+        self.emit(event).await;
+    }
+
     async fn all(&self) -> anyhow::Result<Vec<Credential>> {
         Ok(Self::sorted(self.rows()?))
     }
@@ -321,6 +325,8 @@ struct LocationIntegrations {
     identity_registrations: parking_lot::Mutex<IdentityRegistrations>,
     /// `opencode.provider.litellm` registered its integration's methods last build (2.5.1; no flag since 2.6.4).
     litellm: std::sync::atomic::AtomicBool,
+    /// `opencode.provider.kong` registered its integration's methods last build (2.6.4).
+    kong: std::sync::atomic::AtomicBool,
 }
 
 /// See [`LocationIntegrations::identity_registrations`].
@@ -338,6 +344,7 @@ impl LocationIntegrations {
             identities: crate::identity::Identities::new(integrations.clone()),
             identity_registrations: parking_lot::Mutex::new(IdentityRegistrations::default()),
             litellm: std::sync::atomic::AtomicBool::new(false),
+            kong: std::sync::atomic::AtomicBool::new(false),
             integrations,
             oauth: std::sync::Once::new(),
             catalog: parking_lot::Mutex::new(None),
@@ -435,9 +442,10 @@ fn method(m: &IntegrationMethod) -> Method {
     }
 }
 
-/// `opencode.config.identity`: a provider that uses an OpenID Connect identity offers "Sign in with <identity>" first
-/// among its own sign-in methods, under its own name. The credential is the identity's, so one sign-in connects every
-/// provider and MCP server that uses it. Command identities need no sign-in. The identity has no entry of its own.
+/// `opencode.config.identity`: a provider that uses an OpenID Connect identity offers only "Sign in with <identity>",
+/// under its own name (see `Integrations::offered`, 2.6.4 #71246). The credential is the identity's, so one sign-in
+/// connects every provider and MCP server that uses it. Command identities need no sign-in, so their providers offer
+/// no methods. The identity has no entry of its own.
 ///
 /// Also undoes what config no longer asks for: a sign-in from the last build, and, for a provider that now names an
 /// identity, the key method the configured-provider plugin gave it before (upstream rebuilds the registry instead).
@@ -447,13 +455,19 @@ fn register_identity_sign_ins(state: &LocationIntegrations, entries: &[Entry], e
     let configured = crate::identity::configured(entries);
     let providers = crate::identity::providers(entries);
     let mut wanted: Vec<(String, Option<String>, String, oc_config::schema::IdentityOidc)> = vec![];
+    // 2.6.4 (#71246): every provider whose identity is defined offers only that identity's sign-in, or nothing for a
+    // command identity.
+    let mut marked: HashSet<String> = HashSet::new();
     if enabled {
         for (provider_id, (identity, name)) in &providers {
-            if let Some(oc_config::schema::Identity::Oidc(oidc)) = configured.get(identity) {
+            let Some(definition) = configured.get(identity) else { continue };
+            marked.insert(provider_id.clone());
+            if let oc_config::schema::Identity::Oidc(oidc) = definition {
                 wanted.push((provider_id.clone(), name.clone(), identity.clone(), oidc.clone()));
             }
         }
     }
+    integrations.set_identities(marked);
     let mut registrations = state.identity_registrations.lock();
     let previous = std::mem::take(&mut registrations.sign_ins);
     let method_id = |id: &str| crate::identity::SignIn::method_id(id);
@@ -881,6 +895,21 @@ impl Models {
         if litellm_on {
             state.identity_registrations.lock().config_keys.remove(crate::litellm::INTEGRATION_ID);
         }
+        // opencode.provider.kong (2.6.4): its integration while the plugin is on.
+        let kong_on = match (&host, key) {
+            (Some(plugins), Some(key)) => plugins.builtin_enabled(key, crate::kong::PLUGIN_ID),
+            _ => true,
+        };
+        let kong_inputs = {
+            let previous = host.as_ref().zip(key).and_then(|(plugins, key)| plugins.catalog(key));
+            let provider = previous.as_ref().and_then(|c| c.provider(crate::kong::PROVIDER_ID));
+            crate::kong::Inputs::read(entries, provider, &|name: &str| std::env::var(name).ok())
+        };
+        let kong_preset = kong_inputs.preset(&|name: &str| std::env::var(name).ok());
+        crate::kong::register(integrations, kong_preset.is_some(), &state.kong, kong_on);
+        if kong_on {
+            state.identity_registrations.lock().config_keys.remove(crate::kong::INTEGRATION_ID);
+        }
         // opencode.provider.claude-agent: its integration, saved catalog and login check start with the location.
         let claude = match (&host, key) {
             (Some(plugins), Some(key)) if plugins.builtin_enabled(key, crate::claude_agent::PLUGIN_ID) => {
@@ -929,7 +958,9 @@ impl Models {
                 use std::hash::Hash;
                 info.id.hash(&mut fingerprint);
                 keys.hash(&mut fingerprint);
+                info.name.hash(&mut fingerprint);
             }
+            access.set_name(info.id.clone(), info.name.clone());
             access.set(info.id.clone(), keys);
         }
         let configured: HashSet<String> = integrations.refs().into_iter().map(|r| r.id).collect();
@@ -993,13 +1024,40 @@ impl Models {
                 let provider = previous.as_ref().and_then(|c| c.provider(crate::litellm::PROVIDER_ID));
                 let env = |name: &str| std::env::var(name).ok();
                 let inputs = crate::litellm::Inputs::read(entries, provider, &env);
-                plugins.litellm.discovery(key, integrations, &state.identities, inputs).await
+                crate::litellm::discovery(&plugins.litellm, key, integrations, &state.identities, inputs).await
             }
             (Some(plugins), Some(key)) => {
                 plugins.litellm.close(key);
                 None
             }
             _ => None,
+        };
+        let litellm_configured: HashSet<String> = if litellm_on {
+            crate::gateway::fold_provider(entries, crate::litellm::PROVIDER_ID).models.into_iter().flat_map(|(id, target)| [id, target]).collect()
+        } else {
+            HashSet::new()
+        };
+        // opencode.provider.kong: the models the route lists, loading in the background from the first build.
+        let kong = match (&host, key) {
+            (Some(plugins), Some(key)) if kong_on => crate::kong::discovery(&plugins.kong, key, integrations, &state.identities, kong_inputs.clone()).await,
+            (Some(plugins), Some(key)) => {
+                plugins.kong.close(key);
+                None
+            }
+            _ => None,
+        };
+        // opencode.provider.discovery (2.6.4): the models each provider config gives `discovery` lists.
+        let gateways = match (&host, key) {
+            (Some(plugins), Some(key)) if builtin(crate::gateway::PLUGIN_ID) => {
+                let previous = plugins.catalog(key);
+                let targets = crate::gateway::targets(entries, &|id| previous.as_ref().and_then(|c| c.provider(id)).cloned(), &|name| std::env::var(name).ok());
+                plugins.gateway.discovery(key, integrations, &state.identities, targets).await
+            }
+            (Some(plugins), Some(key)) => {
+                plugins.gateway.close(key);
+                vec![]
+            }
+            _ => vec![],
         };
         let copilot_login = catalog::copilot::GithubCopilot::login_base_url(integrations.stored(catalog::copilot::PROVIDER_ID).await.as_ref());
         {
@@ -1013,6 +1071,11 @@ impl Models {
             account.as_deref().hash(&mut fingerprint);
             openrouter_models.as_deref().hash(&mut fingerprint);
             (litellm_on, format!("{litellm:?}")).hash(&mut fingerprint);
+            let mut configured_litellm: Vec<&String> = litellm_configured.iter().collect();
+            configured_litellm.sort();
+            configured_litellm.hash(&mut fingerprint);
+            (kong_on, format!("{kong:?}"), format!("{:?}", kong_inputs.models), &kong_preset).hash(&mut fingerprint);
+            format!("{gateways:?}").hash(&mut fingerprint);
             plugin_state.hash(&mut fingerprint);
             serde_json::to_string(&claude.as_ref().map(|c| &c.catalog)).unwrap_or_default().hash(&mut fingerprint);
             (&sign_in, chatgpt_on, openai_on, caps_on, google_ai_plan_on, claude_caps_on).hash(&mut fingerprint);
@@ -1082,9 +1145,17 @@ impl Models {
             if google_ai_plan_on {
                 plugins.push(Box::new(catalog::google_ai_plan::GoogleAiPlan));
             }
-            // opencode.provider.litellm (after Kilo, before LLM Gateway and LM Studio).
+            // opencode.provider.kong (2.6.4, after Kilo, before LiteLLM).
+            if kong_on {
+                plugins.push(Box::new(catalog::kong::KongProviders {
+                    discovery: kong.clone(),
+                    configured: kong_inputs.models.clone(),
+                    preset: kong_preset.clone(),
+                }));
+            }
+            // opencode.provider.litellm (after Kong, before LLM Gateway and LM Studio).
             if litellm_on {
-                plugins.push(Box::new(catalog::litellm::LiteLlmProviders { discovery: litellm.clone() }));
+                plugins.push(Box::new(catalog::litellm::LiteLlmProviders { discovery: litellm.clone(), configured: litellm_configured.clone() }));
             }
             // opencode.provider.lmstudio and opencode.provider.ollama (before the OpenCode plugin).
             let (early, late): (Vec<_>, Vec<_>) = local.iter().cloned().partition(|d| d.kind != catalog::local::Kind::Vllm);
@@ -1120,6 +1191,9 @@ impl Models {
                 plugins.push(Box::new(crate::claude_agent::ProviderPlugin { catalog: claude.catalog.clone() }));
             }
             plugins.push(Box::new(config.clone()));
+            // opencode.provider.discovery (2.6.4), after config's plugin, so the providers it discovers for already
+            // carry their configured settings and headers.
+            plugins.push(Box::new(catalog::gateway::GatewayModels { states: gateways.clone() }));
             plugins.push(Box::new(crate::policy::Providers {
                 statements: policies.clone(),
                 accounts: accounts.clone(),
@@ -1129,7 +1203,7 @@ impl Models {
         };
         let (Some(plugins_host), Some(key)) = (host, key) else {
             let mut plugins = build(Some(catalog::copilot::State::default()));
-            let post = plugins.len() - 2;
+            let post = plugins.len() - 3;
             return store(0, Catalog::build_staged(&mut plugins, post, &access, async |r| r, async |m, d, _| (m, d)).await);
         };
         let key = key.to_string();
@@ -1137,7 +1211,7 @@ impl Models {
         loop {
             let revision = copilot_revision(&plugins_host);
             let mut plugins = build(copilot.then(|| plugins_host.copilot.state(&key)));
-            let post = plugins.len() - 2;
+            let post = plugins.len() - 3;
             let (p1, k1, p2, k2) = (plugins_host.clone(), key.clone(), plugins_host.clone(), key.clone());
             let catalog = Catalog::build_staged(
                 &mut plugins,
@@ -1218,11 +1292,10 @@ impl Models {
         let selected = catalog.model(provider_id, model_id).and_then(|m| catalog::resolve::with_variant(m, variant).ok());
         let configured = selected.and_then(|m| m.headers);
         let headers = identities.headers(configured.as_ref()).await.map_err(authorized)?;
+        // `Identity.requestHeaders` (2.6.4 #71244): what gateway discovery sends too. A header that already carries the
+        // identity's token replaces the bearer header.
         let headers = match (&token, &named) {
-            // A header that already carries the identity's token replaces the bearer header.
-            (Some(token), Some(named)) if !crate::identity::referenced(configured.as_ref()).contains(named) => {
-                Some(crate::identity::bearer(headers.as_ref(), token))
-            }
+            (Some(token), Some(named)) => crate::identity::request_headers(named, token, configured.as_ref(), headers.as_ref()),
             _ => headers,
         };
         options.identity = Some(catalog::resolve::IdentityAuth { headers, replaces_key: token.is_some() });
@@ -1290,6 +1363,14 @@ impl Models {
             return Err(ModelError::NotSelected(session_id.into()).into());
         };
         if catalog.model(&r.provider_id, &r.id).is_none() {
+            // 2.6.4 (#69657): a provider that uses an identity has no models while it is signed out, so the session's
+            // own model asks for the sign-in, as chat does.
+            if session_model.is_some_and(|m| m.provider_id == r.provider_id && m.id == r.id)
+                && let Some(named) = catalog.provider(&r.provider_id).and_then(|p| p.experimental.as_ref()).and_then(|e| e.identity.clone())
+                && let Err(error) = self.identities(key).token(&named).await
+            {
+                return Err(ModelError::Authorization(error.to_string()).into());
+            }
             return Err(ModelError::Unavailable(r.provider_id.clone(), r.id.clone()).into());
         }
         self.resolve_selected(key, catalog, session_id, &r, kind, agent).await

@@ -128,10 +128,11 @@ pub struct IdentityAuth {
 /// placeholder, which the sidecar's transport removes before the request leaves.
 pub const IDENTITY_KEY: &str = "opencode-identity-bearer";
 
-/// Packages whose auth isn't a plain key (request signing, cloud OAuth): an identity's token leaves it in place.
+/// Packages whose auth isn't a plain key (request signing): an identity's token leaves it in place. Since 2.6.4
+/// (#70208) Google Vertex, like Azure, takes `apiKey: false` as "the caller's `authorization` header is the
+/// credential", so an identity's token replaces its default credentials.
 fn keeps_own_auth(package: Option<&str>) -> bool {
-    let name = package_name(package.unwrap_or_default());
-    name.starts_with("@opencode/ai/providers/amazon-bedrock") || name.starts_with("@opencode/ai/providers/google-vertex")
+    package_name(package.unwrap_or_default()).starts_with("@opencode/ai/providers/amazon-bedrock")
 }
 
 /// `ModelResolver.prepare`'s identity step: the variant's headers replaced, and the configured key dropped for the

@@ -79,6 +79,9 @@ pub trait CredentialStore: Send + Sync {
     /// Updates the label and/or value.
     async fn update(&self, id: &str, update: CredentialUpdate) -> anyhow::Result<()>;
     async fn remove(&self, id: &str) -> anyhow::Result<()>;
+    /// Publishes an event the store did not raise itself, such as `credential.updated` for a renewal that left no
+    /// token (2.6.4). Stores without listeners ignore it.
+    async fn announce(&self, _event: CredentialEvent) {}
 }
 
 /// One storage row as seen by the selection rules.
@@ -330,6 +333,10 @@ impl CredentialStore for MemoryCredentialStore {
             self.publish(CredentialEvent::Updated { integration_id, credential_id: id.to_string() });
         }
         Ok(())
+    }
+
+    async fn announce(&self, event: CredentialEvent) {
+        self.publish(event);
     }
 
     async fn remove(&self, id: &str) -> anyhow::Result<()> {

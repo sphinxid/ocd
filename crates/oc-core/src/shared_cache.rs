@@ -1,6 +1,7 @@
 //! `SharedCache` (`core/src/shared-cache.ts`): process-wide results of remote lists that several locations share,
 //! such as GitHub Copilot's model list. A result stays fresh for an interval (10 minutes unless the caller passes
-//! its own); concurrent callers join one load; transient failures retry; a failure keeps the last good value.
+//! its own); concurrent callers join one load; transient failures retry; a failure the caller's `keep` accepts (every
+//! failure unless it passes one; 2.6.4 #71237) keeps the last good value.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -31,11 +32,26 @@ pub static GLOBAL: Lazy<Arc<SharedCache>> = Lazy::new(|| Arc::new(SharedCache::d
 pub struct LoadError {
     pub message: String,
     pub transient: bool,
+    /// The gateway refused the credential or token (HTTP 401 or 403), with the reason its body gave
+    /// (`GatewayDiscovery.Rejected`, `Kong.Rejected`).
+    pub rejected: Option<Rejected>,
+}
+
+/// See [`LoadError::rejected`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rejected {
+    pub status: u16,
+    pub reason: Option<String>,
 }
 
 impl LoadError {
     pub fn new(message: impl Into<String>, transient: bool) -> Self {
-        LoadError { message: message.into(), transient }
+        LoadError { message: message.into(), transient, rejected: None }
+    }
+
+    /// A refusal of the credential: never transient.
+    pub fn rejected(message: impl Into<String>, status: u16, reason: Option<String>) -> Self {
+        LoadError { message: message.into(), transient: false, rejected: Some(Rejected { status, reason }) }
     }
 
     /// A failed request: transport failures and timeouts are transient.
@@ -94,6 +110,18 @@ impl SharedCache {
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<T, LoadError>> + Send + 'static,
     {
+        self.get_keeping(key, interval, force, load, |_| true).await
+    }
+
+    /// [`SharedCache::get`] where only a failure `keep` accepts keeps the last good value, such as an outage but not
+    /// a revoked key (2.6.4 #71237); otherwise the failure is returned until the next interval.
+    pub async fn get_keeping<T, F, Fut, K>(self: &Arc<Self>, key: &str, interval: Duration, force: bool, load: F, keep: K) -> Result<T, LoadError>
+    where
+        T: Clone + Send + Sync + 'static,
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<T, LoadError>> + Send + 'static,
+        K: Fn(&LoadError) -> bool + Send + Sync + 'static,
+    {
         let shared = {
             let now = Instant::now();
             let mut entries = self.entries.lock();
@@ -115,7 +143,7 @@ impl SharedCache {
                 None => {
                     let this = self.clone();
                     let owned = key.to_string();
-                    let task = tokio::spawn(async move { this.start(&owned, load).await });
+                    let task = tokio::spawn(async move { this.start(&owned, load, keep).await });
                     let shared = async move { task.await.ok().flatten() }.boxed().shared();
                     entry.loading = Some(shared.clone());
                     shared
@@ -128,11 +156,12 @@ impl SharedCache {
         }
     }
 
-    async fn start<T, F, Fut>(self: &Arc<Self>, key: &str, load: F) -> Outcome
+    async fn start<T, F, Fut, K>(self: &Arc<Self>, key: &str, load: F, keep: K) -> Outcome
     where
         T: Send + Sync + 'static,
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<T, LoadError>> + Send + 'static,
+        K: Fn(&LoadError) -> bool,
     {
         let mut attempt = 0;
         let result = loop {
@@ -155,12 +184,12 @@ impl SharedCache {
         let entry = entries.get_mut(key)?;
         entry.read = time;
         entry.loading = None;
-        let keep = match (&result, &entry.last) {
-            (Err(_), Some((Ok(previous), _))) => Ok(previous.clone()),
+        let kept = match (&result, &entry.last) {
+            (Err(error), Some((Ok(previous), _))) if keep(error) => Ok(previous.clone()),
             _ => result,
         };
-        entry.last = Some((keep.clone(), time));
-        Some(keep)
+        entry.last = Some((kept.clone(), time));
+        Some(kept)
     }
 }
 
@@ -304,6 +333,44 @@ mod tests {
         assert_eq!(get(true).await.unwrap(), "list");
         assert_eq!(get(false).await.unwrap(), "list");
         assert_eq!(loads.load(Ordering::SeqCst), 9);
+    }
+
+    // shared-cache.test.ts "keeps the last good value only for the failures the caller keeps" (2.6.4 #71237).
+    #[tokio::test(start_paused = true)]
+    async fn keeps_the_last_value_only_for_the_failures_the_caller_keeps() {
+        let cache = Arc::new(SharedCache::default());
+        let results: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(vec![]));
+        let get = |force: bool| {
+            let (cache, results) = (cache.clone(), results.clone());
+            async move {
+                cache
+                    .get_keeping(
+                        "models",
+                        INTERVAL,
+                        force,
+                        move || {
+                            let results = results.clone();
+                            async move {
+                                let result = { let mut r = results.lock(); if r.is_empty() { "" } else { r.remove(0) } };
+                                if result.starts_with("list") { Ok(result.to_string()) } else { Err(LoadError::new(result, false)) }
+                            }
+                        },
+                        |error: &LoadError| error.message != "revoked",
+                    )
+                    .await
+                    .map_err(|e| e.message)
+            }
+        };
+        *results.lock() = vec!["list", "offline"];
+        assert_eq!(get(false).await.unwrap(), "list");
+        assert_eq!(get(true).await.unwrap(), "list");
+        *results.lock() = vec!["revoked"];
+        assert_eq!(get(true).await.unwrap_err(), "revoked");
+        tokio::time::advance(Duration::from_secs(9 * 60)).await;
+        assert_eq!(get(false).await.unwrap_err(), "revoked");
+        *results.lock() = vec!["list2", "offline"];
+        assert_eq!(get(true).await.unwrap(), "list2");
+        assert_eq!(get(true).await.unwrap(), "list2");
     }
 
     // shared-cache.test.ts "drops entries unread for 24 hours, never one still in use or loading".

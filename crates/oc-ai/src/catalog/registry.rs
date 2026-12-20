@@ -181,6 +181,8 @@ pub trait CatalogPlugin {
 #[derive(Debug, Clone, Default)]
 pub struct Access {
     integrations: HashMap<String, Vec<String>>,
+    /// Integration names, for providers without a name of their own (2.6.4 #71024).
+    names: HashMap<String, String>,
 }
 
 impl Access {
@@ -200,6 +202,16 @@ impl Access {
 
     pub fn connections(&self, id: &str) -> Option<&Vec<String>> {
         self.integrations.get(id)
+    }
+
+    /// Names an integration.
+    pub fn set_name(&mut self, id: impl Into<String>, name: impl Into<String>) {
+        self.names.insert(id.into(), name.into());
+    }
+
+    /// An integration's name.
+    pub fn name(&self, id: &str) -> Option<&str> {
+        self.names.get(id).map(String::as_str)
     }
 
     pub fn ids(&self) -> impl Iterator<Item = &String> {
@@ -226,6 +238,21 @@ pub fn is_available(record: &ProviderRecord, access: &Access) -> bool {
         return true;
     }
     record.provider.integration_id.is_none() && integration.is_none()
+}
+
+/// The names of available providers named after their ID that the integration sharing their ID gives (#71024).
+/// Connecting through another integration doesn't make that integration's name the provider's.
+fn available_names(records: &IndexMap<String, ProviderRecord>, available: &[String], access: &Access) -> HashMap<String, String> {
+    available
+        .iter()
+        .filter_map(|id| {
+            let provider = &records.get(id)?.provider;
+            if provider.name != provider.id {
+                return None;
+            }
+            Some((id.clone(), access.name(&provider.id)?.to_string()))
+        })
+        .collect()
 }
 
 /// Effective model: the model overlaid on its provider (`model.ts:191-215`).
@@ -269,6 +296,8 @@ struct CatalogData {
     /// type, so nothing that picks or resolves a session model can reach them.
     other: IndexMap<String, Vec<ModelInfo>>,
     default_model: Option<(String, String)>,
+    /// Names available providers take from the integration sharing their ID (`Provider.available`, #71024).
+    names: HashMap<String, String>,
 }
 
 /// Signed out, only free OpenCode models are enabled. Clients default to the first available model,
@@ -341,7 +370,7 @@ fn materialize(
     for models in other.values_mut() {
         models.sort_by(|a, b| b.time.released.partial_cmp(&a.time.released).unwrap_or(std::cmp::Ordering::Equal));
     }
-    Catalog { inner: Arc::new(CatalogData { records, available, by_provider, all, enabled, other, default_model }) }
+    Catalog { inner: Arc::new(CatalogData { records, available, by_provider, all, enabled, other, default_model, names: HashMap::new() }) }
 }
 
 impl Catalog {
@@ -361,7 +390,12 @@ impl Catalog {
             plugin.models(&mut editor);
         }
         let ModelEditor { models, default_model, .. } = editor;
-        materialize(records, available, models, default_model)
+        let names = available_names(&records, &available, access);
+        let mut catalog = materialize(records, available, models, default_model);
+        if let Some(inner) = Arc::get_mut(&mut catalog.inner) {
+            inner.names = names;
+        }
+        catalog
     }
 
     /// [`Catalog::build`] with hooks between the plugins before `post` and those from `post` on (the
@@ -408,7 +442,12 @@ impl Catalog {
             plugin.models(&mut editor);
         }
         let ModelEditor { models, default_model, .. } = editor;
-        materialize(records, available, models, default_model)
+        let names = available_names(&records, &available, access);
+        let mut catalog = materialize(records, available, models, default_model);
+        if let Some(inner) = Arc::get_mut(&mut catalog.inner) {
+            inner.names = names;
+        }
+        catalog
     }
 
     /// Whether both handles share one built catalog (no rebuild happened in between).
@@ -430,9 +469,21 @@ impl Catalog {
         self.inner.records.values().map(|r| &r.provider)
     }
 
-    /// Available providers (`Provider.available`).
-    pub fn available_providers(&self) -> Vec<&ProviderInfo> {
-        self.inner.available.iter().filter_map(|id| self.provider(id)).collect()
+    /// Available providers (`Provider.available`). models.dev names catalog providers; one a plugin or config adds
+    /// without a name of its own, such as a gateway before its first discovery, has its ID as its name, so it takes
+    /// the name of the integration sharing its ID (2.6.4 #71024). [`Catalog::provider`] keeps its own name.
+    pub fn available_providers(&self) -> Vec<std::borrow::Cow<'_, ProviderInfo>> {
+        self.inner
+            .available
+            .iter()
+            .filter_map(|id| {
+                let provider = self.provider(id)?;
+                Some(match self.inner.names.get(id) {
+                    Some(name) => std::borrow::Cow::Owned(ProviderInfo { name: name.clone(), ..provider.clone() }),
+                    None => std::borrow::Cow::Borrowed(provider),
+                })
+            })
+            .collect()
     }
 
     pub fn is_available(&self, provider_id: &str) -> bool {

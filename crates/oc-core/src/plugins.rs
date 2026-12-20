@@ -37,7 +37,7 @@ use crate::location::Location;
 
 /// Built-in (internal) plugin ids in activation order (`core/src/plugin/internal.ts` `pre`, the
 /// provider and web-search plugins, `post`), as `plugin.list` reports them.
-pub const BUILTIN_PLUGINS: [&str; 110] = [
+pub const BUILTIN_PLUGINS: [&str; 112] = [
     "opencode.tool.input.repair",
     "opencode.config.worktree",
     "opencode.config.mcp",
@@ -68,6 +68,8 @@ pub const BUILTIN_PLUGINS: [&str; 110] = [
     "opencode.provider.google-ai-plan",
     "opencode.provider.google.vertex",
     "opencode.provider.kilo",
+    // 2.6.4: Kong AI Gateway, between Kilo and LiteLLM.
+    "opencode.provider.kong",
     "opencode.provider.litellm",
     "opencode.provider.llmgateway",
     "opencode.provider.lmstudio",
@@ -159,6 +161,9 @@ pub const BUILTIN_PLUGINS: [&str; 110] = [
     "opencode.mcp.skill",
     "opencode.config.identity",
     "opencode.config.provider",
+    // 2.6.4: after config's plugin, so the providers it discovers for already carry their configured settings and
+    // headers.
+    "opencode.provider.discovery",
     // Runs the dynamic npm SDK loader after SDK, instance and external plugins registered their `sdk` hooks (#60380).
     "opencode.provider.dynamic",
     "opencode.config.websearch",
@@ -166,7 +171,7 @@ pub const BUILTIN_PLUGINS: [&str; 110] = [
 ];
 
 /// Index of the first `post` internal plugin in [`BUILTIN_PLUGINS`].
-const POST_START: usize = 89;
+const POST_START: usize = 90;
 
 /// The ocd-native internal plugins in upstream order.
 pub fn internal_plugins() -> InternalPlugins {
@@ -433,6 +438,10 @@ pub struct Plugins {
     pub local: Arc<crate::local_providers::LocalProviders>,
     /// The built-in LiteLLM provider plugin's discovery (2.5.1; no flag since 2.6.4).
     pub litellm: Arc<crate::litellm::LiteLlm>,
+    /// The built-in gateway discovery plugin (`opencode.provider.discovery`, 2.6.4).
+    pub gateway: Arc<crate::gateway::GatewayDiscovery>,
+    /// The built-in Kong AI Gateway provider plugin's discovery (2.6.4).
+    pub kong: Arc<crate::kong::Kong>,
     /// Each location's latest model catalog, for built-in hooks that look up the request's model
     /// (`Model.Service.get` in upstream's plugins).
     catalogs: Mutex<HashMap<String, oc_ai::catalog::Catalog>>,
@@ -499,7 +508,9 @@ impl Plugins {
             db,
             copilot: crate::copilot::Copilot::new(bus.clone(), version),
             account_models: crate::account_models::AccountModels::new(bus.clone(), version),
-            litellm: crate::litellm::LiteLlm::new(bus.clone(), version),
+            litellm: crate::litellm::new(bus.clone(), version),
+            gateway: crate::gateway::GatewayDiscovery::new(bus.clone(), version),
+            kong: crate::kong::new(bus.clone(), version),
             openai: Arc::new(crate::openai::OpenAi::new()),
             azure: Arc::default(),
             google_ai_plan: Arc::default(),
@@ -1292,6 +1303,8 @@ impl Plugins {
         self.copilot.close(key);
         self.account_models.close(key);
         self.litellm.close(key);
+        self.gateway.close(key);
+        self.kong.close(key);
         // The Claude Agent plugin's scope ends; live `claude` processes are handed over to the next owner.
         self.claude.close(key);
         self.local.close(key);
@@ -3282,12 +3295,16 @@ mod tests {
         assert_eq!(after(&ids.pre, "opencode.provider.gitlab"), "opencode.provider.google-ai-plan");
         assert_eq!(after(&ids.pre, "opencode.provider.google-ai-plan"), "opencode.provider.google.vertex");
         assert_eq!(after(&ids.pre, "opencode.tool.cd"), "opencode.tool.machine");
-        // 2.5.1: `opencode.provider.litellm` between Kilo and LLM Gateway.
-        assert_eq!(after(&ids.pre, "opencode.provider.kilo"), "opencode.provider.litellm");
+        // 2.5.1: `opencode.provider.litellm` between Kilo and LLM Gateway; 2.6.4: Kong between Kilo and LiteLLM.
+        assert_eq!(after(&ids.pre, "opencode.provider.kilo"), "opencode.provider.kong");
+        assert_eq!(after(&ids.pre, "opencode.provider.kong"), "opencode.provider.litellm");
         assert_eq!(after(&ids.pre, "opencode.provider.litellm"), "opencode.provider.llmgateway");
         assert_eq!(after(&ids.pre, "opencode.tool.subagent"), "opencode.tool.codemode-agents");
         assert_eq!(after(&ids.post, "opencode.config.skill"), "opencode.mcp.skill");
         assert_eq!(after(&ids.post, "opencode.mcp.skill"), "opencode.config.identity");
+        // 2.6.4: gateway discovery right after config's provider plugin.
+        assert_eq!(after(&ids.post, "opencode.config.provider"), "opencode.provider.discovery");
+        assert_eq!(after(&ids.post, "opencode.provider.discovery"), "opencode.provider.dynamic");
         assert_eq!(after(&ids.post, "opencode.config.identity"), "opencode.config.provider");
     }
 

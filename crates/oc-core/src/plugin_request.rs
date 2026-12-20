@@ -347,7 +347,9 @@ pub fn http_hooks(plugins: &Arc<Plugins>, key: &str, kind: Kind, session_id: &st
     let google_ai_plan = plugins.google_ai_plan_hooks(key, &model.provider_id).then(|| plugins.version().to_string());
     // The OpenCode Console plugin's `http.response` for its providers while signed in (2.6.4: a Go-active refusal).
     let console = plugins.console_hooks(key, &model.provider_id);
-    if !request && !response && copilot.is_none() && azure.is_none() && google_ai_plan.is_none() && !console {
+    // The Kong AI Gateway plugin's `http.request` and `http.response` for its provider (2.6.4).
+    let kong = model.provider_id == crate::kong::PROVIDER_ID && plugins.builtin_enabled(key, crate::kong::PLUGIN_ID);
+    if !request && !response && copilot.is_none() && azure.is_none() && google_ai_plan.is_none() && !console && !kong {
         return None;
     }
     let mut scope = Map::new();
@@ -365,6 +367,7 @@ pub fn http_hooks(plugins: &Arc<Plugins>, key: &str, kind: Kind, session_id: &st
         azure,
         google_ai_plan,
         console,
+        kong,
     }))
 }
 
@@ -382,6 +385,8 @@ struct PluginHttp {
     google_ai_plan: Option<String>,
     /// The OpenCode Console hook applies.
     console: bool,
+    /// The Kong AI Gateway hooks apply.
+    kong: bool,
 }
 
 fn headers_json(headers: &indexmap::IndexMap<String, String>) -> Value {
@@ -417,6 +422,9 @@ impl HttpHook for PluginHttp {
         if let Some(version) = &self.google_ai_plan {
             oc_ai::credentials::flows::google_ai_plan::rewrite_request(&mut request, version);
         }
+        if self.kong {
+            crate::kong::http_request(&self.plugins.kong, &self.key, &mut request).await;
+        }
         if !self.request {
             return Ok((request, None));
         }
@@ -450,6 +458,10 @@ impl HttpHook for PluginHttp {
         if self.console && go_active_refusal_of(&response) {
             self.plugins.go_refusal(&self.key).await;
         }
+        let response = match self.kong.then(|| crate::kong::http_response(&response)).flatten() {
+            Some(rewritten) => rewritten,
+            None => response,
+        };
         if !self.response {
             return Ok(response);
         }
@@ -482,6 +494,7 @@ impl HttpHook for PluginHttp {
         self.response
             || (self.google_ai_plan.is_some() && oc_ai::credentials::flows::google_ai_plan::rewrites(status))
             || (self.console && status == 429)
+            || (self.kong && crate::kong::rewrites(status))
     }
 }
 

@@ -33,6 +33,9 @@ fn captured() -> Value {
 struct Proxy {
     origin: Mutex<String>,
     info: Mutex<Value>,
+    info_status: Mutex<u16>,
+    /// The keys the proxy issued.
+    keys: Mutex<Vec<String>>,
     refusal: Mutex<Option<String>>,
     challenge: Mutex<String>,
     redirect: Mutex<String>,
@@ -76,7 +79,11 @@ async fn answer(State(proxy): State<Arc<Proxy>>, method: HttpMethod, uri: Origin
     let origin = proxy.origin.lock().clone();
     let access = proxy.live.lock().0.clone();
     let authorization = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let authorized = ["Bearer sk-key".to_string(), "Bearer corp-token".into(), format!("Bearer {access}")].contains(&authorization);
+    let keys = proxy.keys.lock().iter().chain([&access]).map(|key| format!("Bearer {key}")).collect::<Vec<_>>();
+    let authorized = keys.contains(&authorization)
+        || authorization == "Token corp-token"
+        // As a proxy set to read keys from another header does.
+        || headers.get("x-corp-token").and_then(|v| v.to_str().ok()) == Some("corp-token");
     proxy.requests.lock().push((path.clone(), headers));
     match path.as_str() {
         "/.well-known/litellm-cli-auth" => {
@@ -136,7 +143,10 @@ async fn answer(State(proxy): State<Arc<Proxy>>, method: HttpMethod, uri: Origin
     }
     match path.as_str() {
         "/team/info" => Json(json!({"team_info": {"team_alias": "Payments"}})).into_response(),
-        "/v1/model/info" => Json(proxy.info.lock().clone()).into_response(),
+        "/v1/model/info" => {
+            let status = StatusCode::from_u16(*proxy.info_status.lock()).unwrap();
+            (status, Json(proxy.info.lock().clone())).into_response()
+        }
         "/v1/models" => Json(captured()["models"].clone()).into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
@@ -145,6 +155,8 @@ async fn answer(State(proxy): State<Arc<Proxy>>, method: HttpMethod, uri: Origin
 async fn proxy() -> Arc<Proxy> {
     let proxy = Arc::new(Proxy::default());
     *proxy.info.lock() = captured()["model_info"].clone();
+    *proxy.info_status.lock() = 200;
+    *proxy.keys.lock() = vec!["sk-key".into(), "corp-token".into()];
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     *proxy.origin.lock() = format!("http://{}", listener.local_addr().unwrap());
     let app = Router::new().fallback(answer).with_state(proxy.clone());
@@ -371,11 +383,11 @@ async fn authenticates_discovery_with_the_identity_the_provider_names_as_chat_do
     let litellm = proxy().await;
     let dir = tempfile::tempdir().unwrap();
     let info = json!({
-                "identities": {"corp": {"type": "command", "name": "Corp SSO", "command": [corp_token(dir.path())]}},
+        "identities": {"corp": {"type": "command", "name": "Corp SSO", "command": [corp_token(dir.path())]}},
         "providers": {"litellm": {
             "identity": "corp",
             "settings": {"baseURL": litellm.origin()},
-            "headers": {"X-Tenant": "{identity:corp}"},
+            "headers": {"X-Tenant": "platform"},
         }},
     });
     let config = vec![Entry::document(None, Info::from_value(&info).unwrap())];
@@ -385,7 +397,7 @@ async fn authenticates_discovery_with_the_identity_the_provider_names_as_chat_do
     env.discovered(&config, "claude-sonnet").await;
     let (_, headers) = first_request(&litellm);
     assert_eq!(header(&headers, "authorization"), Some("Bearer corp-token"));
-    assert_eq!(header(&headers, "x-tenant"), Some("corp-token"));
+    assert_eq!(header(&headers, "x-tenant"), Some("platform"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -516,4 +528,168 @@ async fn offers_litellm_in_connect_without_a_flag() {
     let connect = OAuthConnect { integration_id: "litellm".into(), method_id: "browser".into(), answer: None, label: None };
     // Asking for the proxy URL: the form must be answered.
     assert!(env.integrations().connect_oauth(connect).await.is_err());
+}
+
+/// #71024: discovery can't reach the proxy, so the provider has no name of its own yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn names_the_provider_config_lists_after_its_integration_before_discovery_succeeds() {
+    let env = setup();
+    let config = config(Some(json!({"litellm": {"settings": {"baseURL": "http://127.0.0.1:9"}}})));
+    let catalog = env.build(&config).await;
+    let name = catalog.available_providers().into_iter().find(|p| p.id == "litellm").map(|p| p.name.clone());
+    assert_eq!(name.as_deref(), Some("LiteLLM"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keeps_a_hand_written_models_capabilities_when_the_key_cant_read_model_info() {
+    let env = setup();
+    let litellm = proxy().await;
+    // What LiteLLM answers a key limited to inference routes.
+    *litellm.info_status.lock() = 401;
+    *litellm.info.lock() = json!({"error": {"message": "key not allowed to access route"}});
+    let config = config(Some(json!({"litellm": {
+        "package": "@opencode/ai/providers/openai-compatible",
+        "settings": {"baseURL": litellm.origin(), "apiKey": "sk-key"},
+        "models": {"claude-sonnet": {}},
+    }})));
+    let stub = env.discovered(&config, "stub-chat").await;
+    assert!(!stub.capabilities.tools);
+    assert_eq!(stub.capabilities.input, ["text"]);
+    let catalog = env.build(&config).await;
+    let claude = catalog.model("litellm", "claude-sonnet").unwrap();
+    assert_eq!(claude.capabilities, oc_ai::catalog::Capabilities::default());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asks_for_a_new_key_when_litellm_rejects_one_that_worked() {
+    let env = setup();
+    env.plugins.litellm.set_interval(Duration::from_millis(300));
+    let litellm = proxy().await;
+    let config = config(None);
+    env.save_key("sk-key", Some(json!({"baseURL": litellm.origin()}))).await;
+    env.discovered(&config, "claude-sonnet").await;
+
+    *litellm.keys.lock() = vec!["sk-new".into()];
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        env.build(&config).await;
+        let integration = env.integrations().get("litellm").await.unwrap().unwrap();
+        if let Some(status) = integration.connections.first().map(|c| c.to_json()).and_then(|c| c.get("status").cloned()) {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "no status");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(status, json!({"status": "needs_auth", "message": "LiteLLM rejected the credential (HTTP 401): No api key passed in."}));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !env.model_ids(&config).await.is_empty() {
+        assert!(Instant::now() < deadline, "the models stayed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    env.save_key("sk-new", Some(json!({"baseURL": litellm.origin()}))).await;
+    env.discovered(&config, "claude-sonnet").await;
+}
+
+fn corp(dir: &std::path::Path, providers: Value) -> Vec<Entry> {
+    let info = json!({
+        "identities": {"corp": {"type": "command", "name": "Corp SSO", "command": [corp_token(dir)]}},
+        "providers": providers,
+    });
+    vec![Entry::document(None, Info::from_value(&info).unwrap())]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offers_no_way_to_connect_while_a_command_identity_supplies_the_token_keeping_saved_connections() {
+    let env = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let config = corp(dir.path(), json!({"litellm": {"identity": "corp"}}));
+    env.save_key("sk-key", None).await;
+    env.build(&config).await;
+
+    // Requests send the command's token, so neither a sign-in nor a key entered in /connect would be used.
+    let integrations = env.integrations();
+    let integration = integrations.get("litellm").await.unwrap().unwrap();
+    assert!(integration.methods.is_empty(), "{:?}", integration.methods);
+    let listed = integrations.list().await.unwrap();
+    assert!(listed.iter().find(|i| i.id == "litellm").unwrap().methods.is_empty());
+    let connections: Vec<Value> = integration.connections.iter().map(|c| c.to_json()).collect();
+    assert_eq!(connections.len(), 1);
+    assert_eq!((connections[0]["type"].clone(), connections[0]["method"].clone()), (json!("credential"), json!("key")));
+    let id = connections[0]["id"].as_str().unwrap().to_string();
+    integrations.remove_connection(&id).await.unwrap();
+    assert!(integrations.get("litellm").await.unwrap().unwrap().connections.is_empty());
+}
+
+/// `identityHeaders`: `{identity:corp}` in a header the proxy reads keys from, and in Authorization with another scheme.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sends_chats_identity_headers_in_discovery() {
+    for (configured, sent) in [
+        (json!({"X-Corp-Token": "{identity:corp}"}), ("x-corp-token", "corp-token")),
+        (json!({"Authorization": "Token {identity:corp}"}), ("authorization", "Token corp-token")),
+    ] {
+        let env = setup();
+        let litellm = proxy().await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = corp(dir.path(), json!({"litellm": {"identity": "corp", "settings": {"baseURL": litellm.origin()}, "headers": configured}}));
+        env.discovered(&config, "claude-sonnet").await;
+
+        let names = ["authorization", "x-corp-token"];
+        let catalog = env.build(&config).await;
+        let prepared = env.models.prepare(Some(KEY), &catalog, "litellm", "claude-sonnet", None).await.unwrap();
+        let chat: Vec<(String, String)> = prepared
+            .options
+            .identity
+            .and_then(|i| i.headers)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v))
+            .filter(|(k, _)| names.contains(&k.as_str()))
+            .collect();
+        assert_eq!(chat, [(sent.0.to_string(), sent.1.to_string())]);
+        let (_, headers) = first_request(&litellm);
+        let discovery: Vec<(String, String)> =
+            names.iter().filter_map(|name| Some((name.to_string(), header(&headers, name)?.to_string()))).collect();
+        assert_eq!(discovery, chat);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drops_the_models_when_the_providers_identity_is_signed_out_until_it_signs_in_again() {
+    let env = setup();
+    let litellm = proxy().await;
+    let identity = json!({"issuer": "https://sso.corp.test", "client_id": "opencode"});
+    let info = json!({
+        "identities": {"corp": {"type": "oidc", "name": "Corp SSO", "issuer": "https://sso.corp.test", "client_id": "opencode"}},
+        "providers": {"litellm": {"identity": "corp", "settings": {"baseURL": litellm.origin()}, "models": {"team-model": {"name": "Team model"}}}},
+    });
+    let config = vec![Entry::document(None, Info::from_value(&info).unwrap())];
+    let sign_in = || async {
+        let value = CredentialValue::Oauth {
+            method_id: oc_core::identity::METHOD.into(),
+            access: "corp-token".into(),
+            refresh: "corp-refresh".into(),
+            expires: oc_ai::credentials::now_ms() + 3_600_000,
+            metadata: identity.as_object().cloned(),
+        };
+        let input = CreateCredential { id: None, integration_id: oc_core::identity::integration_id("corp"), value, label: None, activate: Some(true) };
+        env.models.integrations.store().create(input).await.unwrap().id
+    };
+    let stored = sign_in().await;
+    env.discovered(&config, "claude-sonnet").await;
+
+    // Only the discovered models go; the one written in config stays.
+    env.integrations().remove_connection(&stored).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let ids = env.model_ids(&config).await;
+        if ids == ["team-model"] {
+            break;
+        }
+        assert!(Instant::now() < deadline, "still {ids:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    sign_in().await;
+    env.discovered(&config, "claude-sonnet").await;
 }
