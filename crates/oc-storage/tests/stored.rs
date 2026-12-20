@@ -155,9 +155,9 @@ fn a_database_migrated_from_2_1_4_matches_a_fresh_database() {
         })
         .unwrap()
     };
-    assert_eq!(ids(&migrated).len(), 75);
+    assert_eq!(ids(&migrated).len(), 78);
     assert_eq!(ids(&migrated), ids(&fresh));
-    assert_eq!(ids(&fresh).last().unwrap(), "20261209143635_add_env_secret");
+    assert_eq!(ids(&fresh).last().unwrap(), "20261211112203_session_asset");
 
     let mut expected = tables(&fresh);
     expected.retain(|t| t != "migration");
@@ -193,8 +193,8 @@ fn py_opt(s: &Option<String>) -> String {
     s.as_deref().map(py_str).unwrap_or_else(|| "None".into())
 }
 
-/// The schema dump `tests/fixtures/schema-2.5.1.txt` holds, taken from a 2.1.4 database that the real
-/// opencode 2.5.1 binary migrated (a fresh 2.5.1 database dumps the same): migration ids, every table's columns and foreign keys, every index.
+/// The schema dump `tests/fixtures/schema-2.6.4.txt` holds, taken from a 2.1.4 database that the real
+/// opencode 2.6.4 binary migrated (a fresh 2.5.1 database dumps the same): migration ids, every table's columns and foreign keys, every index.
 fn schema_dump(db: &Database) -> String {
     db.with(|c| {
         let mut out = Vec::new();
@@ -234,11 +234,11 @@ fn schema_dump(db: &Database) -> String {
     .unwrap()
 }
 
-/// A 2.1.4 database migrated by ocd, and a fresh one, have exactly the schema the real 2.5.1 binary gives a
+/// A 2.1.4 database migrated by ocd, and a fresh one, have exactly the schema the real 2.6.4 binary gives a
 /// migrated 2.1.4 database (and a fresh one).
 #[test]
-fn schema_matches_the_one_the_2_5_1_binary_migrates_to() {
-    let expected = include_str!("fixtures/schema-2.5.1.txt");
+fn schema_matches_the_one_the_2_6_4_binary_migrates_to() {
+    let expected = include_str!("fixtures/schema-2.6.4.txt");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("opencode.db");
     {
@@ -988,7 +988,7 @@ fn a_fresh_database_imports_legacy_credentials() {
         .unwrap();
     assert_eq!(rows, [("openai".to_string(), "OAuth".to_string())]);
     let n: i64 = db.with(|c| c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0))).unwrap();
-    assert_eq!(n, 75);
+    assert_eq!(n, 78);
 }
 
 /// `database-migration.test.ts` "leaves legacy credentials out of in-memory databases" (2.3.1): only a database file
@@ -1128,7 +1128,7 @@ fn the_automation_table_has_no_session_foreign_key() {
 
 /// 2.4.1's machine migrations (`20261119211416_machine`, `20261120004954_machine-key`) run whatever the `machines`
 /// flag says: a database as opencode 2.3.2 left it gets the `machine` table with a unique `key` (and 2.4.3's `space`
-/// table), and matches a fresh one. (Built from the fresh schema, so later migrations count as run: 72 of 75.)
+/// table), and matches a fresh one. (Built from the fresh schema, so later migrations count as run: 75 of 78.)
 #[test]
 fn a_2_3_2_database_gets_the_machine_table() {
     let dir = tempfile::tempdir().unwrap();
@@ -1153,7 +1153,7 @@ fn a_2_3_2_database_gets_the_machine_table() {
             c.execute("INSERT INTO migration (id, time_completed) VALUES (?, 0)", [id]).unwrap();
         }
         let n: i64 = c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 72);
+        assert_eq!(n, 75);
     }
     let db = Database::open(&path, dir.path()).unwrap();
     assert_eq!(schema_dump(&db), schema_dump(&Database::memory().unwrap()));
@@ -1167,9 +1167,9 @@ fn a_2_3_2_database_gets_the_machine_table() {
     db.with(|c| c.execute_batch("INSERT INTO machine (id, time_created) VALUES ('a', 3), ('b', 4)")).unwrap();
 }
 
-/// 2.4.3's `20261123115523_space` runs whatever the flags say: a database as opencode 2.4.1 left it (here 74 of the
-/// 75 migrations, built from the fresh schema) gets the `space` table, keyed by space and key, with its revision and the live and tombstone indexes, and matches
-/// a fresh one.
+/// 2.4.3's `20261123115523_space` runs whatever the flags say: a database as opencode 2.4.1 left it (here 77 of the
+/// 78 migrations, built from the fresh schema) gets the `space` table, keyed by space and key, with its revision and
+/// the live and tombstone indexes, and matches a fresh one.
 #[test]
 fn a_2_4_1_database_gets_the_space_table() {
     let dir = tempfile::tempdir().unwrap();
@@ -1194,7 +1194,7 @@ fn a_2_4_1_database_gets_the_space_table() {
             c.execute("INSERT INTO migration (id, time_completed) VALUES (?, 0)", [id]).unwrap();
         }
         let n: i64 = c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 74);
+        assert_eq!(n, 77);
     }
     let db = Database::open(&path, dir.path()).unwrap();
     assert_eq!(schema_dump(&db), schema_dump(&Database::memory().unwrap()));
@@ -1235,7 +1235,7 @@ fn a_2_4_6_database_gets_the_env_secret_table() {
             c.execute("INSERT INTO migration (id, time_completed) VALUES (?, 0)", [id]).unwrap();
         }
         let n: i64 = c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 74);
+        assert_eq!(n, 77);
     }
     let db = Database::open(&path, dir.path()).unwrap();
     assert_eq!(schema_dump(&db), schema_dump(&Database::memory().unwrap()));
@@ -1270,6 +1270,155 @@ fn a_2_4_6_database_gets_the_env_secret_table() {
         })
         .unwrap();
     assert_eq!(left, ["sec_1"]);
+}
+
+/// The three migrations 2.6.4 adds.
+const MIGRATIONS_2_6_4: [&str; 3] =
+    ["20261209191917_session_media_blobs", "20261210063519_automation_timeout", "20261211112203_session_asset"];
+
+/// A database file built from the fresh schema without what 2.6.4's migrations add (`blob_ref_v2`, `session_asset`,
+/// `blob_v2_session_hash_idx` and `automation.timeout`), as opencode 2.5.1 left it, with every migration but `skip`
+/// recorded, and `then` run on it before it is closed.
+fn a_2_5_1_database(path: &std::path::Path, skip: &[&str], then: impl FnOnce(&rusqlite::Connection)) {
+    let fresh = Database::memory().unwrap();
+    let sql: Vec<String> = fresh
+        .with(|c| {
+            let mut s = c.prepare(
+                "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name <> 'migration'
+                   AND name NOT LIKE 'blob_ref_v2%' AND name NOT LIKE 'session_asset%' AND name <> 'blob_v2_session_hash_idx'",
+            )?;
+            let r = s.query_map([], |r| r.get(0))?.collect();
+            r
+        })
+        .unwrap();
+    let c = rusqlite::Connection::open(path).unwrap();
+    for statement in sql {
+        c.execute_batch(&statement).unwrap();
+    }
+    c.execute_batch("ALTER TABLE automation DROP COLUMN timeout").unwrap();
+    c.execute_batch("CREATE TABLE \"migration\" (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)").unwrap();
+    for id in oc_storage::migrate::ids().into_iter().filter(|id| !skip.contains(id)) {
+        c.execute("INSERT INTO migration (id, time_completed) VALUES (?, 0)", [id]).unwrap();
+    }
+    then(&c);
+}
+
+/// 2.6.4's migrations run whatever the flags say: a database as opencode 2.5.1 left it gets `blob_ref_v2` (keyed by
+/// session, message and blob, gone with its session or blob), `blob_v2_session_hash_idx`, `automation.timeout` and
+/// the `session_asset` index (gone with its session; a removed blob leaves the asset without it), and matches a fresh
+/// one.
+#[test]
+fn a_2_5_1_database_gets_the_2_6_4_migrations() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("opencode.db");
+    a_2_5_1_database(&path, &MIGRATIONS_2_6_4, |c| {
+        let n: i64 = c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 75);
+    });
+    let db = Database::open(&path, dir.path()).unwrap();
+    assert_eq!(schema_dump(&db), schema_dump(&Database::memory().unwrap()));
+    assert!(columns(&db, "automation").iter().any(|c| c.0 == "timeout" && c.1 == "TEXT" && c.2 == 0));
+    let mut cols = columns(&db, "blob_ref_v2");
+    cols.sort();
+    assert_eq!(cols.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["blob_id", "message_id", "seq", "session_id"]);
+    db.with(|c| {
+        c.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             INSERT INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('global', '/', 0, 0, '[]');
+             INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated)
+               VALUES ('ses_a', 'global', 'a', '/tmp', '2.6.4', 1, 1), ('ses_b', 'global', 'b', '/tmp', '2.6.4', 1, 1);
+             INSERT INTO blob_v2 (id, session_id, hash, mime, bytes, time_created, time_updated)
+               VALUES ('blb_1', 'ses_a', 'h1', 'image/png', 1, 1, 1), ('blb_2', 'ses_b', 'h2', 'image/png', 1, 1, 1);
+             INSERT INTO blob_ref_v2 (session_id, message_id, blob_id, seq) VALUES ('ses_a', 'msg_1', 'blb_1', 1), ('ses_b', 'msg_2', 'blb_2', 1);
+             INSERT INTO session_asset (id, session_id, message_id, seq, position, source, type, mime, key, blob_id, time_created, time_updated)
+               VALUES ('ast_1', 'ses_a', 'msg_1', 1, 0, 'user', 'image', 'image/png', 'blob:blb_1', 'blb_1', 1, 1),
+                      ('ast_2', 'ses_b', 'msg_2', 1, 0, 'user', 'image', 'image/png', 'blob:blb_2', 'blb_2', 1, 1);",
+        )
+    })
+    .unwrap();
+    let duplicate =
+        db.with(|c| c.execute("INSERT INTO blob_ref_v2 (session_id, message_id, blob_id, seq) VALUES ('ses_a', 'msg_1', 'blb_1', 2)", []));
+    assert!(duplicate.is_err());
+    db.with(|c| c.execute_batch("PRAGMA foreign_keys = ON; DELETE FROM session_v2 WHERE id = 'ses_a'; DELETE FROM blob_v2 WHERE id = 'blb_2';"))
+        .unwrap();
+    let left = |sql: &str| -> Vec<(String, Option<String>)> {
+        db.with(|c| {
+            let mut s = c.prepare(sql)?;
+            let r = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect();
+            r
+        })
+        .unwrap()
+    };
+    assert_eq!(left("SELECT session_id, blob_id FROM blob_ref_v2"), []);
+    assert_eq!(left("SELECT id, blob_id FROM session_asset"), [("ast_2".to_string(), None)]);
+}
+
+/// `database-migration.test.ts` "upgrades draft %s with automation timeout %s" (2.6.4): a database that ran one of the
+/// two published drafts of `session_asset` drops the draft's index (it is rebuilt from messages and blob references)
+/// and gets `automation.timeout` back if the second draft dropped it, keeping a timeout that is there; running again
+/// changes nothing.
+#[test]
+fn a_draft_session_asset_index_is_replaced_and_automation_keeps_its_timeout() {
+    for (draft, timeout) in [
+        ("20261210185440_session_asset", "present"),
+        ("20261211110435_session_asset", "dropped"),
+        ("20261211110435_session_asset", "unapplied"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.db");
+        let skip: &[&str] = if timeout == "unapplied" {
+            &["20261210063519_automation_timeout", "20261211112203_session_asset"]
+        } else {
+            &["20261211112203_session_asset"]
+        };
+        a_2_5_1_database(&path, skip, |c| {
+            if timeout != "unapplied" {
+                c.execute_batch("ALTER TABLE automation ADD timeout text").unwrap();
+            }
+            c.execute_batch(
+                "INSERT INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('global', '/', 0, 0, '[]');
+                 INSERT INTO automation (id, project_id, directory, name, trigger, tz, action, time_created, time_updated)
+                   VALUES ('task', 'global', '/', 'task', '{}', 'UTC', '{}', 1, 1);
+                 INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated)
+                   VALUES ('session', 'global', 's', '/tmp', '2.6.4', 1, 1);
+                 INSERT INTO blob_v2 (id, hash, mime, bytes, time_created, time_updated) VALUES ('blob', 'h', 'image/png', 1, 1, 1);
+                 CREATE TABLE blob_ref_v2 (session_id text, message_id text, blob_id text, seq integer);
+                 CREATE INDEX blob_v2_session_hash_idx ON blob_v2 (session_id, hash);
+                 CREATE INDEX blob_ref_v2_blob_idx ON blob_ref_v2 (blob_id);
+                 CREATE INDEX blob_ref_v2_session_seq_idx ON blob_ref_v2 (session_id, seq);",
+            )
+            .unwrap();
+            if timeout == "dropped" {
+                c.execute_batch("ALTER TABLE automation DROP COLUMN timeout").unwrap();
+            }
+            if timeout == "present" {
+                c.execute_batch("UPDATE automation SET timeout = '5m'").unwrap();
+            }
+            c.execute_batch(
+                "CREATE TABLE session_asset (
+                   id text PRIMARY KEY, session_id text REFERENCES session_v2(id) ON DELETE CASCADE,
+                   blob_id text REFERENCES blob_v2(id) ON DELETE SET NULL, seq integer, position integer
+                 );
+                 INSERT INTO session_asset VALUES ('asset', 'session', 'blob', 1, 0);
+                 CREATE INDEX session_asset_session_seq_idx ON session_asset(session_id, seq, position);",
+            )
+            .unwrap();
+            c.execute("INSERT INTO migration (id, time_completed) VALUES (?, 1)", [draft]).unwrap();
+        });
+        for _ in 0..2 {
+            let db = Database::open(&path, dir.path()).unwrap();
+            let assets: i64 = db
+                .with(|c| c.query_row("SELECT count(*) FROM (SELECT environment_id, text FROM session_asset)", [], |r| r.get(0)))
+                .unwrap();
+            assert_eq!(assets, 0, "{draft} {timeout}");
+            let kept: Option<String> = db.with(|c| c.query_row("SELECT timeout FROM automation WHERE id = 'task'", [], |r| r.get(0))).unwrap();
+            assert_eq!(kept.as_deref(), (timeout == "present").then_some("5m"), "{draft} {timeout}");
+            let sessions: i64 = db.with(|c| c.query_row("SELECT count(*) FROM session_v2", [], |r| r.get(0))).unwrap();
+            let blobs: i64 = db.with(|c| c.query_row("SELECT count(*) FROM blob_v2", [], |r| r.get(0))).unwrap();
+            assert_eq!((sessions, blobs), (1, 1), "{draft} {timeout}");
+            assert!(columns(&db, "session_asset").iter().any(|c| c.0 == "environment_id"));
+        }
+    }
 }
 
 /// "bootstraps a fresh database when the legacy credential file is malformed": a file that is not a JSON object

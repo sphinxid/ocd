@@ -67,6 +67,17 @@ pub(crate) async fn special(
             let blob = app.backend.experimental_blob_content(&call.ctx, ExperimentalBlobContentRequest { blob_id: id.clone() }).await?;
             Ok(crate::fsread::serve_blob(&call.headers, &id, blob).await)
         }
+        Op::ExperimentalGenerateSpeech => {
+            let req = crate::generated::ExperimentalGenerateSpeechRequest { body: call.json_body_for("experimental.generate.speech")? };
+            use futures::StreamExt;
+            let audio = app.backend.experimental_generate_speech(&call.ctx, req).await?;
+            let body = axum::body::Body::from_stream(audio.body.map(|chunk| chunk.map_err(std::io::Error::other)));
+            let mut res = (StatusCode::OK, body).into_response();
+            if let Ok(v) = HeaderValue::from_str(&audio.mime) {
+                res.headers_mut().insert(header::CONTENT_TYPE, v);
+            }
+            Ok(res)
+        }
         Op::ExperimentalBlobCreate => {
             use futures::StreamExt;
             let name = call.query_str("name", None)?;

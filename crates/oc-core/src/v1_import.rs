@@ -210,6 +210,16 @@ impl Importer {
                 Ok(())
             })?;
         }
+        // 2.6.4: the rows V1's /api/session wrote, kept by the session split (`loose_psylocke`).
+        let api_messages = db.with(|c| {
+            c.query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'migration_v1_api_message'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+        })?
+        .is_some();
         let next_path = options.next_database_path.as_deref();
         let source_total = count_next_sessions(next_path)?;
         let legacy_total: u64 = db.with(|c| c.query_row("SELECT COUNT(*) FROM session", [], |r| r.get::<_, i64>(0)))? as u64;
@@ -292,7 +302,7 @@ impl Importer {
             }
             let owner = if unowned { directories.get(&directory).cloned().flatten() } else { None };
             let target = SessionTarget { directory: &directory, owner: owner.as_ref(), projects: &projects };
-            db.transaction(|tx| import_session(tx, &next, &target))?;
+            db.transaction(|tx| import_session(tx, &next, &target, api_messages))?;
             if let Some(owner) = owner
                 && !projects.contains_key(&owner.id)
             {
@@ -302,6 +312,9 @@ impl Importer {
             std::thread::yield_now();
         }
         db.transaction(|tx| {
+            if api_messages {
+                tx.execute_batch("DROP TABLE migration_v1_api_message")?;
+            }
             let now = oc_storage::db::now_ms();
             tx.execute(
                 "INSERT INTO kv (key, value, time_created, time_updated) VALUES (?1, ?2, ?3, ?3)
@@ -522,7 +535,7 @@ fn resolve_directory(directory: &str) -> Option<Option<Owner>> {
     rx.recv_timeout(std::time::Duration::from_secs(5)).ok()
 }
 
-fn import_session(tx: &Connection, next: &NextSession, target: &SessionTarget) -> anyhow::Result<()> {
+fn import_session(tx: &Connection, next: &NextSession, target: &SessionTarget, api_messages: bool) -> anyhow::Result<()> {
     let session_id = next.id.as_str();
     let v1_project_id = next.project_id.as_str();
     let now = oc_storage::db::now_ms();
@@ -571,6 +584,32 @@ fn import_session(tx: &Connection, next: &NextSession, target: &SessionTarget) -
     )?;
     let next = read_session_row(tx, session_id)?
         .ok_or_else(|| anyhow!("Failed to copy V1 session {session_id}"))?;
+    // 2.6.4: restore the API's already-ordered messages in the same transaction as the import cursor.
+    if api_messages {
+        let last: Option<i64> = tx
+            .query_row(
+                "SELECT seq FROM migration_v1_api_message WHERE session_id = ? ORDER BY seq DESC LIMIT 1",
+                [&next.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(last) = last {
+            // The opencode-next.db import runs first. Keep rows it already supplied for this ID or sequence.
+            tx.execute(
+                "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+                 SELECT id, session_id, type, seq, time_created, time_updated, data
+                 FROM migration_v1_api_message WHERE session_id = ?
+                 ON CONFLICT DO NOTHING",
+                [&next.id],
+            )?;
+            tx.execute(
+                "INSERT INTO event_sequence (aggregate_id, seq) VALUES (?1, ?2)
+                 ON CONFLICT (aggregate_id) DO UPDATE SET seq = max(seq, ?2), owner_id = NULL",
+                params![next.id, last],
+            )?;
+            return Ok(());
+        }
+    }
     let messages: Vec<SourceMessage> = {
         let mut s =
             tx.prepare("SELECT id, session_id, time_created, time_updated, data FROM message WHERE session_id = ?")?;

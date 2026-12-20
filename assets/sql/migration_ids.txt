@@ -73,3 +73,6 @@
 20261206024613_codemode_repl
 20261206082423_codemode_repl_metadata
 20261209143635_add_env_secret
+20261209191917_session_media_blobs
+20261210063519_automation_timeout
+20261211112203_session_asset

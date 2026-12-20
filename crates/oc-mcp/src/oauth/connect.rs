@@ -36,7 +36,7 @@ pub enum IdentityFailure {
 }
 
 /// The Location's identities (`Identity.Service`), for servers that name one in `identity` instead of signing in
-/// themselves (2.5.1, the `identities` flag).
+/// themselves (2.5.1; no flag since 2.6.4).
 #[async_trait::async_trait]
 pub trait McpIdentities: Send + Sync {
     /// Whether `id` is an OpenID Connect identity, the kind with a sign-in a server offers. A command identity needs

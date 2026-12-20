@@ -1,6 +1,6 @@
-//! Identities (2.5.1, the `identities` flag): `packages/core/test/identity.test.ts` and the identity cases of
-//! `model-resolver.test.ts`. Every identity provider and gateway here is a mock on 127.0.0.1, and every command
-//! identity is a throwaway script the test writes.
+//! Identities (2.5.1; on in every build since 2.6.4 dropped the `identities` flag):
+//! `packages/core/test/identity.test.ts` and the identity cases of `model-resolver.test.ts`. Every identity provider
+//! and gateway here is a mock on 127.0.0.1, and every command identity is a throwaway script the test writes.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Once};
@@ -174,13 +174,6 @@ fn document(info: Value) -> Entry {
     Entry::document(None, Info::from_value(&info).expect("config document"))
 }
 
-/// Config with the `identities` flag on.
-fn on(info: Value) -> Entry {
-    let mut info = info;
-    info["experimental"] = json!({"identities": true});
-    document(info)
-}
-
 fn oidc(issuer: &str, fields: Value) -> Value {
     let mut acme = json!({"type": "oidc", "name": "Acme SSO", "issuer": issuer, "client_id": "opencode", "scope": "openid offline_access"});
     for (k, v) in fields.as_object().unwrap() {
@@ -291,7 +284,7 @@ async fn with_gateway(models: &Models, issuer: &str) -> oc_ai::catalog::Catalog 
     integrations.update("gateway", |r| r.name = "Gateway".into());
     integrations.register_method("gateway", Method::Key { label: Some("API key".into()), form: None });
     let gateway = json!({"providers": {"gateway": {"package": "@opencode/ai/providers/openai-compatible", "identity": "acme"}}});
-    configure(models, &[on(oidc(issuer, json!({}))), on(gateway)]).await
+    configure(models, &[document(oidc(issuer, json!({}))), document(gateway)]).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -355,7 +348,7 @@ async fn sends_the_token_only_in_the_header_that_references_the_identity_the_pro
     let (_idp, issuer) = identity_provider().await;
     let (captured, origin) = gateway().await;
     let models = models();
-    let config = on(json!({
+    let config = document(json!({
         "identities": oidc(&issuer, json!({}))["identities"],
         "providers": {"portkey": {
             "package": "@opencode/ai/providers/openai-compatible",
@@ -450,7 +443,7 @@ async fn signs_every_provider_out_when_one_of_them_removes_the_identity_sign_in(
 async fn uses_only_a_credential_issued_by_the_identity_issuer_for_its_client() {
     let (idp, issuer) = identity_provider().await;
     let models = models();
-    configure(&models, &[on(oidc(&issuer, json!({})))]).await;
+    configure(&models, &[document(oidc(&issuer, json!({})))]).await;
     let integrations = integrations(&models);
     let foreign = |integration: &str, metadata: Value| {
         let value = CredentialValue::Oauth {
@@ -495,7 +488,7 @@ async fn uses_only_a_credential_issued_by_the_identity_issuer_for_its_client() {
 async fn sends_the_id_token_only_while_it_is_valid() {
     let (idp, issuer) = identity_provider().await;
     let models = models();
-    configure(&models, &[on(oidc(&issuer, json!({"token": "id"})))]).await;
+    configure(&models, &[document(oidc(&issuer, json!({"token": "id"})))]).await;
 
     sign_in(&models, "acme-ai").await;
     let first = claims(&token(&models, "acme").await.unwrap());
@@ -512,7 +505,7 @@ async fn sends_the_id_token_only_while_it_is_valid() {
 async fn asks_to_sign_in_again_when_a_refresh_brings_no_id_token_and_the_old_one_expired() {
     let (idp, issuer) = identity_provider().await;
     let models = models();
-    configure(&models, &[on(oidc(&issuer, json!({"token": "id"})))]).await;
+    configure(&models, &[document(oidc(&issuer, json!({"token": "id"})))]).await;
     {
         let mut idp = idp.lock().unwrap();
         idp.id_expires_in = -10;
@@ -528,7 +521,7 @@ async fn asks_to_sign_in_again_when_a_refresh_brings_no_id_token_and_the_old_one
 async fn keeps_one_sign_in_per_identity_and_a_refused_one_stays_until_a_new_sign_in_replaces_it() {
     let (idp, issuer) = identity_provider().await;
     let models = models();
-    configure(&models, &[on(oidc(&issuer, json!({})))]).await;
+    configure(&models, &[document(oidc(&issuer, json!({})))]).await;
     let store = integrations(&models).store().clone();
 
     // Signing in again replaces the sign-in rather than adding an account.
@@ -565,7 +558,7 @@ async fn keeps_one_sign_in_per_identity_and_a_refused_one_stays_until_a_new_sign
 async fn renews_a_token_without_a_lifetime_by_its_jwt_expiry_or_hourly_with_a_refresh_token() {
     let (idp, issuer) = identity_provider().await;
     let models = models();
-    configure(&models, &[on(oidc(&issuer, json!({})))]).await;
+    configure(&models, &[document(oidc(&issuer, json!({})))]).await;
     let hour = 60 * 60 * 1000;
 
     {
@@ -595,7 +588,7 @@ async fn renews_a_token_without_a_lifetime_by_its_jwt_expiry_or_hourly_with_a_re
 async fn ignores_a_callback_with_another_sign_in_state_and_completes_on_the_real_one() {
     let (idp, issuer) = identity_provider().await;
     let models = models();
-    configure(&models, &[on(oidc(&issuer, json!({})))]).await;
+    configure(&models, &[document(oidc(&issuer, json!({})))]).await;
     let integrations = integrations(&models);
     let attempt = integrations.connect_oauth(connect("acme-ai")).await.unwrap();
     let authorize: HashMap<String, String> = url::Url::parse(&attempt.url).unwrap().query_pairs().into_owned().collect();
@@ -621,7 +614,7 @@ async fn refuses_a_redirect_uri_that_would_not_reach_the_sign_in_listener() {
         (json!({"redirect_uri": "http://127.0.0.1/callback"}), "names no port"),
         (json!({"redirect_uri": "http://127.0.0.1:19001/callback", "callback_port": 19002}), "doesn't use callback_port 19002"),
     ] {
-        configure(&models, &[on(oidc(&issuer, fields))]).await;
+        configure(&models, &[document(oidc(&issuer, fields))]).await;
         let error = integrations.connect_oauth(connect("acme-ai")).await.unwrap_err().to_string();
         assert!(error.contains(reason), "{error}");
     }
@@ -669,7 +662,7 @@ async fn runs_a_command_identity_and_keeps_its_token_until_it_expires() {
     let later = now_s() + 3600;
     let soon = (chrono::Utc::now() + chrono::Duration::seconds(5)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let models = models();
-    let config = on(json!({"identities": {
+    let config = document(json!({"identities": {
         "bare": {"type": "command", "name": "Bare", "command": script(dir.path(), "bare", &runs, "bare-token", None, 0)},
         "json": {"type": "command", "name": "Json", "command": script(dir.path(), "json", &runs, &format!(r#"{{"token":"json-token","expires_at":{later}}}"#), None, 0)},
         "due": {"type": "command", "name": "Due", "command": script(dir.path(), "due", &runs, &format!(r#"{{"token":"due-token","expires_at":"{soon}"}}"#), None, 0)},
@@ -697,7 +690,7 @@ async fn replaces_identity_placeholders_in_headers_with_the_identity_current_tok
     let dir = tempfile::tempdir().unwrap();
     let runs = dir.path().join("runs");
     let models = models();
-    let config = on(json!({"identities": {"vault": {"type": "command", "name": "Vault", "command": script(dir.path(), "vault", &runs, "t1", None, 0)}}}));
+    let config = document(json!({"identities": {"vault": {"type": "command", "name": "Vault", "command": script(dir.path(), "vault", &runs, "t1", None, 0)}}}));
     configure(&models, &[config]).await;
     let headers: oc_ai::catalog::HeaderMap = [
         ("x-portkey-api-key".to_string(), "{identity:vault}".to_string()),
@@ -718,32 +711,21 @@ async fn replaces_identity_placeholders_in_headers_with_the_identity_current_tok
     assert_eq!(serde_json::to_value(&bearer).unwrap(), json!({"accept": "json", "Authorization": "Bearer t1"}));
 }
 
+/// 2.6.4 drops the `identities` flag (#70003): identities work in every build, and an `experimental.identities` left
+/// in a config is dropped like any unknown key, so turning it off changes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn does_nothing_while_the_identities_flag_is_off() {
-    let models = models();
-    let acme_ai = json!({"providers": {"acme-ai": {"package": "@opencode/ai/providers/openai-compatible", "identity": "acme"}}});
-    let catalog = configure(&models, &[document(oidc("https://sso.acme.test", json!({}))), document(acme_ai)]).await;
-    let identities = models.identities(Some(KEY));
-    assert!(identities.get("acme").is_none());
-    let headers: oc_ai::catalog::HeaderMap = [("key".to_string(), "{identity:acme}".to_string())].into_iter().collect();
-    assert_eq!(identities.headers(Some(&headers)).await.unwrap(), Some(headers));
-    let methods = integrations(&models).get("acme-ai").await.unwrap().unwrap().methods;
-    assert_eq!(method_json(&methods), vec![json!({"type": "key", "label": "Manually enter API Key"})]);
-    assert_eq!(catalog.provider("acme-ai").unwrap().experimental, None);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn turning_the_flag_on_and_off_swaps_the_key_method_for_the_identity_sign_in() {
+async fn identities_need_no_flag_and_experimental_identities_false_changes_nothing() {
     let (_idp, issuer) = identity_provider().await;
     let models = models();
-    let off = document(oidc(&issuer, json!({})));
-    configure(&models, std::slice::from_ref(&off)).await;
-    let methods = |models: Arc<Models>| async move { method_json(&integrations(&models).get("acme-ai").await.unwrap().unwrap().methods) };
-    assert_eq!(methods(models.clone()).await, vec![json!({"type": "key", "label": "Manually enter API Key"})]);
-    configure(&models, &[on(oidc(&issuer, json!({})))]).await;
-    assert_eq!(methods(models.clone()).await, vec![sign_in_method()]);
-    configure(&models, &[off]).await;
-    assert_eq!(methods(models.clone()).await, vec![json!({"type": "key", "label": "Manually enter API Key"})]);
+    let mut info = oidc(&issuer, json!({}));
+    info["experimental"] = json!({"identities": false});
+    let catalog = configure(&models, &[document(info)]).await;
+    let identities = models.identities(Some(KEY));
+    assert!(identities.get("acme").is_some());
+    let methods = integrations(&models).get("acme-ai").await.unwrap().unwrap().methods;
+    assert_eq!(method_json(&methods), vec![sign_in_method()]);
+    let provider = catalog.provider("acme-ai").unwrap();
+    assert_eq!(provider.experimental.as_ref().and_then(|e| e.identity.as_deref()), Some("acme"));
 }
 
 // ---- model resolution (`model-resolver.test.ts`, identities) ---------------------------------------------------
@@ -769,7 +751,7 @@ fn resolver_config(origin: &str, identity: Option<&str>, headers: Value, vault: 
         }
         providers.insert(format!("acme-{}", short(package)), provider);
     }
-    on(json!({
+    document(json!({
         "identities": {"acme": {"type": "command", "name": "Acme SSO", "command": vault}},
         "providers": providers,
     }))
@@ -829,14 +811,14 @@ async fn fails_with_the_identity_message_and_fails_closed_for_an_identity_no_con
         "models": {"m": {"name": "M"}},
     }}});
     // Not signed in.
-    let catalog = configure(&models, &[on(oidc(&issuer, json!({}))), on(provider.clone())]).await;
+    let catalog = configure(&models, &[document(oidc(&issuer, json!({}))), document(provider.clone())]).await;
     let error = models.prepare(Some(KEY), &catalog, "acme-ai", "m", None).await.err().unwrap();
     assert!(matches!(error, oc_core::models::ModelError::Authorization(_)));
     assert_eq!(error.to_string(), "Sign in to Acme SSO in /connect.");
     let failed: anyhow::Error = error.into();
     assert_eq!(oc_core::models::ModelError::session_error_type(&failed), "provider.auth");
     // No identity of that name.
-    let catalog = configure(&models, &[on(provider)]).await;
+    let catalog = configure(&models, &[document(provider)]).await;
     let error = models.prepare(Some(KEY), &catalog, "acme-ai", "m", None).await.err().unwrap();
     assert_eq!(error.to_string(), "Identity \"acme\" isn't defined. Add it to \"identities\" in your config.");
 }

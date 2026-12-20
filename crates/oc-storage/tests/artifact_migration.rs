@@ -106,7 +106,7 @@ fn moves_artifact_kv_records_to_the_artifact_table_and_leaves_every_other_key() 
     // The rest apply over it, and the store reads the moved rows.
     migrate::apply(&db, None).unwrap();
     let ids: i64 = db.with(|c| c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0))).unwrap();
-    assert_eq!(ids, 75);
+    assert_eq!(ids, 78);
     let local = db.artifact_get("art_local", "prj_1").unwrap().unwrap();
     assert_eq!(
         (local.title.as_str(), local.time_created, local.time_updated, local.visibility.as_deref()),

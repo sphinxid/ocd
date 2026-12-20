@@ -1,7 +1,7 @@
-//! opencode 2.5.1 API behaviour in a release build that the foundation batch brings: the flag route's three flags,
-//! and the `experimental.secret.*` and `experimental.mcp.app.*` routes while their flags are off (their requests
-//! decoded first), and the secret store behind the routes once `env_secrets` is on (S11). Bodies were checked against
-//! the 2.5.1 binary.
+//! opencode 2.5.1 API behaviour in a release build that the foundation batch brings (the flag route's flags are
+//! 2.6.4's now, in `v2_6_4.rs`): the `experimental.secret.*` and `experimental.mcp.app.*` routes while their flags
+//! are off (their requests decoded first), and the secret store behind the routes once `env_secrets` is on (S11).
+//! Bodies were checked against the 2.5.1 binary.
 
 mod common;
 
@@ -28,25 +28,6 @@ fn invalid(kind: &str, message: &str) -> (u16, Value) {
 }
 
 const SECRETS_OFF: &str = "Environment secrets are disabled; enable experimental.env_secrets.";
-
-/// `server/test/flag.test.ts` (2.5.1): the route reports `full_codemode`, `mcp_apps` and `env_secrets`, off in a
-/// release build and following the location's config.
-#[tokio::test]
-async fn the_flag_route_reports_the_2_5_1_ui_flags() {
-    let h = harness();
-    let r = h.get("/api/experimental/flag").await;
-    assert_eq!(
-        res(&r),
-        (200, json!({ "location": { "directory": h.dir() }, "data": { "full_codemode": false, "mcp_apps": false, "env_secrets": false } }))
-    );
-    let on = sub(&h, "on", json!({ "mcp_apps": true, "env_secrets": true }));
-    let r = h.req_in(Some(&on), "GET", "/api/experimental/flag", None).await;
-    assert_eq!(r.json()["data"], json!({ "full_codemode": false, "mcp_apps": true, "env_secrets": true }));
-    assert_eq!(
-        r.json()["data"].as_object().unwrap().keys().collect::<Vec<_>>(),
-        ["full_codemode", "mcp_apps", "env_secrets"]
-    );
-}
 
 /// `server/test/env-secret.test.ts` "gates env secrets behind experimental.env_secrets": disabled by default in a
 /// release build, a 403 for each route once the request decodes; the name's lengths come before its pattern, the

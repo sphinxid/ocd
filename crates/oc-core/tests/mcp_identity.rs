@@ -99,8 +99,8 @@ fn script(dir: &std::path::Path, name: &str, output: &str, code: i32) -> Vec<Str
     }
 }
 
-fn entries(flag: bool, identities: Value) -> Vec<Entry> {
-    let info = Info::from_value(&json!({"experimental": {"identities": flag}, "identities": identities})).expect("config document");
+fn entries(identities: Value) -> Vec<Entry> {
+    let info = Info::from_value(&json!({"identities": identities})).expect("config document");
     vec![Entry::document(None, info)]
 }
 
@@ -112,7 +112,6 @@ struct Place {
 }
 
 struct Options {
-    flag: bool,
     identities: Value,
     server: Value,
     pool: Option<McpPool>,
@@ -122,7 +121,7 @@ struct Options {
 
 impl Options {
     fn new(identities: Value, server: Value) -> Self {
-        Self { flag: true, identities, server, pool: None, saved: None, integrations: None }
+        Self { identities, server, pool: None, saved: None, integrations: None }
     }
 }
 
@@ -134,16 +133,14 @@ fn remote(url: &str, identity: &str, extra: Value) -> Value {
     config
 }
 
-fn servers(entries: &[Entry], server: &Value) -> IndexMap<String, ServerConfig> {
-    let mut servers = IndexMap::from([("jira".to_string(), serde_json::from_value::<ServerConfig>(server.clone()).unwrap())]);
-    oc_core::mcp::without_identities_unless_enabled(entries, &mut servers);
-    servers
+fn servers(server: &Value) -> IndexMap<String, ServerConfig> {
+    IndexMap::from([("jira".to_string(), serde_json::from_value::<ServerConfig>(server.clone()).unwrap())])
 }
 
 async fn open(options: Options) -> Place {
     let integrations = options.integrations.unwrap_or_else(|| Integrations::new(MemoryCredentialStore::shared()));
     let identities = Identities::new(integrations.clone());
-    let entries = entries(options.flag, options.identities);
+    let entries = entries(options.identities);
     identities.configure(&entries);
     let manager = Arc::new(McpManager::new(ManagerOptions {
         directory: std::env::temp_dir(),
@@ -153,7 +150,7 @@ async fn open(options: Options) -> Place {
         identities: Some(identities.clone()),
         ..Default::default()
     }));
-    manager.set_servers(servers(&entries, &options.server)).await;
+    manager.set_servers(servers(&options.server)).await;
     oc_core::mcp::register_integrations(&integrations, &manager, &identities);
     Place { manager, integrations, identities, entries }
 }
@@ -180,10 +177,10 @@ impl Place {
     }
 
     /// Applies new config, as a config change does: the identities first, then the servers.
-    async fn configure(&mut self, flag: bool, identities: Value, server: &Value) {
-        self.entries = entries(flag, identities);
+    async fn configure(&mut self, identities: Value, server: &Value) {
+        self.entries = entries(identities);
         self.identities.configure(&self.entries);
-        self.manager.set_servers(servers(&self.entries, server)).await;
+        self.manager.set_servers(servers(server)).await;
         oc_core::mcp::register_integrations(&self.integrations, &self.manager, &self.identities);
     }
 
@@ -228,18 +225,22 @@ async fn asks_to_sign_in_to_the_identity_when_it_has_no_token() {
     assert!(server.seen.lock().is_empty());
 }
 
+/// 2.6.4 drops the `identities` flag (#70003): a Location whose config still says `experimental.identities: false`
+/// sends the server its identity's token all the same (the key is dropped like any unknown one).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn signs_in_to_the_server_itself_while_the_identities_flag_is_off() {
+async fn uses_the_identity_whatever_an_old_identities_flag_says() {
     let dir = tempfile::tempdir().unwrap();
-    let server = serve(Arc::new(|_| true)).await;
+    let server = serve(bearer("t1")).await;
     let vault = json!({"vault": {"type": "command", "name": "Vault", "command": script(dir.path(), "t1", "t1", 0)}});
-    let place = open(Options { flag: false, ..Options::new(vault, remote(&server.url, "vault", json!({}))) }).await;
+    let info = Info::from_value(&json!({"experimental": {"identities": false}, "identities": vault})).expect("config document");
+    let entries = vec![Entry::document(None, info)];
+    let place = open(Options::new(vault, remote(&server.url, "vault", json!({})))).await;
+    place.identities.configure(&entries);
+    assert!(place.identities.get("vault").is_some());
 
     assert_eq!(place.settled().await, Status::Connected);
-    let registered = mcp_integrations(&place.integrations);
-    assert_eq!(registered.len(), 1);
-    assert!(registered[0].starts_with("mcp_"));
-    assert!(server.seen.lock().iter().all(Option::is_none));
+    assert!(mcp_integrations(&place.integrations).is_empty());
+    assert!(server.seen.lock().iter().all(|value| value.as_deref() == Some("Bearer t1")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -282,8 +283,10 @@ async fn keeps_no_tool_listing_for_a_server_that_uses_an_identity() {
     assert!(next.manager.tools().is_empty());
 }
 
+/// A server that stops naming its identity signs in with its own OAuth, and one that names it again goes back to the
+/// identity's token (2.5.1 tested this by turning the `identities` flag off and on, which 2.6.4 removes).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn switches_a_server_sign_in_when_the_identities_flag_turns_off_and_on_again() {
+async fn switches_a_server_sign_in_when_it_drops_its_identity_and_names_it_again() {
     let dir = tempfile::tempdir().unwrap();
     let server = serve(bearer("t1")).await;
     let vault = json!({"vault": {"type": "command", "name": "Vault", "command": script(dir.path(), "t1", "t1", 0)}});
@@ -293,14 +296,14 @@ async fn switches_a_server_sign_in_when_the_identities_flag_turns_off_and_on_aga
     assert_eq!(place.integration_id(), None);
     assert!(mcp_integrations(&place.integrations).is_empty());
 
-    // Off: the server signs in with its own OAuth, which nobody has done.
-    place.configure(false, vault.clone(), &config).await;
+    // Without the identity: the server signs in with its own OAuth, which nobody has done.
+    place.configure(vault.clone(), &json!({"type": "remote", "url": server.url})).await;
     place.until(|status| matches!(status, Status::NeedsAuth { .. })).await;
     assert!(place.integration_id().is_some_and(|id| id.starts_with("mcp_")));
     assert_eq!(mcp_integrations(&place.integrations).len(), 1);
 
-    // On again: back to the identity's token.
-    place.configure(true, vault, &config).await;
+    // Named again: back to the identity's token.
+    place.configure(vault, &config).await;
     place.until(|status| *status == Status::Connected).await;
     assert_eq!(place.integration_id(), None);
 }

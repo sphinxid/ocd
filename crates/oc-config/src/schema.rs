@@ -823,7 +823,7 @@ pub struct McpRemote {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oauth: Option<McpOAuthSetting>,
     /// "ID of an entry in `identities` whose token is sent as `Authorization: Bearer <token>`, instead of the server's
-    /// own OAuth. Requires the identities flag." (2.5.1 #68709; decoded only until the identities batch.)
+    /// own OAuth." (2.5.1 #68709; 2.6.4 drops "Requires the identities flag.")
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1707,8 +1707,8 @@ pub struct Provider {
     pub headers: Option<StringRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<JsonRecord>,
-    /// "ID of an entry in `identities` whose token is sent as `Authorization: Bearer <token>`. Requires the
-    /// identities flag." (2.5.1 #68709; decoded only until the identities batch.)
+    /// "ID of an entry in `identities` whose token is sent as `Authorization: Bearer <token>`." (2.5.1 #68709; 2.6.4
+    /// drops "Requires the identities flag.")
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1780,7 +1780,7 @@ pub struct IdentityCommand {
 }
 
 /// `Config.Identity.Info`, discriminated by `type`: one of `identities`, which providers and remote MCP servers name
-/// in `identity`. Decoded whatever the `identities` flag says; only the flag puts it to use.
+/// in `identity`. (2.6.4 drops the `identities` flag: always in use.)
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Identity {
@@ -1862,6 +1862,10 @@ pub struct Experimental {
     /// Deprecated: ignored because Code Mode always runs on the VM.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codemode_vm: Option<bool>,
+    /// Deprecated: `opencode.session.create` and `opencode.session.prompt` are always available in local sessions
+    /// (2.6.4; accepted and ignored).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_tools: Option<bool>,
     /// Enable all flags except opt-in-only flags on any build channel, like OPENCODE_FLAGS=all (see [`crate::flag`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub all_flags: Option<bool>,
@@ -1871,6 +1875,9 @@ pub struct Experimental {
     /// Flag: store new session media once in a deduplicated blob table.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media_blob: Option<bool>,
+    /// Flag: the session asset index and its list route (2.6.4; accepted, not ported yet: the route answers 503 while off).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_asset: Option<bool>,
     /// Flag: experimental artifacts backed by pluggable providers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artifacts: Option<bool>,
@@ -1886,10 +1893,19 @@ pub struct Experimental {
     /// Flag: the full Code Mode work in progress.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub full_codemode: Option<bool>,
+    /// Opt-in-only flag: the wait tool for background jobs (2.6.4; accepted, not ported yet).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codemode_wait: Option<bool>,
+    /// Flag: subagent work joins before it reports (2.6.4; accepted, not ported yet).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent_join: Option<bool>,
     /// Flag: Code Mode top-level declarations kept across execute calls (2.4.6; needs `full_codemode`; opt-in only until
     /// 2.5.1).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codemode_repl: Option<bool>,
+    /// Flag: a `timeout` for the shell tool in Code Mode (2.6.4; accepted, not ported yet).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codemode_shell_timeout: Option<bool>,
     /// Flag: `agent()` and `llm()` in Code Mode scripts (2.4.3; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codemode_agents: Option<bool>,
@@ -1905,30 +1921,42 @@ pub struct Experimental {
     /// Local-only flag: `opencode:///api/...` from Code Mode (never on in an ocd build).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub opencode_api: Option<bool>,
-    /// Flag: skills from MCP servers (2.4.3; accepted, not ported yet).
+    /// Opt-in-only flag: a summary prepared for idle sessions before the prompt cache expires (2.6.4; accepted, not
+    /// ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub mcp_skills: Option<bool>,
+    pub idle_compaction: Option<bool>,
     /// Flag: subagents and background jobs in compaction checkpoints (2.4.3; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction_jobs: Option<bool>,
     /// Flag: the SQLite full-text index of sessions (2.4.1; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sqlite_fts: Option<bool>,
-    /// Flag: LiteLLM in /connect (2.5.1; accepted, not ported yet).
+    /// Flag: Portkey in /connect (2.6.4; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub litellm: Option<bool>,
+    pub portkey: Option<bool>,
+    /// Flag: Bifrost in /connect (2.6.4; accepted, not ported yet).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bifrost: Option<bool>,
+    /// Flag: a provider signing in through an OpenID Connect identity reports needing a sign-in (2.6.4; accepted,
+    /// not ported yet).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_status: Option<bool>,
     /// Flag: the browser stream tunnel (2.4.3; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub browser_stream_tunnel: Option<bool>,
-    /// Flag: identities named by providers and remote MCP servers (2.5.1; accepted, not ported yet).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub identities: Option<bool>,
     /// Flag: videos in the TUI (2.4.6; accepted, not ported: nothing reads it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rich_media: Option<bool>,
     /// Flag: MCP Apps (2.5.1; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_apps: Option<bool>,
+    /// Flag: desktop sessions without a project (2.6.4; reported by the flag route; the scratch route answers 403
+    /// while off).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_project: Option<bool>,
+    /// Flag: multi-select in the app sidebar (2.6.4; reported by the flag route, nothing else reads it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sidebar_multi_select: Option<bool>,
     /// Opt-in-only flag: write-only environment secrets (2.5.1; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub env_secrets: Option<bool>,
@@ -1966,25 +1994,32 @@ impl Experimental {
         match key {
             "todo" => self.todo,
             "media_blob" => self.media_blob,
+            "session_asset" => self.session_asset,
             "artifacts" => self.artifacts,
             "console_watches" => self.console_watches,
             "model_promotions" => self.model_promotions,
             "model_speeds" => self.model_speeds,
             "full_codemode" => self.full_codemode,
+            "codemode_wait" => self.codemode_wait,
+            "subagent_join" => self.subagent_join,
             "codemode_repl" => self.codemode_repl,
+            "codemode_shell_timeout" => self.codemode_shell_timeout,
             "codemode_agents" => self.codemode_agents,
             "machines" => self.machines,
             "home_memory" => self.home_memory,
             "project_overlay" => self.project_overlay,
             "opencode_api" => self.opencode_api,
-            "mcp_skills" => self.mcp_skills,
+            "idle_compaction" => self.idle_compaction,
             "compaction_jobs" => self.compaction_jobs,
             "sqlite_fts" => self.sqlite_fts,
-            "litellm" => self.litellm,
+            "portkey" => self.portkey,
+            "bifrost" => self.bifrost,
+            "identity_status" => self.identity_status,
             "browser_stream_tunnel" => self.browser_stream_tunnel,
-            "identities" => self.identities,
             "rich_media" => self.rich_media,
             "mcp_apps" => self.mcp_apps,
+            "no_project" => self.no_project,
+            "sidebar_multi_select" => self.sidebar_multi_select,
             "env_secrets" => self.env_secrets,
             _ => None,
         }
@@ -1997,28 +2032,36 @@ impl Decode for Experimental {
         Some(Experimental {
             portable_shell_scanner: opt(o, "portable_shell_scanner")?,
             codemode_vm: opt(o, "codemode_vm")?,
+            session_tools: opt(o, "session_tools")?,
             all_flags: opt(o, "all_flags")?,
             todo: opt(o, "todo")?,
             media_blob: opt(o, "media_blob")?,
+            session_asset: opt(o, "session_asset")?,
             artifacts: opt(o, "artifacts")?,
             console_watches: opt(o, "console_watches")?,
             model_promotions: opt(o, "model_promotions")?,
             model_speeds: opt(o, "model_speeds")?,
             full_codemode: opt(o, "full_codemode")?,
+            codemode_wait: opt(o, "codemode_wait")?,
+            subagent_join: opt(o, "subagent_join")?,
             codemode_repl: opt(o, "codemode_repl")?,
+            codemode_shell_timeout: opt(o, "codemode_shell_timeout")?,
             codemode_agents: opt(o, "codemode_agents")?,
             machines: opt(o, "machines")?,
             home_memory: opt(o, "home_memory")?,
             project_overlay: opt(o, "project_overlay")?,
             opencode_api: opt(o, "opencode_api")?,
-            mcp_skills: opt(o, "mcp_skills")?,
+            idle_compaction: opt(o, "idle_compaction")?,
             compaction_jobs: opt(o, "compaction_jobs")?,
             sqlite_fts: opt(o, "sqlite_fts")?,
-            litellm: opt(o, "litellm")?,
+            portkey: opt(o, "portkey")?,
+            bifrost: opt(o, "bifrost")?,
+            identity_status: opt(o, "identity_status")?,
             browser_stream_tunnel: opt(o, "browser_stream_tunnel")?,
-            identities: opt(o, "identities")?,
             rich_media: opt(o, "rich_media")?,
             mcp_apps: opt(o, "mcp_apps")?,
+            no_project: opt(o, "no_project")?,
+            sidebar_multi_select: opt(o, "sidebar_multi_select")?,
             env_secrets: opt(o, "env_secrets")?,
             video_generate: opt(o, "video_generate")?,
             part_rows: opt(o, "part_rows")?,
@@ -2244,7 +2287,7 @@ pub struct Info {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub providers: Option<IndexMap<String, Provider>>,
     /// "Named ways to get a token from a company identity provider, which providers and remote MCP servers name in
-    /// `identity`. Requires the identities flag." (2.5.1 #68709)
+    /// `identity`." (2.5.1 #68709; 2.6.4 drops "Requires the identities flag.")
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identities: Option<IndexMap<String, Identity>>,
     #[serde(skip_serializing_if = "Option::is_none")]

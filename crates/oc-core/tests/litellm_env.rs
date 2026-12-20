@@ -72,7 +72,7 @@ async fn discovers_with_litellms_environment_variables_from_the_first_request() 
     let models = Arc::new(Models::new(db.clone(), bus.clone(), "latest", "1.2.3"));
     let plugins = Plugins::new(global, db, bus, "1.2.3");
     models.set_plugins(plugins.clone());
-    let config = vec![Entry::document(None, Info::from_value(&json!({"experimental": {"litellm": true}})).unwrap())];
+    let config = vec![Entry::document(None, Info::from_value(&json!({})).unwrap())];
 
     let deadline = Instant::now() + Duration::from_secs(60);
     let catalog = loop {

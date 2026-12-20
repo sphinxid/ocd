@@ -1,0 +1,226 @@
+# Catching up with opencode 2.6.4
+
+[← Compatibility](COMPATIBILITY.md)
+
+Status: in progress: started 2026-12-20. ocd tracks opencode 2.5.1 ([UPGRADE-2.5.1.md](UPGRADE-2.5.1.md)),
+released as v0.5.7 and v0.5.8. Upstream released 2.6.0 (commit `9399e28`), 2.6.1 (`a16cfc2`) and 2.6.3 (`af61279`)
+on Dec 17 and 2.6.4 (`a448ad5`) on Dec 18; there is no 2.6.2. The target is 2.6.4. 628 commits, leaving out merges
+and `packages/desktop` (its imported history); the trees were compared tag to tag.
+
+How it was planned: seven read-only reviews of the tree diff `v2.5.1..v2.6.4`: structure (what a release ships, the
+web UI, the plugin helper, the foundation counts), core, Code Mode, the Code Mode language (psychoscript 0.16.0 →
+0.20.0), providers and MCP, the server and the rest, and the TUI and CLI. Items two or three reviews found are
+counted once (see "Counting notes"). As before, the opt-in features are ported in the same catch-up, each off unless
+its flag is on, as in a release build; `rich_media` stays out (decided 2026-12-10). A 2.6.4 release still ships the
+TypeScript `opencode` (bun 1.4.4, OpenTUI 0.9.18): `packages/cli-rs` is still a hand-started prerelease and the new
+`packages/ai-rs` is published to crates.io only, so both stay out of scope. Anything that opens a non-HTTP path
+(iroh, QUIC, peer links), talks to the workerd/Cloudflare machine link, posts to a real push relay or depends on a
+public service is excluded whatever the flag.
+
+Decided by the user (2026-12-19): the web UI is Rune Web built from the pinned tag *[A1]*; machines stay on
+protocol 3 *[A2]* (`mux-v1` waits for a later catch-up); every opt-in feature is ported, each off unless its flag is
+on, `codemode_wait` and `idle_compaction` (opt-in only) included *[A3]*. Also: speech and transcription are on in
+every 2.6.4 build, so they are ported, with mock servers only in tests *[A4]*; voice stays unported and keeps
+answering 500 *[A5]*.
+
+## What changes upstream
+
+- **Release and web UI**: `packages/app`, `gui-plugins`, `session-ui`, `lab` and `patchmark` are gone. `/` serves
+  **Rune Web** (Rust → wasm32, built by `web.ps1` from `packages/desktop/apps/web`, packed by the unchanged
+  `buildAppArchive`), every asset `no-cache` with a strong ETag and 304; about 11 MiB of brotli wasm; Rust 1.99.1.
+  The `beta` channel is retired.
+- **Database**: 3 migrations (75 → 78), run whatever the flags: `session_media_blobs` (`blob_ref_v2`, 3 indexes),
+  `automation_timeout` (`automation.timeout`), `session_asset` (imperative: drops a draft table, then 21 columns and 3
+  indexes). Edited in place: `loose_psylocke` keeps V1 `/api/session` rows in `migration_v1_api_message` for the V1
+  import; `blob_catalog` tolerates a throwing `readdir`.
+- **API**: 212 → 217 operations, 612 → 633 schemas. New: `experimental.generate.speech` and `.transcription` (no
+  flag), `experimental.automation.update` (PATCH), `experimental.location.scratch` (403 while `no_project` is off),
+  `experimental.session.asset` (503 while `session_asset` is off). Changed: `event.subscribe`, `blob.remove` (+409),
+  `job.cancel` (`quiet`), `plugin.gui` (a manifest), `session.generate` (`files`, `skills`). Events 107 → 110:
+  `session.asset.added/updated/removed` (ephemeral). `credentialID` on assistant, step and compaction data.
+- **Flags**: 22 → 29. Added: `session_asset`, `subagent_join`, `codemode_shell_timeout`, `portkey`, `bifrost`,
+  `identity_status`, `no_project`, `sidebar_multi_select` (ordinary: on with `all`), `codemode_wait` and
+  `idle_compaction` (opt-in only). **Removed with their features on in a release**: `litellm`, `identities`,
+  `mcp_skills` (ocd's 2.5.1 S14 and S15 become default-on); `kong` and gateway discovery came and went, so they are
+  on too. `ui` adds `sidebar_multi_select` and `no_project`; `localOnly` is unchanged.
+- **Catalog**: models.dev KV `models-dev:v9:catalog` (2.6.4 frees `""` and `v2:`…`v8:` at boot, ocd's `v7` row
+  included); subscriptions with modalities, `experimental.defaultVariant`, a `speech` type, `Model.realtime`.
+- **Code Mode language**: every Code Mode program is parsed as TypeScript (annotations erased; `enum`, decorators and
+  the like fail as `UnsupportedSyntax`); eleven typed array kinds; ArrayBuffers cross extensions as ArrayBuffers;
+  syntax errors gain a code frame and V8-style token names; REPL sessions get a real `globalThis`. Every 2.5.1 REPL
+  row is reset (new build id). The largest language step since the bytecode VM.
+- **Everything else** is in the batch scopes below. What every recorded request sees: the execute description and
+  catalog (all Code Mode requests), two new tools in every local session (`opencode.session.create/.prompt`), the
+  shell environment, truncation markers and the last-step prompt.
+
+## Batches
+
+On by default:
+
+| Batch | Scope | Days |
+|---|---|---|
+| S0 | Foundation: flag registry (10 added, `litellm`/`identities`/`mcp_skills` removed with their gates in oc-config, runner, models, identity and MCP, the `ui`/opt-in-only lists), migrations 76–78 and the two edited ones, `schema.sql`, OpenAPI 217/633 and the 3 events, models.dev KV v9 (freeing `v2:`…`v8:`); this plan committed as docs/UPGRADE-2.6.4.md | 1.3 |
+| S1 | Tools and shell (oc-tools): head-and-tail truncation, non-interactive shell env and 10-minute cap, the last step keeping its tools, tool texts, `Job.Progress`, video and `image_generate` changes | 4.1 |
+| S2 | Automations: `Automation.update` (tool, PATCH route, re-authorizing), timeouts and the column, a fiber per automation, pause and wake notices, the tool view | 3.95 |
+| S3 | Session and runner: `/goal` lock and stored reminders (`experimental.step`), `opencode.session.create/.prompt`, depth 2 and explore, permission cancel on close, `wake_on_restart`, `latestSequence`, snapshot guards, warming | 4.95 |
+| S4 | Config, instructions and project: temp dir and question texts, V1 message restore, managed config from the registry, nested worktree plugins, Console config keys, project icons, watchers | 4.45 |
+| S5 | AI wire (oc-ai): GPT-5 defaults, `tool_choice`, `detail`, reasoning deltas, OpenRouter, `systemUpdates`, caching, provider fixes, TTL pricing, settings mapping, retry policy; credential-bound replay (both halves) | 3.25 |
+| S6 | Media: audio input on Responses, Chat, Mistral and Meta; media job fixes; Interactions images, DeepInfra, Muse Video 2, xAI video progress and cancel (after S1, S5) | 3.85 |
+| S7 | Speech and transcription *[A4]*: the protocols (7 speech, 5 transcription providers), the two routes, core `Generate.speech/.transcription`, the plugin context; mock servers only; COMPATIBILITY's row retired (after S6, S8, S15) | 6.2 |
+| S8 | Catalog and provider plugins: v9 shape (subscriptions, `defaultVariant`, `speech`, `realtime`), compiled snapshot, registry aliases; context caps, Persistent mode, Copilot image models, Zen/Go, Perplexity, Google notice, Azure | 5.4 |
+| S9 | Gateways and identities, now default-on: discovery for any provider, LiteLLM on it, Kong, identity fixes (after S8) | 5.75 |
+| S10 | MCP fixes, the local agent CLI (quota body, no 2048 cut, windows, family); provider parity and the AI corpus re-recorded (after S5–S9) | 2.35 |
+| S11 | Language: syntax-error frames and token names; TypeScript erasure (`typescript` option, parser save/restore, scan), its ESTree corpus | 7.5 |
+| S12 | Language: typed arrays (11 kinds, Float16), boundaries, `arrayBuffers: "preserve"` and `fetch` bodies; language corpora re-recorded as `language-2.6.4/`, `psychoscript-0.20.0.json` (after S11) | 6.1 |
+| S13 | Code Mode surface: `sessionID` and the alias removal, catalog blocks and legacy decode, the unlisted resolver, the ran-calls list, "Expected input:", MCP structured errors; Code Mode corpora re-recorded last (after S12) | 6.8 |
+| S14 | Web UI and pairing *[A1]*: Rune Web build script and CI job, `webui.rs` serving rules, browser check, cookie-free pairing. | 3.1 |
+| S15 | Server, PTY and plugins: ETags, SSE gzip, keep-alive, persistent PTY changes, pty 0.6.1, `job.cancel quiet`, `session.generate` files/skills, error mappings, GUI manifests (helper and `plugin.gui`), helper rebuilt, push, merman | 4.25 |
+| S16 | TUI: `--continue`, storage key, shared stash, global pins, cache telemetry, Jobs tab, execute summaries, timeline, background hint, nested references, skill detail, keybinds, paste chip, OSC 7501 | 5.2 |
+| S17 | Sign-in, Go and CLI: Claude Agent under Anthropic, OAuth notice, retry and cancel, discovery wait, identity send, Go notices and reset removal; Windows port owner, `plugin add` replace, CLI config, stop wait, `run`, `stats` (after S8, S9) | 3.65 |
+
+Opt-in (each off unless its flag is on, as in a release) *[A3]*:
+
+| Batch | Scope | Days |
+|---|---|---|
+| S18 | `subagent_join`, core: persistent shells, held reports across idle turns, cancel and restart; `run` ignoring and quiet-cancelling persistent shells (after S1, S3) | 4.15 |
+| S19 | `subagent_join`, Code Mode: `agent()` and workers join owned work, cursors, replies, restart; the agents e2e port (after S18, S22) | 4.25 |
+| S20 | Core opt-ins: `media_blob` on `blob_v2` (reads upstream's refs), `no_project` (scratch route and projects), `idle_compaction`, `console_watches`, `machines` home key check | 4.5 |
+| S21 | `session_asset`: the indexer, media type detection, list route, the 3 events, revert (after S20) | 5.5 |
+| S22 | `full_codemode` follow-ups (background texts, file results, resume across updates, batching line, Bun ArrayBuffer), `codemode_shell_timeout`, `codemode_agents` interrupt (after S13) | 3.2 |
+| S23 | Code Mode REPL: engine `globalThis`, TS cells, typed arrays in snapshots, grouped loads with deadline, `session-3`; host drops the seed and warm-empty notice, checked blob reads, load races; `repl-0.20.0.json` (after S11–S13) | 6.85 |
+| S24 | `codemode_wait`: the `wait` tool, `Job.collect`/`deliver`, wait-aware texts, tool-wait tests (after S1, S6, S22) | 5 |
+| S25 | `portkey`, `bifrost`, `identity_status` (server and TUI) (after S9) | 3.2 |
+| S26 | TUI experiments: `compaction_fold`, `terminal-results` (after S16) | 1.6 |
+
+Last: S28, the release batch: version 2.6.4 and `UPSTREAM_COMMIT` `a448ad5` in both workflows, Rust 1.99.1 for the
+web job *[A1]*, the web UI and plugin helper rebuilt from v2.6.4, side-by-side checks, docs (COMPATIBILITY's
+speech, identity and LiteLLM rows, README). 2.5 days.
+
+About 82 days on by default, 38.25 opt-in and 2.5 for the release: about 123 in all.
+
+Order: S0 first. Then six lanes side by side, which touch different crates: core S1–S4 (S2 after S0's migration 77);
+providers S5 → S6, S8 → S9, then S7 (after S6, S8 and S15's helper) and S10 last of the lane; the language S11 → S12;
+Code Mode S13 alongside, its corpus re-recorded after S12; server S14 and S15; TUI S16, then S17 after S8 and S9.
+Opt-in: S18 after S1 and S3, S19 after S18 and S22; S20 after S0, S21 after S20; S22 after S13; S23 after S11–S13;
+S24 after S1, S6 and S22; S25 after S9; S26 after S16. Then S28.
+
+Removals (things ocd ported that 2.6.x reverses):
+- The warm-empty REPL notice (S17 of 2.5.1), the seeded `const globalThis = {}` (an old one is adopted) and 2.5.1's
+  REPL rows (build id `session-2` → `session-3`) (S23).
+- The crate version in the Code Mode run fingerprint, now a format tag plus the build id (S22).
+- The `opencode:///api/session/current` alias and the ≤ 2048-character execute description test (S13); the local
+  agent CLI's 2048-character tool description cut (S10).
+- "Other calls completed: N…" (S13); the `<background-result>` wording (S22).
+- Pairing cookies (`opencode_session`): neither issued nor accepted, a remote cookie is 401 (S14; kept under B).
+- The `litellm`, `identities` and `mcp_skills` flags and gates (S0) and their opt-in wording in the docs (S28).
+- The last step's `toolChoice: "none"` and `max-steps` prompt, `TERM=xterm-256color` for pipe shells, the
+  "[showing lines 1-N …]" marker (S1); the 30 s automation code cap (S2); depth 1 and general's `subagent` deny (S3).
+- GPT-5's default `include` (S5); ocd's `models-dev:v7` key (S0); immutable web asset caching (S14); `.cjs` GUI
+  bundles and the "bundle" text of `plugin.gui` (S15); the free-tier reset time (S17); the `"dummy"` route (S16).
+- Language: TS annotations as a ParseError, the refusal of non-byte host typed arrays, acorn's bare "Unexpected
+  token" (S11, S12; the older upstream corpora still replay as JS through normalizers).
+
+Left out:
+- `rich_media`: nothing to skip in 2.6.x (the media viewer and PiP only change an import).
+- Excluded: the iroh relay paths (relayed mux budgets, `gateRead`/`gateWrite`, the machine-link binding the CLI
+  embeds), the workerd/Cloudflare machine link (`WORKERD_BUDGETS`, hibernating mux state), a hosted or proxied web UI
+  (option C), real push relays and public services.
+- Machines protocol 4 (`mux-v1`) *[A2]*: framing, control and dynamic channels, credits, GOAWAY, bulk file channels,
+  `machine.copy` streaming (about 4.5 days). ocd stays on protocol 3: a protocol-4 worker is refused, and
+  `hello-refused` keeps `maxProtocol: 3`. No worker in upstream's repo speaks 4 yet.
+- Voice *[A5]*: 2.6.x widens the gap (custom and Console realtime providers, #69771; discovery by location, #70499);
+  the voice routes keep answering 500. About 2 days plus the AI realtime engines if wanted later.
+- Not applicable: `packages/cli-rs` and `packages/ai-rs` (not shipped), the Rune desktop app and the GUI plugin SDK,
+  psychoscript engine internals (warm-up, compile cache, codec, `checkMemory`), library-only AI features (async
+  tools, `video_read`, Bedrock audio and video, embeddings), #69965, the install script's CPU check.
+- Kept on purpose: Code Mode resume by replay (2.6.4's format tag applies in spirit only, S22); replay must parse in
+  TS mode, and journals from v0.5.7 hold JS that parses the same almost always.
+- Not costed, an existing gap: the working-directory menu (Copy path / Reveal folder / Move session), about 0.25.
+
+Side-by-side notes: `all` now also turns on `subagent_join`, `codemode_shell_timeout`, `session_asset`, `no_project`,
+`portkey`, `bifrost` and `identity_status`; `codemode_wait` and `idle_compaction` have to be named; `machines` stays
+forced off. The web parity group becomes asset and header checks *[A1]*.
+
+## Counting notes
+
+Raw report totals, default-on / opt-in: structure 4.9 / 0, core 19.6 / 11.05, Code Mode 7.4 / 15.8, language
+13.5 / 4.35, providers 24.35 / 3.15, server 9.7 / 10.85, TUI and CLI 9.15 / 1.8: **88.6 / 47.0**.
+
+Default-on, counted once (−5.2):
+- Foundation: structure's 1.0 covers core's registry (0.3) and migrations (0.4): −0.7. The gate removal (providers,
+  0.2) moves into S0.
+- models.dev v9 key: structure's 0.1 in S0, out of providers' catalog row: −0.1.
+- Speech and transcription: providers' protocols 3.5 + server's routes and glue 2.9, less the `speech` model type and
+  shared mock fixtures counted in both: −0.2 (S7 = 6.2).
+- Typed arrays and ArrayBuffers: Code Mode's host row (#70511, 0.5) is in the language's boundaries and `preserve`
+  rows, keeping 0.1 for `fetch` bodies: −0.4. TypeScript on compile and scan (#70955, 0.1) is in the language's
+  plumbing: −0.1.
+- Rune Web handler: TUI/CLI's 0.4 is in structure's option A: −0.4.
+- Credential-scoped replay: core's 0.75 and providers' 0.6 are the same change; 0.75 kept: −0.6.
+- Smaller pairs, one copy kept: MCP structured errors (providers') −0.1; identity fixes (core's) −0.5;
+  `session.generate` files and skills (core's) −0.4; the helper rebuild (server's) −0.5 and `plugin.gui` text −0.05;
+  nested worktree plugins (server's; core's config row has it) −0.4; `plugin add` (TUI/CLI's) −0.3; Windows port
+  owner (TUI/CLI's) −0.35; service stop wait (server's) −0.1.
+
+Then the reviewers' release rows (structure 0.5, server 0.75: the same pins) leave default-on (−1.25) for S28, which
+is costed at 2.5 (0.75 pins, 0.25 rebuilt archives, 1.0 side by side, 0.5 docs). Default-on: 88.6 − 5.2 − 1.25 =
+**82.15** with option A. S14 under A is structure's 2.75 + server's pairing 0.35 = 3.1; under B 0.5 + 0 (cookies
+kept) = 0.5, so 79.55; under D 0.25 + 0.35 = 0.6, so 79.65.
+
+Opt-in, counted once (−4.25):
+- Session asset indexer: server's 5.5 (indexer, media, route, tests) kept, core's 2.5: −2.5.
+- `no_project`: server's 0.8 includes the scratch projects, core's 0.5: −0.5.
+- `identity_status`: providers' 0.4 kept, core's 0.4: −0.4 (TUI's 0.05 is its own).
+- Bun `arrayBuffer()`: Code Mode's 0.25 kept, the language's: −0.25. REPL build id bump: in Code Mode's host row, the
+  language's 0.1: −0.1. (The host-side `globalThis`, 0.75, and the engine's, 1.5, are different halves.)
+- Explore's `execute` with full Code Mode (#69846 #69849): in core's default-on depth row, Code Mode's 0.25: −0.25.
+- `subagent_join`: core (4.0), Code Mode (4.5) and TUI/CLI (0.15) cost different parts; restart recovery of held rows
+  and join scripts appears in both core and Code Mode: −0.25.
+- `codemode_shell_timeout` (1.1, #69797) is Code Mode's only; core's shell row has the foreground cap: no overlap.
+
+Opt-in: 47.0 − 4.25 = 42.75, of which `mux-v1` 4.5 is left out (the machines home key check, 0.05, stays in S20): **38.25**
+without protocol 4.
+
+Batch sums check: S0–S17 = 82.15; S18–S26 = 38.25; S28 = 2.5; `mux-v1` (left out) 4.5. Not costed by any review: decoding the
+extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S17's figure for now).
+
+## Checks
+
+- **S0** (done): the flag registry follows 2.6.4 in its order and words (29 flags): `session_asset`,
+  `subagent_join`, `codemode_shell_timeout`, `portkey`, `bifrost`, `identity_status`, `no_project` and
+  `sidebar_multi_select` added (on with `all`), `codemode_wait` and `idle_compaction` added as opt-in only like `todo`,
+  and `litellm`, `identities` and `mcp_skills` removed with their gates in oc-config, the runner, the model resolver,
+  the identity service and MCP. **So LiteLLM (2.5.1's S15), identities (S14) and MCP server skills are on in every
+  build**: a provider or remote MCP server naming an identity always sends its token, `{identity:<id>}` headers are
+  always filled, LiteLLM is offered in /connect with or without config, and MCP servers' skills are listed. The flag
+  route's `ui` list adds `sidebar_multi_select` and `no_project`. The config accepts the ten new keys (a non-boolean is
+  reported and dropped), keeps the deprecated `session_tools` and drops the three removed keys like any unknown one, as
+  2.6.4 does; nothing reads the new flags yet. Migrations 76–78 (`session_media_blobs`: `blob_ref_v2` and three
+  indexes; `automation_timeout`; `session_asset`, which drops a draft's table and puts `automation.timeout` back if
+  the second draft removed it) run whatever the flags. `loose_psylocke` now keeps V1 `/api/session` rows in
+  `migration_v1_api_message`, and the V1 import puts them back (the "V1 message restore" of S4, small enough to port
+  here). `schema.sql` is 2.6.4's, and the schema fixture is the dump of the 2.1.4 database the 2.6.4 binary migrated
+  (a fresh one dumps the same). The OpenAPI document is 2.6.4's (217 operations, 633 schemas) and `generated.rs` is
+  regenerated from it: `gen.py` learnt the speech route's streamed audio, and a single bad value of a "one or several"
+  query (`SessionAsset.Type`, `Model.Type`) is reported against both members of the union, as 2.6.4 does.
+  `session.asset.added/updated/removed` are public event types (110). `credentialID` is on assistant, step and
+  compaction data (set by S5), and jobs carry no `progress` (S1) or `persistent` (S18) yet. `experimental.session.asset`
+  answers 2.6.4's 503 ("Session assets are off. Turn on the session_asset flag.", read from the server's base
+  configuration as 2.6.4 does) and `experimental.location.scratch` its 403 ("No project is disabled") after the
+  request's location resolves. `experimental.generate.speech`, `.generate.transcription` (S7) and
+  `experimental.automation.update` (S2) answer as any operation not yet ported (500), as do the asset and scratch
+  routes with their flags on (S21, S20). `job.cancel`'s `quiet` is decoded and not acted on (S15), `blob.remove`'s
+  409 is S20's and `session.generate`'s `files` and `skills` are decoded and not used (S15); `plugin.gui` says
+  "manifest" (its reading is S15's). The models.dev cache is `models-dev:v9:catalog[:<hash>]`, and the unversioned
+  row and `v2:`…`v8:` (ocd's `v7` included) are freed at startup; the v9 shapes are S8's. Tests: the registry order,
+  descriptions, `ui` and opt-in lists and resolution; the config keys of 2.6.4 and the removed ones; the identity,
+  MCP identity and LiteLLM tests that turned a flag off now check that an old flag changes nothing; the migration
+  counts, the 2.6.4 fixture, a 2.5.1 database getting the three migrations (columns, keys, cascades, the asset's blob
+  set to null), upstream's three draft upgrades and V1 API history kept through the upgrade (fresh, resumed and
+  overlapping, from `v1-migration.test.ts`); the v9 key and the freed rows; the flag route, the 503 and 403 routes
+  with their checks, and the operation count. Workspace suite: 4,695 passed, 14 ignored and 1
+  failed (2.4.3's flag route test, still expecting three flags; updated, it passes). Side by side: the new `foundation264` group is 5 of
+  5 identical against the 2.6.4 binary (see PARITY.md); its first run differed only in the union message, fixed.
+  Left for later: the catalog251 group still checks the `v7` row against 2.5.1 (it moves to 2.6.4 with S8), the
+  bundled plugin helper still carries 2.5.1's "Requires the identities flag." texts (S15's rebuild), and every other
+  group keeps the 2.5.1 reference until S28.

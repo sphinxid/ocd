@@ -165,6 +165,9 @@ SPECIAL = {
     "experimental.artifacts.view": ("crate::backend::ArtifactViewRequest", "crate::backend::ArtifactView"),
     "experimental.mcp.client": ("crate::backend::McpClientAttachRequest", "crate::backend::McpClientAttachment"),
     "experimental.skill.file": ("crate::backend::SkillFileRequest", "crate::backend::SkillFile"),
+    # 2.6.4: the audio streams back as the provider makes it, with the format's media type (`application/octet-stream`
+    # in the document).
+    "experimental.generate.speech": ("ExperimentalGenerateSpeechRequest", "crate::backend::SpeechAudio"),
     "rpc.call": None,      # generated normally, but defects map to RpcInternalError
     "server.info": None,   # generated normally, default impl builds from ctx.server
 }

@@ -23,6 +23,7 @@ pub fn is_id(name: &str) -> bool {
 /// `adoptLegacyBlobs`: a row per old `blob_*` file, its type read from its first 64 bytes as on a new write, its
 /// times the file's mtime. A file that can't be read is left as it is rather than holding up the upgrade.
 pub fn adopt_legacy_blobs(c: &Connection, directory: &Path) -> anyhow::Result<()> {
+    // Any listing error adopts nothing (2.6.4 also tolerates a runtime whose `readdir` throws instead of rejecting).
     let Ok(entries) = std::fs::read_dir(directory) else { return Ok(()) };
     let mut names: Vec<String> =
         entries.filter_map(|e| e.ok()).filter_map(|e| e.file_name().into_string().ok()).filter(|n| is_id(n)).collect();

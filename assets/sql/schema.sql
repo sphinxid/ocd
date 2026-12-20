@@ -59,6 +59,7 @@ CREATE TABLE `automation` (
           `last_message_id` text,
           `last_outcome` text,
           `last_output` text,
+          `timeout` text,
           `retry_at` integer,
           `state` text,
           `event_position` text,
@@ -194,23 +195,14 @@ CREATE TABLE `project` (
           `sandboxes` text NOT NULL,
           `commands` text
         );
-CREATE TABLE `blob_ref` (
+CREATE TABLE `blob_ref_v2` (
           `session_id` text NOT NULL,
           `message_id` text NOT NULL,
-          `hash` text NOT NULL,
+          `blob_id` text NOT NULL,
           `seq` integer NOT NULL,
-          CONSTRAINT `blob_ref_pk` PRIMARY KEY(`session_id`, `message_id`, `hash`),
-          CONSTRAINT `fk_blob_ref_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE,
-          CONSTRAINT `fk_blob_ref_hash_blob_hash_fk` FOREIGN KEY (`hash`) REFERENCES `blob`(`hash`) ON DELETE CASCADE
-        );
-CREATE TABLE `blob` (
-          `hash` text PRIMARY KEY,
-          `mime` text NOT NULL,
-          `bytes` integer NOT NULL,
-          `width` integer,
-          `height` integer,
-          `data` blob NOT NULL,
-          `time_created` integer NOT NULL
+          CONSTRAINT `blob_ref_v2_pk` PRIMARY KEY(`session_id`, `message_id`, `blob_id`),
+          CONSTRAINT `fk_blob_ref_v2_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE,
+          CONSTRAINT `fk_blob_ref_v2_blob_id_blob_v2_id_fk` FOREIGN KEY (`blob_id`) REFERENCES `blob_v2`(`id`) ON DELETE CASCADE
         );
 CREATE TABLE `instruction_blob` (
           `hash` text PRIMARY KEY,
@@ -233,6 +225,49 @@ CREATE TABLE `instruction_state` (
           `initial_values` text NOT NULL,
           `current_values` text NOT NULL,
           CONSTRAINT `fk_instruction_state_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE
+        );
+CREATE TABLE `blob_ref` (
+          `session_id` text NOT NULL,
+          `message_id` text NOT NULL,
+          `hash` text NOT NULL,
+          `seq` integer NOT NULL,
+          CONSTRAINT `blob_ref_pk` PRIMARY KEY(`session_id`, `message_id`, `hash`),
+          CONSTRAINT `fk_blob_ref_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE,
+          CONSTRAINT `fk_blob_ref_hash_blob_hash_fk` FOREIGN KEY (`hash`) REFERENCES `blob`(`hash`) ON DELETE CASCADE
+        );
+CREATE TABLE `blob` (
+          `hash` text PRIMARY KEY,
+          `mime` text NOT NULL,
+          `bytes` integer NOT NULL,
+          `width` integer,
+          `height` integer,
+          `data` blob NOT NULL,
+          `time_created` integer NOT NULL
+        );
+CREATE TABLE `session_asset` (
+          `id` text PRIMARY KEY,
+          `session_id` text NOT NULL,
+          `message_id` text NOT NULL,
+          `seq` integer NOT NULL,
+          `position` integer NOT NULL,
+          `call_id` text,
+          `source` text NOT NULL,
+          `type` text NOT NULL,
+          `mime` text NOT NULL,
+          `name` text,
+          `key` text NOT NULL,
+          `blob_id` text,
+          `path` text,
+          `environment_id` text,
+          `bytes` integer,
+          `width` integer,
+          `height` integer,
+          `duration_ms` integer,
+          `text` text,
+          `time_created` integer NOT NULL,
+          `time_updated` integer NOT NULL,
+          CONSTRAINT `fk_session_asset_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE,
+          CONSTRAINT `fk_session_asset_blob_id_blob_v2_id_fk` FOREIGN KEY (`blob_id`) REFERENCES `blob_v2`(`id`) ON DELETE SET NULL
         );
 CREATE TABLE `session_inbox` (
           `id` text PRIMARY KEY,
@@ -336,6 +371,7 @@ CREATE INDEX `automation_project_idx` ON `automation` (`project_id`);
 CREATE INDEX `automation_session_idx` ON `automation` (`session_id`);
 CREATE INDEX `automation_active_idx` ON `automation` (`next_due_at`) WHERE "automation"."status" = 'active';
 CREATE INDEX `blob_v2_hash_idx` ON `blob_v2` (`hash`);
+CREATE INDEX `blob_v2_session_hash_idx` ON `blob_v2` (`session_id`,`hash`);
 CREATE INDEX `blob_v2_session_idx` ON `blob_v2` (`session_id`,`time_created`) WHERE "blob_v2"."session_id" is not null;
 CREATE INDEX `codemode_repl_blob_ref_hash_idx` ON `codemode_repl_blob_ref` (`hash`);
 CREATE UNIQUE INDEX `env_secret_scope_key_name_idx` ON `env_secret` (`scope_key`,`name`);
@@ -346,8 +382,13 @@ CREATE INDEX `job_child_session_idx` ON `job` (`child_session_id`);
 CREATE INDEX `job_id_idx` ON `job` (`id`);
 CREATE UNIQUE INDEX `machine_key_idx` ON `machine` (`key`);
 CREATE UNIQUE INDEX `permission_project_action_resource_idx` ON `permission` (`project_id`,`action`,`resource`);
+CREATE INDEX `blob_ref_v2_blob_idx` ON `blob_ref_v2` (`blob_id`);
+CREATE INDEX `blob_ref_v2_session_seq_idx` ON `blob_ref_v2` (`session_id`,`seq`);
 CREATE INDEX `blob_ref_hash_idx` ON `blob_ref` (`hash`);
 CREATE INDEX `blob_ref_session_seq_idx` ON `blob_ref` (`session_id`,`seq`);
+CREATE INDEX `session_asset_session_seq_idx` ON `session_asset` (`session_id`,`seq`,`position`);
+CREATE INDEX `session_asset_session_key_idx` ON `session_asset` (`session_id`,`key`);
+CREATE INDEX `session_asset_blob_idx` ON `session_asset` (`blob_id`);
 CREATE INDEX `session_inbox_session_delivery_seq_idx` ON `session_inbox` (`session_id`,`delivery`,`enqueued_seq`);
 CREATE UNIQUE INDEX `session_inbox_session_enqueued_seq_idx` ON `session_inbox` (`session_id`,`enqueued_seq`);
 CREATE UNIQUE INDEX `session_message_session_seq_idx` ON `session_message` (`session_id`,`seq`);

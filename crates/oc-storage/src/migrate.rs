@@ -196,6 +196,20 @@ fn run_migration(c: &Connection, id: &str, sql: &str, data_dir: Option<&Path>) -
                 }
             } else {
                 for st in main {
+                    // 2.6.4: V1's /api/session wrote directly to session_message. Unlike legacy projections, these
+                    // rows have no message/part source to replay after the foreign key changes, so they are kept in
+                    // `migration_v1_api_message` for the V1 import to restore.
+                    if *st == "DROP TABLE `session_message`;"
+                        && c.query_row("SELECT 1 FROM session_message LIMIT 1", [], |_| Ok(())).optional()?.is_some()
+                    {
+                        c.execute_batch(
+                            "CREATE TABLE migration_v1_api_message AS
+                               SELECT id, session_id, type, seq, time_created, time_updated, data
+                               FROM session_message AS m
+                               WHERE NOT EXISTS (SELECT 1 FROM message WHERE session_id = m.session_id);
+                             CREATE INDEX migration_v1_api_message_idx ON migration_v1_api_message(session_id, seq);",
+                        )?;
+                    }
                     c.execute_batch(st)?;
                 }
             }
@@ -223,6 +237,33 @@ fn run_migration(c: &Connection, id: &str, sql: &str, data_dir: Option<&Path>) -
             }
             if let Some(directory) = &directory {
                 crate::blob_migration::link_hashed(directory, &hashed)?;
+            }
+        }
+        // 2.6.4: two published drafts created the same derived index under earlier IDs, one without
+        // `environment_id`. Only those caches are discarded; the first list rebuilds them from messages and blob
+        // references.
+        "20261211112203_session_asset" => {
+            let draft = c
+                .query_row(
+                    "SELECT id FROM migration WHERE id IN ('20261210185440_session_asset', '20261211110435_session_asset')",
+                    [],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if draft {
+                c.execute_batch("DROP TABLE IF EXISTS session_asset")?;
+                // The second draft also dropped `timeout`, even if its ADD migration was already recorded.
+                let timeout = c
+                    .query_row("SELECT 1 FROM pragma_table_info('automation') WHERE name = 'timeout'", [], |_| Ok(()))
+                    .optional()?
+                    .is_some();
+                if !timeout {
+                    c.execute_batch("ALTER TABLE automation ADD timeout text")?;
+                }
+            }
+            for st in stmts {
+                c.execute_batch(st)?;
             }
         }
         "20261202051500_blob_hash_cleanup" => {

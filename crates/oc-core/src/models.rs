@@ -309,7 +309,7 @@ struct LocationIntegrations {
     /// What `opencode.config.identity` and the configured-provider plugin registered last build, so a sign-in or a
     /// key method config no longer asks for goes away (upstream rebuilds the registry on every reload).
     identity_registrations: parking_lot::Mutex<IdentityRegistrations>,
-    /// `opencode.provider.litellm` registered its integration's methods last build (the `litellm` flag, 2.5.1).
+    /// `opencode.provider.litellm` registered its integration's methods last build (2.5.1; no flag since 2.6.4).
     litellm: std::sync::atomic::AtomicBool,
 }
 
@@ -429,7 +429,7 @@ fn method(m: &IntegrationMethod) -> Method {
 ///
 /// Also undoes what config no longer asks for: a sign-in from the last build, and, for a provider that now names an
 /// identity, the key method the configured-provider plugin gave it before (upstream rebuilds the registry instead).
-fn register_identity_sign_ins(state: &LocationIntegrations, entries: &[Entry], enabled: bool, identities_on: bool) {
+fn register_identity_sign_ins(state: &LocationIntegrations, entries: &[Entry], enabled: bool) {
     use oc_ai::credentials::OAuthMethod;
     let integrations = &state.integrations;
     let configured = crate::identity::configured(entries);
@@ -456,13 +456,11 @@ fn register_identity_sign_ins(state: &LocationIntegrations, entries: &[Entry], e
         }
     }
     // A provider that names an identity gets no key method from config: the sign-in is the identity's.
-    if identities_on {
-        for provider_id in providers.keys() {
-            if registrations.config_keys.remove(provider_id) {
-                integrations.remove_method(provider_id, &Method::Key { label: Some("Manually enter API Key".into()), form: None });
-                if integrations.methods(provider_id).is_empty() {
-                    integrations.remove(provider_id);
-                }
+    for provider_id in providers.keys() {
+        if registrations.config_keys.remove(provider_id) {
+            integrations.remove_method(provider_id, &Method::Key { label: Some("Manually enter API Key".into()), form: None });
+            if integrations.methods(provider_id).is_empty() {
+                integrations.remove(provider_id);
             }
         }
     }
@@ -484,7 +482,7 @@ fn register_identity_sign_ins(state: &LocationIntegrations, entries: &[Entry], e
 }
 
 /// The version ocd writes with its models.dev cache (upstream writes `App.version`, which fences the cached rows since
-/// 2.4.6; `models-dev:v7` since 2.5.1): `ocd-<version>`. The rows hold ocd's own normalization, so they are marked as
+/// 2.4.6; `models-dev:v7` since 2.5.1, `v9` since 2.6.4): `ocd-<version>`. The rows hold ocd's own normalization, so they are marked as
 /// another version's: opencode and ocd sharing a database each evict the other's row and refetch, as two versions of
 /// opencode do.
 pub fn cache_version(version: &str) -> String {
@@ -813,7 +811,6 @@ impl Models {
             model: m.model.clone(),
             variant: m.variant.clone(),
         });
-        let identities_on = oc_config::flag::enabled(entries, "identities");
         let mut fingerprint = std::collections::hash_map::DefaultHasher::new();
         {
             use std::hash::Hash;
@@ -823,10 +820,8 @@ impl Models {
             }
             format!("{integration_documents:?}").hash(&mut fingerprint);
             format!("{default_model:?}").hash(&mut fingerprint);
-            // The `identities` flag decides which providers send an identity's token (`experimental.identity`).
-            identities_on.hash(&mut fingerprint);
         }
-        let config = ConfigProviders::from_documents(&sections).with_default_model(default_model).with_identities(identities_on);
+        let config = ConfigProviders::from_documents(&sections).with_default_model(default_model);
         // Plugin order (core/src/plugin/internal.ts): models.dev, then the provider and web-search plugins, then
         // the configured-provider plugin.
         let dev_specs = catalog::models_dev::integrations(&snapshots);
@@ -857,12 +852,11 @@ impl Models {
         };
         register_specs(&dev_specs);
         self.register_builtin_integrations(&state, &snapshots, &sections);
-        // opencode.provider.litellm (2.5.1): its integration while the `litellm` flag is on.
-        let litellm_on = oc_config::flag::enabled(entries, "litellm")
-            && match (&host, key) {
-                (Some(plugins), Some(key)) => plugins.builtin_enabled(key, crate::litellm::PLUGIN_ID),
-                _ => true,
-            };
+        // opencode.provider.litellm (2.5.1; 2.6.4 drops the `litellm` flag): its integration while the plugin is on.
+        let litellm_on = match (&host, key) {
+            (Some(plugins), Some(key)) => plugins.builtin_enabled(key, crate::litellm::PLUGIN_ID),
+            _ => true,
+        };
         crate::litellm::register(
             integrations,
             oc_ai::credentials::http::FlowContext::new(self.user_agent.clone()),
@@ -903,7 +897,7 @@ impl Models {
             (Some(plugins), Some(key)) => plugins.builtin_enabled(key, crate::identity::PLUGIN_ID),
             _ => true,
         };
-        register_identity_sign_ins(&state, entries, identities_on && identity_plugin, identities_on);
+        register_identity_sign_ins(&state, entries, identity_plugin);
         let known: HashSet<String> = integrations.refs().into_iter().map(|r| r.id).collect();
         let config_specs = config.integrations(|id| known.contains(id));
         {
@@ -984,7 +978,7 @@ impl Models {
                 let previous = plugins.catalog(key);
                 let provider = previous.as_ref().and_then(|c| c.provider(crate::litellm::PROVIDER_ID));
                 let env = |name: &str| std::env::var(name).ok();
-                let inputs = crate::litellm::Inputs::read(entries, provider, identities_on, &env);
+                let inputs = crate::litellm::Inputs::read(entries, provider, &env);
                 plugins.litellm.discovery(key, integrations, &state.identities, inputs).await
             }
             (Some(plugins), Some(key)) => {
@@ -1166,7 +1160,7 @@ impl Models {
 
     /// `ModelResolver.prepare`: what a resolve of `provider_id/model_id` sends. A provider that names an identity
     /// sends its token (read on every resolve, so each request carries the current one) instead of its connection's
-    /// credential; with the `identities` flag on, every `{identity:<id>}` in the model's headers is replaced. Only an
+    /// credential; every `{identity:<id>}` in the model's headers is replaced. Only an
     /// identity the provider names explicitly is used; one it doesn't define fails rather than falling back.
     pub async fn prepare(
         &self,
@@ -1188,19 +1182,19 @@ impl Models {
             None => self.credential(key, catalog, provider_id).await,
         };
         let mut options = self.resolve_options(key);
-        if identities.enabled() || token.is_some() {
-            let selected = catalog.model(provider_id, model_id).and_then(|m| catalog::resolve::with_variant(m, variant).ok());
-            let configured = selected.and_then(|m| m.headers);
-            let headers = identities.headers(configured.as_ref()).await.map_err(authorized)?;
-            let headers = match (&token, &named) {
-                // A header that already carries the identity's token replaces the bearer header.
-                (Some(token), Some(named)) if !crate::identity::referenced(configured.as_ref()).contains(named) => {
-                    Some(crate::identity::bearer(headers.as_ref(), token))
-                }
-                _ => headers,
-            };
-            options.identity = Some(catalog::resolve::IdentityAuth { headers, replaces_key: token.is_some() });
-        }
+        // 2.6.4: identities are on in every build, so the selected headers always go through them (2.5.1: only with the
+        // `identities` flag or a provider naming one).
+        let selected = catalog.model(provider_id, model_id).and_then(|m| catalog::resolve::with_variant(m, variant).ok());
+        let configured = selected.and_then(|m| m.headers);
+        let headers = identities.headers(configured.as_ref()).await.map_err(authorized)?;
+        let headers = match (&token, &named) {
+            // A header that already carries the identity's token replaces the bearer header.
+            (Some(token), Some(named)) if !crate::identity::referenced(configured.as_ref()).contains(named) => {
+                Some(crate::identity::bearer(headers.as_ref(), token))
+            }
+            _ => headers,
+        };
+        options.identity = Some(catalog::resolve::IdentityAuth { headers, replaces_key: token.is_some() });
         Ok(Prepared { credential, options })
     }
 

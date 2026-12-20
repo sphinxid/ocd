@@ -1,5 +1,5 @@
 //! The catalog half of the LiteLLM provider plugin (`opencode.provider.litellm`,
-//! `packages/core/src/plugin/provider/litellm.ts`, 2.5.1 #68347, behind the `litellm` flag): what the proxy's model
+//! `packages/core/src/plugin/provider/litellm.ts`, 2.5.1 #68347; on in every build since 2.6.4): what the proxy's model
 //! routes answer, the models grouped from them, and the provider transform. The discovery itself (connection, key,
 //! refresh) runs in `oc_core::litellm`; the browser sign-in is [`crate::credentials::flows::litellm`].
 //!

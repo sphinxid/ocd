@@ -70,28 +70,11 @@ pub fn sections(location: &Location) -> Vec<oc_mcp::config::McpSection> {
 }
 
 /// The location's MCP servers: configuration (`opencode.config.mcp`, a `pre` plugin), then plugin
-/// transforms. A remote server signs in with the identity it names only while the `identities` flag is on
-/// (`identityOf`), so with the flag off the name is left out, and turning the flag on or off replaces the server.
+/// transforms. A remote server signs in with the identity it names (`identityOf`; 2.6.4 drops the `identities` flag
+/// 2.5.1 asked for).
 pub async fn servers(plugins: &crate::plugins::Plugins, location: &Location) -> indexmap::IndexMap<String, oc_mcp::config::ServerConfig> {
     let s = sections(location);
-    let mut servers = plugins.mcp_servers(location, oc_mcp::config::merge_documents(s.iter())).await;
-    without_identities_unless_enabled(&location.entries, &mut servers);
-    servers
-}
-
-/// Leaves out the identity each remote server names unless the `identities` flag is on in `entries`.
-pub fn without_identities_unless_enabled(
-    entries: &[oc_config::schema::Entry],
-    servers: &mut indexmap::IndexMap<String, oc_mcp::config::ServerConfig>,
-) {
-    if oc_config::flag::enabled(entries, "identities") {
-        return;
-    }
-    for config in servers.values_mut() {
-        if let oc_mcp::config::ServerConfig::Remote(remote) = config {
-            remote.identity = None;
-        }
-    }
+    plugins.mcp_servers(location, oc_mcp::config::merge_documents(s.iter())).await
 }
 
 /// The Location's identities as MCP servers use them (`McpOAuth.identityProvider`): a token the identity can't give
@@ -278,7 +261,7 @@ pub fn register_integrations(
             r.name = name.clone();
             r.metadata = Some(serde_json::Map::from_iter([("source".to_string(), Value::String("mcp".into()))]));
         });
-        // Turning the identities flag on or off switches the server between its own OAuth and the identity's sign-in.
+        // Naming an identity or dropping it switches the server between its own OAuth and the identity's sign-in.
         for stale in methods.iter().filter(|m| !m.same_slot(&method)) {
             integrations.remove_method(&id, stale);
         }

@@ -1,8 +1,8 @@
-//! The LiteLLM provider on 2.5.1 (`provider-litellm.test.ts`, #68347), behind the `litellm` flag: models discovered
-//! from a proxy's `/v1/model/info` (or `/v1/models`), with a saved key, config, an identity, or the proxy's browser
-//! sign-in, which renews once and revokes when removed. The proxy is a stand-in on 127.0.0.1 with a master key: its
-//! model routes answer 401 without a key it issued, and its sign-in endpoints answer as the proxy does once the user
-//! has signed in and approved the consent page.
+//! The LiteLLM provider on 2.5.1 (`provider-litellm.test.ts`, #68347), on in every build since 2.6.4 dropped the
+//! `litellm` flag: models discovered from a proxy's `/v1/model/info` (or `/v1/models`), with a saved key, config, an
+//! identity, or the proxy's browser sign-in, which renews once and revokes when removed. The proxy is a stand-in on
+//! 127.0.0.1 with a master key: its model routes answer 401 without a key it issued, and its sign-in endpoints answer
+//! as the proxy does once the user has signed in and approved the consent page.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -194,9 +194,9 @@ fn setup() -> Env {
     Env { _home: home, models, plugins }
 }
 
-/// The flag is off outside local and dev builds, so each test turns it on the way a user would.
-fn config(providers: Option<Value>, flag: bool) -> Vec<Entry> {
-    let mut info = json!({"experimental": {"litellm": flag}});
+/// LiteLLM is on in every build since 2.6.4 dropped the `litellm` flag (#70003).
+fn config(providers: Option<Value>) -> Vec<Entry> {
+    let mut info = json!({});
     if let Some(providers) = providers {
         info["providers"] = providers;
     }
@@ -281,7 +281,7 @@ async fn discovers_the_keys_chat_models_with_their_limits_capabilities_and_cost(
     data.push(json!({"litellm_params": {"model": "openai/nameless"}}));
     data.push(json!({"model_name": "bad-limit", "model_info": {"max_input_tokens": "lots"}}));
     *litellm.info.lock() = info;
-    let config = config(None, true);
+    let config = config(None);
     // Entered in /connect with `/v1` and a trailing slash, as LiteLLM's docs spell the OpenAI base URL.
     env.save_key("sk-key", Some(json!({"baseURL": format!("{}/v1/", litellm.origin())}))).await;
 
@@ -325,7 +325,7 @@ async fn falls_back_to_v1_models_when_the_model_info_isnt_litellms() {
     let litellm = proxy().await;
     // A gateway in front of the proxy answers every path with a plain model list.
     *litellm.info.lock() = captured()["models"].clone();
-    let config = config(Some(json!({"litellm": {"settings": {"baseURL": litellm.origin(), "apiKey": "sk-key"}}})), true);
+    let config = config(Some(json!({"litellm": {"settings": {"baseURL": litellm.origin(), "apiKey": "sk-key"}}})));
 
     let claude = env.discovered(&config, "claude-sonnet").await;
     assert!(!claude.capabilities.tools);
@@ -340,7 +340,6 @@ async fn authenticates_the_first_discovery_from_config_before_configs_plugin_app
     let litellm = proxy().await;
     let config = config(
         Some(json!({"litellm": {"settings": {"baseURL": litellm.origin(), "apiKey": "sk-key"}, "headers": {"X-Tenant": "engineering"}}})),
-        true,
     );
     env.discovered(&config, "claude-sonnet").await;
     let (_, headers) = first_request(&litellm);
@@ -372,8 +371,7 @@ async fn authenticates_discovery_with_the_identity_the_provider_names_as_chat_do
     let litellm = proxy().await;
     let dir = tempfile::tempdir().unwrap();
     let info = json!({
-        "experimental": {"litellm": true, "identities": true},
-        "identities": {"corp": {"type": "command", "name": "Corp SSO", "command": [corp_token(dir.path())]}},
+                "identities": {"corp": {"type": "command", "name": "Corp SSO", "command": [corp_token(dir.path())]}},
         "providers": {"litellm": {
             "identity": "corp",
             "settings": {"baseURL": litellm.origin()},
@@ -399,7 +397,6 @@ async fn keeps_configured_models_over_discovered_ones() {
             "settings": {"baseURL": litellm.origin(), "apiKey": "sk-key"},
             "models": {"claude-sonnet": {"name": "Pinned Sonnet", "limit": {"output": 1_000}}, "hand-listed": {}},
         }})),
-        true,
     );
     env.discovered(&config, "stub-chat").await;
     let catalog = env.build(&config).await;
@@ -414,7 +411,7 @@ async fn keeps_configured_models_over_discovered_ones() {
 async fn signs_in_through_the_browser_renews_once_and_revokes_when_removed() {
     let env = setup();
     let litellm = proxy().await;
-    let config = config(Some(json!({"litellm": {"settings": {"baseURL": litellm.origin()}}})), true);
+    let config = config(Some(json!({"litellm": {"settings": {"baseURL": litellm.origin()}}})));
     env.build(&config).await;
     let integrations = env.integrations();
 
@@ -466,7 +463,7 @@ async fn asks_to_sign_in_again_when_litellm_refuses_the_renewal_keeping_the_mode
     // The next background refresh of the model list is the first to need the renewed token.
     env.plugins.litellm.set_interval(Duration::from_millis(300));
     let litellm = proxy().await;
-    let config = config(Some(json!({"litellm": {"settings": {"baseURL": litellm.origin()}}})), true);
+    let config = config(Some(json!({"litellm": {"settings": {"baseURL": litellm.origin()}}})));
     env.build(&config).await;
     assert!(matches!(env.sign_in().await, AttemptStatus::Complete { .. }));
     env.discovered(&config, "claude-sonnet").await;
@@ -493,37 +490,14 @@ async fn asks_to_sign_in_again_when_litellm_refuses_the_renewal_keeping_the_mode
     assert_eq!(env.model_ids(&config).await, ["bare-custom", "claude-sonnet", "stub-chat"]);
 }
 
+/// 2.6.4 drops the `litellm` flag (#70003): LiteLLM's sign-in comes first in /connect, with or without config, and an
+/// `experimental.litellm: false` left in a config changes nothing (the key is dropped like any unknown one).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn leaves_a_hand_written_litellm_provider_alone_while_its_flag_is_off() {
-    let env = setup();
-    let litellm = proxy().await;
-    let config = config(
-        Some(json!({"litellm": {
-            "package": "@opencode/ai/providers/openai-compatible",
-            "settings": {"baseURL": litellm.origin(), "apiKey": "sk-key"},
-            "models": {"hand-listed": {}},
-        }})),
-        false,
-    );
-    env.build(&config).await;
-    let integrations = env.integrations();
-    let integration = integrations.get("litellm").await.unwrap().unwrap();
-    assert_eq!(serde_json::to_value(&integration.methods).unwrap(), json!([{"type": "key", "label": "Manually enter API Key"}]));
-    assert_eq!(env.model_ids(&config).await, ["hand-listed"]);
-    let connect = OAuthConnect { integration_id: "litellm".into(), method_id: "browser".into(), answer: None, label: None };
-    assert!(integrations.connect_oauth(connect).await.is_err());
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(litellm.requests.lock().is_empty());
-}
-
-/// Turning the flag off takes the plugin's methods away and config's key method comes back; turning it on again
-/// puts the sign-in first (upstream rebuilds the integration registry on every reload).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn follows_the_flag_in_connect() {
+async fn offers_litellm_in_connect_without_a_flag() {
     let env = setup();
     let providers = json!({"litellm": {"models": {"hand-listed": {}}}});
-    let methods = async |flag: bool| {
-        env.build(&config(Some(providers.clone()), flag)).await;
+    let methods = async |config: Vec<Entry>| {
+        env.build(&config).await;
         let integration = env.integrations().get("litellm").await.unwrap().unwrap();
         (integration.name, serde_json::to_value(&integration.methods).unwrap())
     };
@@ -534,15 +508,12 @@ async fn follows_the_flag_in_connect() {
         {"type": "key", "label": "LiteLLM API key", "form": [field]},
         {"type": "env", "names": ["LITELLM_API_KEY", "LITELLM_PROXY_API_KEY"]},
     ]);
-    let off = json!([{"type": "key", "label": "Manually enter API Key"}]);
-    assert_eq!(methods(true).await, ("LiteLLM".to_string(), on.clone()));
-    assert_eq!(methods(false).await.1, off);
-    assert_eq!(methods(true).await.1, on);
-    // Without config, the flag alone offers LiteLLM in /connect; off, nothing.
-    env.build(&config(None, false)).await;
-    assert!(env.integrations().get("litellm").await.unwrap().is_none());
+    assert_eq!(methods(config(Some(providers.clone()))).await, ("LiteLLM".to_string(), on.clone()));
+    let old_flag = json!({"experimental": {"litellm": false}, "providers": providers});
+    assert_eq!(methods(vec![Entry::document(None, Info::from_value(&old_flag).unwrap())]).await.1, on);
+    // Without config, LiteLLM is offered in /connect too.
+    assert_eq!(methods(config(None)).await.1, on);
     let connect = OAuthConnect { integration_id: "litellm".into(), method_id: "browser".into(), answer: None, label: None };
     // Asking for the proxy URL: the form must be answered.
-    env.build(&config(None, true)).await;
     assert!(env.integrations().connect_oauth(connect).await.is_err());
 }

@@ -137,7 +137,7 @@ pub struct ConfigProvider {
     pub body: Option<Object>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<IndexMap<String, ConfigModel>>,
-    /// The identity whose token the provider sends (2.5.1; read only while the `identities` flag is on).
+    /// The identity whose token the provider sends (2.5.1; always read since 2.6.4 dropped the `identities` flag).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
 }
@@ -201,9 +201,6 @@ struct Definition {
 #[derive(Debug, Clone, Default)]
 pub struct ConfigProviders {
     entries: Vec<(String, ConfigProvider)>,
-    /// The `identities` flag (2.5.1): a provider that names an identity sends its token, and its sign-in is the
-    /// identity's.
-    identities: bool,
     default_model: Option<ModelSelection>,
     sources: Vec<(usize, IndexMap<String, Definition>)>,
 }
@@ -398,15 +395,10 @@ impl ConfigProviders {
         self
     }
 
-    /// Whether the `identities` flag is on.
-    pub fn with_identities(mut self, enabled: bool) -> Self {
-        self.identities = enabled;
-        self
-    }
-
-    /// The identity a configured provider names, while the `identities` flag is on.
+    /// The identity a configured provider names: a provider that names one sends its token, and its sign-in is the
+    /// identity's (2.6.4: on in every build; 2.5.1 had the `identities` flag).
     fn identity<'a>(&self, item: &'a ConfigProvider) -> Option<&'a str> {
-        if self.identities { item.identity.as_deref() } else { None }
+        item.identity.as_deref()
     }
 
     pub fn entries(&self) -> &[(String, ConfigProvider)] {

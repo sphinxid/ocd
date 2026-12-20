@@ -332,3 +332,82 @@ async fn attributes_global_sessions_to_their_directory_projects() {
     );
 }
 
+
+/// v1-migration.test.ts "keeps V1 API history alongside legacy sessions through upgrade (%s)" (2.6.4): rows V1's
+/// /api/session wrote straight into `session_message` survive the session split (`loose_psylocke` keeps them in
+/// `migration_v1_api_message`) and the import puts them back, while a session with legacy history still rebuilds from
+/// `message`/`part`. "overlap": the pre-split database already supplied the session and one of its rows, which win;
+/// "resume": an import interrupted partway completes on the next run.
+#[test]
+fn keeps_v1_api_history_alongside_legacy_sessions_through_upgrade() {
+    for scenario in ["fresh", "resume", "overlap"] {
+        let dir = tempfile::tempdir().unwrap();
+        // The last migration shipped in 1.19.3, before session and session_v2 split.
+        let db = Database::memory_through("20260622202450_simplify_session_input").unwrap();
+        let legacy = json!({"role": "user", "time": {"created": 10}, "agent": "build", "model": {"providerID": "provider", "modelID": "model"}});
+        db.with(|c| {
+            c.execute_batch(
+                r#"INSERT INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('repo', '/repo', 1, 2, '[]');
+                   INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated)
+                     VALUES ('ses_api', 'repo', 'api', '/repo', 'API', '1.19.3', 1, 5),
+                            ('ses_old', 'repo', 'old', '/repo', 'Legacy', '1.19.3', 1, 5);
+                   INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+                     VALUES ('msg_api1', 'ses_api', 'user', 3, 1, 1, '{"text":"hello","time":{"created":1}}'),
+                            ('msg_api2', 'ses_api', 'assistant', 7, 2, 3,
+                              '{"agent":"build","model":{"id":"test","providerID":"test"},"content":[{"id":"p1","type":"text","text":"world"}],"time":{"created":2,"completed":3}}');
+                   INSERT INTO event_sequence (aggregate_id, seq) VALUES ('ses_api', 9);
+                   INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+                     VALUES ('msg_stale', 'ses_old', 'user', 0, 1, 1, '{"text":"stale","time":{"created":1}}');"#,
+            )?;
+            // A session with legacy history must still rebuild from message/part, not its stale projection.
+            c.execute(
+                "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES ('msg_v1', 'ses_old', 10, 11, ?)",
+                [legacy.to_string()],
+            )?;
+            c.execute(
+                "INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES ('prt_v1', 'msg_v1', 'ses_old', 10, 11, ?)",
+                [json!({"type": "text", "text": "legacy"}).to_string()],
+            )
+        })
+        .unwrap();
+        oc_storage::migrate::apply(&db, None).unwrap();
+        assert_eq!(rows(&db, "SELECT count(*) AS n FROM migration_v1_api_message"), vec![json!({"n": 2})], "{scenario}");
+        // opencode-next.db can populate the same session before V1's rows are imported.
+        if scenario == "overlap" {
+            db.with(|c| {
+                c.execute_batch(
+                    r#"INSERT INTO session_v2 (id, project_id, slug, directory, title, version, time_created, time_updated)
+                         VALUES ('ses_api', 'repo', 'api', '/repo', 'Existing', '2', 1, 5);
+                       INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+                         VALUES ('msg_api1', 'ses_api', 'user', 3, 1, 1, '{"text":"existing","time":{"created":1}}');"#,
+                )
+            })
+            .unwrap();
+        }
+        let importer = Importer::new();
+        if scenario == "resume" {
+            db.with(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER stop_import BEFORE INSERT ON session_message
+                     WHEN NEW.id = 'msg_api2' BEGIN SELECT RAISE(ABORT, 'interrupted'); END",
+                )
+            })
+            .unwrap();
+            assert!(importer.run(&db, dir.path(), &Options::default()).is_err());
+            db.with(|c| c.execute_batch("DROP TRIGGER stop_import")).unwrap();
+        }
+        importer.run(&db, dir.path(), &Options::default()).unwrap();
+        assert_eq!(importer.status(&db).unwrap(), Status::Completed, "{scenario}");
+
+        let messages = rows(&db, "SELECT type, seq, data FROM session_message ORDER BY seq");
+        assert_eq!(messages.iter().map(|m| m["seq"].clone()).collect::<Vec<_>>(), [json!(0), json!(3), json!(7)], "{scenario}");
+        let data = |i: usize| -> Value { serde_json::from_str(messages[i]["data"].as_str().unwrap()).unwrap() };
+        assert_eq!((messages[0]["type"].clone(), data(0)["text"].clone()), (json!("user"), json!("legacy")), "{scenario}");
+        let text = if scenario == "overlap" { "existing" } else { "hello" };
+        assert_eq!((messages[1]["type"].clone(), data(1)["text"].clone()), (json!("user"), json!(text)), "{scenario}");
+        assert_eq!((messages[2]["type"].clone(), data(2)["content"][0]["text"].clone()), (json!("assistant"), json!("world")));
+        assert_eq!(rows(&db, "SELECT seq FROM event_sequence WHERE aggregate_id = 'ses_api'"), vec![json!({"seq": 9})], "{scenario}");
+        assert!(rows(&db, "SELECT 1 FROM sqlite_master WHERE name = 'migration_v1_api_message'").is_empty(), "{scenario}");
+        assert!(rows(&db, "PRAGMA foreign_key_check").is_empty(), "{scenario}");
+    }
+}

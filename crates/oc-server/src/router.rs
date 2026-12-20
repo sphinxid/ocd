@@ -136,8 +136,14 @@ impl Call {
         let mut out = Vec::with_capacity(values.len());
         for (index, v) in values.iter().enumerate() {
             let item = serde_json::from_value(serde_json::Value::String(v.to_string())).map_err(|_| {
-                let at = if values.len() == 1 { format!("[\"{name}\"]") } else { format!("[\"{name}\"][{index}]") };
-                ApiError::schema("Query", format!("Expected {expected}\n  at {at}"))
+                // The schema is a union of one value or an array of them: one value fails both members, the array
+                // as its first item (2.6.4's `SessionAsset.Type` and `Model.Type` lists).
+                let message = if values.len() == 1 {
+                    format!("Expected {expected}\n  at [\"{name}\"]\nExpected {expected}\n  at [\"{name}\"][0]")
+                } else {
+                    format!("Expected {expected}\n  at [\"{name}\"][{index}]")
+                };
+                ApiError::schema("Query", message)
             })?;
             out.push(item);
         }

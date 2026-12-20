@@ -10,20 +10,20 @@ fn res(r: &Res) -> (u16, Value) {
     (r.status.as_u16(), r.json())
 }
 
-/// `server/test/flag.test.ts`: `GET /api/experimental/flag` reports the `ConfigFlag.ui` flags (`full_codemode`, and since
-/// 2.5.1 `mcp_apps` and `env_secrets`) as the location resolves them; off by default in a release build, on where the
+/// `server/test/flag.test.ts`: `GET /api/experimental/flag` reports the `ConfigFlag.ui` flags (`full_codemode`, since
+/// 2.5.1 `mcp_apps` and `env_secrets`, and since 2.6.4 `sidebar_multi_select` and `no_project`) as the location resolves them; off by default in a release build, on where the
 /// location's config turns it on.
 #[tokio::test]
 async fn the_flag_route_reports_the_ui_flags() {
     let h = harness();
     let r = h.get("/api/experimental/flag").await;
-    assert_eq!(res(&r), (200, json!({ "location": { "directory": h.dir() }, "data": { "full_codemode": false, "mcp_apps": false, "env_secrets": false } })));
+    assert_eq!(res(&r), (200, json!({ "location": { "directory": h.dir() }, "data": { "full_codemode": false, "mcp_apps": false, "env_secrets": false, "sidebar_multi_select": false, "no_project": false } })));
     let on = h.cwd.parent().unwrap().join("on");
     std::fs::create_dir_all(&on).unwrap();
     std::fs::write(on.join("opencode.json"), json!({ "experimental": { "full_codemode": true } }).to_string()).unwrap();
     let on = on.display().to_string();
     let r = h.req_in(Some(&on), "GET", "/api/experimental/flag", None).await;
-    assert_eq!(res(&r), (200, json!({ "location": { "directory": on }, "data": { "full_codemode": true, "mcp_apps": false, "env_secrets": false } })));
+    assert_eq!(res(&r), (200, json!({ "location": { "directory": on }, "data": { "full_codemode": true, "mcp_apps": false, "env_secrets": false, "sidebar_multi_select": false, "no_project": false } })));
 }
 
 /// `skill.file` (#66201): `SKILL.md` is the body the skill list shows (no frontmatter); an unsafe path is not found

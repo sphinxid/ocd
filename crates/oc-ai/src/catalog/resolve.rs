@@ -109,7 +109,7 @@ pub struct ResolveOptions {
     pub native_compaction: Option<CompactionSupportFn>,
     /// AI SDK bridge for `aisdk:` packages (upstream `loadAISDK`); without it they are unsupported.
     pub aisdk: Option<Arc<dyn crate::aisdk::AiSdkBridge>>,
-    /// What the Location's identities put on this resolve (2.5.1, the `identities` flag): read on every resolve, so
+    /// What the Location's identities put on this resolve (2.5.1; no flag since 2.6.4): read on every resolve, so
     /// each request carries the identity's current token.
     pub identity: Option<IdentityAuth>,
 }

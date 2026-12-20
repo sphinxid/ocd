@@ -46,9 +46,11 @@ pub fn job_info(job: oc_core::job::ListedJob) -> oc_server::generated::JobInfo {
     };
     let time = JobTime { started: job.started as f64, completed: job.completed.map(|c| c as f64) };
     let (id, title) = (job.id, job.title);
+    // 2.6.4's `Job.Progress` and a shell's `persistent` come with S1 and the opt-in `subagent_join`.
+    let progress = None;
     match job.recovery {
         JobRecovery::Shell { session_id, shell_id, command } => {
-            JobShell { kind: LitShell, id, session_id, status, title, time, shell_id, command }.into()
+            JobShell { kind: LitShell, id, session_id, status, title, time, progress, shell_id, command, persistent: None }.into()
         }
         JobRecovery::Subagent { parent_session_id, child_session_id, agent, description, .. } => JobSubagent {
             kind: LitSubagent,
@@ -60,13 +62,14 @@ pub fn job_info(job: oc_core::job::ListedJob) -> oc_server::generated::JobInfo {
             child_session_id,
             agent,
             description,
+            progress,
         }
         .into(),
-        JobRecovery::Codemode { session_id, .. } => JobCodeMode { kind: LitCodemode, id, session_id, status, title, time }.into(),
+        JobRecovery::Codemode { session_id, .. } => JobCodeMode { kind: LitCodemode, id, session_id, status, title, time, progress }.into(),
         JobRecovery::Image { session_id, path, model } => {
-            JobImage { kind: LitImage, id, session_id, status, title, time, path, model }.into()
+            JobImage { kind: LitImage, id, session_id, status, title, time, progress, path, model }.into()
         }
-        JobRecovery::Video { session_id, path, .. } => JobVideo { kind: LitVideo, id, session_id, status, title, time, path }.into(),
+        JobRecovery::Video { session_id, path, .. } => JobVideo { kind: LitVideo, id, session_id, status, title, time, progress, path }.into(),
     }
 }
 

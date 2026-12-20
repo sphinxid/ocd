@@ -393,7 +393,7 @@ pub fn normalize(input: &Value) -> NormalizeResult {
     let present = is_record(input.get("provider")) || is_record(input.get("providers"));
     merge_map(&mut encoded, "providers", legacy_providers, to_obj(native_providers), present, &mut d);
 
-    // identities (2.5.1 #68709): decoded whatever the `identities` flag says.
+    // identities (2.5.1 #68709; no flag since 2.6.4).
     let identities = decode_map(input.get("identities"), &p(&["identities"]), &mut d, |v, path, d| {
         decode_encoded::<crate::schema::Identity>(v, path, d)
     });
@@ -751,8 +751,9 @@ fn normalize_experimental(input: &Obj, encoded: &mut Obj, d: &mut Diags) {
                 // 2.4.1: every `ConfigExperimental.Info` field in schema order (`policies` merges into top-level
                 // `policies` in normalize_policies). `codemode_vm` is a deprecated, ignored key; the retired
                 // `codemodeVm` alias and retired flags (`background_compaction`, `shell_timeout_background`) are
-                // dropped without a word, and so is `mcp_events`, whose feature 2.4.1 turns on for everyone.
-                let booleans = ["portable_shell_scanner", "codemode_vm", "all_flags"]
+                // dropped without a word, and so is `mcp_events`, whose feature 2.4.1 turns on for everyone (and 2.6.4's
+                // `litellm`, `identities` and `mcp_skills`). 2.6.4's deprecated `session_tools` is kept and ignored.
+                let booleans = ["portable_shell_scanner", "codemode_vm", "session_tools", "all_flags"]
                     .into_iter()
                     .chain(crate::flag::REGISTRY.iter().map(|(key, _)| *key));
                 for key in booleans {

@@ -142,7 +142,8 @@ async fn gui_plugin_bundles_are_never_found() {
     let h = harness();
     let r = h.get("/api/plugin/gui?id=acme").await;
     assert_eq!(r.status, 404);
-    assert_eq!(r.json(), json!({ "_tag": "PluginNotFoundError", "pluginID": "acme", "message": "No active plugin with a ./gui-experimental bundle: acme" }));
+    // 2.6.4 reads a manifest rather than a bundle (its reading comes with a later batch).
+    assert_eq!(r.json(), json!({ "_tag": "PluginNotFoundError", "pluginID": "acme", "message": "No active plugin with a ./gui-experimental manifest: acme" }));
 }
 
 #[tokio::test]

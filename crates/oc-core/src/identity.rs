@@ -1,5 +1,6 @@
-//! `Identity` (2.5.1, the `identities` flag): tokens from an identity the config defines in `identities`, which
-//! providers and remote MCP servers name in `identity`, and which header values reference as `{identity:<id>}`.
+//! `Identity` (2.5.1; on in every build since 2.6.4 dropped the `identities` flag): tokens from an identity the config
+//! defines in `identities`, which providers and remote MCP servers name in `identity`, and which header values
+//! reference as `{identity:<id>}`.
 //!
 //! An `oidc` identity signs in once through OpenID Connect ([`oidc`]); its credential is stored under its own
 //! integration (`identity:<id>`), so every provider and MCP server that uses it connects, renews and signs out
@@ -325,10 +326,9 @@ struct Cached {
     expires: f64,
 }
 
-/// What the Location's config says about identities: the `identities` flag and the identities it defines.
+/// The identities the Location's config defines (2.6.4: on in every build; 2.5.1 had the `identities` flag).
 #[derive(Debug, Clone, Default)]
 struct Snapshot {
-    enabled: bool,
     identities: IndexMap<String, Identity>,
 }
 
@@ -351,24 +351,14 @@ impl Identities {
         })
     }
 
-    /// Reads the Location's config: the `identities` flag and the identities its documents define.
+    /// Reads the Location's config: the identities its documents define.
     pub fn configure(&self, entries: &[Entry]) {
-        let enabled = oc_config::flag::enabled(entries, "identities");
-        *self.state.write() = Snapshot { enabled, identities: configured(entries) };
+        *self.state.write() = Snapshot { identities: configured(entries) };
     }
 
-    /// Whether the `identities` flag is on.
-    pub fn enabled(&self) -> bool {
-        self.state.read().enabled
-    }
-
-    /// The identity configured under `id`, or `None` when there is none or the identities flag is off.
+    /// The identity configured under `id`, or `None` when there is none.
     pub fn get(&self, id: &str) -> Option<Identity> {
-        let state = self.state.read();
-        if !state.enabled {
-            return None;
-        }
-        state.identities.get(id).cloned()
+        self.state.read().identities.get(id).cloned()
     }
 
     /// A current token for one identity, renewed when it is about to expire.
@@ -387,9 +377,6 @@ impl Identities {
     /// Replaces each `{identity:<id>}` in header values with that identity's current token.
     pub async fn headers(&self, headers: Option<&HeaderMap>) -> Result<Option<HeaderMap>, IdentityError> {
         let Some(headers) = headers else { return Ok(None) };
-        if !self.enabled() {
-            return Ok(Some(headers.clone()));
-        }
         let ids = referenced(Some(headers));
         if ids.is_empty() {
             return Ok(Some(headers.clone()));

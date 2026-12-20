@@ -77,6 +77,17 @@ impl Engine {
         Err(ApiError::forbidden("Environment secrets are disabled; enable experimental.env_secrets."))
     }
 
+    /// 2.6.4 `SessionHandler`'s `assetsEnabled`: the route has no Location of its own, so `session_asset` is read from
+    /// the server's base configuration (the global config directory), as `machines` is; a base configuration that
+    /// can't load counts as off.
+    async fn session_assets_on(&self) -> bool {
+        let directory = self.app.global.config.display().to_string();
+        match self.locations.get(&directory).await {
+            Ok(loc) => oc_config::flag::enabled(&loc.location.entries, "session_asset"),
+            Err(_) => false,
+        }
+    }
+
     /// `McpTool`'s `enabled` (2.5.1): the location's MCP service must have started with `mcp_apps` on, as upstream's
     /// layer reads the flag once, for a view's routes. Returns that MCP service.
     async fn require_mcp_apps(&self, ctx: &RequestContext) -> Result<Arc<oc_mcp::McpManager>, ApiError> {
@@ -982,9 +993,9 @@ impl Backend for Engine {
     }
 
     async fn plugin_gui(&self, ctx: &RequestContext, req: PluginGuiRequest) -> Result<PluginGuiBundle, ApiError> {
-        // No plugin ships a `./gui-experimental` bundle to ocd (GUI plugins are desktop-only).
+        // No plugin ships a `./gui-experimental` manifest to ocd (GUI plugins are desktop-only; 2.6.4 reads a manifest).
         self.locations.get(&ctx.location.directory).await?;
-        Err(ApiError::plugin_not_found(req.id.clone(), format!("No active plugin with a ./gui-experimental bundle: {}", req.id)))
+        Err(ApiError::plugin_not_found(req.id.clone(), format!("No active plugin with a ./gui-experimental manifest: {}", req.id)))
     }
 
     /// The deprecated `POST /api/experimental/generate`: the same handler as `generate/text`.
@@ -1316,6 +1327,40 @@ impl Backend for Engine {
                 meta: None,
             }),
         }
+    }
+
+    // ---- 2.6.4 routes whose features come with later batches of the 2.6.4 catch-up ----------------
+
+    /// `experimental.session.asset` (2.6.4 `session.asset`): while `session_asset` is off in the server's base
+    /// configuration, a 503 before the session is looked up (nothing is indexed). The index comes with S21 of the 2.6.4
+    /// catch-up; until then the route answers as an operation not yet ported does when the flag is on.
+    async fn experimental_session_asset(
+        &self,
+        _ctx: &RequestContext,
+        _req: ExperimentalSessionAssetRequest,
+    ) -> Result<SessionAssetListResponse, ApiError> {
+        if !self.session_assets_on().await {
+            return Err(ApiError::service_unavailable(
+                "Session assets are off. Turn on the session_asset flag.",
+                Some("session_asset".into()),
+            ));
+        }
+        Err(ApiError::not_implemented("experimental.session.asset"))
+    }
+
+    /// `experimental.location.scratch` (2.6.4 `LocationHandler.scratch`): the request's location must turn on
+    /// `no_project`, else a 403. Scratch folders come with S20 of the 2.6.4 catch-up; until then the route answers as
+    /// an operation not yet ported does when the flag is on.
+    async fn experimental_location_scratch(
+        &self,
+        ctx: &RequestContext,
+        _req: ExperimentalLocationScratchRequest,
+    ) -> Result<LocationPublicRef, ApiError> {
+        let loc = self.locations.get(&ctx.location.directory).await?;
+        if !oc_config::flag::enabled(&loc.location.entries, "no_project") {
+            return Err(ApiError::forbidden("No project is disabled"));
+        }
+        Err(ApiError::not_implemented("experimental.location.scratch"))
     }
 
     // ---- environment secrets ------------------------------------------------------------------

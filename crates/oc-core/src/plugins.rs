@@ -152,7 +152,7 @@ pub const BUILTIN_PLUGINS: [&str; 108] = [
     "opencode.config.tool-output",
     "opencode.config.compatibility",
     "opencode.config.skill",
-    // 2.4.3: skills from MCP servers (`mcp_skills`); nothing without its flag.
+    // 2.4.3: skills from MCP servers (on in every build since 2.6.4 dropped the `mcp_skills` flag).
     "opencode.mcp.skill",
     "opencode.config.identity",
     "opencode.config.provider",
@@ -422,7 +422,7 @@ pub struct Plugins {
     pub claude: Arc<crate::claude_agent::ClaudeAgent>,
     /// The built-in LM Studio, Ollama and vLLM discovery plugins.
     pub local: Arc<crate::local_providers::LocalProviders>,
-    /// The built-in LiteLLM provider plugin's discovery (`litellm` flag, 2.5.1).
+    /// The built-in LiteLLM provider plugin's discovery (2.5.1; no flag since 2.6.4).
     pub litellm: Arc<crate::litellm::LiteLlm>,
     /// Each location's latest model catalog, for built-in hooks that look up the request's model
     /// (`Model.Service.get` in upstream's plugins).
@@ -1608,7 +1608,7 @@ impl Plugins {
         let compat = self.builtin_enabled(&location.key, "opencode.config.compatibility");
         let config = self.builtin_enabled(&location.key, "opencode.config.skill");
         let mut skills = crate::skills::with_sources(builtin, location, global, compat, config).await;
-        // `opencode.mcp.skill` (with `mcp_skills`) registers the skills MCP servers serve after every other source,
+        // `opencode.mcp.skill` registers the skills MCP servers serve after every other source,
         // under IDs no other skill has.
         if self.builtin_enabled(&location.key, "opencode.mcp.skill")
             && let Some(mcp) = crate::mcp_skills::get(&location.key)

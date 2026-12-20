@@ -1,7 +1,7 @@
 //! MCP Skills (SEP-2640, the `io.modelcontextprotocol/skills` extension), the client side `@modelcontextprotocol/client`
 //! 2.4.0's `SkillsClient` implements: skill entries checked against the schema and the spec's rules, and every file read
 //! checked against its entry (listed, size, digest and, for `SKILL.md`, frontmatter). Experimental: MCP Skills is a beta
-//! extension; opencode lists skills only with the `mcp_skills` flag.
+//! extension; opencode lists skills in every build since 2.6.4 dropped the `mcp_skills` flag.
 
 pub mod frontmatter;
 pub mod uri;

@@ -220,7 +220,7 @@ pub struct RemoteConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth: Option<OAuthSetting>,
     /// ID of an entry in `identities` whose token is sent as `Authorization: Bearer <token>`, instead of the server's
-    /// own OAuth (2.5.1, the `identities` flag). The Location leaves it out while the flag is off.
+    /// own OAuth (2.5.1; no flag since 2.6.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

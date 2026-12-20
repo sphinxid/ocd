@@ -306,7 +306,7 @@ pub struct ProviderInfo {
 /// `Provider.Info.experimental` (2.5.1).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ProviderExperimental {
-    /// The identity whose token this provider sends instead of a configured key (the `identities` flag).
+    /// The identity whose token this provider sends instead of a configured key (2.5.1; no flag since 2.6.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
 }

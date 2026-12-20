@@ -13,6 +13,10 @@
 //! 2.5.1 adds `model_promotions`, `model_speeds` (back, opt-in only), `litellm`, `identities`, `mcp_apps` and
 //! `env_secrets` (opt-in only), removes `google_ai_plan` (its sign-in is on in every build) and makes `codemode_repl`
 //! an ordinary flag, so `all` and `all_flags` turn it on too.
+//!
+//! 2.6.4 adds `session_asset`, `subagent_join`, `codemode_shell_timeout`, `portkey`, `bifrost`, `identity_status`,
+//! `no_project` and `sidebar_multi_select`, and `codemode_wait` and `idle_compaction` (opt-in only). It removes
+//! `litellm`, `identities` and `mcp_skills`: LiteLLM, identities and MCP server skills are on in every build.
 
 use indexmap::IndexMap;
 
@@ -29,6 +33,10 @@ pub const REGISTRY: &[(&str, &str)] = &[
         "Enable the experimental todowrite tool. Off by default in every build, including local and dev; opt in with OPENCODE_FLAGS=todo or experimental.todo: true.",
     ),
     ("media_blob", "Store new session media once in a deduplicated blob table instead of inline in every message row."),
+    (
+        "session_asset",
+        "List the images, videos, audio and documents a session shows at GET /api/experimental/session/:sessionID/asset, from a server-side index that session.asset.* events keep current.",
+    ),
     ("artifacts", "Enable experimental artifacts backed by pluggable providers."),
     (
         "console_watches",
@@ -44,8 +52,20 @@ pub const REGISTRY: &[(&str, &str)] = &[
     ),
     ("full_codemode", "Enable the full Code Mode work in progress."),
     (
+        "codemode_wait",
+        "Offer the wait tool for background jobs. Requires full Code Mode and explicit opt-in on every channel.",
+    ),
+    (
+        "subagent_join",
+        "Let subagent work join before it reports: mark a shell persistent to keep it running after its session reports, and stop offering the wait tool.",
+    ),
+    (
         "codemode_repl",
         "Keep Code Mode top-level declarations alive across execute calls within a session, persisted to SQLite with lazy unloading of cold bindings. Requires full_codemode.",
+    ),
+    (
+        "codemode_shell_timeout",
+        "Give the shell tool in Code Mode a `timeout` (default 10 minutes, max 2 hours) that stops the command and returns its output so far with `timedOut: true`, instead of letting it run until it exits.",
     ),
     (
         "codemode_agents",
@@ -68,8 +88,8 @@ pub const REGISTRY: &[(&str, &str)] = &[
         "Let Code Mode scripts call the OpenCode HTTP API with fetch(\"opencode:///api/...\"), in-process and already signed in, with calls checked as the equivalent opencode api shell command. On by default in local and dev builds and unavailable in releases.",
     ),
     (
-        "mcp_skills",
-        "Load skills from MCP servers that offer them (the io.modelcontextprotocol/skills extension), named <server>:<skill>.",
+        "idle_compaction",
+        "Prepare a summary for idle sessions with at least 200k input tokens before the prompt cache expires and use it on a cold resume. Off by default in every build.",
     ),
     (
         "compaction_jobs",
@@ -80,16 +100,20 @@ pub const REGISTRY: &[(&str, &str)] = &[
         "Build an SQLite full-text index of session titles and message text in the background, and enable the opencode.session.search and opencode.session.read tools. The index covers every session in the database and starts while any loaded location enables it; SQLite keeps it current from then on, also after this is turned off.",
     ),
     (
-        "litellm",
-        "Offer LiteLLM in /connect, by signing in through the proxy or with a key, and load the models it allows with their limits, tool and image support.",
+        "portkey",
+        "Offer Portkey in /connect and load the models a Portkey API key can use from its Model Catalog, with limits, capabilities and prices from models.dev.",
+    ),
+    (
+        "bifrost",
+        "Offer Bifrost in /connect and load the models a Bifrost virtual key can use from the gateway, with its limits and prices and capabilities from models.dev.",
+    ),
+    (
+        "identity_status",
+        "Report a provider that signs in through an OpenID Connect identity as needing a sign-in while nobody is signed in to that identity, before the first sign-in and after signing out, so /connect and the desktop app ask for one.",
     ),
     (
         "browser_stream_tunnel",
         "Stream remote desktop browser TCP traffic over one prewarmed, ticket-authenticated binary WebSocket per live browser attachment instead of per-chunk RPC.",
-    ),
-    (
-        "identities",
-        "Let providers and remote MCP servers name an identity from `identities`, a company sign-in (OpenID Connect) or a token command, and send its token as a bearer token.",
     ),
     (
         "rich_media",
@@ -99,6 +123,11 @@ pub const REGISTRY: &[(&str, &str)] = &[
         "mcp_apps",
         "Show MCP Apps (the io.modelcontextprotocol/ui extension) in the desktop app: the interactive view an MCP server attaches to a tool draws in a sandboxed frame under the call, and can call that server's tools with the session's permissions. Tools the server shows only to its app are hidden from the model.",
     ),
+    ("no_project", "Start desktop sessions without choosing a project, each in its own persistent working directory."),
+    (
+        "sidebar_multi_select",
+        "In the desktop and web app sidebar, select several sessions or tabs with shift-click and cmd/ctrl-click and act on them together: archive, delete, pin, mute, mark read, regenerate titles and close tabs.",
+    ),
     (
         "env_secrets",
         "Store write-only environment secrets, inject them into shell commands and scrub them from tool output. Off by default in every build, including local and dev; opt in with OPENCODE_FLAGS=env_secrets or experimental.env_secrets: true.",
@@ -106,10 +135,10 @@ pub const REGISTRY: &[(&str, &str)] = &[
 ];
 
 /// `ConfigFlag.ui`: flags the server reports to clients at `GET /api/experimental/flag`, so they can adapt their UI.
-pub const UI: &[&str] = &["full_codemode", "mcp_apps", "env_secrets"];
+pub const UI: &[&str] = &["full_codemode", "mcp_apps", "env_secrets", "sidebar_multi_select", "no_project"];
 
 /// `ConfigFlag.optInOnly`: flags that `all` and `all_flags` skip, off by default on every channel.
-pub const OPT_IN_ONLY: &[&str] = &["todo", "env_secrets", "model_speeds"];
+pub const OPT_IN_ONLY: &[&str] = &["todo", "codemode_wait", "env_secrets", "model_speeds", "idle_compaction"];
 
 /// `ConfigFlag.localOnly`: flags that stay off outside local and dev builds, whatever `OPENCODE_FLAGS` or config say.
 pub const LOCAL_ONLY: &[&str] = &["opencode_api"];
@@ -226,9 +255,9 @@ mod tests {
         (s.enabled, s.source.as_str())
     }
 
-    /// `every(state, local)`: every flag in `state`, except `todo`, `env_secrets` and `model_speeds`, which are opt-in
-    /// only, so the build defaults and both wildcards leave them off, and the local-only `opencode_api`, given
-    /// separately (off by default).
+    /// `every(state, local)`: every flag in `state`, except the opt-in-only ones (`todo`, `codemode_wait`,
+    /// `env_secrets`, `model_speeds`, `idle_compaction`), which the build defaults and both wildcards leave off, and
+    /// the local-only `opencode_api`, given separately (off by default).
     fn every_with(enabled: bool, source: Source, api: State) -> IndexMap<&'static str, State> {
         REGISTRY
             .iter()
@@ -261,35 +290,62 @@ mod tests {
             [
                 "todo",
                 "media_blob",
+                "session_asset",
                 "artifacts",
                 "console_watches",
                 "model_promotions",
                 "model_speeds",
                 "full_codemode",
+                "codemode_wait",
+                "subagent_join",
                 "codemode_repl",
+                "codemode_shell_timeout",
                 "codemode_agents",
                 "machines",
                 "home_memory",
                 "project_overlay",
                 "opencode_api",
-                "mcp_skills",
+                "idle_compaction",
                 "compaction_jobs",
                 "sqlite_fts",
-                "litellm",
+                "portkey",
+                "bifrost",
+                "identity_status",
                 "browser_stream_tunnel",
-                "identities",
                 "rich_media",
                 "mcp_apps",
+                "no_project",
+                "sidebar_multi_select",
                 "env_secrets"
             ]
         );
         assert_eq!(resolve(&[], "latest", None).keys().copied().collect::<Vec<_>>(), REGISTRY.iter().map(|(k, _)| *k).collect::<Vec<_>>());
-        // 2.5.1 retires `google_ai_plan` (2.4.6 retired `model_speeds`, which 2.5.1 brings back); 2.4.5 retires `recommended_api` (its behaviour is the default); 2.4.1 retires `automations`, `video_generate`, `mcp_events` and the `schedules` alias; 2.3.1 retired
-        // `background_compaction` and `shell_timeout_background`, 2.3.0 `codemode_vm`.
-        for gone in ["google_ai_plan", "recommended_api", "automations", "video_generate", "mcp_events", "schedules", "background_compaction", "shell_timeout_background", "codemode_vm"] {
+        assert_eq!(REGISTRY.len(), 29);
+        // 2.6.4 retires `litellm`, `identities` and `mcp_skills` (their features are on in every build; `kong`,
+        // `gateway_discovery`, `go_onboarding` and `session_tools` came and went between 2.5.1 and 2.6.4); 2.5.1 retires
+        // `google_ai_plan` (2.4.6 retired `model_speeds`, which 2.5.1 brings back); 2.4.5 retires `recommended_api` (its
+        // behaviour is the default); 2.4.1 retires `automations`, `video_generate`, `mcp_events` and the `schedules`
+        // alias; 2.3.1 retired `background_compaction` and `shell_timeout_background`, 2.3.0 `codemode_vm`.
+        let gone = [
+            "litellm",
+            "identities",
+            "mcp_skills",
+            "kong",
+            "session_tools",
+            "google_ai_plan",
+            "recommended_api",
+            "automations",
+            "video_generate",
+            "mcp_events",
+            "schedules",
+            "background_compaction",
+            "shell_timeout_background",
+            "codemode_vm",
+        ];
+        for gone in gone {
             assert!(!resolve(&[], "dev", Some(gone)).contains_key(gone), "{gone}");
         }
-        for gone in ["google_ai_plan", "recommended_api", "automations", "video_generate", "mcp_events", "schedules", "nope"] {
+        for gone in ["litellm", "identities", "mcp_skills", "google_ai_plan", "recommended_api", "automations", "video_generate", "mcp_events", "schedules", "nope"] {
             assert_eq!(resolve_key(&[], "dev", Some(gone), gone), None, "{gone}");
         }
     }
@@ -331,8 +387,37 @@ mod tests {
         assert!(schema_description("opencode_api").unwrap().ends_with("unavailable in releases."));
         assert!(!schema_description("opencode_api").unwrap().contains("Defaults to"));
         assert_eq!(schema_description("google_ai_plan"), None);
-        for key in ["codemode_agents", "mcp_skills", "compaction_jobs", "browser_stream_tunnel", "model_promotions", "litellm", "identities"] {
+        // 2.6.4: `codemode_wait` and `idle_compaction` are opt-in only and keep the registry's text; the other new flags
+        // get the note; the removed ones have no key.
+        assert_eq!(
+            schema_description("codemode_wait").unwrap(),
+            "Offer the wait tool for background jobs. Requires full Code Mode and explicit opt-in on every channel."
+        );
+        assert_eq!(
+            schema_description("idle_compaction").unwrap(),
+            "Prepare a summary for idle sessions with at least 200k input tokens before the prompt cache expires and use it on a cold resume. Off by default in every build."
+        );
+        assert_eq!(
+            schema_description("no_project").unwrap(),
+            "Start desktop sessions without choosing a project, each in its own persistent working directory. Defaults to on in local and dev builds and off in releases."
+        );
+        for key in [
+            "codemode_agents",
+            "compaction_jobs",
+            "browser_stream_tunnel",
+            "model_promotions",
+            "session_asset",
+            "subagent_join",
+            "codemode_shell_timeout",
+            "portkey",
+            "bifrost",
+            "identity_status",
+            "sidebar_multi_select",
+        ] {
             assert!(schema_description(key).unwrap().ends_with(" Defaults to on in local and dev builds and off in releases."), "{key}");
+        }
+        for key in ["litellm", "identities", "mcp_skills"] {
+            assert_eq!(schema_description(key), None, "{key}");
         }
         assert_eq!(schema_description("mcp_events"), None);
     }
@@ -340,7 +425,7 @@ mod tests {
     /// `ConfigFlag.ui`: what `GET /api/experimental/flag` reports.
     #[test]
     fn ui_flags() {
-        assert_eq!(UI, ["full_codemode", "mcp_apps", "env_secrets"]);
+        assert_eq!(UI, ["full_codemode", "mcp_apps", "env_secrets", "sidebar_multi_select", "no_project"]);
         assert!(UI.iter().all(|k| REGISTRY.iter().any(|(r, _)| r == k)));
     }
 
@@ -353,12 +438,12 @@ mod tests {
         }
     }
 
-    /// `flag.test.ts` "%s is opt-in only: on only when named in OPENCODE_FLAGS or experimental.%s" (2.5.1: `todo`,
-    /// `env_secrets` and `model_speeds`).
+    /// `flag.test.ts` "%s is opt-in only: on only when named in OPENCODE_FLAGS or experimental.%s" (2.6.4: `todo`,
+    /// `codemode_wait`, `env_secrets`, `model_speeds` and `idle_compaction`).
     #[test]
     fn opt_in_only_flags_are_on_only_when_named() {
-        assert_eq!(OPT_IN_ONLY, ["todo", "env_secrets", "model_speeds"]);
-        for key in ["todo", "env_secrets", "model_speeds"] {
+        assert_eq!(OPT_IN_ONLY, ["todo", "codemode_wait", "env_secrets", "model_speeds", "idle_compaction"]);
+        for key in ["todo", "codemode_wait", "env_secrets", "model_speeds", "idle_compaction"] {
             assert_eq!(get(&[], "dev", Some("all"), key), (false, "default"), "{key}");
             assert_eq!(get(&[doc(json!({"all_flags": true}))], "dev", None, key), (false, "default"), "{key}");
             assert_eq!(get(&[], "latest", Some(key), key), (true, "env"), "{key}");
@@ -400,11 +485,26 @@ mod tests {
         assert_eq!(resolve_key(&[doc(json!({ key: true }))], "latest", Some("all"), key), None);
     }
 
-    /// The flags 2.4.3 adds, and 2.5.1's `model_promotions`, `litellm`, `identities` and `mcp_apps`, are ordinary: off
-    /// in a release build unless named or turned on by a wildcard.
+    /// The flags 2.4.3 adds, 2.5.1's `model_promotions` and `mcp_apps`, and 2.6.4's ordinary ones are off in a release
+    /// build unless named or turned on by a wildcard.
     #[test]
-    fn the_2_4_3_and_2_5_1_ordinary_flags_are_off_in_releases() {
-        for key in ["codemode_agents", "mcp_skills", "compaction_jobs", "browser_stream_tunnel", "model_promotions", "litellm", "identities", "mcp_apps", "codemode_repl"] {
+    fn the_ordinary_flags_since_2_4_3_are_off_in_releases() {
+        for key in [
+            "codemode_agents",
+            "compaction_jobs",
+            "browser_stream_tunnel",
+            "model_promotions",
+            "mcp_apps",
+            "codemode_repl",
+            "session_asset",
+            "subagent_join",
+            "codemode_shell_timeout",
+            "portkey",
+            "bifrost",
+            "identity_status",
+            "no_project",
+            "sidebar_multi_select",
+        ] {
             assert_eq!(get(&[], "latest", None, key), (false, "default"), "{key}");
             assert_eq!(get(&[], "dev", None, key), (true, "default"), "{key}");
             assert_eq!(get(&[], "latest", Some(key), key), (true, "env"), "{key}");
@@ -413,10 +513,10 @@ mod tests {
     }
 
     /// `flag.test.ts` "%s defaults to on in local and dev builds, off in releases, and follows overrides and
-    /// wildcards" (2.5.1 adds `codemode_repl` and `mcp_apps`).
+    /// wildcards" (2.5.1 adds `codemode_repl` and `mcp_apps`, 2.6.4 `subagent_join`).
     #[test]
-    fn full_codemode_codemode_repl_sqlite_fts_and_mcp_apps_follow_build_defaults_overrides_and_wildcards() {
-        for key in ["full_codemode", "codemode_repl", "sqlite_fts", "mcp_apps"] {
+    fn ordinary_flags_follow_build_defaults_overrides_and_wildcards() {
+        for key in ["full_codemode", "codemode_repl", "sqlite_fts", "mcp_apps", "subagent_join"] {
             assert_eq!(get(&[], "local", None, key), (true, "default"));
             assert_eq!(get(&[], "dev", None, key), (true, "default"));
             assert_eq!(get(&[], "latest", None, key), (false, "default"));

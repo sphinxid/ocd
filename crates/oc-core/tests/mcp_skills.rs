@@ -1,5 +1,6 @@
-//! `opencode.mcp.skill` with `mcp_skills` (`packages/core/test/mcp/skills.test.ts`): skills a stand-in MCP server on
-//! 127.0.0.1 lists or confirms, named `<server>:<skill>`, loaded on demand and checked against what was listed.
+//! `opencode.mcp.skill` (`packages/core/test/mcp/skills.test.ts`; on in every build since 2.6.4 dropped the
+//! `mcp_skills` flag): skills a stand-in MCP server on 127.0.0.1 lists or confirms, named `<server>:<skill>`, loaded
+//! on demand and checked against what was listed.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -1,6 +1,7 @@
-//! The runtime half of the LiteLLM provider plugin (`opencode.provider.litellm`, 2.5.1 #68347), on only with the
-//! `litellm` flag: its integration in `/connect` and the discovery of the models a proxy allows. The provider transform
-//! is `oc_ai::catalog::litellm`, the browser sign-in `oc_ai::credentials::flows::litellm`.
+//! The runtime half of the LiteLLM provider plugin (`opencode.provider.litellm`, 2.5.1 #68347; 2.6.4 drops the
+//! `litellm` flag, so it is on in every build): its integration in `/connect` and the discovery of the models a proxy
+//! allows. The provider transform is `oc_ai::catalog::litellm`, the browser sign-in
+//! `oc_ai::credentials::flows::litellm`.
 //!
 //! `/connect` offers "Sign in with LiteLLM" (the proxy's browser sign-in), a LiteLLM API key, and LiteLLM's own env
 //! variables (`LITELLM_API_KEY`, `LITELLM_PROXY_API_KEY`). Both forms ask for the proxy URL unless the provider's
@@ -56,8 +57,8 @@ fn configured_api_key(settings: Option<&Map<String, Value>>) -> Option<String> {
 impl Inputs {
     /// Chat requests send the catalog provider's headers and fall back to its `settings.apiKey` without a connection;
     /// until the catalog has the provider they come from config directly. A provider names an identity through
-    /// `experimental.identity`, or, with the `identities` flag on, its configured `identity`.
-    pub fn read(entries: &[Entry], provider: Option<&ProviderInfo>, identities_on: bool, env: &dyn Fn(&str) -> Option<String>) -> Inputs {
+    /// `experimental.identity`, or its configured `identity` (2.6.4: no `identities` flag any more).
+    pub fn read(entries: &[Entry], provider: Option<&ProviderInfo>, env: &dyn Fn(&str) -> Option<String>) -> Inputs {
         let mut settings: Option<Map<String, Value>> = None;
         let mut headers: Option<HeaderMap> = None;
         let mut names: Vec<String> = vec![];
@@ -79,7 +80,7 @@ impl Inputs {
             identity: provider
                 .and_then(|p| p.experimental.as_ref())
                 .and_then(|e| e.identity.clone())
-                .or_else(|| identity.filter(|_| identities_on)),
+                .or(identity),
             headers: provider.and_then(|p| p.headers.clone()).or(headers).unwrap_or_default(),
             api_key: names
                 .iter()
@@ -490,20 +491,19 @@ mod tests {
             "identity": "corp",
         }}}));
         let none = |_: &str| None::<String>;
-        let inputs = Inputs::read(&config, None, false, &none);
+        let inputs = Inputs::read(&config, None, &none);
         assert_eq!(inputs.configured_base_url, Some(json!("http://127.0.0.1:9")));
-        assert_eq!(inputs.identity, None);
+        assert_eq!(inputs.identity.as_deref(), Some("corp"));
         assert_eq!(inputs.headers.get("X-Tenant").map(String::as_str), Some("engineering"));
         assert_eq!(inputs.api_key.as_deref(), Some("sk-config"));
-        assert_eq!(Inputs::read(&config, None, true, &none).identity.as_deref(), Some("corp"));
         let env = |name: &str| (name == "MY_LITELLM_KEY").then(|| "sk-env".to_string());
-        assert_eq!(Inputs::read(&config, None, false, &env).api_key.as_deref(), Some("sk-env"));
+        assert_eq!(Inputs::read(&config, None, &env).api_key.as_deref(), Some("sk-env"));
         // The catalog's provider wins for headers, key and identity.
         let mut provider = ProviderInfo::empty(PROVIDER_ID);
         provider.headers = Some([("X-Other".to_string(), "1".to_string())].into_iter().collect());
         provider.settings = Some(json!({"apiKey": "sk-provider"}).as_object().cloned().unwrap());
         provider.experimental = Some(oc_ai::catalog::ProviderExperimental { identity: Some("other".into()) });
-        let inputs = Inputs::read(&config, Some(&provider), false, &none);
+        let inputs = Inputs::read(&config, Some(&provider), &none);
         assert_eq!(inputs.headers.keys().collect::<Vec<_>>(), ["X-Other"]);
         assert_eq!(inputs.api_key.as_deref(), Some("sk-provider"));
         assert_eq!(inputs.identity.as_deref(), Some("other"));

@@ -595,8 +595,6 @@ impl Engine {
         // statuses come before what the location boot publishes next.
         let bus = self.app.bus.clone();
         let loc = oc_schema::types::LocationRef { directory: key.clone(), workspace_id: None };
-        // `mcp_skills` is read once, when the Location's MCP service starts, as upstream's layer does.
-        let skills = oc_config::flag::enabled(&location.entries, "mcp_skills");
         let (changed, mut changes) = tokio::sync::mpsc::unbounded_channel::<String>();
         let sink: oc_mcp::manager::EventSink = Arc::new(move |ev: &oc_mcp::types::McpEvent| {
             if let oc_mcp::types::McpEvent::SkillsChanged { server } = ev {
@@ -613,34 +611,31 @@ impl Engine {
             &self.app.plugins,
             &self.app.mcp_pool,
             Some(Arc::new(crate::mcp::McpSaved(self.app.db.clone()))),
-            skills,
+            // MCP server skills are on in every build (2.6.4 drops the `mcp_skills` flag).
+            true,
             sink,
             self.models.identities(Some(&location.key)),
         )
         .await;
-        if skills {
-            // `opencode.mcp.skill`: a reload lists the skills again and publishes `skill.updated` when what clients
-            // see changed; `mcp.skills.changed` is handled in arrival order.
-            let (app, key) = (self.app.clone(), location.key.clone());
-            let reload: crate::mcp_skills::Reload = Arc::new(move || {
-                let (app, key) = (app.clone(), key.clone());
-                Box::pin(async move {
-                    if app.plugins.domain_changed(&key, "skill").await {
-                        app.bus.publish("skill.updated", serde_json::json!({}), Some(oc_schema::types::LocationRef { directory: key, workspace_id: None }));
-                    }
-                })
-            });
-            let registry = crate::mcp_skills::McpSkills::new(reload);
-            registry.attach(&m);
-            crate::mcp_skills::register(&location.key, registry.clone());
-            tokio::spawn(async move {
-                while let Some(server) = changes.recv().await {
-                    registry.changed(&server).await;
+        // `opencode.mcp.skill`: a reload lists the skills again and publishes `skill.updated` when what clients
+        // see changed; `mcp.skills.changed` is handled in arrival order.
+        let (app, location_key) = (self.app.clone(), location.key.clone());
+        let reload: crate::mcp_skills::Reload = Arc::new(move || {
+            let (app, key) = (app.clone(), location_key.clone());
+            Box::pin(async move {
+                if app.plugins.domain_changed(&key, "skill").await {
+                    app.bus.publish("skill.updated", serde_json::json!({}), Some(oc_schema::types::LocationRef { directory: key, workspace_id: None }));
                 }
-            });
-        } else {
-            drop(changes);
-        }
+            })
+        });
+        let registry = crate::mcp_skills::McpSkills::new(reload);
+        registry.attach(&m);
+        crate::mcp_skills::register(&location.key, registry.clone());
+        tokio::spawn(async move {
+            while let Some(server) = changes.recv().await {
+                registry.changed(&server).await;
+            }
+        });
         // `Credential.Event.Switched` for a server's integration (an OAuth login through the
         // integration API) brings that server back online with the new credential.
         let mut events = self.app.bus.subscribe();

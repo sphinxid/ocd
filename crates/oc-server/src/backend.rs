@@ -268,6 +268,15 @@ pub struct MediaBlob {
     pub data: Bytes,
 }
 
+// ---- experimental.generate.speech ------------------------------------------------------------
+
+/// `POST /api/experimental/generate/speech` (2.6.4 `handlers/generate.ts`): the audio as the provider makes it, served
+/// with the format's media type (such as `audio/mpeg` for mp3). An `Err` item ends the stream early.
+pub struct SpeechAudio {
+    pub mime: String,
+    pub body: BoxStream<'static, Result<Bytes, String>>,
+}
+
 // ---- experimental.skill.file -----------------------------------------------------------------
 
 /// `GET /api/experimental/skill/{skillID}/file/*` (2.4.3 `handlers/skill.ts`): the server decodes the path after

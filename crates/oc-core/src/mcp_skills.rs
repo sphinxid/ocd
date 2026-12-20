@@ -1,8 +1,8 @@
-//! `opencode.mcp.skill` (`core/src/plugin/mcp-skill.ts`), with the flag `mcp_skills`: the skills connected MCP servers
-//! list through MCP Skills, registered as `<server>:<name>`, and `<server>:<SKILL.md uri>` resolved to a skill the
-//! server confirms through `skills/get` without listing it. Nothing is read until a skill or one of its files is used,
-//! and every file read is checked against the listed size and digest. Verified files are kept in memory by server,
-//! skill and digest, so a skill whose SKILL.md was loaded once lists its content.
+//! `opencode.mcp.skill` (`core/src/plugin/mcp-skill.ts`; on in every build since 2.6.4 dropped the `mcp_skills` flag):
+//! the skills connected MCP servers list through MCP Skills, registered as `<server>:<name>`, and `<server>:<SKILL.md
+//! uri>` resolved to a skill the server confirms through `skills/get` without listing it. Nothing is read until a skill
+//! or one of its files is used, and every file read is checked against the listed size and digest. Verified files are
+//! kept in memory by server, skill and digest, so a skill whose SKILL.md was loaded once lists its content.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -242,7 +242,7 @@ pub struct McpSkills {
 
 static REGISTRY: Lazy<Mutex<HashMap<String, Arc<McpSkills>>>> = Lazy::new(Default::default);
 
-/// The MCP skills of the Location `key`, while `mcp_skills` was on when its MCP service started.
+/// The MCP skills of the Location `key`, registered when its MCP service started.
 pub fn get(key: &str) -> Option<Arc<McpSkills>> {
     REGISTRY.lock().get(key).cloned()
 }
