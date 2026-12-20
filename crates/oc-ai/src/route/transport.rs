@@ -266,7 +266,9 @@ pub fn redirect_error(url: &str) -> AIError {
 
 /// Whether the TLS peer ended the handshake with an alert (a server that requires a client certificate the request
 /// didn't present): Bun's `EPROTO`. With TLS 1.3 the server's alert follows the client's half of the handshake, so the
-/// HTTP client usually only sees the new connection close before it could be used.
+/// HTTP client usually only sees the new connection close before it could be used: hyper reports either "connection
+/// was not ready" or, when the close wins the race against sending the request, "operation was canceled: connection
+/// closed" (a reused pooled connection that closes is retried by hyper instead, so this is a new connection).
 fn tls_alert(error: &(dyn std::error::Error + 'static), url: &str) -> bool {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     let mut text = String::new();
@@ -281,7 +283,7 @@ fn tls_alert(error: &(dyn std::error::Error + 'static), url: &str) -> bool {
         }
         source = s.source();
     }
-    url.starts_with("https:") && text.contains("connection was not ready")
+    url.starts_with("https:") && (text.contains("connection was not ready") || text.contains("operation was canceled: connection closed"))
 }
 
 /// `httpError` for a request that failed to send: the code and message upstream's transport reports.
