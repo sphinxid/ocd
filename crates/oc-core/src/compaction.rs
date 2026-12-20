@@ -1563,7 +1563,8 @@ impl Engine {
             existing.cancel();
         }
         // After a model switch nothing is cached for the new model yet; wait until its first response has written it.
-        if anchor.model.id != model_ref.id || anchor.model.variant != model_ref.variant {
+        // Another provider's model of the same name counts as a switch (2.6.4).
+        if anchor.model.provider_id != model_ref.provider_id || anchor.model.id != model_ref.id || anchor.model.variant != model_ref.variant {
             return Ok(());
         }
         // The same once the latest response is older than the cache lifetime, as when the user comes back from a

@@ -525,6 +525,9 @@ pub struct ModelCost {
     pub input: f64,
     #[serde(default)]
     pub output: f64,
+    /// Prompt cache prices: a model with any is one that caches (2.6.4's cache telemetry).
+    #[serde(default)]
+    pub cache: CacheUsage,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -688,6 +691,34 @@ pub struct JobInfo {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(default)]
+    pub time: JobTime,
+    /// An image or video job's file, and an image job's model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<JobProgress>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct JobTime {
+    #[serde(default)]
+    pub started: i64,
+}
+
+/// `Job.Progress`: what a long job reports while it runs.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct JobProgress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
 }
 
 /// Envelope for location-scoped responses.

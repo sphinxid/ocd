@@ -288,7 +288,7 @@ impl App {
         let list = self.terminal_lists.get(sid).cloned().unwrap_or_default();
         let selected = self
             .keyed
-            .get("session-terminal-selection")
+            .get(&self.per_server_key("session-terminal-selection"))
             .and_then(|v| v.pointer(&format!("/sessions/{sid}")).and_then(|s| s.as_str()).map(|s| s.to_string()))
             .filter(|id| list.iter().any(|t| t.get("id").and_then(|x| x.as_str()) == Some(id.as_str())));
         (list, selected)
@@ -306,12 +306,12 @@ impl App {
 
     /// A session's refreshed terminal list (`terminals.refresh`): a selected terminal that is gone is unselected.
     pub fn set_terminal_list(&mut self, sid: &str, list: Vec<Value>) {
-        let selected = self.keyed.get("session-terminal-selection").and_then(|v| v.pointer(&format!("/sessions/{sid}")).and_then(|s| s.as_str()).map(str::to_string));
+        let selected = self.keyed.get(&self.per_server_key("session-terminal-selection")).and_then(|v| v.pointer(&format!("/sessions/{sid}")).and_then(|s| s.as_str()).map(str::to_string));
         let gone = selected.is_some_and(|id| !list.iter().any(|t| t.get("id").and_then(|x| x.as_str()) == Some(id.as_str())));
         self.terminal_lists.insert(sid.to_string(), list);
         if gone {
             let sid = sid.to_string();
-            self.keyed.update("session-terminal-selection", move |v| {
+            self.keyed.update(&self.per_server_key("session-terminal-selection"), move |v| {
                 if let Some(s) = v.get_mut("sessions").and_then(|s| s.as_object_mut()) {
                     s.insert(sid, Value::Null);
                 }
@@ -328,7 +328,7 @@ impl App {
             return;
         }
         let (s, p) = (sid.to_string(), pty.to_string());
-        self.keyed.update("session-terminal-selection", move |v| {
+        self.keyed.update(&self.per_server_key("session-terminal-selection"), move |v| {
             if !v.is_object() {
                 *v = serde_json::json!({});
             }
@@ -364,7 +364,7 @@ impl App {
         let sid = sid.to_string();
         let pty = pty.map(|p| p.to_string());
         let p2 = pty.clone();
-        self.keyed.update("session-terminal-selection", move |v| {
+        self.keyed.update(&self.per_server_key("session-terminal-selection"), move |v| {
             if !v.is_object() {
                 *v = serde_json::json!({});
             }

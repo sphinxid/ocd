@@ -63,8 +63,11 @@ pub struct TuiOptions {
     pub password: Option<String>,
     /// Launch directory (default location).
     pub directory: String,
-    /// `--session <id>`.
+    /// `--session <id>` of a session that exists.
     pub session: Option<String>,
+    /// `--session <id>` of a session that doesn't exist yet: the first session created from Home takes this ID
+    /// (`newSessionID`).
+    pub new_session_id: Option<String>,
     /// `--continue`.
     pub continue_last: bool,
     /// `--fork` (with `--session`/`--continue`).
@@ -88,9 +91,25 @@ pub struct TuiOptions {
     pub service: Option<ServiceHooks>,
     /// The CLI's update checks (`TuiInput.updater`); `None` hides `/update` and the update notice.
     pub updater: Option<update::UpdaterHooks>,
+    /// `server.storageKey` (2.6.4, #70890): set for an explicit `--server` other than the registered service, so its
+    /// tabs and terminal selections are saved apart from every other server's (`tabs-<key>.json`).
+    pub storage_key: Option<String>,
     /// `server.local`: the server runs on this machine, so it can read file paths from this terminal
     /// (pasted attachments send their source path). False for `--server`.
     pub local_server: bool,
+}
+
+impl TuiOptions {
+    /// `shouldContinue`: an explicit `--session`, existing or new, takes precedence over `--continue`.
+    pub fn should_continue(&self) -> bool {
+        self.continue_last && self.session.is_none() && self.new_session_id.is_none()
+    }
+
+    /// Only `--fork` with `--session`, or `--continue` without an explicit `--session`, waits on the server before
+    /// mounting.
+    pub fn resolves_session(&self) -> bool {
+        if self.session.is_some() { self.fork } else { self.should_continue() }
+    }
 }
 
 /// An async endpoint resolution (`Service.ensure` behind a managed-service control).
@@ -330,6 +349,13 @@ pub struct App {
     pub prompt_sent: bool,
     /// `--prompt` waiting for the session that `--continue` or `--session --fork` opens (`args.takePrompt`).
     pub startup_prompt: Option<String>,
+    /// `--continue` or `--session --fork` is still looking up the session to open: nothing mounts until it settles
+    /// (2.6.4, #71300), and "Loading session…" shows after half a second.
+    pub resolving: bool,
+    /// Pinned sessions fetched by ID on this connection (`sync_pins`).
+    pub pins_requested: HashSet<String>,
+    /// When the startup loading notice appeared (`StartupLoading`): it stays up at least three seconds.
+    pub startup_loading_shown: Option<Instant>,
     /// `--prompt` to submit once its view is ready: the session it filled (`None`: Home) and the text.
     pub startup_submit: Option<(Option<String>, String)>,
     pub theme_preview_initial: Option<String>,
@@ -405,6 +431,8 @@ pub struct App {
     pub go_upsell_memory: (Option<i64>, bool),
     /// OSC 7501 records last sent to the terminal.
     pub program_status: program_status::ProgramStatus,
+    /// The open tabs this terminal has shown (`programSessions`'s previous value).
+    pub program_visited: HashSet<String>,
     /// The location last synced and whether the server reported it missing.
     pub location: location::LocationState,
     /// The session list dialog's server search.
@@ -525,6 +553,9 @@ impl App {
             default_model: None,
             prompt_sent: false,
             startup_prompt: None,
+            resolving: opts.resolves_session(),
+            pins_requested: HashSet::new(),
+            startup_loading_shown: None,
             startup_submit: None,
             theme_preview_initial: None,
             notified: HashSet::new(),
@@ -578,6 +609,7 @@ impl App {
             free_limits_handled: HashSet::new(),
             go_upsell_memory: (None, false),
             program_status: Default::default(),
+            program_visited: HashSet::new(),
             location: Default::default(),
             session_search: Default::default(),
             open_sessions: Default::default(),
@@ -599,7 +631,7 @@ impl App {
                 Route::Session(id) => Some(id.clone()),
                 _ => None,
             };
-            if target.is_none() && (app.opts.session.is_some() || app.opts.continue_last) {
+            if target.is_none() && app.resolving {
                 app.startup_prompt = Some(p);
             } else {
                 app.editor.insert(&p);
@@ -911,7 +943,15 @@ impl App {
     // ---- tabs --------------------------------------------------------------
 
     fn tabs_key(&self) -> String {
-        "tabs".into()
+        self.per_server_key("tabs")
+    }
+
+    /// `storage.store(key, { perServer: true })`: server-owned IDs are kept per explicit endpoint.
+    pub fn per_server_key(&self, key: &str) -> String {
+        match &self.opts.storage_key {
+            Some(server) => format!("{key}-{server}"),
+            None => key.to_string(),
+        }
     }
 
     pub fn load_tabs(&mut self) {
@@ -947,9 +987,7 @@ impl App {
     /// The session the TUI starts on (`--session`) gets its tab at mount, like a session navigated to: upstream's
     /// tab effect follows the route from the start, not only its changes.
     pub fn open_initial_tab(&mut self) {
-        if let Route::Session(id) = self.route.clone()
-            && id != "dummy"
-        {
+        if let Route::Session(id) = self.route.clone() {
             self.open_tab(&id);
         }
     }
@@ -1119,12 +1157,18 @@ impl App {
         let c = self.client.clone();
         let sid = id.to_string();
         let from = cursor.clone();
+        let owner = sid.clone();
         self.spawn(async move { c.messages_refs(&sid, 100, Some(&cursor)).await.map(|p| (sid, p)) }, move |app, r| {
-            if let Ok((sid, page)) = r {
-                let msgs: Vec<Message> = page.data.into_iter().filter_map(Message::from_value).collect();
-                // A page whose transcript a newer read replaced no longer adjoins it (`loadMore`).
-                app.store.prepend_page(&sid, &from, msgs, page.cursor.next);
-                app.dirty = true;
+            match r {
+                Ok((sid, page)) => {
+                    let msgs: Vec<Message> = page.data.into_iter().filter_map(Message::from_value).collect();
+                    // A page whose transcript a newer read replaced no longer adjoins it (`loadMore`).
+                    app.store.prepend_page(&sid, &from, msgs, page.cursor.next);
+                    app.refresh_timeline();
+                    app.dirty = true;
+                }
+                // The page can be read again (an open timeline waits for it otherwise).
+                Err(_) => app.store.restore_older_cursor(&owner, &from),
             }
         });
     }
@@ -1148,9 +1192,6 @@ impl App {
 
     /// Load everything a session view needs.
     pub fn sync_session(&mut self, id: &str) {
-        if id == "dummy" {
-            return;
-        }
         if !self.store.loaded.contains(&format!("session:{id}")) {
             self.fetch_session(id);
         } else {
@@ -1531,6 +1572,8 @@ impl App {
                 }
             },
         );
+        self.pins_requested.clear();
+        self.sync_pins();
         for t in self.tabs.clone() {
             if !self.store.sessions.contains_key(&t) {
                 self.fetch_session(&t);
@@ -1555,7 +1598,7 @@ impl App {
             let m = m.clone();
             self.toast(Toast::new("warning", format!("Invalid model format: {m}")).duration(3000));
         }
-        if self.opts.continue_last {
+        if self.opts.should_continue() {
             let c = self.client.clone();
             let dir = self.opts.directory.clone();
             let fork = self.opts.fork;
@@ -1572,21 +1615,48 @@ impl App {
                     Ok(Some(s)) => {
                         let id = s.id.clone();
                         app.store.remember(s);
-                        app.navigate(Route::Session(id.clone()));
-                        app.seed_startup_prompt(&id);
+                        app.finish_startup(Some(id));
                     }
-                    Ok(None) => {}
-                    Err(e) => app.toast_error(&e),
+                    Ok(None) => app.finish_startup(None),
+                    Err(e) => {
+                        app.toast_error(&e);
+                        app.finish_startup(None);
+                    }
                 },
             );
         } else if let (Some(id), true) = (self.opts.session.clone(), self.opts.fork) {
             let c = self.client.clone();
-            self.call(async move { c.session_fork(&id, None).await }, |app, s| {
-                let id = s.id.clone();
-                app.store.remember(s);
-                app.navigate(Route::Session(id.clone()));
-                app.seed_startup_prompt(&id);
+            self.spawn(async move { c.session_fork(&id, None).await }, |app, r| match r {
+                Ok(s) => {
+                    let id = s.id.clone();
+                    app.store.remember(s);
+                    app.finish_startup(Some(id));
+                }
+                Err(e) => {
+                    app.toast_error(&e);
+                    app.finish_startup(None);
+                }
             });
+        }
+    }
+
+    /// `finishStartup`: the session `--continue` or `--session --fork` resolved to opens with the startup prompt;
+    /// without one (no session yet, or the lookup or fork failed) Home opens with the prompt in its composer, not
+    /// sent.
+    fn finish_startup(&mut self, sid: Option<String>) {
+        self.resolving = false;
+        self.dirty = true;
+        match sid {
+            Some(id) => {
+                self.navigate(Route::Session(id.clone()));
+                self.seed_startup_prompt(&id);
+            }
+            None => {
+                self.navigate(Route::Home);
+                if let Some(p) = self.startup_prompt.take() {
+                    self.set_editor(&crate::state::PromptInfo { text: p, ..Default::default() });
+                }
+            }
         }
     }
 
@@ -1637,6 +1707,8 @@ impl App {
     pub fn tick(&mut self) {
         self.frame += 1;
         self.watch_config();
+        self.watch_stash();
+        self.timeline_load();
         self.client_mcp_sync();
         self.usage_tick();
         self.goal_tick();
@@ -1752,6 +1824,10 @@ impl App {
     pub fn animating(&self) -> bool {
         self.running() || self.toast.is_some() || self.pending_deadline.is_some() || self.connection != ConnStatus::Connected
             || self.migration.is_some()
+            || self.resolving
+            || self.startup_loading_shown.is_some()
+            // The jobs tab counts its jobs' time each second.
+            || self.composer.as_ref().is_some_and(|c| c.tab == "jobs")
             || self.store.active.values().any(|v| *v)
             || !self.busy.is_empty()
             || self.transcript_pending()
@@ -1821,6 +1897,8 @@ mod catchup245_tests;
 mod catchup246_tests;
 #[cfg(test)]
 mod catchup251_tests;
+#[cfg(test)]
+mod catchup264_tests;
 #[cfg(test)]
 mod opentui094_tests;
 #[cfg(test)]

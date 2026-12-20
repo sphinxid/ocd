@@ -226,6 +226,8 @@ pub struct Runtime {
     // misc
     resize_at: Option<Instant>,
     title_set: bool,
+    /// OSC 7501 records sent for this session (2.6.4, #71420).
+    program_status: crate::app::program_status::ProgramStatus,
     wrote_exit: bool,
     done: bool,
     kitty: bool,
@@ -493,6 +495,21 @@ impl Runtime {
         self.split.footer_images.next = self.footer.placed_images();
         self.split.render(&buf, cursor);
         self.write_out();
+        self.report_program_status();
+    }
+
+    /// Keeps the terminal's OSC 7501 records for this session up to date, across view changes and replays.
+    fn report_program_status(&mut self) {
+        if self.footer.destroyed {
+            return;
+        }
+        let pending: Vec<_> = self.footer.program_status(&self.session_id, self.session_title.clone()).into_iter().collect();
+        let seq = self.program_status.update(&pending);
+        if !seq.is_empty() {
+            let mut out = std::io::stdout();
+            let _ = out.write_all(seq.as_bytes());
+            let _ = out.flush();
+        }
     }
 
     fn set_title(&mut self, title: Option<&str>) {
@@ -1868,6 +1885,7 @@ impl Runtime {
             self.wrote_exit = true;
         }
         self.footer.destroy();
+        let _ = std::io::stdout().write_all(crate::app::program_status::ProgramStatus::clear().as_bytes());
         if self.title_set {
             let _ = write!(std::io::stdout(), "\x1b]0;\x07");
         }
@@ -2012,6 +2030,7 @@ pub async fn run_mini(opts: TuiOptions, mini: MiniOptions) -> anyhow::Result<i32
         queue_started: false,
         resize_at: None,
         title_set: false,
+        program_status: Default::default(),
         wrote_exit: false,
         done: false,
         kitty,

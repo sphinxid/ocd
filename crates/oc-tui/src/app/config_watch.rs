@@ -15,6 +15,8 @@ pub struct ConfigWatch {
     /// The file's modification time when last checked (`None`: missing).
     pub mtime: Option<SystemTime>,
     pub checked: Option<Instant>,
+    /// When the prompt stash was last checked for another terminal's changes.
+    pub stash_checked: Option<Instant>,
 }
 
 fn disabled() -> bool {
@@ -41,6 +43,22 @@ impl App {
         }
     }
 
+    /// The prompt stash's watcher (2.6.4, #70886): another terminal's push, pop or removal shows here within about a
+    /// second, the stash list included.
+    pub fn watch_stash(&mut self) {
+        if self.config_watch.stash_checked.is_some_and(|c| c.elapsed() < INTERVAL) || disabled() {
+            return;
+        }
+        self.config_watch.stash_checked = Some(Instant::now());
+        if !self.stash.reload_if_changed() {
+            return;
+        }
+        self.dirty = true;
+        if self.dialogs.last().is_some_and(|d| d.purpose == "stash") {
+            self.refresh_stash_dialog();
+        }
+    }
+
     /// Take a reloaded config: keybinds, the theme and its mode follow it.
     pub fn apply_config(&mut self, mut fresh: Config) {
         fresh.terminal_suspend = self.config.terminal_suspend;
@@ -49,6 +67,8 @@ impl App {
         }
         let old = std::mem::replace(&mut self.config, fresh);
         self.keybinds = self.config.keybinds();
+        // Turning tabs off brings the pins no page loaded.
+        self.sync_pins();
         if old.theme_mode() != self.config.theme_mode() {
             self.themes.lock = Mode::parse(self.config.theme_mode());
             if let Some(m) = self.themes.lock {

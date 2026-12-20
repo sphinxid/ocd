@@ -842,6 +842,8 @@ struct WireItem {
 struct StepEvent {
     seq: i64,
     message_id: String,
+    /// `providerID/id` of the step's model: the first step after a model switch starts its cache afresh (2.6.4).
+    model_key: String,
     prompt: i64,
     input: i64,
     output: i64,
@@ -952,6 +954,7 @@ fn project(entries: &[Entry], target: &ModelRef, blobs: &HashMap<String, BlobMet
                 items.push(Item::Step(StepEvent {
                     seq: *seq,
                     message_id: a.id.clone(),
+                    model_key: format!("{}/{}", a.model.provider_id, a.model.id),
                     prompt,
                     input: t.input as i64,
                     output: t.output as i64,
@@ -1352,6 +1355,7 @@ fn attribute(items: &[Item], prompt: &ResolvedPrompt, top_items: usize) -> Attri
     let mut dims: Vec<MediaDim> = Vec::new();
     let mut top: (i64, String) = (-1, String::new());
     let mut prev_prompt: Option<i64> = None;
+    let mut prev_model_key: Option<String> = None;
     let mut last_step: Option<StepEvent> = None;
     let (mut tot_in, mut tot_cr, mut tot_cw, mut misses) = (0i64, 0i64, 0i64, 0i64);
     let (mut media_count, mut media_bytes) = (0i64, 0i64);
@@ -1441,10 +1445,11 @@ fn attribute(items: &[Item], prompt: &ResolvedPrompt, top_items: usize) -> Attri
             }
             Item::Step(s) => s,
         };
-        let first = prev_prompt.is_none();
+        let model_changed = prev_model_key.as_ref().is_some_and(|k| *k != ev.model_key);
+        let first = prev_prompt.is_none() || model_changed;
         let delta = match prev_prompt {
-            None => ev.prompt,
-            Some(prev) => ev.prompt - prev,
+            Some(prev) if !first => ev.prompt - prev,
+            _ => ev.prompt,
         };
         // When a provider drops earlier turns' thinking on a new user turn, the prompt shrinks sharply.
         if !first
@@ -1504,10 +1509,11 @@ fn attribute(items: &[Item], prompt: &ResolvedPrompt, top_items: usize) -> Attri
         tot_in += ev.input;
         tot_cr += ev.cache_read;
         tot_cw += ev.cache_write;
-        if steps.len() > 1 && ev.prompt > 0 && (ev.cache_read as f64 / ev.prompt as f64) < 0.5 {
+        if steps.len() > 1 && !model_changed && ev.prompt > 0 && (ev.cache_read as f64 / ev.prompt as f64) < 0.5 {
             misses += 1;
         }
         prev_prompt = Some(ev.prompt);
+        prev_model_key = Some(ev.model_key.clone());
         last_step = Some(ev.clone());
         pending.clear();
         top = (-1, String::new());

@@ -176,16 +176,25 @@ impl ProgramStatus {
 }
 
 impl App {
-    /// Pending open tabs plus the viewed session (`createProgramStatus` in `session-tabs.tsx`).
-    pub fn program_status_sessions(&self) -> Vec<Pending> {
-        let viewed = self.session_id().filter(|s| *s != "dummy").map(|s| self.store.root(s));
-        let mut ids: Vec<String> = if self.config.tabs_enabled() { self.tabs.clone() } else { vec![] };
+    /// `programSessions` (2.6.4, #71421): the tab strip is shared between terminals, so only the tabs visited in this
+    /// terminal are reported, for as long as they stay open, plus the viewed session.
+    pub fn program_sessions(&mut self) -> Vec<String> {
+        let viewed = self.session_id().map(|s| self.store.root(s));
+        let tabs: &[String] = if self.config.tabs_enabled() { &self.tabs } else { &[] };
+        let mut ids: Vec<String> = tabs.iter().filter(|t| viewed.as_ref() == Some(*t) || self.program_visited.contains(*t)).cloned().collect();
         if let Some(v) = viewed
             && !ids.contains(&v)
         {
             ids.push(v);
         }
-        ids.into_iter()
+        self.program_visited = ids.iter().cloned().collect();
+        ids
+    }
+
+    /// Pending sessions this terminal reports (`createProgramStatus` in `session-tabs.tsx`).
+    pub fn program_status_sessions(&mut self) -> Vec<Pending> {
+        self.program_sessions()
+            .into_iter()
             .filter_map(|id| {
                 let st = self.tab_status(&id);
                 let title = self.store.session(&id).map(|s| s.display_title());

@@ -161,7 +161,7 @@ fn go_app(with_go: bool) -> App {
         name: "GLM-5".into(),
         status: "active".into(),
         enabled: true,
-        cost: vec![ModelCost { input: 1.0, output: 5.0 }],
+        cost: vec![ModelCost { input: 1.0, output: 5.0, ..Default::default() }],
         limit: ModelLimit { context: 1_000_000.0, output: 64_000.0 },
         ..Default::default()
     }]);

@@ -2,7 +2,7 @@
 //! (`src/routes/session/composer/*`).
 
 use super::{App, Route, Toast};
-use crate::api::types::JobInfo;
+use crate::api::types::{Content, JobInfo, Message};
 use crate::keymap::{Match, Stroke};
 use crate::theme::Theme;
 use crate::ui::text::*;
@@ -63,22 +63,75 @@ pub fn owned_jobs<'a>(jobs: &[&'a JobInfo], session: &str, parent: impl Fn(&str)
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BusyCounts {
     pub scripts: usize,
+    /// Running image and video jobs (2.6.4, #71648).
+    pub images: usize,
+    pub videos: usize,
     pub subagents: usize,
     pub shells: usize,
 }
 
 /// `busyTab`: the tab the picker opens on when nothing asks for one: Subagents while one runs, even under the Code
-/// Mode script that started it, then Scripts, then Shell, else Subagents (2.4.5, #68240).
+/// Mode script that started it, then the scripts and media jobs, then Shell, else Subagents (2.4.5, #68240).
 pub fn busy_tab(counts: BusyCounts) -> &'static str {
     if counts.subagents > 0 {
         "subagents"
-    } else if counts.scripts > 0 {
-        "scripts"
+    } else if counts.scripts > 0 || counts.images > 0 || counts.videos > 0 {
+        "jobs"
     } else if counts.shells > 0 {
         "shell"
     } else {
         "subagents"
     }
+}
+
+/// `listedJobs`: the session's own scripts and image and video jobs (subagents and shells have their own tabs).
+pub fn listed_jobs<'a>(jobs: &[&'a JobInfo], sid: &str) -> Vec<&'a JobInfo> {
+    jobs.iter().filter(|j| j.session_id == sid && matches!(j.kind.as_str(), "codemode" | "image" | "video")).copied().collect()
+}
+
+/// `scriptLabel`: a script's first line of code, from the execute call that started it, else its title.
+pub fn script_label(messages: &[Message], job: &JobInfo) -> String {
+    let code = messages
+        .iter()
+        .filter(|m| m.kind == "assistant")
+        .flat_map(|m| m.content.iter())
+        .filter_map(|c| match c {
+            Content::Tool(t)
+                if t.name == "execute"
+                    && t.state.status == "completed"
+                    && t.state.metadata.as_ref().and_then(|m| m.get("jobID")).and_then(|v| v.as_str()) == Some(job.id.as_str()) =>
+            {
+                t.state.input.get("code").and_then(|c| c.as_str())
+            }
+            _ => None,
+        })
+        .next_back();
+    code.and_then(|c| c.split('\n').map(str::trim).find(|l| !l.is_empty()))
+        .map(str::to_string)
+        .or_else(|| job.title.clone())
+        .unwrap_or_else(|| "Script".into())
+}
+
+/// `jobLabel`: a listed job's kind, what it runs or the file it makes, and an image's model.
+pub fn job_label(messages: &[Message], job: &JobInfo) -> (&'static str, String, Option<String>) {
+    if job.kind == "codemode" {
+        return ("Script", script_label(messages, job), None);
+    }
+    // The path may come from another machine, so either separator ends the directory.
+    let path = job.path.clone().unwrap_or_default();
+    let title = path.rsplit(['/', '\\']).next().filter(|t| !t.is_empty()).map(str::to_string).unwrap_or(path);
+    if job.kind == "image" { ("Image", title, job.model.clone()) } else { ("Video", title, None) }
+}
+
+/// `jobProgress`: the share done when the job reports one, else the step it names.
+pub fn job_progress(progress: Option<&crate::api::types::JobProgress>) -> Option<String> {
+    let p = progress?;
+    let Some(done) = p.progress else { return p.message.clone().or_else(|| p.phase.clone()) };
+    let share = match p.total {
+        Some(total) if total != 0.0 => done / total,
+        _ => done,
+    };
+    Some(format!("{}%", (share.clamp(0.0, 1.0) * 100.0 + 0.5).floor() as i64))
 }
 
 /// `sessionFamily`: depth-first walk of the family tree under the root with tree prefixes.
@@ -132,6 +185,12 @@ impl App {
 
     pub fn composer_tabs(&self) -> Vec<(&'static str, &'static str)> {
         let mut v = vec![("subagents", "Subagents"), ("shell", "Shell")];
+        // The jobs tab shows while the main session runs a script or an image or video job: a list of scripts alone
+        // keeps the Scripts name, one with a media job is Jobs (2.6.4, #71648).
+        let jobs = self.running_jobs();
+        if !jobs.is_empty() {
+            v.push(("jobs", if jobs.iter().any(|j| j.kind != "codemode") { "Jobs" } else { "Scripts" }));
+        }
         if self.terminals_available {
             v.push(("terminals", "Terminals"));
         }
@@ -139,7 +198,24 @@ impl App {
     }
 
     fn composer_state(&self) -> Composer {
-        self.composer.clone().unwrap_or(Composer { tab: "subagents".into(), selected: 0 })
+        let mut st = self.composer.clone().unwrap_or(Composer { tab: "subagents".into(), selected: 0 });
+        // A tab that went away (the jobs tab once its last job ends) leaves for the tab the picker would open on.
+        let tabs = self.composer_tabs();
+        if !tabs.iter().any(|(id, _)| *id == st.tab) {
+            let busy = self.session_id().map(|s| busy_tab(self.busy_counts(s))).unwrap_or("subagents");
+            st.tab = tabs.iter().find(|(id, _)| *id == busy).unwrap_or(&tabs[0]).0.to_string();
+            st.selected = 0;
+        }
+        st
+    }
+
+    /// The jobs tab's rows: the main session's running scripts and image and video jobs (none in a subagent).
+    pub fn running_jobs(&self) -> Vec<&JobInfo> {
+        let Some(sid) = self.session_id() else { return vec![] };
+        if self.store.session(sid).is_some_and(|s| s.parent_id.is_some()) {
+            return vec![];
+        }
+        listed_jobs(&self.store.jobs_for(sid), sid)
     }
 
     /// The parent of a session in loaded session info.
@@ -151,7 +227,9 @@ impl App {
     /// own a running job, and its running shell commands (the location's in-flight shells).
     pub fn busy_counts(&self, sid: &str) -> BusyCounts {
         let jobs = self.store.jobs_for(sid);
-        let scripts = jobs.iter().filter(|j| j.kind == "codemode" && j.session_id == sid).count();
+        let own = listed_jobs(&jobs, sid);
+        let kind = |k: &str| own.iter().filter(|j| j.kind == k).count();
+        let (scripts, images, videos) = (kind("codemode"), kind("image"), kind("video"));
         let subagents = self
             .store
             .family_of(sid)
@@ -162,7 +240,7 @@ impl App {
             .loc()
             .map(|l| l.shells.iter().filter(|sh| sh.metadata.as_ref().and_then(|m| m.get("sessionID")).and_then(|v| v.as_str()) == Some(sid)).count())
             .unwrap_or(0);
-        BusyCounts { scripts, subagents, shells }
+        BusyCounts { scripts, images, videos, subagents, shells }
     }
 
     pub fn subagent_entries(&self) -> Vec<SubagentEntry> {
@@ -306,11 +384,13 @@ impl App {
         let count = match st.tab.as_str() {
             "subagents" => self.subagent_entries().len(),
             "shell" => self.shell_entries().len(),
+            "jobs" => self.running_jobs().len(),
             _ => self.terminal_entries().len(),
         };
         let (up, down, select, kill) = match st.tab.as_str() {
             "subagents" => ("composer.subagent.up", "composer.subagent.down", "composer.subagent.select", "composer.subagent.interrupt"),
             "shell" => ("composer.shell.up", "composer.shell.down", "composer.shell.select", "composer.shell.kill"),
+            "jobs" => ("composer.script.up", "composer.script.down", "", "composer.script.cancel"),
             _ => ("composer.terminal.up", "composer.terminal.down", "composer.terminal.select", ""),
         };
         if is(up) {
@@ -327,7 +407,7 @@ impl App {
             self.composer = Some(st);
             return true;
         }
-        if is(select) {
+        if !select.is_empty() && is(select) {
             match st.tab.as_str() {
                 "subagents" => {
                     if let Some(e) = self.subagent_entries().get(st.selected).cloned() {
@@ -370,6 +450,12 @@ impl App {
                         }
                     }
                 }
+                "jobs" => {
+                    if let Some(job) = self.running_jobs().get(st.selected).map(|j| j.id.clone()) {
+                        let c = self.client.clone();
+                        self.call(async move { c.job_cancel(&job).await }, |_, _| {});
+                    }
+                }
                 _ => {
                     if let Some((id, _)) = self.shell_entries().get(st.selected).cloned() {
                         let c = self.client.clone();
@@ -381,6 +467,65 @@ impl App {
             return true;
         }
         false
+    }
+
+    /// The jobs tab's rows (`JobsTab`): the kind when media jobs are listed, the title with an image's model, then
+    /// the progress and the time running, as of `now`.
+    fn job_rows(&self, t: &Theme, inner: usize, selected: usize, now: i64) -> Vec<SLine> {
+        let Some(sid) = self.session_id() else { return vec![] };
+        let jobs = self.running_jobs();
+        let mixed = jobs.iter().any(|j| j.kind != "codemode");
+        let messages = self.store.messages(sid);
+        jobs.iter()
+            .enumerate()
+            .map(|(i, job)| {
+                let active = i == selected;
+                let (f, b) = if active { (t.text.action.primary.focused, t.background.action.primary.focused) } else { (t.text.action.primary.base, t.background.action.primary.base) };
+                let secondary = if active { t.text.action.primary.focused } else { t.text.muted };
+                let on = |c: crate::theme::Rgba| if b.a > 0 { fg(c).bg(b.tui()) } else { fg(c) };
+                let main = if active { on(f).add_modifier(Modifier::BOLD) } else { on(f) };
+                let (kind, title, detail) = job_label(messages, job);
+                let ms = (now - job.time.started).max(0);
+                let elapsed = if ms < 60_000 { format!("{}s", ms / 1000) } else { locale::duration(ms) };
+                let mut right: Vec<String> = Vec::new();
+                if let Some(p) = job_progress(job.progress.as_ref()).filter(|p| !p.is_empty()) {
+                    right.push(p);
+                }
+                right.push(elapsed);
+                let right = right.join(" ");
+                let lead = if mixed { format!("{kind:<6} ") } else { String::new() };
+                // Padding 1 each side and a gap of 1 between the parts.
+                let room = inner.saturating_sub(2 + sw(&lead) + sw(&right) + 1);
+                let detail = detail.filter(|d| !d.is_empty()).map(|d| format!(" {d}")).unwrap_or_default();
+                let full = format!("{title}{detail}");
+                let shown = locale::truncate_width(&full, room);
+                let mut segs = vec![Seg::new(" ", on(f))];
+                if mixed {
+                    segs.push(Seg::new(lead, on(secondary)));
+                }
+                let title_w = sw(&title).min(sw(&shown));
+                let mut cut = 0;
+                let mut w = 0;
+                for (i, ch) in shown.char_indices() {
+                    let cw = sw(ch.encode_utf8(&mut [0; 4]));
+                    if w + cw > title_w {
+                        break;
+                    }
+                    w += cw;
+                    cut = i + ch.len_utf8();
+                }
+                let (head, tail) = (shown[..cut].to_string(), shown[cut..].to_string());
+                segs.push(Seg::new(head, main));
+                if !tail.is_empty() {
+                    segs.push(Seg::new(tail, on(secondary)));
+                }
+                let used: usize = segs.iter().map(|s| s.width()).sum();
+                segs.push(Seg::new(" ".repeat(inner.saturating_sub(used + sw(&right) + 1)), on(f)));
+                segs.push(Seg::new(right, on(secondary)));
+                segs.push(Seg::new(" ", on(f)));
+                SLine::new(segs)
+            })
+            .collect()
     }
 
     pub fn open_shell_output(&mut self, id: &str, command: &str) {
@@ -525,12 +670,21 @@ impl App {
                     list.push(SLine::new(vec![seg(if self.subagents_active { " No active subagents" } else { " No inactive subagents" }, fg(t.text.muted))]));
                 }
                 for (i, e) in entries.iter().enumerate() {
-                    list.push(row(format!("{}{}: {}", e.prefix, e.agent, e.title), if e.running { Some("Running") } else { None }, i == st.selected, e.current));
+                    // What the subagent spent, then whether it runs (2.6.4).
+                    let cost = self.session_cost(&e.id);
+                    let status = [(cost > 0.0).then(|| locale::usd(cost)), e.running.then(|| "Running".to_string())].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                    list.push(row(format!("{}{}: {}", e.prefix, e.agent, e.title), (!status.is_empty()).then_some(status.as_str()), i == st.selected, e.current));
                 }
                 if entries.get(st.selected).is_some_and(|e| e.active()) {
                     hints.push(("interrupt".into(), kb.shortcut("composer.subagent.interrupt")));
                 }
                 hints.push((format!("show {}", if self.subagents_active { "inactive" } else { "active" }), "ctrl+a".into()));
+            }
+            "jobs" => {
+                list.extend(self.job_rows(t, inner, st.selected, self.now()));
+                if !list.is_empty() {
+                    hints.push(("cancel".into(), kb.shortcut("composer.script.cancel")));
+                }
             }
             "shell" => {
                 let entries = self.shell_entries();

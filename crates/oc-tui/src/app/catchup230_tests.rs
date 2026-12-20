@@ -182,7 +182,7 @@ fn up_always_leaves_a_typed_prompt_and_set_resets() {
     a.on_key(Stroke::key("home"));
     a.on_key(Stroke::key("up"));
     assert_eq!(a.editor.text, "two");
-    a.stash.push(crate::state::PromptInfo { text: "stashed".into(), ..crate::state::PromptInfo::empty() });
+    a.stash.push(crate::state::PromptInfo { text: "stashed".into(), ..crate::state::PromptInfo::empty() }).unwrap();
     a.run_command("prompt.stash.pop", None);
     assert_eq!(a.editor.text, "stashed");
     assert_eq!((a.history.index, a.history.draft.is_none()), (0, true));

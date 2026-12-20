@@ -119,9 +119,9 @@ impl App {
         self.tabs_available_base() && !self.panel_fullscreen()
     }
 
-    /// `tabsAvailable`: tabs enabled with at least one tab, outside plugin routes.
+    /// `tabsAvailable`: tabs enabled with at least one tab, outside plugin routes, once `--continue` has settled.
     pub fn tabs_available_base(&self) -> bool {
-        self.config.tabs_enabled() && !self.tabs.is_empty() && !matches!(self.route, Route::Plugin(_))
+        !self.resolving && self.config.tabs_enabled() && !self.tabs.is_empty() && !matches!(self.route, Route::Plugin(_))
     }
 
     pub fn tab_status(&self, root: &str) -> TabStatus {

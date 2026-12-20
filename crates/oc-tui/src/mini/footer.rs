@@ -122,6 +122,9 @@ pub struct Footer {
     pub view: FooterView,
     pub subagent: SubagentState,
     queued: Vec<QueuedPrompt>,
+    /// A prompt was sent and its turn hasn't gone idle: initial hydration can still report idle while the local
+    /// prompt is being admitted.
+    sending: bool,
     pub settings: MiniSettings,
     route: PromptRoute,
     subagent_menu_rows: usize,
@@ -217,6 +220,7 @@ impl Footer {
             view: FooterView::Prompt,
             subagent: SubagentState::default(),
             queued: Vec::new(),
+            sending: false,
             settings: o.settings,
             route: PromptRoute::Composer,
             subagent_menu_rows: RUN_SUBAGENT_PANEL_ROWS,
@@ -356,6 +360,7 @@ impl Footer {
             }
             FooterEvent::First(first) => self.patch(FooterPatch { first: Some(first), ..Default::default() }),
             FooterEvent::TurnSend => {
+                self.sending = true;
                 self.turn_agent = Some(self.current_agent());
                 self.interrupt_deadline = None;
                 self.exit_deadline = None;
@@ -363,6 +368,7 @@ impl Footer {
                 self.patch(FooterPatch { phase: Some(FooterPhase::Running), status: Some("sending prompt".into()), notice: Some(String::new()), interrupt: Some(0), exit: Some(0), ..Default::default() });
             }
             FooterEvent::TurnIdle => {
+                self.sending = false;
                 self.notice_deadline = None;
                 self.patch(FooterPatch { phase: Some(FooterPhase::Idle), status: Some(String::new()), notice: Some(String::new()), ..Default::default() });
             }
@@ -958,6 +964,11 @@ impl Footer {
         }
     }
 
+    /// `cacheHit`: `N% cache` (2.6.4).
+    fn cache_hit(&self) -> String {
+        self.state.usage.as_ref().and_then(|u| u.cache_hit).map(|h| format!("{} cache", crate::app::view::percent_label(h))).unwrap_or_default()
+    }
+
     fn cost(&self) -> String {
         match self.state.usage.as_ref().and_then(|u| u.cost) {
             Some(c) if c != 0.0 => super::util::money(c),
@@ -975,6 +986,28 @@ impl Footer {
 
     fn shell(&self) -> bool {
         self.prompt_active() && self.composer.shell
+    }
+
+    /// What Mini reports over OSC 7501 for its session (2.6.4, #71420): blocked on a permission or a form, working
+    /// while a turn runs, a prompt is being sent or waits in the queue, or a subagent runs.
+    pub fn program_status(&self, id: &str, title: Option<String>) -> Option<crate::app::program_status::Pending> {
+        use crate::app::program_status::Pending;
+        if id.is_empty() {
+            return None;
+        }
+        let (id, blocked) = (id.to_string(), |kind: &str, message: &str| (kind.to_string(), message.to_string()));
+        let block = match &self.view {
+            FooterView::Permission(_) => Some(blocked("permission", "Permission needs input")),
+            FooterView::Form(_) => Some(blocked("question", "Input needs response")),
+            _ => None,
+        };
+        if let Some((kind, message)) = block {
+            return Some(Pending::Blocked { id, title, kind, message });
+        }
+        if self.state.phase == FooterPhase::Running || self.sending || !self.queued.is_empty() || !self.active_tabs().is_empty() {
+            return Some(Pending::Working { id, title });
+        }
+        None
     }
 
     fn active_tabs(&self) -> Vec<&SubagentTab> {
@@ -1052,6 +1085,7 @@ impl Footer {
         let command = self.shortcut("command.palette.show");
         let menu = if !prompt || self.takeover() || shell || command.is_empty() { None } else { Some(Action { key: command, label: "menu".into(), expanded: None }) };
         let usage = self.context_usage();
+        let cache_hit = self.cache_hit();
         let input = StatusInput {
             width: self.term_width,
             mono: self.settings.mono,
@@ -1061,10 +1095,13 @@ impl Footer {
             model: model_status,
             agent: if !details || !prompt || shell { None } else { Some(self.current_agent()) },
             context: if details && !usage.is_empty() {
-                Some((match self.state.usage.as_ref().and_then(|u| u.percent) {
-                    None => usage.clone(),
-                    Some(p) => format!("{p}% ctx"),
-                }, usage.clone()))
+                Some((
+                    match self.state.usage.as_ref().and_then(|u| u.percent) {
+                        None => usage.clone(),
+                        Some(p) => format!("{p}% ctx"),
+                    },
+                    if cache_hit.is_empty() { usage.clone() } else { format!("{usage} · {cache_hit}") },
+                ))
             } else {
                 None
             },
@@ -1089,6 +1126,10 @@ impl Footer {
         let usage = self.context_usage();
         if !usage.is_empty() {
             details.push(usage);
+        }
+        let cache_hit = self.cache_hit();
+        if !cache_hit.is_empty() {
+            details.push(cache_hit);
         }
         let cost = self.cost();
         if !cost.is_empty() {

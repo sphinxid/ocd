@@ -26,6 +26,7 @@ pub struct Lease {
     dir: PathBuf,
     token: String,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
+    released: bool,
 }
 
 fn mtime_age(p: &Path) -> Option<Duration> {
@@ -178,7 +179,27 @@ pub async fn acquire(root: &Path, key: &str, opts: Options) -> anyhow::Result<Le
             }
         }
     });
-    Ok(Lease { dir, token, stop: Some(tx) })
+    Ok(Lease { dir, token, stop: Some(tx), released: false })
+}
+
+/// [`acquire`] for a short critical section on a thread that can't await: waits by sleeping and keeps no heartbeat,
+/// so the work done under it must finish well inside `opts.stale`.
+pub fn acquire_blocking(root: &Path, key: &str, opts: Options) -> anyhow::Result<Lease> {
+    std::fs::create_dir_all(root)?;
+    let dir = root.join(format!("{}.lock", crate::hash::fast(key)));
+    let deadline = Instant::now() + opts.timeout;
+    let mut delay = opts.base_delay;
+    let token = loop {
+        if let Some(token) = try_acquire(&dir, &opts)? {
+            break token;
+        }
+        if Instant::now() > deadline {
+            anyhow::bail!("Timed out waiting for lock: {key}");
+        }
+        std::thread::sleep(jitter(delay));
+        delay = opts.max_delay.min(Duration::from_millis((delay.as_millis() as f64 * 1.7) as u64));
+    };
+    Ok(Lease { dir, token, stop: None, released: false })
 }
 
 impl Lease {
@@ -187,8 +208,12 @@ impl Lease {
     }
 
     fn release_inner(&mut self) -> anyhow::Result<()> {
-        let Some(stop) = self.stop.take() else { return Ok(()) };
-        let _ = stop.send(());
+        if std::mem::replace(&mut self.released, true) {
+            return Ok(());
+        }
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
         let raw = std::fs::read_to_string(self.dir.join("meta.json"))
             .map_err(|_| anyhow::anyhow!("Refusing to release: lock is compromised (metadata missing)."))?;
         let parsed: serde_json::Value = serde_json::from_str(&raw)
@@ -210,6 +235,21 @@ impl Drop for Lease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The blocking lease shares the lock directory of the async one: a held lock makes the other wait, and
+    /// releasing it lets the other in.
+    #[test]
+    fn a_blocking_lease_excludes_others_until_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let short = Options { timeout: Duration::from_millis(250), base_delay: Duration::from_millis(20), ..Options::default() };
+        let held = acquire_blocking(dir.path(), "/state/prompt-stash.jsonl", Options::default()).unwrap();
+        assert!(dir.path().join(format!("{}.lock", crate::hash::fast("/state/prompt-stash.jsonl"))).is_dir());
+        assert!(acquire_blocking(dir.path(), "/state/prompt-stash.jsonl", short.clone()).is_err());
+        held.release().unwrap();
+        let again = acquire_blocking(dir.path(), "/state/prompt-stash.jsonl", short).unwrap();
+        drop(again);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 
     /// 2.4.6 (#68770): only Windows answers EPERM for a lock directory it is still deleting.
     #[test]

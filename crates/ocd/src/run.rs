@@ -655,7 +655,7 @@ fn mutation(e: ClientError) -> anyhow::Error {
     anyhow::anyhow!("{e}")
 }
 
-async fn find_session(client: &Client, id: &str) -> anyhow::Result<Option<Value>> {
+pub(crate) async fn find_session(client: &Client, id: &str) -> anyhow::Result<Option<Value>> {
     match client.call("session.get", Req::new().path("sessionID", id)).await {
         Ok(v) => Ok(v.get("data").cloned()),
         Err(e) if e.tag() == Some("SessionNotFoundError") => Ok(None),

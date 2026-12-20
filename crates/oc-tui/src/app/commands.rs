@@ -637,7 +637,7 @@ impl App {
             }
             _ if id.starts_with("session.quick_switch.") => {
                 let n: usize = id.rsplit('.').next().and_then(|n| n.parse().ok()).unwrap_or(1);
-                let slots: Vec<String> = self.pins.pinned.iter().filter(|p| self.store.sessions.get(*p).is_some_and(|s| s.parent_id.is_none())).take(9).cloned().collect();
+                let slots = self.session_slots();
                 match slots.get(n - 1).cloned() {
                     Some(t) => self.navigate(Route::Session(t)),
                     None => return false,
@@ -757,7 +757,7 @@ impl App {
                     return false;
                 }
                 match args.as_deref() {
-                    Some(tab @ ("shell" | "subagents" | "scripts")) => self.open_composer_tab(tab),
+                    Some(tab @ ("shell" | "subagents" | "jobs")) => self.open_composer_tab(tab),
                     _ => self.toggle_composer(),
                 }
             }
@@ -901,6 +901,8 @@ impl App {
                     .map(|s| Opt::new(format!("{:<longest$}", s.name), s.id.clone()).desc(locale::collapse_ws(s.description.as_deref().unwrap_or(""))))
                     .collect();
                 let mut sel = Select::new("Skills", opts);
+                // A description that clips on its row shows in full below the list (2.6.4, #71404).
+                sel.clipped_description_detail = true;
                 sel.empty = Some("No skills available".into());
                 sel.no_match = Some("No skills found".into());
                 self.open_dialog(Dialog::select("skill", sel, Size::Large));
@@ -909,19 +911,24 @@ impl App {
                 if self.editor.is_empty() {
                     return false;
                 }
-                // The entry keeps shell mode; the composer goes back to normal (2.4.3).
-                self.stash.push(self.editor.info());
+                // The entry keeps shell mode; the composer goes back to normal (2.4.3). A stash that couldn't be
+                // written keeps the prompt.
+                if let Err(e) = self.stash.push(self.editor.info()) {
+                    self.toast_error(&e);
+                    return true;
+                }
                 self.history.reset();
                 self.editor.clear();
                 self.composer_reset();
                 self.editor.shell = false;
             }
             "prompt.stash.pop" => match self.stash.pop() {
-                Some(p) => {
+                Ok(Some(p)) => {
                     self.history.reset();
                     self.set_editor(&p);
                 }
-                None => return false,
+                Ok(None) => return false,
+                Err(e) => self.toast_error(&e),
             },
             "prompt.stash.list" => self.open_stash(),
             "prompt.editor" => self.open_external_editor(),
@@ -1650,20 +1657,110 @@ impl App {
         }
     }
 
-    fn open_timeline(&mut self) {
-        let Some(sid) = self.session_id().map(|s| s.to_string()) else { return };
-        let opts: Vec<Opt> = self
-            .store
-            .messages(&sid)
+    fn timeline_options(&self, sid: &str) -> Vec<Opt> {
+        self.store
+            .messages(sid)
             .iter()
             .rev()
             .filter(|m| m.kind == "user")
             .map(|m| Opt::new(m.text_str().replace('\n', " "), m.id.clone()).foot(locale::time(m.time.created)))
-            .collect();
-        let mut s = Select::new("Timeline", opts);
+            .collect()
+    }
+
+    fn open_timeline(&mut self) {
+        let Some(sid) = self.session_id().map(|s| s.to_string()) else { return };
+        let mut s = Select::new("Timeline", self.timeline_options(&sid));
         s.search_in_title = true;
         s.title_placeholder = Some("Search timeline".into());
-        self.open_dialog(Dialog::select("timeline", s, Size::Large));
+        let mut d = Dialog::select("timeline", s, Size::Large);
+        // The timeline reads the rest of the session's history, page by page, while it is open (2.6.4, #71385).
+        d.data = json!({ "session": sid, "loading": self.store.has_older(&sid) });
+        self.open_dialog(d);
+        self.refresh_timeline();
+        self.timeline_load();
+    }
+
+    /// The open timeline's session while it still loads older history.
+    fn timeline_loading(&self) -> Option<(String, bool)> {
+        let d = self.dialogs.last().filter(|d| d.purpose == "timeline")?;
+        if d.data.get("loading") != Some(&Value::Bool(true)) {
+            return None;
+        }
+        let sid = d.data.get("session")?.as_str()?.to_string();
+        Some((sid, d.data.get("reading") == Some(&Value::Bool(true))))
+    }
+
+    /// Read the next older page for the open timeline (`loadMore({ all: true })`); each page refreshes the list and
+    /// asks for the next, until none is left or the timeline closes. A page another read has in flight is waited for
+    /// (`tick` calls this again).
+    pub fn timeline_load(&mut self) {
+        let Some((sid, false)) = self.timeline_loading() else { return };
+        let Some(cursor) = self.store.take_older_cursor(&sid) else {
+            if !self.store.has_older(&sid) {
+                self.timeline_set(false, false);
+            }
+            return;
+        };
+        self.timeline_set(true, true);
+        let c = self.client.clone();
+        let from = cursor.clone();
+        let started = self.store.deletion_epoch;
+        let owner = sid.clone();
+        self.spawn(async move { c.messages_refs(&sid, 100, Some(&cursor)).await.map(|p| (sid, p)) }, move |app, r| {
+            match r {
+                Ok((sid, page)) => {
+                    if !app.store.deleted_since(&sid, started) {
+                        let msgs: Vec<Message> = page.data.into_iter().filter_map(Message::from_value).collect();
+                        app.store.prepend_page(&sid, &from, msgs, page.cursor.next);
+                    }
+                    let more = app.store.has_older(&sid);
+                    app.timeline_set(more, false);
+                    app.refresh_timeline();
+                    app.timeline_load();
+                }
+                Err(e) => {
+                    // The cursor goes back so a later scroll or timeline can read the page again.
+                    app.store.restore_older_cursor(&owner, &from);
+                    if app.timeline_loading().is_some() {
+                        app.toast_error(&e);
+                    }
+                    app.timeline_set(false, false);
+                    app.refresh_timeline();
+                }
+            }
+            app.dirty = true;
+        });
+    }
+
+    fn timeline_set(&mut self, loading: bool, reading: bool) {
+        if let Some(d) = self.dialogs.last_mut().filter(|d| d.purpose == "timeline") {
+            d.data["loading"] = json!(loading);
+            d.data["reading"] = json!(reading);
+        }
+        self.refresh_timeline();
+    }
+
+    /// The timeline's options again, keeping the selected prompt (`preserveSelection`), and its loading status.
+    pub fn refresh_timeline(&mut self) {
+        let Some(d) = self.dialogs.last().filter(|d| d.purpose == "timeline") else { return };
+        let Some(sid) = d.data.get("session").and_then(|s| s.as_str()).map(str::to_string) else { return };
+        let loading = d.data.get("loading") == Some(&Value::Bool(true));
+        let opts = self.timeline_options(&sid);
+        let muted = self.theme().dialog().text.muted;
+        let Some(sel) = self.dialogs.last_mut().and_then(|d| d.sel()) else { return };
+        let selected = sel.selected_value();
+        let any = !opts.is_empty();
+        sel.options = opts;
+        if let Some(i) = selected.and_then(|v| sel.visible().iter().position(|i| sel.options[*i].value == v)) {
+            sel.selected = i;
+        } else {
+            sel.selected = sel.selected.min(sel.visible().len().saturating_sub(1));
+        }
+        const LOADING: &str = "Loading session history…";
+        sel.footer_text = (loading && any).then(|| (LOADING.to_string(), muted));
+        sel.empty = loading.then(|| LOADING.to_string());
+        sel.no_match = loading.then(|| if any { "No matches yet…".to_string() } else { LOADING.to_string() });
+        self.dirty = true;
     }
 
     pub fn open_fork(&mut self, message: Option<String>) {
@@ -1742,14 +1839,35 @@ impl App {
     }
 
     fn open_stash(&mut self) {
+        let opts = self.stash_options();
+        let mut s = Select::new("Stash", opts);
+        s.actions = vec![Action::new("stash.delete", "delete")];
+        self.open_dialog(Dialog::select("stash", s, Size::Medium));
+    }
+
+    /// The open stash list follows the shared file (`stash.list()`): the selection stays on its entry when it is
+    /// still listed, and a delete waiting for its confirmation is dropped.
+    pub fn refresh_stash_dialog(&mut self) {
+        let opts = self.stash_options();
+        let Some(d) = self.dialogs.last_mut().filter(|d| d.purpose == "stash") else { return };
+        d.data = Value::Null;
+        let Some(sel) = d.sel() else { return };
+        let selected = sel.selected_value();
+        sel.options = opts;
+        match selected.and_then(|v| sel.visible().iter().position(|i| sel.options[*i].value == v)) {
+            Some(i) => sel.selected = i,
+            None => sel.selected = sel.selected.min(sel.visible().len().saturating_sub(1)),
+        }
+        self.dirty = true;
+    }
+
+    fn stash_options(&self) -> Vec<Opt> {
         let now = locale::now_ms();
-        let opts: Vec<Opt> = self
-            .stash
+        self.stash
             .entries
             .iter()
-            .enumerate()
             .rev()
-            .map(|(i, e)| {
+            .map(|e| {
                 let first = e.prompt.text.lines().next().unwrap_or("").trim().to_string();
                 let diff = (now - e.timestamp) / 1000;
                 let when = if diff < 60 {
@@ -1764,16 +1882,14 @@ impl App {
                     locale::datetime(e.timestamp)
                 };
                 let lines = e.prompt.text.lines().count();
-                let mut o = Opt::new(locale::truncate(&first, 50), i.to_string()).desc(when);
+                // The option names its entry, not its place: another terminal may change the list meanwhile.
+                let mut o = Opt::new(locale::truncate(&first, 50), serde_json::to_string(e).unwrap_or_default()).desc(when);
                 if lines > 1 {
                     o.footer = Some(format!("~{lines} lines"));
                 }
                 o
             })
-            .collect();
-        let mut s = Select::new("Stash", opts);
-        s.actions = vec![Action::new("stash.delete", "delete")];
-        self.open_dialog(Dialog::select("stash", s, Size::Medium));
+            .collect()
     }
 
     fn open_mcp_dialog(&mut self) {

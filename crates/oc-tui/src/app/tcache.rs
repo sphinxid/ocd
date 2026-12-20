@@ -74,6 +74,7 @@ struct DepSnap {
     shells: HashSet<String>,
     shell_output: HashMap<String, String>,
     running: HashSet<String>,
+    costs: HashMap<String, f64>,
     find: Option<FindDep>,
 }
 
@@ -88,6 +89,7 @@ struct DepView<'a> {
     shells: HashSet<String>,
     shell_output: &'a HashMap<String, String>,
     running: HashSet<String>,
+    costs: HashMap<String, f64>,
     find: Option<FindDep>,
 }
 
@@ -98,6 +100,7 @@ impl DepView<'_> {
             && self.pending_inputs == s.pending_inputs
             && self.shells == s.shells
             && self.running == s.running
+            && self.costs == s.costs
             && *self.shell_output == s.shell_output
             && self.find == s.find
     }
@@ -109,6 +112,7 @@ impl DepView<'_> {
             shells: self.shells.clone(),
             shell_output: self.shell_output.clone(),
             running: self.running.clone(),
+            costs: self.costs.clone(),
             find: self.find.clone(),
         }
     }
@@ -284,6 +288,7 @@ pub(super) struct Env<'a> {
     pub pending_inputs: HashMap<String, String>,
     pub shells: HashSet<String>,
     pub running: HashSet<String>,
+    pub costs: HashMap<String, f64>,
     pub session_agent: Option<String>,
     pub home: String,
 }
@@ -334,6 +339,11 @@ impl App {
         self.store.active.iter().filter(|(_, v)| **v).map(|(k, _)| k.clone()).collect()
     }
 
+    /// `data.session.cost` of every session that spent something, for the subagent rows (2.6.4).
+    fn session_costs(&self) -> HashMap<String, f64> {
+        self.store.sessions.keys().map(|id| (id.clone(), self.session_cost(id))).filter(|(_, c)| *c > 0.0).collect()
+    }
+
     pub(super) fn transcript_env(&self, sid: &str) -> Env<'_> {
         Env {
             models: self.models_ref(),
@@ -343,6 +353,7 @@ impl App {
             pending_inputs: self.pending_inputs(sid),
             shells: self.shell_ids(),
             running: self.running_ids(),
+            costs: self.session_costs(),
             session_agent: self.store.session(sid).and_then(|s| s.agent.clone()),
             home: self.location_dir(),
         }
@@ -375,6 +386,7 @@ impl App {
             running_shells: &env.shells,
             shell_output: &self.shell_output,
             running_sessions: &env.running,
+            session_costs: &env.costs,
             home: Some(env.home.clone()),
             index,
             legacy,
@@ -704,6 +716,7 @@ impl TranscriptCache {
             shells: app.shell_ids(),
             shell_output: &app.shell_output,
             running: app.running_ids(),
+            costs: app.session_costs(),
             find: app.find_dep(),
         };
         let deps_changed = self.deps.as_ref().is_none_or(|d| !view.matches(d));
@@ -793,21 +806,10 @@ impl TranscriptCache {
 
         // Trailing lines: the background-work hint (time-dependent) and the revert banner.
         self.extra.clear();
-        let t = app.theme();
         if let Some(m) = self.hint_msg.and_then(|i| vis.get(i)).filter(|m| m.kind == "assistant" && m.time.completed.is_none()) {
-            let long = m.content.iter().any(|c| {
-                matches!(c, Content::Tool(tp) if tp.state.status == "running"
-                && transcript::canonical_tool(&tp.name) == "shell"
-                && tp.time.ran.is_some_and(|r| now - r >= 3000))
-            });
-            if long {
+            if let Some(line) = background_hint(app, m, now) {
                 self.extra.push(SLine::blank());
-                self.extra.push(SLine::new(vec![
-                    Seg::new("   ", ratatui::style::Style::default()),
-                    Seg::new("Press ", fg(t.text.muted)),
-                    Seg::new(app.keybinds.shortcut("session.background"), fg(t.text.base)),
-                    Seg::new(" to move running work to the background", fg(t.text.muted)),
-                ]));
+                self.extra.push(line);
             }
         }
         if boundary.is_some() {
@@ -997,13 +999,19 @@ impl Cx<'_, '_> {
                         if self.vis[i].kind == "assistant" && r.part.starts_with("text:") {
                             info.finds.push((r.message.clone(), r.part.clone()));
                         }
-                        if let Some(Content::Tool(t)) = transcript::resolve_part(&self.vis[i], &r.part)
-                            && let Some(meta) = &t.state.metadata
-                        {
-                            for k in ["shellID", "sessionID", "sessionId"] {
-                                if let Some(s) = meta.get(k).and_then(|v| v.as_str()) {
-                                    info.tokens.push(s.to_string());
+                        if let Some(Content::Tool(t)) = transcript::resolve_part(&self.vis[i], &r.part) {
+                            if let Some(meta) = &t.state.metadata {
+                                for k in ["shellID", "sessionID", "sessionId"] {
+                                    if let Some(s) = meta.get(k).and_then(|v| v.as_str()) {
+                                        info.tokens.push(s.to_string());
+                                    }
                                 }
+                            }
+                            // A continuation names its subagent in its input; its row shows that session's cost.
+                            if t.name == "subagent"
+                                && let Some(s) = t.state.input.get("sessionID").and_then(|v| v.as_str())
+                            {
+                                info.tokens.push(s.to_string());
                             }
                         }
                     }
@@ -1050,6 +1058,7 @@ impl Cx<'_, '_> {
             v.shells.contains(t).hash(&mut h);
             v.shell_output.get(t).hash(&mut h);
             v.running.contains(t).hash(&mut h);
+            v.costs.get(t).map(|c| c.to_bits()).hash(&mut h);
         }
         // Find in session: a searchable part paints the pattern's matches and the current one.
         if let Some((source, current)) = &v.find
@@ -1220,3 +1229,32 @@ impl Cx<'_, '_> {
 #[cfg(test)]
 #[path = "tcache_tests.rs"]
 mod tests;
+
+/// `BackgroundToolHint`: the first running shell, or script running as a job (2.6.4, #69714), of the turn in
+/// progress, once it has run 3 seconds; a plain click moves it to the background (#71399).
+pub(super) fn background_hint(app: &App, m: &Message, now: i64) -> Option<SLine> {
+    let shortcut = app.keybinds.shortcut("session.background");
+    if shortcut.is_empty() {
+        return None;
+    }
+    let part = m.content.iter().find_map(|c| match c {
+        Content::Tool(tp) if tp.state.status == "running" => {
+            let name = transcript::canonical_tool(&tp.name);
+            let background = tp.state.metadata.as_ref().and_then(|m| m.get("background")) == Some(&serde_json::Value::Bool(true));
+            (name == "shell" || (name == "execute" && background)).then_some(tp)
+        }
+        _ => None,
+    })?;
+    let started = part.time.ran.unwrap_or(part.time.created);
+    if now - started < 3000 {
+        return None;
+    }
+    let t = app.theme();
+    let click = crate::ui::text::Click::Custom("session.background".into());
+    Some(SLine::new(vec![
+        Seg::new("   ", ratatui::style::Style::default()),
+        Seg::new("Press ", fg(t.text.muted)).on_click(click.clone()),
+        Seg::new(shortcut, fg(t.text.base)).on_click(click.clone()),
+        Seg::new(" to move running work to the background", fg(t.text.muted)).on_click(click),
+    ]))
+}

@@ -133,6 +133,7 @@ fn tui_options(input: &Input, server: &connection::Resolved, requested_server: b
         password: server.endpoint.password.clone(),
         directory: cwd(),
         session: input.str("session"),
+        new_session_id: None,
         continue_last: input.flag("continue"),
         fork: input.flag("fork"),
         prompt: input.str("prompt"),
@@ -146,6 +147,7 @@ fn tui_options(input: &Input, server: &connection::Resolved, requested_server: b
         updater: None,
         // Managed and standalone servers run here; an explicit --server may be on another machine.
         local_server: !requested_server,
+        storage_key: None,
     }
 }
 
@@ -187,6 +189,16 @@ async fn default_command(global: &Global, input: &Input) -> anyhow::Result<i32> 
     )
     .await?;
     let mut opts = tui_options(input, &server, requested.is_some());
+    // A missing --session ID becomes the ID of the session the first prompt creates.
+    if let Some(id) = opts.session.clone()
+        && crate::run::find_session(&server.client(), &id).await?.is_none()
+    {
+        opts.session = None;
+        opts.new_session_id = Some(id);
+    }
+    if let Some(server) = &requested {
+        opts.storage_key = service::storage_key(&global.state, server, &opts.channel)?;
+    }
     opts.updater = Some(updater_hooks(global));
     let code = oc_tui::run(opts).await?;
     drop(server);

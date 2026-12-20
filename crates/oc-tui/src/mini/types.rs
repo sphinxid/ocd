@@ -389,6 +389,8 @@ pub enum FooterPhase {
 pub struct Usage {
     pub tokens: f64,
     pub percent: Option<i64>,
+    /// The latest step's prompt cache hit, when it read from the cache (2.6.4).
+    pub cache_hit: Option<f64>,
     pub cost: Option<f64>,
 }
 

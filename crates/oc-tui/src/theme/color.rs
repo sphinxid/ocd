@@ -249,3 +249,17 @@ mod tests {
         assert_eq!(ansi(244).hex(), "#808080");
     }
 }
+
+/// `contrast` (`theme/src/tui/color.ts`): the WCAG contrast ratio between two colors, ignoring alpha.
+pub fn contrast(first: Rgba, second: Rgba) -> f64 {
+    let luminance = |c: Rgba| {
+        let channel = |v: u8| {
+            let v = v as f64 / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
+    };
+    let (a, b) = (luminance(first), luminance(second));
+    let (lighter, darker) = if a >= b { (a, b) } else { (b, a) };
+    (lighter + 0.05) / (darker + 0.05)
+}

@@ -496,9 +496,6 @@ fn session_started_on_gets_its_tab() {
     a.route = Route::Home;
     a.open_initial_tab();
     assert!(a.tabs.is_empty());
-    a.route = Route::Session("dummy".into());
-    a.open_initial_tab();
-    assert!(a.tabs.is_empty());
 }
 
 #[test]

@@ -389,6 +389,11 @@ pub struct Transport {
     admitted: HashSet<String>,
     step_model: Option<ModelSel>,
     active_compaction: Option<String>,
+    /// The session's cost as `session.usage.updated` last reported it (authoritative), the sum of the step costs
+    /// seen as a fallback, and the latest step's usage (2.6.4).
+    session_cost: Option<f64>,
+    fallback_cost: Option<f64>,
+    last_usage: Option<Usage>,
     synced_pending: Option<Vec<String>>,
     /// Commits are not remembered for replay while hydrating (initial) or replaying.
     pub buffering: bool,
@@ -438,6 +443,9 @@ impl Transport {
             admitted: HashSet::new(),
             step_model: None,
             active_compaction: None,
+            session_cost: None,
+            fallback_cost: None,
+            last_usage: None,
             synced_pending: None,
             buffering: false,
             out: Vec::new(),
@@ -1279,9 +1287,46 @@ impl Transport {
                 if !self.show_tools() {
                     self.flush_quiet_text(&am);
                 }
-                let cost = data.get("cost").and_then(|c| c.as_f64()).filter(|c| *c != 0.0);
-                let usage = if total > 0.0 || cost.is_some() { Some(Usage { tokens: total, percent: limit.map(|l| ((total / l) * 100.0).round() as i64), cost }) } else { None };
+                let read = t.get("cache").map(|c| n(c, "read")).unwrap_or(0.0);
+                let cache_hit = if read > 0.0 {
+                    let tokens = crate::api::types::TokenUsage {
+                        input: n(&t, "input"),
+                        cache: crate::api::types::CacheUsage { read, write: t.get("cache").map(|c| n(c, "write")).unwrap_or(0.0) },
+                        ..Default::default()
+                    };
+                    crate::app::view::cache_hit_percent(&tokens)
+                } else {
+                    None
+                };
+                let step = (total > 0.0).then(|| Usage { tokens: total, percent: limit.map(|l| ((total / l) * 100.0).round() as i64), cache_hit, cost: None });
+                let cost = data.get("cost").and_then(|c| c.as_f64()).unwrap_or(0.0);
+                if cost > 0.0 {
+                    self.fallback_cost = Some(self.fallback_cost.unwrap_or(0.0) + cost);
+                }
+                // Never add a step's cost onto the authoritative session cost: `session.usage.updated` may come first.
+                let next = match self.session_cost {
+                    Some(s) => Some(s.max(self.fallback_cost.unwrap_or(0.0))),
+                    None => self.fallback_cost,
+                }
+                .filter(|c| *c > 0.0);
+                self.last_usage = step.clone();
+                let usage = if step.is_some() || next.is_some() {
+                    let step = step.unwrap_or_default();
+                    Some(Usage { cost: next, ..step })
+                } else {
+                    None
+                };
                 self.write(vec![], Some(FooterPatch { usage: Some(usage), ..Default::default() }));
+            }
+            "session.usage.updated" => {
+                if data_str(data, "sessionID") != self.session_id {
+                    return;
+                }
+                self.session_cost = data.get("cost").and_then(|c| c.as_f64()).filter(|c| *c > 0.0);
+                if self.last_usage.is_some() || self.session_cost.is_some() {
+                    let last = self.last_usage.clone().unwrap_or_default();
+                    self.write(vec![], Some(FooterPatch { usage: Some(Some(Usage { cost: self.session_cost, ..last })), ..Default::default() }));
+                }
             }
             "session.step.failed" => {
                 self.step_model = None;

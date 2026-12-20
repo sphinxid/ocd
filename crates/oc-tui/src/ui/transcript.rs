@@ -379,6 +379,8 @@ pub struct RCtx<'a> {
     pub running_shells: &'a HashSet<String>,
     pub shell_output: &'a HashMap<String, String>,
     pub running_sessions: &'a HashSet<String>,
+    /// `data.session.cost` by session: a subagent row shows what its session spent (2.6.4).
+    pub session_costs: &'a HashMap<String, f64>,
     pub home: Option<String>,
     /// Optional `message id → index in messages` map (first occurrence); without it lookups scan.
     pub index: Option<&'a HashMap<String, usize>>,
@@ -588,18 +590,164 @@ fn num_of(v: &Value, k: &str) -> Option<f64> {
     v.get(k).and_then(|x| x.as_f64()).filter(|n| n.is_finite())
 }
 
-fn primitive_summary(input: &Value) -> String {
-    let Some(o) = input.as_object() else { return String::new() };
-    let entries: Vec<String> = o
-        .iter()
+/// `primitiveEntries`: an input's string, number and boolean values, as text.
+fn primitive_entries(input: &Value) -> Vec<(String, String)> {
+    let Some(o) = input.as_object() else { return vec![] };
+    o.iter()
         .filter_map(|(k, v)| match v {
-            Value::String(s) => Some(format!("{k}={s}")),
-            Value::Number(n) => Some(format!("{k}={n}")),
-            Value::Bool(b) => Some(format!("{k}={b}")),
+            Value::String(s) => Some((k.clone(), s.clone())),
+            Value::Number(n) => Some((k.clone(), n.to_string())),
+            Value::Bool(b) => Some((k.clone(), b.to_string())),
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+fn primitive_summary(input: &Value) -> String {
+    let entries: Vec<String> = primitive_entries(input).into_iter().map(|(k, v)| format!("{k}={v}")).collect();
     if entries.is_empty() { String::new() } else { format!("[{}]", entries.join(", ")) }
+}
+
+/// JS `s.replace(/\s+/g, " ")`: each run of whitespace becomes one space.
+fn collapse_spaces(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut space = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            if !space {
+                out.push(' ');
+            }
+            space = true;
+        } else {
+            out.push(c);
+            space = false;
+        }
+    }
+    out
+}
+
+/// `executeCallSummary`: the tool and its primitive arguments on one line.
+pub fn execute_call_summary(tool: &str, input: &Value) -> String {
+    let args = collapse_spaces(&primitive_summary(input));
+    if args.is_empty() { tool.to_string() } else { format!("{tool} {args}") }
+}
+
+/// An `http(s)` URL split into its scheme and host (`head`, with any userinfo elided to `…@`) and the rest.
+struct HttpUrl {
+    head: String,
+    rest: String,
+}
+
+fn parse_http_url(value: &str) -> Option<HttpUrl> {
+    let trimmed = value.trim();
+    let lower = trimmed.get(..8).unwrap_or(trimmed).to_ascii_lowercase();
+    let scheme = if lower.starts_with("https://") { 8 } else if lower.starts_with("http://") { 7 } else { return None };
+    let authority_end = trimmed[scheme..].find(['/', '?', '#', '\\']).map(|i| i + scheme).unwrap_or(trimmed.len());
+    if authority_end == scheme {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none_or(str::is_empty) {
+        return None;
+    }
+    let authority = &trimmed[scheme..authority_end];
+    let head = match authority.rfind('@') {
+        Some(at) => format!("{}…@{}", &trimmed[..scheme], &authority[at + 1..]),
+        None => trimmed[..authority_end].to_string(),
+    };
+    Some(HttpUrl { head, rest: trimmed[authority_end..].to_string() })
+}
+
+fn shorten_url(url: &HttpUrl, max: usize) -> String {
+    let base = format!("{}{}", url.head, url.rest);
+    if locale::width(&base) <= max {
+        return base;
+    }
+    if !url.rest.starts_with('/') {
+        return locale::truncate_width(&base, max);
+    }
+    let cut = url.rest.find(['?', '#']);
+    let pathname = cut.map(|c| &url.rest[..c]).unwrap_or(&url.rest);
+    let segments: Vec<&str> = pathname.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() < 2 {
+        return locale::truncate_width(&base, max);
+    }
+    let compact = format!(
+        "{}/…/{}{}{}",
+        url.head,
+        segments[segments.len() - 1],
+        if pathname.ends_with('/') { "/" } else { "" },
+        cut.map(|c| &url.rest[c..]).unwrap_or("")
+    );
+    if locale::width(&compact) <= max { compact } else { locale::truncate_width(&base, max) }
+}
+
+/// `fitExecuteCallSummary` (2.6.4, #71333): a collapsed execute call whose arguments hold a URL fits its row by
+/// shortening URL paths to `host/…/last` first, then the other values, and the hosts only after that.
+pub fn fit_execute_call_summary(tool: &str, input: &Value, max: usize) -> String {
+    let full = execute_call_summary(tool, input);
+    if max == 0 {
+        return full;
+    }
+    let mut overflow = locale::width(&full) as isize - max as isize;
+    if overflow <= 0 {
+        return full;
+    }
+    let entries: Vec<(String, String, Option<HttpUrl>)> = primitive_entries(input)
+        .into_iter()
+        .map(|(k, v)| {
+            let (raw, label) = (collapse_spaces(&v), collapse_spaces(&k));
+            let url = parse_http_url(&raw);
+            (label, raw, url)
+        })
+        .collect();
+    if !entries.iter().any(|e| e.2.is_some()) {
+        return full;
+    }
+    let mut values: Vec<String> = entries.iter().map(|e| e.1.clone()).collect();
+    #[derive(PartialEq)]
+    enum Mode {
+        UrlPath,
+        Other,
+        UrlHost,
+    }
+    let trim = |mode: Mode, overflow: &mut isize, values: &mut Vec<String>| {
+        for (i, (_, _, url)) in entries.iter().enumerate() {
+            if *overflow <= 0 || (mode == Mode::Other) == url.is_some() {
+                continue;
+            }
+            let width = locale::width(&values[i]);
+            let min = match (&mode, url) {
+                (Mode::UrlPath, Some(u)) => width.min(locale::width(&u.head) + if u.rest.starts_with('/') { 2 } else if !u.rest.is_empty() { 1 } else { 0 }),
+                (Mode::Other, _) => {
+                    if width <= 4 {
+                        width
+                    } else {
+                        1
+                    }
+                }
+                _ => 1,
+            };
+            let limit = min.max((width as isize - *overflow).max(0) as usize);
+            if limit >= width {
+                continue;
+            }
+            let next = match url {
+                Some(u) => shorten_url(u, limit),
+                None => locale::truncate_width(&values[i], limit),
+            };
+            *overflow -= width as isize - locale::width(&next) as isize;
+            values[i] = next;
+        }
+    };
+    trim(Mode::UrlPath, &mut overflow, &mut values);
+    trim(Mode::Other, &mut overflow, &mut values);
+    let url_width: usize = entries.iter().enumerate().filter(|(_, e)| e.2.is_some()).map(|(i, _)| locale::width(&values[i])).sum();
+    if overflow > 0 && (overflow as usize) < url_width {
+        trim(Mode::UrlHost, &mut overflow, &mut values);
+    }
+    let args: Vec<String> = entries.iter().zip(&values).map(|((label, _, _), v)| format!("{label}={v}")).collect();
+    format!("{tool} [{}]", args.join(", "))
 }
 
 pub fn tool_output(t: &ToolPart) -> Option<String> {
@@ -1130,7 +1278,8 @@ fn render_tool(ctx: &RCtx, msg: &Message, t: &ToolPart) -> Vec<SLine> {
             let model = str_of(&input, "model").map(|m| subagent_model_label(m, ctx.models));
             let agent = titlecase(str_of(&input, "agent").or(str_of(&input, "subagent_type")).unwrap_or("General"));
             let head = if continuation { "Continue subagent".to_string() } else { format!("{agent} Subagent") };
-            let label = format!("{head} — {}{}", description.unwrap_or("Subagent"), model.map(|m| format!(" · {m}")).unwrap_or_default());
+            let cost = session.as_ref().and_then(|id| ctx.session_costs.get(id)).filter(|c| **c > 0.0).map(|c| format!(" · {}", locale::usd(*c)));
+            let label = format!("{head} — {}{}{}", description.unwrap_or("Subagent"), model.map(|m| format!(" · {m}")).unwrap_or_default(), cost.unwrap_or_default());
             let icon = if running { "│" } else if continuation { "↳" } else if status == "completed" { "✓" } else { "│" };
             let click = session.map(Click::Navigate);
             inline_tool(ctx, t, icon, "Delegating…", description.is_some(), running, vec![s(label, th.text.muted)], None, click, None)
@@ -1151,8 +1300,8 @@ fn render_tool(ctx: &RCtx, msg: &Message, t: &ToolPart) -> Vec<SLine> {
                     }
                     // 2.5.1 (#68000): an interrupted call shows in the dimmed colour of an expanded one.
                     let c = if st == "error" { th.text.feedback.error.base } else if st == "interrupted" { th.dec(th.text.muted) } else { th.text.muted };
-                    let args = primitive_summary(call.get("input").unwrap_or(&Value::Null)).split_whitespace().collect::<Vec<_>>().join(" ");
-                    let text = if args.is_empty() { tool.to_string() } else { format!("{tool} {args}") };
+                    // The summary keeps a URL's host visible in the row (2.6.4, #71333).
+                    let text = fit_execute_call_summary(tool, call.get("input").unwrap_or(&Value::Null), ctx.width.saturating_sub(5));
                     let line = vec![pad(3), s(format!("{:<2}", if st == "error" { "✗" } else { "›" }), c), s(text, c)];
                     out.push(SLine::new(clip(&line, ctx.width)));
                 }
@@ -2200,10 +2349,12 @@ fn render_turn_usage(ctx: &RCtx, ids: &[String]) -> Vec<SLine> {
     let steps: Vec<&Message> = ids.iter().filter_map(|id| ctx.message(id)).collect();
     let Some(last) = steps.last() else { return vec![] };
     let t = last.tokens.clone().unwrap_or_default();
-    let new = t.input + t.cache.write;
     let total = t.total();
+    let new = total - t.cache.read;
+    // The latest step's cache hit follows its cached count (2.6.4).
+    let hit = crate::app::view::cache_hit_percent(&t).map(|h| format!(" ({})", crate::app::view::percent_label(h))).unwrap_or_default();
     let text = format!(
-        "{} step{} · latest: {} new · {} cached · {} total",
+        "{} step{} · latest: {} new · {} cached{hit} · {} total",
         steps.len(),
         if steps.len() == 1 { "" } else { "s" },
         locale::grouped(new as i64),

@@ -20,7 +20,7 @@ fn model(id: &str, name: &str, input: f64) -> ModelInfo {
         name: name.into(),
         status: "active".into(),
         enabled: true,
-        cost: vec![ModelCost { input, output: input * 5.0 }],
+        cost: vec![ModelCost { input, output: input * 5.0, ..Default::default() }],
         limit: ModelLimit { context: 1_000_000.0, output: 64_000.0 },
         ..Default::default()
     }

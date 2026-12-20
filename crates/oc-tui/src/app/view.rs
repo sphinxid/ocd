@@ -55,6 +55,8 @@ impl App {
         self.acknowledge_view();
         let main = self.draw_tabs_frame(buf, area, &t);
         match self.route.clone() {
+            // Nothing mounts while `--continue` or `--session --fork` looks up its session (2.6.4).
+            _ if self.resolving => {}
             Route::Home => self.draw_home(buf, main, &t, &mut cursor),
             Route::Session(id) => self.draw_session(buf, main, &t, &id, &mut cursor),
             Route::Plugin(name) => self.draw_plugin(buf, area, &t, &name),
@@ -104,6 +106,7 @@ impl App {
             }
         }
         self.cursor_look = look;
+        self.draw_startup_loading(buf, area, &t);
         self.draw_reconnecting(buf, area, &t);
         self.draw_migration(buf, area, &t);
         let spinner = self.spinner_frame();
@@ -426,33 +429,82 @@ impl App {
         segs
     }
 
-    fn usage_status(&self) -> Vec<String> {
-        let Some(sid) = self.session_id() else { return vec![] };
-        let Some(session) = self.store.session(sid) else { return vec![] };
+    /// `contextUsage` (`util/session.ts`): the latest step's usage since the last compaction, before the revert
+    /// boundary, with its share of the context window and, for a model that caches, its prompt cache hit (2.6.4).
+    pub(super) fn context_usage(&self, sid: &str) -> Option<ContextUsage> {
+        let session = self.store.session(sid)?;
         let boundary = session.revert.as_ref().map(|r| r.message_id.clone());
-        // `contextUsage`: the latest step's usage since the last compaction, before the revert boundary.
-        let last = last_assistant_with_usage(self.store.messages(sid), boundary.as_deref()).filter(|m| m.tokens.as_ref().is_some_and(|t| t.total() > 0.0));
-        let mut out = Vec::new();
-        if let Some(m) = last {
-            let tokens = m.tokens.as_ref().unwrap().total();
-            let mr = m.model.clone().unwrap_or_default();
-            let ctx = self.models_ref().iter().find(|x| x.provider_id == mr.provider_id && x.id == mr.id).map(|x| x.limit.context).filter(|c| *c > 0.0);
-            let value = locale::number(tokens);
-            out.push(match ctx {
-                Some(c) => format!("{value} ({}%)", ((tokens / c) * 100.0).round() as i64),
+        let messages = self.store.messages(sid);
+        let last = last_assistant_with_usage(messages, boundary.as_deref())?;
+        let t = last.tokens.as_ref()?;
+        let tokens = t.total();
+        if tokens <= 0.0 {
+            return None;
+        }
+        let mr = last.model.clone().unwrap_or_default();
+        let model = self.models_ref().iter().find(|x| x.provider_id == mr.provider_id && x.id == mr.id);
+        let prompt_tokens = t.input.max(0.0) + t.cache.read.max(0.0) + t.cache.write.max(0.0);
+        let caches = |c: &crate::api::types::CacheUsage| c.read > 0.0 || c.write > 0.0;
+        let cache_support = caches(&t.cache)
+            || messages.iter().any(|m| m.kind == "assistant" && m.tokens.as_ref().is_some_and(|t| caches(&t.cache)))
+            || model.is_some_and(|m| m.cost.iter().any(|tier| caches(&tier.cache)));
+        Some(ContextUsage {
+            tokens,
+            percent: model.map(|m| m.limit.context).filter(|c| *c > 0.0).map(|c| ((tokens / c) * 100.0).round() as i64),
+            cache_hit: if cache_support { cache_hit_percent(t) } else { None },
+            cold_start: cache_support && prompt_tokens > 0.0 && t.cache.read <= 0.0,
+        })
+    }
+
+    /// `data.session.cost`: a root session's cost counts its whole family, a subagent's only its own.
+    pub fn session_cost(&self, sid: &str) -> f64 {
+        let Some(session) = self.store.session(sid) else { return 0.0 };
+        if session.parent_id.is_some() {
+            return session.cost;
+        }
+        let fam = self.store.family.get(sid).cloned().unwrap_or_else(|| vec![sid.to_string()]);
+        fam.iter().map(|id| self.store.session(id).map(|s| s.cost).unwrap_or(0.0)).sum()
+    }
+
+    /// What the root's subagents spent: its family's cost less its own.
+    fn subagent_cost(&self, sid: &str) -> f64 {
+        match self.store.session(sid) {
+            Some(s) if s.parent_id.is_none() => (self.session_cost(sid) - s.cost).max(0.0),
+            _ => 0.0,
+        }
+    }
+
+    /// The prompt footer's usage: context and cost first, then the extras shed first when narrow (2.6.4): the cache
+    /// hit (not on a cold start) and the subagents' cost.
+    fn usage_status(&self) -> (Vec<String>, Vec<String>) {
+        let Some(sid) = self.session_id() else { return Default::default() };
+        if self.store.session(sid).is_none() {
+            return Default::default();
+        }
+        let usage = self.context_usage(sid);
+        let mut core = Vec::new();
+        if let Some(u) = &usage {
+            let value = locale::number(u.tokens);
+            core.push(match u.percent {
+                Some(p) => format!("{value} ({p}%)"),
                 None => value,
             });
         }
-        let cost = if session.parent_id.is_some() {
-            session.cost
-        } else {
-            let fam = self.store.family.get(sid).cloned().unwrap_or_else(|| vec![sid.to_string()]);
-            fam.iter().map(|id| self.store.session(id).map(|s| s.cost).unwrap_or(0.0)).sum()
-        };
+        let cost = self.session_cost(sid);
         if cost > 0.0 {
-            out.push(locale::usd(cost));
+            core.push(locale::usd(cost));
         }
-        out
+        let mut extras = Vec::new();
+        if let Some(u) = usage.as_ref().filter(|u| !u.cold_start)
+            && let Some(hit) = u.cache_hit
+        {
+            extras.push(format!("{} cache", percent_label(hit)));
+        }
+        let sub = self.subagent_cost(sid);
+        if sub > 0.0 {
+            extras.push(format!("{} sub", locale::usd(sub)));
+        }
+        (core, extras)
     }
 
     fn prompt_footer(&self, t: &Theme, width: usize) -> SLine {
@@ -492,34 +544,30 @@ impl App {
             right.push(s("esc", t.text.base));
             right.push(s(if term_w < 44 { " shell" } else { " exit shell mode" }, t.text.muted));
         } else if self.builtin_active("opencode.prompt.footer") {
-            let status = self.usage_status();
+            let (core, extras) = self.usage_status();
             let sid = self.session_id().map(|x| x.to_string());
             // `busyCounts` (2.4.1): a subagent that owns a running job counts too.
             let counts = sid.as_ref().map(|s| self.busy_counts(s)).unwrap_or_default();
             let label = |n: usize, what: &str| (n > 0).then(|| format!("{n} {what}{}", if n == 1 { "" } else { "s" }));
             let items: Vec<String> =
-                [label(counts.scripts, "script"), label(counts.subagents, "subagent"), label(counts.shells, "shell")].into_iter().flatten().collect();
+                [label(counts.scripts, "script"), label(counts.images, "image"), label(counts.videos, "video"), label(counts.subagents, "subagent"), label(counts.shells, "shell")]
+                    .into_iter()
+                    .flatten()
+                    .collect();
             let live = !items.is_empty();
             let goal = if sid.is_some() { self.goal_item(t) } else { None };
             // `prompt.hints: false` hides the agent and command palette hints (2.4.6, #68395).
             let hints = self.config.bool("prompt.hints") != Some(false);
             let command = if hints { kb.shortcut("command.palette.show") } else { String::new() };
-            let (usage_ok, shortcuts_ok) = if status.is_empty() {
-                (false, hints && term_w >= 44)
+            let has_status = !core.is_empty() || !extras.is_empty();
+            let (status, shortcuts_ok) = if !has_status {
+                (Vec::new(), hints && term_w >= 44)
             } else {
-                let w = term_w.saturating_sub(8);
-                let avail = w.saturating_sub(28.min(w / 2));
-                let usage = status.join(" · ");
                 let sc = if command.is_empty() { String::new() } else { format!("{command} commands") };
-                if !sc.is_empty() && sw(&format!("{usage} · {sc}")) <= avail {
-                    (true, true)
-                } else if sw(&usage) <= avail {
-                    (true, false)
-                } else {
-                    (false, false)
-                }
+                prompt_footer_layout(term_w.saturating_sub(8), &core, &extras, &sc)
             };
-            if goal.is_some() || live || !status.is_empty() {
+            let usage_ok = !status.is_empty();
+            if goal.is_some() || live || has_status {
                 if live {
                     // A click opens the composer on the first busy tab (`busyTab`).
                     let click = Click::Custom(format!("{LIVE_CLICK}{}", super::composer::busy_tab(counts)));
@@ -827,7 +875,6 @@ impl App {
     /// Render the whole transcript from scratch (the reference for the incremental
     /// [`super::tcache::TranscriptCache`], which must produce exactly these lines and marks).
     pub fn render_transcript_lines(&self, sid: &str, width: usize) -> (Vec<SLine>, Vec<(usize, String, bool)>) {
-        let t = self.theme();
         let messages = self.store.messages(sid).to_vec();
         let pending = self.store.pending.get(sid).cloned().unwrap_or_default();
         let queued: HashSet<String> = pending.iter().filter(|i| i.kind == "user" && i.delivery == "queue").map(|i| i.id.clone()).collect();
@@ -890,12 +937,9 @@ impl App {
         }
         // Background tool hint.
         if let Some(m) = visible.iter().rev().find(|m| m.kind == "assistant" && m.time.completed.is_none()) {
-            let long = m.content.iter().any(|c| matches!(c, Content::Tool(tp) if tp.state.status == "running"
-                && transcript::canonical_tool(&tp.name) == "shell"
-                && tp.time.ran.is_some_and(|r| self.now() - r >= 3000)));
-            if long {
+            if let Some(line) = super::tcache::background_hint(self, m, self.now()) {
                 out.push(SLine::blank());
-                out.push(SLine::new(vec![pad(3), s("Press ", t.text.muted), s(self.keybinds.shortcut("session.background"), t.text.base), s(" to move running work to the background", t.text.muted)]));
+                out.push(line);
             }
         }
         if let Some(b) = boundary {
@@ -969,23 +1013,28 @@ impl App {
         }
         lines.push(SLine::blank());
         // Context block.
-        let status = self.usage_status();
-        if let Some(s0) = self.store.session(sid)
-            && (!status.is_empty() || s0.cost > 0.0)
-            && self.builtin_active("opencode.sidebar.context")
-        {
+        // `SidebarContext`: the context usage with its cache hit (2.6.4), and the family's cost with the subagents'
+        // share.
+        let usage = self.context_usage(sid);
+        let cost = self.session_cost(sid);
+        if (usage.is_some() || cost > 0.0) && self.builtin_active("opencode.sidebar.context") {
             lines.push(SLine::new(vec![Seg::new("Context", bold(fg(t.text.base)))]));
-            let last = self.store.messages(sid).iter().rev().find(|m| m.kind == "assistant" && m.tokens.as_ref().is_some_and(|t| t.total() > 0.0));
-            if let Some(m) = last {
-                let tokens = m.tokens.as_ref().unwrap().total();
-                lines.push(SLine::new(vec![s(format!("{} tokens", locale::grouped(tokens as i64)), t.text.muted)]));
-                let mr = m.model.clone().unwrap_or_default();
-                if let Some(c) = self.models_ref().iter().find(|x| x.provider_id == mr.provider_id && x.id == mr.id).map(|x| x.limit.context).filter(|c| *c > 0.0) {
-                    lines.push(SLine::new(vec![s(format!("{}% used", ((tokens / c) * 100.0).round() as i64), t.text.muted)]));
+            if let Some(u) = &usage {
+                lines.push(SLine::new(vec![s(format!("{} tokens", locale::grouped(u.tokens as i64)), t.text.muted)]));
+                if let Some(p) = u.percent {
+                    lines.push(SLine::new(vec![s(format!("{p}% used"), t.text.muted)]));
+                }
+                if let Some(hit) = u.cache_hit {
+                    let text = if u.cold_start { "cold start · 0% cached".to_string() } else { format!("{} cached", percent_label(hit)) };
+                    lines.push(SLine::new(vec![s(text, t.text.muted)]));
                 }
             }
-            if s0.cost > 0.0 {
-                lines.push(SLine::new(vec![s(format!("{} spent", locale::usd(s0.cost)), t.text.muted)]));
+            if cost > 0.0 {
+                lines.push(SLine::new(vec![s(format!("{} spent", locale::usd(cost)), t.text.muted)]));
+                let sub = self.subagent_cost(sid);
+                if sub > 0.0 {
+                    lines.push(SLine::new(vec![s(format!("{} subagents", locale::usd(sub)), t.text.muted)]));
+                }
             }
             lines.push(SLine::blank());
         }
@@ -1105,6 +1154,36 @@ impl App {
         // A click on the toast dismisses it and runs its action (`toast.activate`); it sits above everything else.
         self.hits.insert(0, (rect, Click::Custom(TOAST_CLICK.into())));
         Some(rect)
+    }
+
+    /// `StartupLoading` (2.6.4): "Loading session…" half a second into `--continue`'s lookup, then "Finishing
+    /// startup…" until it has been up three seconds.
+    pub(super) fn draw_startup_loading(&mut self, buf: &mut Buffer, area: Rect, t: &Theme) {
+        let text = if self.resolving {
+            if self.startup_loading_shown.is_none() {
+                if self.start.elapsed() < std::time::Duration::from_millis(500) {
+                    return;
+                }
+                self.startup_loading_shown = Some(std::time::Instant::now());
+            }
+            "Loading session…"
+        } else {
+            match self.startup_loading_shown {
+                Some(at) if at.elapsed() < std::time::Duration::from_secs(3) => "Finishing startup…",
+                _ => {
+                    self.startup_loading_shown = None;
+                    return;
+                }
+            }
+        };
+        if area.height < 2 {
+            return;
+        }
+        let label = format!("{SPINNER_GLYPH} {text}");
+        let w = (sw(&label) as u16 + 2).min(area.width);
+        let rect = Rect::new(area.x + (area.width - w) / 2, area.bottom() - 2, w, 1);
+        fill(buf, rect, t.background.raised.base.tui());
+        put(buf, rect.x + 1, rect.y, &label, fg(t.text.muted), w.saturating_sub(2) as usize);
     }
 
     pub(super) fn draw_reconnecting(&mut self, buf: &mut Buffer, area: Rect, t: &Theme) {
@@ -1421,6 +1500,54 @@ pub(super) fn last_assistant_with_usage<'a>(messages: &'a [Message], boundary: O
     };
     let compaction = messages[..end].iter().rposition(|m| m.kind == "compaction" && m.status.as_deref() == Some("completed"));
     messages[..end].iter().enumerate().rev().find(|(i, m)| m.kind == "assistant" && m.tokens.is_some() && compaction.is_none_or(|c| *i > c)).map(|(_, m)| m)
+}
+
+/// `contextUsage`'s result.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContextUsage {
+    pub tokens: f64,
+    pub percent: Option<i64>,
+    /// The latest step's prompt cache hit, for a model that caches.
+    pub cache_hit: Option<f64>,
+    /// A model that caches read nothing from its cache on the latest step.
+    pub cold_start: bool,
+}
+
+/// `SessionTurn.cacheHitPercent`: `cache.read / (input + cache.read + cache.write)` in percent, none without prompt
+/// tokens. Between 99% and 100% it keeps one decimal, so a near-full hit stays distinct from 100%.
+pub fn cache_hit_percent(t: &crate::api::types::TokenUsage) -> Option<f64> {
+    let (read, write, input) = (t.cache.read.max(0.0), t.cache.write.max(0.0), t.input.max(0.0));
+    let prompt = input + read + write;
+    if prompt <= 0.0 {
+        return None;
+    }
+    let raw = read / prompt * 100.0;
+    if (99.0..100.0).contains(&raw) {
+        return Some((raw * 10.0).floor() / 10.0);
+    }
+    Some((raw + 0.5).floor())
+}
+
+/// A percentage as JavaScript prints the number: `100`, `99.9`.
+pub fn percent_label(p: f64) -> String {
+    if p.fract() == 0.0 { format!("{}%", p as i64) } else { format!("{p}%") }
+}
+
+/// `promptFooterLayout` (2.6.4): the extras go first, the last one first, before context and cost are hidden; the
+/// shortcuts stay when they fit beside what is left.
+fn prompt_footer_layout(width: usize, core: &[String], extras: &[String], shortcuts: &str) -> (Vec<String>, bool) {
+    let available = width.saturating_sub(28.min(width / 2));
+    let candidates: Vec<Vec<String>> =
+        (0..=extras.len()).rev().map(|keep| core.iter().chain(&extras[..keep]).cloned().collect::<Vec<_>>()).filter(|c| !c.is_empty()).collect();
+    if !shortcuts.is_empty()
+        && let Some(items) = candidates.iter().find(|c| sw(&format!("{} · {shortcuts}", c.join(" · "))) <= available)
+    {
+        return (items.clone(), true);
+    }
+    if let Some(items) = candidates.iter().find(|c| sw(&c.join(" · ")) <= available) {
+        return (items.clone(), false);
+    }
+    (Vec::new(), !shortcuts.is_empty() && sw(shortcuts) <= available)
 }
 
 fn knight_rider(frame: usize, color: Rgba, t: &Theme) -> Vec<Seg> {

@@ -90,7 +90,7 @@ fn event(v: &Value) -> FooterEvent {
             FooterEvent::Patch(FooterPatch {
                 phase: p["phase"].as_str().map(|s| if s == "running" { FooterPhase::Running } else { FooterPhase::Idle }),
                 status: p["status"].as_str().map(str::to_string),
-                usage: p.get("usage").map(|u| u.as_object().map(|_| Usage { tokens: u["tokens"].as_f64().unwrap_or(0.0), percent: u["percent"].as_i64(), cost: u["cost"].as_f64() })),
+                usage: p.get("usage").map(|u| u.as_object().map(|_| Usage { tokens: u["tokens"].as_f64().unwrap_or(0.0), percent: u["percent"].as_i64(), cache_hit: u["cacheHitPercent"].as_f64(), cost: u["cost"].as_f64() })),
                 ..Default::default()
             })
         }

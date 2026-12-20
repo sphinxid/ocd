@@ -392,3 +392,36 @@ fn ignores_zero_usage_steps_and_keeps_file_indices_across_deduplicated_media() {
     assert_eq!(usage, expected["usage"]);
     assert_eq!(raw, expected["raw"]);
 }
+
+/// 2.6.4 (#71264): the first step after a model switch starts the cache afresh: its delta is the whole prompt and
+/// it is not counted as a miss.
+#[test]
+fn a_model_switch_starts_the_cache_afresh() {
+    let db = Database::memory().unwrap();
+    let sid = "ses_switch";
+    seed_session(&db, sid);
+    insert_msg(&db, sid, 1, "msg_u1", "user", json!({"text": "First.", "time": {"created": T0}}));
+    insert_msg(&db, sid, 2, "msg_a1", "assistant", assistant(
+        json!({"input": 200, "output": 10, "reasoning": 0, "cache": {"read": 800, "write": 0}}),
+        "stop",
+        json!([{"type": "text", "text": "One."}]),
+        T0 + 1,
+    ));
+    insert_msg(&db, sid, 3, "msg_u2", "user", json!({"text": "Second.", "time": {"created": T0 + 2}}));
+    let mut switched = assistant(
+        json!({"input": 1500, "output": 10, "reasoning": 0, "cache": {"read": 0, "write": 0}}),
+        "stop",
+        json!([{"type": "text", "text": "Two."}]),
+        T0 + 3,
+    );
+    switched["model"] = json!({"providerID": "openai", "id": "gpt-5"});
+    insert_msg(&db, sid, 4, "msg_a2", "assistant", switched);
+
+    let env = Environment { paths: mock_global(), ..Default::default() };
+    let (usage, _) = run(&db, sid, &env, None, false, false);
+    let steps = usage["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[1]["delta"], 1500);
+    assert_eq!(usage["cache"]["misses"], 0);
+    assert!(steps[1].get("modelKey").is_none());
+}

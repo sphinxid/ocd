@@ -325,7 +325,7 @@ impl App {
             }
             self.view_retry.0 = None;
         }
-        let Some(sid) = self.session_id().filter(|s| *s != "dummy").map(|s| s.to_string()) else { return };
+        let Some(sid) = self.session_id().map(|s| s.to_string()) else { return };
         let root = self.store.root(&sid);
         let Some(idle) = self.store.session(&root).and_then(|s| s.time.idle) else { return };
         if !self.session_unread(&root) || self.view_acked.get(&root) == Some(&idle) {

@@ -573,7 +573,7 @@ mod tests {
                 let want = serde_json::to_value(prompt.clone().persistable(Some(&state), SERVER)).unwrap();
                 let to_stash = rng.random_bool(0.5);
                 if to_stash {
-                    stash.push(prompt);
+                    stash.push(prompt).unwrap();
                 } else {
                     history.append(prompt);
                 }

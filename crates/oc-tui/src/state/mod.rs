@@ -293,71 +293,128 @@ pub struct StashEntry {
     pub timestamp: i64,
 }
 
-/// Prompt stash (`prompt-stash.jsonl`).
+/// Prompt stash (`prompt-stash.jsonl`), shared by every terminal on this machine (2.6.4, #70886): each change
+/// re-reads and rewrites the file under its lock (`<state>/locks`, keyed by the file's path like upstream's TUIs), and
+/// `entries` is only this terminal's copy of the last read, never written back.
 #[derive(Clone, Debug, Default)]
 pub struct Stash {
     pub path: Option<PathBuf>,
     /// As [`History::server`].
     pub server: String,
     pub entries: Vec<StashEntry>,
+    /// The file as last seen (modification time and length), for the once-a-second reload (`safeWatch`).
+    pub seen: Option<(Option<std::time::SystemTime>, u64)>,
+}
+
+/// `parsePromptStash`: the valid lines, the last 50.
+pub fn parse_prompt_stash(text: &str) -> Vec<StashEntry> {
+    let mut entries: Vec<StashEntry> = text
+        .split('\n')
+        .filter(|l| !l.is_empty())
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|v| {
+            let prompt = PromptInfo::parse(v.get("prompt")?)?;
+            let timestamp = v.get("timestamp")?.as_f64()? as i64;
+            Some(StashEntry { prompt, timestamp })
+        })
+        .collect();
+    if entries.len() > MAX_STASH {
+        entries = entries.split_off(entries.len() - MAX_STASH);
+    }
+    entries
 }
 
 impl Stash {
     pub fn load(path: PathBuf) -> Stash {
-        let mut entries: Vec<StashEntry> = read_lines(&path)
-            .into_iter()
-            .filter_map(|v| {
-                let prompt = PromptInfo::parse(v.get("prompt")?)?;
-                let timestamp = v.get("timestamp")?.as_f64()? as i64;
-                Some(StashEntry { prompt, timestamp })
-            })
-            .collect();
-        if entries.len() > MAX_STASH {
-            entries = entries.split_off(entries.len() - MAX_STASH);
-        }
-        if !entries.is_empty() {
-            write_lines(&path, &entries);
-        }
-        Stash { path: Some(path), server: String::new(), entries }
+        let mut stash = Stash { path: Some(path), ..Default::default() };
+        let _ = stash.update(|_| ());
+        stash
     }
     /// As [`History::state_dir`].
     pub fn state_dir(&self) -> Option<&Path> {
         self.path.as_deref().and_then(|p| p.parent())
     }
 
-    /// Writes the entry; a rewrite that trims the oldest one prunes the kept images it no longer names.
-    pub fn push(&mut self, prompt: PromptInfo) {
-        let e = StashEntry { prompt: prompt.persistable(self.state_dir(), &self.server), timestamp: crate::util::locale::now_ms() };
-        self.entries.push(e.clone());
-        if self.entries.len() > MAX_STASH {
-            self.entries = self.entries.split_off(self.entries.len() - MAX_STASH);
-            self.save();
-            if let Some(state) = self.state_dir() {
-                prompt_media::prune_prompt_media(state);
+    /// `update`: under the file's lock, read it, apply `edit` to what it holds, keep the last 50 and write it back if
+    /// that changed anything. This terminal's list becomes what the file now holds. A stash without a file (tests)
+    /// edits its own list.
+    pub fn update<T>(&mut self, edit: impl FnOnce(&mut Vec<StashEntry>) -> T) -> anyhow::Result<T> {
+        let Some(path) = self.path.clone() else {
+            let value = edit(&mut self.entries);
+            if self.entries.len() > MAX_STASH {
+                self.entries = self.entries.split_off(self.entries.len() - MAX_STASH);
             }
-            return;
+            return Ok(value);
+        };
+        let locks = path.parent().map(|p| p.join("locks")).unwrap_or_else(|| PathBuf::from("locks"));
+        let _lease = oc_util::flock::acquire_blocking(&locks, &path.to_string_lossy(), Default::default())?;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let mut entries = parse_prompt_stash(&text);
+        let value = edit(&mut entries);
+        if entries.len() > MAX_STASH {
+            entries = entries.split_off(entries.len() - MAX_STASH);
         }
-        if let Some(p) = &self.path {
-            append_line(p, &e);
+        let mut next = String::new();
+        for e in &entries {
+            next.push_str(&serde_json::to_string(e).unwrap_or_default());
+            next.push('\n');
         }
+        if next != text {
+            write_text(&path, &next)?;
+        }
+        // Compare selections with what JSONL retains, including omitted optional fields.
+        self.entries = parse_prompt_stash(&next);
+        self.seen = Self::stat(&path);
+        Ok(value)
     }
-    pub fn pop(&mut self) -> Option<PromptInfo> {
-        let e = self.entries.pop()?;
-        self.save();
-        Some(e.prompt)
+
+    fn stat(path: &Path) -> Option<(Option<std::time::SystemTime>, u64)> {
+        std::fs::metadata(path).ok().map(|m| (m.modified().ok(), m.len()))
     }
-    pub fn remove(&mut self, index: usize) -> Option<StashEntry> {
-        if index >= self.entries.len() {
-            return None;
+
+    /// The watcher: another terminal changed the file since this one last saw it, so its list is read again. True
+    /// when the list changed.
+    pub fn reload_if_changed(&mut self) -> bool {
+        let Some(path) = self.path.clone() else { return false };
+        let seen = Self::stat(&path);
+        if seen == self.seen {
+            return false;
         }
-        let e = self.entries.remove(index);
-        self.save();
-        Some(e)
+        self.seen = seen;
+        let next = parse_prompt_stash(&std::fs::read_to_string(&path).unwrap_or_default());
+        if next == self.entries {
+            return false;
+        }
+        self.entries = next;
+        true
     }
-    fn save(&self) {
-        if let Some(p) = &self.path {
-            write_lines(p, &self.entries);
+
+    /// Stashes the prompt; a change that trims the oldest entry prunes the kept images it no longer names.
+    pub fn push(&mut self, prompt: PromptInfo) -> anyhow::Result<()> {
+        let e = StashEntry { prompt: prompt.persistable(self.state_dir(), &self.server), timestamp: crate::util::locale::now_ms() };
+        let trimmed = self.update(|entries| {
+            entries.push(e);
+            entries.len() > MAX_STASH
+        })?;
+        if trimmed && let Some(state) = self.state_dir() {
+            prompt_media::prune_prompt_media(state);
         }
+        Ok(())
+    }
+
+    /// Takes the newest entry, whichever terminal stashed it.
+    pub fn pop(&mut self) -> anyhow::Result<Option<PromptInfo>> {
+        Ok(self.update(|entries| entries.pop())?.map(|e| e.prompt))
+    }
+
+    /// Takes this entry out. Another terminal may have moved or removed it since the list was shown: the last equal
+    /// entry goes, or nothing.
+    pub fn remove(&mut self, entry: &StashEntry) -> anyhow::Result<Option<StashEntry>> {
+        self.update(|entries| entries.iter().rposition(|e| e == entry).map(|i| entries.remove(i)))
     }
 }
 
@@ -634,9 +691,9 @@ mod tests {
     #[test]
     fn stash_and_models() {
         let mut s = Stash::load(tmp("prompt-stash.jsonl"));
-        s.push(p("a"));
-        s.push(p("b"));
-        assert_eq!(s.pop().unwrap().text, "b");
+        s.push(p("a")).unwrap();
+        s.push(p("b")).unwrap();
+        assert_eq!(s.pop().unwrap().unwrap().text, "b");
         assert_eq!(Stash::load(s.path.clone().unwrap()).entries.len(), 1);
         let path = tmp("model.json");
         std::fs::write(&path, r#"{"keep": 1}"#).unwrap();
@@ -836,7 +893,7 @@ mod tests {
             assert!(want["files"][0]["uri"].as_str().unwrap().starts_with("file://"), "{want}");
             assert_eq!(want["files"][1]["server"], SERVER);
             if to_stash {
-                stash.push(prompt);
+                stash.push(prompt).unwrap();
                 assert_eq!(read("stash")["prompt"], want);
             } else {
                 history.append(prompt);

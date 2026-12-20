@@ -190,19 +190,7 @@ fn idx(step: u32) -> usize {
 const MINIMUM_SURFACE_CONTRAST: f64 = 4.5;
 const MAXIMUM_DIMMING: f64 = 0.6;
 
-/// WCAG contrast ratio.
-fn contrast(first: Rgba, second: Rgba) -> f64 {
-    let luminance = |c: Rgba| {
-        let channel = |v: u8| {
-            let v = v as f64 / 255.0;
-            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-        };
-        0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
-    };
-    let (a, b) = (luminance(first), luminance(second));
-    let (lighter, darker) = if a >= b { (a, b) } else { (b, a) };
-    (lighter + 0.05) / (darker + 0.05)
-}
+use super::color::contrast;
 
 fn mix(start: Oklch, end: Oklch, amount: f64) -> Oklch {
     let start_hue = if start.c > 0.002 { start.h } else { end.h };

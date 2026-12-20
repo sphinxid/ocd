@@ -65,8 +65,8 @@ fn the_picker_opens_on_the_first_busy_tab() {
     child(&mut a, "ses_child", &sid);
     a.store.jobs = vec![job("codemode", "job_1", &sid)];
     let script = a.busy_counts(&sid);
-    assert_eq!(script, BusyCounts { scripts: 1, subagents: 0, shells: 0 });
-    assert_eq!(busy_tab(script), "scripts");
+    assert_eq!(script, BusyCounts { scripts: 1, subagents: 0, shells: 0, ..Default::default() });
+    assert_eq!(busy_tab(script), "jobs");
 
     a.store.jobs.clear();
     let shell = |id: &str, owner: &str| crate::api::types::ShellInfo {
@@ -77,7 +77,7 @@ fn the_picker_opens_on_the_first_busy_tab() {
     };
     a.store.location_mut("/work/proj").shells = vec![shell("sh_1", &sid), shell("sh_2", "ses_other")];
     let shells = a.busy_counts(&sid);
-    assert_eq!(shells, BusyCounts { scripts: 0, subagents: 0, shells: 1 });
+    assert_eq!(shells, BusyCounts { scripts: 0, subagents: 0, shells: 1, ..Default::default() });
     assert_eq!(busy_tab(shells), "shell");
     assert_eq!(busy_tab(BusyCounts::default()), "subagents");
 
@@ -91,13 +91,15 @@ fn the_picker_opens_on_the_first_busy_tab() {
     a.run_command("session.child.first", None);
     assert_eq!(a.composer.as_ref().map(|c| c.tab.as_str()), Some("subagents"));
     a.composer = None;
-    // Without the (opt-in) Scripts tab the picker opens on its first tab.
+    // A running script opens the jobs tab (2.6.4), and a tab name the command doesn't know toggles the picker like no
+    // tab at all, opening on the busy tab.
+    a.store.active.remove("ses_child");
     a.store.jobs = vec![job("codemode", "job_1", &sid)];
     a.run_command("session.child.first", None);
-    assert_eq!(a.composer.as_ref().map(|c| c.tab.as_str()), Some("subagents"));
+    assert_eq!(a.composer.as_ref().map(|c| c.tab.as_str()), Some("jobs"));
     a.composer = None;
     a.run_command("session.child.first", Some("scripts".into()));
-    assert_eq!(a.composer.as_ref().map(|c| c.tab.as_str()), Some("subagents"));
+    assert_eq!(a.composer.as_ref().map(|c| c.tab.as_str()), Some("jobs"));
 }
 
 /// `prompt-footer.test.tsx` "prompt footer counts scripts, subagents with jobs, and shells and opens the scripts tab".

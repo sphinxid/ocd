@@ -284,6 +284,8 @@ pub struct Opt {
     pub choice: Option<(String, bool)>,
     /// The footer shows on every row even with `footer_active_only` (`/usage`'s Go rows).
     pub footer_always: bool,
+    /// Marks the row current besides the dialog's `current` value, for a list with more than one (2.6.4).
+    pub current: bool,
 }
 
 /// An option's `detail`.
@@ -405,6 +407,9 @@ pub struct Select {
     pub hints_right_primary: bool,
     /// Under the new designs, `hints` join the primary group too.
     pub hints_primary: bool,
+    /// Under the new designs, a selected row's description that clips on its row shows in full below the list
+    /// (`clippedDescriptionDetail`, 2.6.4 #71404).
+    pub clipped_description_detail: bool,
 }
 
 /// A select dialog's minimum height.
@@ -1647,7 +1652,7 @@ fn select_lines(sel: &mut Select, w: usize, term_h: usize, term_w: usize, size: 
                 Item::Opt(i) => {
                     let o = &sel.options[*i];
                     let active = selected_opt == Some(*i);
-                    let is_current = sel.current.as_deref() == Some(o.value.as_str());
+                    let is_current = o.current || sel.current.as_deref() == Some(o.value.as_str());
                     let text_c = if active {
                         o.fg.unwrap_or(t.text.action.primary.focused)
                     } else if is_current {
@@ -1777,6 +1782,35 @@ pub fn choice_text(value: &str, active: bool, open: bool) -> String {
 /// on the current option, muted categories, the search input in the title row (`searchInTitle`), the selected
 /// option's detail below the list and the footer as a raised band.
 #[allow(clippy::too_many_arguments)]
+/// `clampDetail`: `text` word-wrapped to `width`, at most `max_lines` rows, the last one truncated with `…`.
+pub fn clamp_detail(text: &str, width: usize, max_lines: usize) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut rest = text.to_string();
+    while !rest.is_empty() {
+        if sw(&rest) <= width {
+            if lines.is_empty() {
+                return text.to_string();
+            }
+            lines.push(rest);
+            return lines.join("\n");
+        }
+        if lines.len() + 1 == max_lines {
+            lines.push(locale::truncate_width(&rest, width));
+            return lines.join("\n");
+        }
+        let fit = locale::take_width(&rest, width);
+        let space = if rest[fit.len()..].starts_with(' ') { Some(fit.len()) } else { fit.rfind(' ') };
+        let split = match space {
+            Some(s) if s > 0 => s,
+            _ if !fit.is_empty() => fit.len(),
+            _ => rest.chars().next().map(char::len_utf8).unwrap_or(1),
+        };
+        lines.push(rest[..split].trim_end().to_string());
+        rest = rest[split..].trim_start().to_string();
+    }
+    text.to_string()
+}
+
 fn select_lines_nd(sel: &mut Select, w: usize, term_h: usize, term_w: usize, size: Size, t: &Theme, kb: &Keybinds, cursor: &mut Option<(u16, u16)>) -> Vec<SLine> {
     let li = DIALOG_LIST_INSET;
     let mut out = Vec::new();
@@ -1841,7 +1875,7 @@ fn select_lines_nd(sel: &mut Select, w: usize, term_h: usize, term_w: usize, siz
                 Item::Opt(i) => {
                     let o = &sel.options[*i];
                     let active = selected_opt == Some(*i) && !sel.locked;
-                    let is_current = sel.current.as_deref() == Some(o.value.as_str());
+                    let is_current = o.current || sel.current.as_deref() == Some(o.value.as_str());
                     let text_c = if active { o.fg.unwrap_or(t.text.action.primary.focused) } else { t.text.base };
                     let secondary = if active { t.text.action.secondary.focused } else { t.text.muted };
                     // The gutter: the bar on the selected row, in the row's own background when it has one.
@@ -1928,10 +1962,35 @@ fn select_lines_nd(sel: &mut Select, w: usize, term_h: usize, term_w: usize, siz
         }
         sel.scroll = sel.scroll.min(rows.len().saturating_sub(list_h));
         out.extend(rows.into_iter().skip(sel.scroll).take(list_h).map(|(l, _)| l));
+        // `clippedDescriptionDetail`: the rows the detail may take below the list, from the dialog's chrome.
+        let row_text_w = w.saturating_sub(li * 2);
+        let limit = (term_h / 2) as isize - 6;
+        let header = if sel.searches_in_title(true) { 1 } else { 1 + usize::from(sel.description.as_deref().is_some_and(|d| !d.is_empty())) + if sel.render_filter { 2 } else { 0 } };
+        let has_footer = !sel.footer_nd(kb).is_empty();
+        let chrome = 3 + header + if has_footer { sel.footer_gap.unwrap_or(1) + 2 } else { 0 } + 1;
+        let detail_max = term_h as isize - (term_h as f64 / 4.0).ceil() as isize - chrome as isize - list_h as isize;
+        let can_clip = sel.clipped_description_detail && row_text_w >= 10 && limit > 0 && detail_max > 0;
+        let clipped = |o: &Opt| -> Option<String> {
+            if !can_clip || o.detail.is_some() {
+                return None;
+            }
+            let dsc = o.description.clone().filter(|d| !d.is_empty() && Some(d) != o.category.as_ref())?;
+            let footer = if flat { o.search_footer.clone().or(o.category.clone()).or(o.footer.clone()) } else { o.footer.clone() };
+            let trailing = footer.filter(|f| !f.is_empty()).map(|f| sw(&f) + 1).unwrap_or(0);
+            let tw = o.title_width.unwrap_or(61);
+            let title = if o.truncate_left { locale::truncate_left(&o.title, tw) } else { locale::truncate(&o.title, tw) };
+            (sw(&title) + 1 + sw(&dsc) > row_text_w.saturating_sub(trailing)).then_some(dsc)
+        };
         // Reserved whenever any option has a detail, so the dialog does not resize as the selection moves.
-        if vis.iter().any(|i| sel.options[*i].detail.is_some()) {
+        if vis.iter().any(|i| sel.options[*i].detail.is_some() || clipped(&sel.options[*i]).is_some()) {
             detail.push(SLine::blank());
-            match sel.selected_opt().and_then(|o| o.detail.clone()) {
+            let shown = sel.selected_opt().and_then(|o| o.detail.clone().or_else(|| clipped(o).map(|d| Detail::Lines(
+                clamp_detail(&d, row_text_w, detail_max.max(1) as usize)
+                    .split('\n')
+                    .map(|l| SLine::new(vec![seg(l.to_string(), fg(t.dialog_footer().text.muted))]))
+                    .collect(),
+            ))));
+            match shown {
                 Some(Detail::Lines(lines)) => detail.extend(lines.into_iter().map(|l| l.prefixed(&[pad(li)]))),
                 Some(Detail::Text(text)) if !text.is_empty() => {
                     let c = t.dialog_footer().text.muted;

@@ -139,7 +139,6 @@ impl App {
                 .store
                 .session_list()
                 .into_iter()
-                .filter(|s| !s.id.starts_with("dummy"))
                 // Archived sessions stay out of the list (2.2.7).
                 .filter(|s| s.time.archived.is_none())
                 .filter(|s| all || info.as_ref().is_some_and(|i| s.project_id == i.project.id && s.location.directory == i.directory))
@@ -165,7 +164,7 @@ impl App {
         } else {
             (if filter.is_empty() { "No sessions available" } else { "No sessions found" }, false)
         };
-        let opts = self.session_options(&sessions, armed.as_deref(), exact_id.as_deref());
+        let opts = self.session_options(&sessions, armed.as_deref(), exact_id.as_deref(), &needle);
         let t = self.theme().dialog().clone();
         let name = self.session_project_name();
         let tabs = self.config.tabs_enabled();
@@ -202,18 +201,69 @@ impl App {
         self.dirty = true;
     }
 
-    /// Pinned root sessions, the first 9 being the quick-switch slots.
-    fn session_slots(&self) -> Vec<String> {
-        self.pins.pinned.iter().filter(|p| self.store.sessions.get(*p).is_some_and(|s| s.parent_id.is_none())).take(9).cloned().collect()
+    /// Pinned root sessions, the first 9 being the quick-switch slots. Pins are global (2.6.4, #71012): a pin counts
+    /// wherever it is and whatever page loaded it, unless it was archived.
+    pub(super) fn session_slots(&self) -> Vec<String> {
+        self.pins
+            .pinned
+            .iter()
+            .filter(|p| self.store.sessions.get(*p).is_some_and(|s| s.parent_id.is_none() && s.time.archived.is_none()))
+            .take(9)
+            .cloned()
+            .collect()
+    }
+
+    /// With tabs off, a pinned session no loaded page brought in is fetched by its ID, so its slot and its row show
+    /// (2.6.4, #71012).
+    pub fn sync_pins(&mut self) {
+        if self.config.tabs_enabled() || self.connection != crate::api::sse::ConnStatus::Connected {
+            return;
+        }
+        for id in self.pins.pinned.clone() {
+            if self.store.sessions.contains_key(&id) || self.store.missing.contains(&id) || !self.pins_requested.insert(id.clone()) {
+                continue;
+            }
+            let c = self.client.clone();
+            let started = self.store.deletion_epoch;
+            self.spawn(async move { c.session_get(&id).await }, move |app, r| match r {
+                Ok(info) if !app.store.deleted_since(&info.id, started) => {
+                    if !app.store.sessions.contains_key(&info.id) {
+                        app.store.remember(info);
+                    }
+                    app.refresh_session_list();
+                    app.dirty = true;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    app.evict_missing(&e);
+                }
+            });
+        }
     }
 
     /// The rows: root sessions, and the one an exact ID names even when it is a child (2.4.5).
-    fn session_options(&self, sessions: &[SessionInfo], armed: Option<&str>, exact_id: Option<&str>) -> Vec<Opt> {
+    fn session_options(&self, sessions: &[SessionInfo], armed: Option<&str>, exact_id: Option<&str>, needle: &str) -> Vec<Opt> {
         let t = self.theme().dialog().clone();
         let tabs = self.config.tabs_enabled();
         let today = locale::date_string(locale::now_ms());
         let info = self.session_picker_info();
-        let roots: Vec<&SessionInfo> = sessions.iter().filter(|s| s.parent_id.is_none() || Some(s.id.as_str()) == exact_id).collect();
+        let mut roots: Vec<&SessionInfo> = sessions.iter().filter(|s| s.parent_id.is_none() || Some(s.id.as_str()) == exact_id).collect();
+        // Pins are global, even when the current directory or page excludes them.
+        if !tabs {
+            for id in &self.pins.pinned {
+                if roots.iter().any(|s| &s.id == id) {
+                    continue;
+                }
+                let Some(s) = self.store.sessions.get(id) else { continue };
+                if s.parent_id.is_some() || s.time.archived.is_some() {
+                    continue;
+                }
+                if !needle.is_empty() && !(s.display_title().to_lowercase().contains(needle) || s.id.to_lowercase().contains(needle)) {
+                    continue;
+                }
+                roots.push(s);
+            }
+        }
         let pinned: Vec<String> = if tabs { vec![] } else { self.pins.pinned.iter().filter(|p| roots.iter().any(|s| &s.id == *p)).cloned().collect() };
         let slots = if tabs { vec![] } else { self.session_slots() };
         let key = self.keybinds.shortcut("session.delete");

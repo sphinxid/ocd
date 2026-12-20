@@ -142,8 +142,10 @@ impl App {
     }
 
     pub(super) fn prompt_active(&self) -> bool {
-        // Find in session's bar takes the prompt's place (the prompt keeps its draft underneath).
-        self.find.is_none()
+        // Find in session's bar takes the prompt's place (the prompt keeps its draft underneath). No prompt is mounted
+        // while `--continue` resolves.
+        !self.resolving
+            && self.find.is_none()
             && !self.panel_has_focus()
             && !self.composer_open()
             && self.dialogs.is_empty() && self.permission_ui.is_none() && self.form_ui.is_none() && self.active_permission().is_none() && self.active_form().is_none()
@@ -315,7 +317,8 @@ impl App {
                 }
                 return;
             }
-            if s.name == "!" && !self.editor.shell && self.editor.cursor == 0 && self.prompt_active() && s.is_char().is_some() {
+            // Only a `!` typed into an empty prompt enters shell mode (2.6.4, #71150).
+            if s.name == "!" && !self.editor.shell && self.editor.is_empty() && self.editor.cursor == 0 && self.prompt_active() && s.is_char().is_some() {
                 self.editor.shell = true;
                 self.placeholder = rand::random_range(0..3);
                 return;
@@ -883,11 +886,55 @@ impl App {
                 }
             }
             "reference" => {
+                use crate::util::reference_completion as rc;
+                let references = self.loc().and_then(|l| l.references.clone()).unwrap_or_default();
+                // `@alias` offers the alias alone, and `@alias/…` the files inside the reference (2.6.4, #71305).
+                if let Some(m) = rc::match_reference_query(query, &references) {
+                    if !m.nested {
+                        ac.items = self.reference_items("").into_iter().filter(|i| i.kind == "reference" && i.value == m.reference.name).collect();
+                        self.autocomplete = Some(ac);
+                        return;
+                    }
+                    ac.loading = true;
+                    let c = self.client.clone();
+                    let dir = self.location_dir();
+                    let q = query.to_string();
+                    let (alias, root, subquery, range) = (m.reference.name.clone(), m.reference.path.clone(), m.subquery.clone(), m.line_range);
+                    let task = async move {
+                        let location = dir.clone();
+                        let list = |path: String| {
+                            let c = c.clone();
+                            let dir = dir.clone();
+                            async move { c.file_list(Some(&path), Some(&dir)).await }
+                        };
+                        Ok::<_, anyhow::Error>(rc::list_reference_entries(list, &location, &root, &subquery, 20).await.map(|entries| (alias, root, entries)))
+                    };
+                    self.spawn(task, move |app, r| {
+                        let Some(ac) = app.autocomplete.as_mut() else { return };
+                        if ac.mode != "reference" || ac.query != q {
+                            return;
+                        }
+                        ac.loading = false;
+                        match r {
+                            Ok(Some((alias, root, entries))) => {
+                                for e in entries {
+                                    let Some((display, server)) = rc::resolve_reference_file(&root, &alias, &e) else { continue };
+                                    ac.items.push(file_item(&e, &display, &server, range));
+                                }
+                            }
+                            _ => ac.error = true,
+                        }
+                        app.dirty = true;
+                    });
+                    self.autocomplete = Some(ac);
+                    return;
+                }
                 ac.items = self.reference_items(query);
                 ac.loading = true;
                 let c = self.client.clone();
                 // `parseFileLineRange`: `#` stays part of the path unless it introduces a valid line range.
-                let (base, range) = crate::util::prompt_parse::parse_file_line_range(query);
+                let (_, range) = crate::util::prompt_parse::parse_file_line_range(query);
+                let base = rc::mention_search_base(query);
                 let dir = self.location_dir();
                 let q = query.to_string();
                 self.spawn(async move { c.file_find(&base, 20, Some(&dir)).await }, move |app, r| {
@@ -899,28 +946,12 @@ impl App {
                     ac.loading = false;
                     match r {
                         Ok(entries) => {
-                            use crate::util::prompt_parse::{line_range_query, with_line_range};
                             for e in entries {
                                 if ac.items.len() >= 10 {
                                     break;
                                 }
-                                let directory = e.kind == "directory";
-                                // `createFilePart`: only files take the range, in the name and as `?start=&end=`.
-                                let range = range.filter(|_| !directory);
-                                let filename = range.map(|r| with_line_range(&e.path, r)).unwrap_or_else(|| e.path.clone());
-                                let mut uri = format!("file://{}/{}", dir.trim_end_matches('/'), e.path);
-                                if let Some(r) = range {
-                                    uri.push_str(&line_range_query(r));
-                                }
-                                ac.items.push(AcItem {
-                                    display: if directory { format!("{}/", e.path) } else { filename.clone() },
-                                    value: filename.clone(),
-                                    kind: "file".into(),
-                                    directory,
-                                    data: json!({ "uri": uri, "name": filename }),
-                                    path: Some(e.path.clone()),
-                                    ..Default::default()
-                                });
+                                let server = crate::util::reference_completion::join_server_path(&dir, &e.path);
+                                ac.items.push(file_item(&e, &e.path, &server, range));
                             }
                         }
                         Err(_) => ac.error = true,
@@ -1040,7 +1071,9 @@ impl App {
                 label: Some("reference".into()),
                 value: r.name.clone(),
                 kind: "reference".into(),
-                data: json!({ "uri": format!("file://{}", r.path), "name": r.name }),
+                // An alias expands to the files inside it (2.6.4).
+                directory: true,
+                data: json!({ "uri": crate::util::reference_completion::server_file_url(&r.path), "name": r.name }),
                 ..Default::default()
             });
         }
@@ -1155,7 +1188,17 @@ impl App {
             }
             _ => {
                 if complete && item.directory {
-                    self.editor.replace_range(ac.index, cursor, &format!("@{}", item.display));
+                    // `expandDirectory`: the path with one trailing `/` (a Windows `\` becomes `/`).
+                    let text = if item.value.is_empty() { item.display.trim_end() } else { item.value.trim_end() };
+                    let path = text.strip_prefix('@').unwrap_or(text);
+                    let next = if path.ends_with('/') {
+                        path.to_string()
+                    } else if let Some(p) = path.strip_suffix('\\') {
+                        format!("{p}/")
+                    } else {
+                        format!("{path}/")
+                    };
+                    self.editor.replace_range(ac.index, cursor, &format!("@{next}"));
                     self.after_edit();
                     return;
                 }
@@ -1285,10 +1328,14 @@ impl App {
             m
         });
         // Create the session first when on home.
+        // The first session created from Home takes a missing `--session` ID (`args.takeNewSessionID`); a failed
+        // create gives it back.
+        let mut requested_id = None;
         let (sid, created) = match sid {
             Some(s) => (s, false),
             None => {
-                let id = crate::util::session_id();
+                requested_id = self.opts.new_session_id.take();
+                let id = requested_id.clone().unwrap_or_else(crate::util::session_id);
                 let location = LocationRef { directory: self.location_dir(), workspace_id: None };
                 self.store.admit_session(&id, location.clone(), Some(agent.id.clone()), model_ref.clone());
                 (id, true)
@@ -1400,6 +1447,11 @@ impl App {
                         }
                     }
                     let title = *phase.lock().unwrap();
+                    if title == "Creating a session failed"
+                        && let Some(id) = requested_id
+                    {
+                        app.opts.new_session_id.get_or_insert(id);
+                    }
                     app.toast(Toast::new("error", crate::api::error_message(&e)).title(title));
                 }
             },
@@ -1779,11 +1831,15 @@ impl App {
             }
             "stash" => {
                 self.dialogs.clear();
-                if let Ok(i) = v.parse::<usize>()
-                    && let Some(e) = self.stash.remove(i)
-                {
-                    self.history.reset();
-                    self.set_editor(&e.prompt);
+                if let Ok(entry) = serde_json::from_str::<crate::state::StashEntry>(v) {
+                    match self.stash.remove(&entry) {
+                        Ok(Some(e)) => {
+                            self.history.reset();
+                            self.set_editor(&e.prompt);
+                        }
+                        Ok(None) => {}
+                        Err(e) => self.toast_error(&e),
+                    }
                 }
             }
             "queued" => {
@@ -1938,8 +1994,10 @@ impl App {
                     return;
                 }
                 if purpose == "stash" {
-                    if let Ok(i) = v.parse::<usize>() {
-                        self.stash.remove(i);
+                    if let Ok(entry) = serde_json::from_str::<crate::state::StashEntry>(&v)
+                        && let Err(e) = self.stash.remove(&entry)
+                    {
+                        self.toast_error(&e);
                     }
                     self.run_command("prompt.stash.list", None);
                     return;
@@ -2826,4 +2884,26 @@ fn matched_alias(item: &AcItem, search: &str) -> Option<String> {
         return None;
     }
     aliases.iter().find(|a| a.as_str() == search).or_else(|| aliases.iter().find(|a| a.starts_with(search))).cloned()
+}
+
+/// `createFilePart`: a file row of the `@` list. Only files take the line range, in the name and as
+/// `?start=&end=` on the URL built for the server's path (`serverFileURL`).
+fn file_item(e: &crate::api::types::FsEntry, display: &str, server: &str, range: Option<crate::util::prompt_parse::LineRange>) -> AcItem {
+    use crate::util::prompt_parse::{line_range_query, with_line_range};
+    let directory = e.kind == "directory";
+    let range = range.filter(|_| !directory);
+    let filename = range.map(|r| with_line_range(display, r)).unwrap_or_else(|| display.to_string());
+    let mut uri = crate::util::reference_completion::server_file_url(server);
+    if let Some(r) = range {
+        uri.push_str(&line_range_query(r));
+    }
+    AcItem {
+        display: if directory && !filename.ends_with(['/', '\\']) { format!("{filename}/") } else { filename.clone() },
+        value: filename.clone(),
+        kind: "file".into(),
+        directory,
+        data: json!({ "uri": uri, "name": filename }),
+        path: Some(display.to_string()),
+        ..Default::default()
+    }
 }

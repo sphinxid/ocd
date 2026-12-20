@@ -64,7 +64,7 @@ impl App {
         if !matches!(self.route, Route::Home) || !self.dialogs.is_empty() || !self.editor.is_empty() {
             return false;
         }
-        if self.opts.prompt.is_some() || self.opts.continue_last || self.opts.session.is_some() {
+        if self.opts.prompt.is_some() || self.opts.continue_last || self.opts.session.is_some() || self.opts.new_session_id.is_some() {
             return false;
         }
         if ["OPENCODE_DRIVE", "OPENCODE_STORY", "OPENCODE_ROUTE"].iter().any(|k| std::env::var_os(k).is_some()) {

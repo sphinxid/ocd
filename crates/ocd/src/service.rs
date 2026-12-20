@@ -157,6 +157,19 @@ pub fn filename(channel: &str) -> String {
     oc_server::service::service_file_name(channel)
 }
 
+/// `ServiceConfig.storageKey` (2.6.4, #70890): the TUI keeps an explicit `--server`'s tabs and terminal selections
+/// apart, keyed by the SHA-256 of its origin and path. Explicit connections to the registered service share the
+/// managed TUI's layout (no key).
+pub fn storage_key(state: &Path, server: &str, channel: &str) -> anyhow::Result<Option<String>> {
+    let url = url::Url::parse(server).map_err(|_| anyhow::anyhow!("TypeError: Invalid URL: {server}"))?;
+    let address = format!("{}{}", url.origin().ascii_serialization(), url.path().trim_end_matches('/'));
+    let registration = oc_server::service::read_registration(&state.join(filename(channel)));
+    if registration.is_some_and(|r| r.url.trim_end_matches('/') == address) {
+        return Ok(None);
+    }
+    Ok(Some(oc_util::hash::sha256(&address)))
+}
+
 pub fn default_port(channel: &str) -> u16 {
     oc_server::service::default_service_port(channel)
 }
@@ -1091,6 +1104,23 @@ mod tests {
         assert_eq!(issue(all), expected.join("\n"));
         // Unknown keys are ignored, and a whole number with an exponent is an integer.
         assert_eq!(decode_info(r#"{"foo":1,"port":1e3}"#).unwrap().port, Some(1000));
+    }
+
+    /// service-config.test.ts: "keeps the managed service's tab layout and separates remote base paths" (2.6.4).
+    #[test]
+    fn storage_key_keeps_the_managed_layout_and_separates_remote_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let local = "http://127.0.0.1:49374";
+        std::fs::write(state.join(filename("dev")), format!(r#"{{"url":"{local}","pid":1}}"#)).unwrap();
+        assert_eq!(storage_key(state, &format!("{local}/"), "dev").unwrap(), None);
+        let first = storage_key(state, "https://EXAMPLE.com:443/first/", "dev").unwrap();
+        assert!(first.is_some());
+        assert_eq!(storage_key(state, "https://example.com/first", "dev").unwrap(), first);
+        assert_ne!(storage_key(state, "https://example.com/second", "dev").unwrap(), first);
+        assert!(storage_key(state, "http://127.0.0.1:5000", "dev").unwrap().is_some());
+        // `Hash.sha256` of the origin and path.
+        assert_eq!(first.unwrap(), oc_util::hash::sha256("https://example.com/first"));
     }
 
     /// service-config.test.ts: "missing service.json returns an empty config and initializes cleanly on first write".

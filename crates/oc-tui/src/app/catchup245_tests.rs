@@ -209,10 +209,10 @@ fn a_single_line_file_mention_attaches_that_line_only() {
 fn the_picker_opens_on_running_subagents_whatever_else_runs() {
     for scripts in 0..3 {
         for shells in 0..3 {
-            assert_eq!(busy_tab(BusyCounts { scripts, subagents: 1, shells }), "subagents", "{scripts} scripts, {shells} shells");
+            assert_eq!(busy_tab(BusyCounts { scripts, images: 1, videos: 1, subagents: 1, shells }), "subagents", "{scripts} scripts, {shells} shells");
         }
     }
-    assert_eq!(busy_tab(BusyCounts { scripts: 1, subagents: 0, shells: 1 }), "scripts");
+    assert_eq!(busy_tab(BusyCounts { scripts: 1, subagents: 0, shells: 1, ..Default::default() }), "jobs");
 }
 
 // ---- #67779: sessions by ID -----------------------------------------------------------------------------------

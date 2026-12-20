@@ -682,10 +682,23 @@ impl Store {
 
     /// `loadMore`'s cursor: the cursor to the page before the transcript, taken while that page is read (`None` when
     /// none is left or one is already in flight).
+    /// `data.session.message.more`: an older page is left to read, or one is being read.
+    pub fn has_older(&self, sid: &str) -> bool {
+        self.message_cursor.get(sid).is_some_and(|c| c.is_some()) || self.paging.contains_key(sid)
+    }
+
     pub fn take_older_cursor(&mut self, sid: &str) -> Option<String> {
         let cursor = self.message_cursor.get_mut(sid)?.take()?;
         self.paging.insert(sid.to_string(), cursor.clone());
         Some(cursor)
+    }
+
+    /// A page read from `from` failed: its cursor is read again next time, unless a newer read replaced the transcript.
+    pub fn restore_older_cursor(&mut self, sid: &str, from: &str) {
+        if self.paging.get(sid).map(String::as_str) == Some(from) {
+            self.paging.remove(sid);
+            self.message_cursor.insert(sid.to_string(), Some(from.to_string()));
+        }
     }
 
     /// `loadMore`'s publish of the page read from `from` (a cursor [`Store::take_older_cursor`] gave). A page whose

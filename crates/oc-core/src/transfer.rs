@@ -327,8 +327,11 @@ where
             _ => None,
         };
         c.execute(
-            "UPDATE session_v2 SET cost = ?, tokens_input = ?, tokens_output = ?, tokens_reasoning = ?, tokens_cache_read = ?, tokens_cache_write = ?, time_created = ?, time_updated = ?, time_busy = ?, time_idle = ?, time_viewed = ?, idle_outcome = ?, time_archived = ? WHERE id = ?",
+            // The fork the session came from goes with it (2.6.4).
+            "UPDATE session_v2 SET fork_session_id = ?, fork_boundary = ?, cost = ?, tokens_input = ?, tokens_output = ?, tokens_reasoning = ?, tokens_cache_read = ?, tokens_cache_write = ?, time_created = ?, time_updated = ?, time_busy = ?, time_idle = ?, time_viewed = ?, idle_outcome = ?, time_archived = ? WHERE id = ?",
             params![
+                info.fork.as_ref().map(|f| f.session_id.clone()),
+                info.fork.as_ref().map(|f| serde_json::to_string(&f.boundary).unwrap_or_default()),
                 info.cost,
                 info.tokens.input as i64,
                 info.tokens.output as i64,

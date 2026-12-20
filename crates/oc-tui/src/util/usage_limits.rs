@@ -343,7 +343,7 @@ mod tests {
         ModelInfo {
             id: "gpt-5.6-sol".into(),
             provider_id: "opencode".into(),
-            cost: vec![ModelCost { input: 4.0, output: 0.0 }],
+            cost: vec![ModelCost { input: 4.0, output: 0.0, ..Default::default() }],
             limit: Window { context: 1_000_000.0, ..Default::default() },
             ..Default::default()
         }
@@ -380,7 +380,7 @@ mod tests {
         assert!(model_usage(&limits, &ModelInfo { provider_id: "opencode-go".into(), ..sol() }, Some(&go)).is_none());
         let openai = ProviderInfo { id: "openai".into(), ..Default::default() };
         assert!(model_usage(&limits, &ModelInfo { provider_id: "openai".into(), ..sol() }, Some(&openai)).is_none());
-        let free = ModelInfo { cost: vec![ModelCost { input: 0.0, output: 0.0 }], ..sol() };
+        let free = ModelInfo { cost: vec![ModelCost { input: 0.0, output: 0.0, ..Default::default() }], ..sol() };
         assert!(model_usage(&limits, &free, Some(&served())).is_none());
     }
 

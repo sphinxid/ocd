@@ -458,10 +458,23 @@ pub struct TokenStyle {
     pub underline: bool,
 }
 
-/// The paste chip's text (2.3.0): the page color, dark in dark mode and light in light mode. A transparent page
-/// (the system theme) falls back to the selected-row text.
+/// The paste chip's text (2.3.0): the page color, dark in dark mode and light in light mode. A transparent page (the
+/// system theme) has no color of its own to rely on: the terminal's background or text, whichever reads better on
+/// the terminal's yellow, or black or white when neither reads well (2.6.4, #70223).
 pub fn paste_fg(t: &Theme) -> Rgba {
-    if t.background.base.a == 255 { t.background.base } else { t.text.action.primary.focused }
+    if t.background.base.a == 255 { t.background.base } else { readable_on(t.text.feedback.warning.base, &[t.background.base, t.text.base]) }
+}
+
+/// `readableOn`: the candidate that reads best on `background` if it reaches 4.5:1, else black or white (one of
+/// which always does). Candidates are compared and drawn opaque.
+fn readable_on(background: Rgba, candidates: &[Rgba]) -> Rgba {
+    let best = |colors: &[Rgba]| colors.iter().copied().reduce(|best, c| if color::contrast(c, background) > color::contrast(best, background) { c } else { best });
+    let opaque: Vec<Rgba> = candidates.iter().map(|c| Rgba::rgb(c.r, c.g, c.b)).collect();
+    let chosen = best(&opaque).unwrap_or(Rgba::rgb(0, 0, 0));
+    if color::contrast(chosen, background) >= 4.5 {
+        return chosen;
+    }
+    best(&[chosen, Rgba::rgb(0, 0, 0), Rgba::rgb(255, 255, 255)]).unwrap_or(chosen)
 }
 
 /// `generateSyntax` (`theme/src/tui/syntax.ts`).
@@ -762,10 +775,11 @@ mod tests {
                 if mode == Mode::Dark { assert!(fg < bg, "{name} dark") } else { assert!(fg > bg, "{name} light") }
             }
         }
-        // A transparent page keeps the selected-row text.
+        // A transparent page reads the terminal's own colors instead (2.6.4): see `the_system_theme_draws_a_readable_paste_chip`.
         let mut t = opencode(Mode::Dark);
         t.background.base.a = 0;
-        assert_eq!(SyntaxStyle::from_theme(&t).get("extmark.paste").fg, Some(t.text.action.primary.focused));
+        let fg = SyntaxStyle::from_theme(&t).get("extmark.paste").fg.unwrap();
+        assert!(color::contrast(fg, t.text.feedback.warning.base) >= 4.5);
     }
 
     /// `resolve.test.ts` "defaults the text selection to the focused primary action unless a theme sets it" (2.4.3).
