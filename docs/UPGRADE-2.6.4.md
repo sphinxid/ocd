@@ -524,3 +524,46 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   gains `language264_typed_arrays` and `language264_typed_array_boundaries` and is 6 of 6 identical against   the
   2.6.4 binary (the boundaries one in full Code Mode, where `read` is a listed tool). Left:   S13 re-records the Code
   Mode corpora; S22 Bun's ArrayBuffer texts and `BunFile.arrayBuffer()`; S23 typed arrays in   REPL snapshots.
+- **S15** (done): the server's 2.6.4 changes. The eight catalog reads (`/api/config`, `/api/config/shell`,
+  `/api/model`, `/api/provider`, `/api/agent`, `/api/skill`, `/api/project`, `/api/location`) carry a weak ETag of
+  their JSON (`etag.rs`, inside compression; a `HEAD` is hashed as its `GET`), `cache-control: no-cache` and   `Vary:
+  Accept-Encoding, Authorization, X-OpenCode-Directory`, and a matching `If-None-Match` (weak comparison, `*`,
+  lists) gets a bodiless 304. CORS exposes `etag,vary` on every answer, preflights included. `GET /api/event` is
+  gzipped (level 6, flushed per event) only when `Accept-Encoding` names gzip with a non-zero weight, and gets
+  `Vary: Accept-Encoding` either way. The server runs its own hyper accept loop: idle connections stay open 60 s,
+  HTTP/1.1 answers say `Connection: keep-alive` and `Keep-Alive: timeout=60`, HTTP/1.0 is answered `close`, and a
+  compressed API answer is sent in one piece with its length, as upstream sends it. Persistent terminals: a socket
+  sends `{"type":"keepalive"}` after 20 s without output (`write_frames`), a terminal created without a command runs
+  the configured `shell` of its session's location (else the request's), and `@opencode/pty` is 0.6.1 (all eight
+  integrities checked against 2.6.4's `bun.lock`, binary hashes taken from the registry tarballs; the harness installs
+  0.6.1). `job.cancel?quiet=true` cancels without a notice or an outbox row. `session.generate` takes `files` and
+  `skills` (#71141): attachments are read as a prompt's, skills' texts go first, an unknown skill is a 400 on
+  `skills` and an attachment that can't be inlined one on `files` ("Cannot include <name> in a one-shot answer
+  (<mime>).") before any request; `lower::user_content` is shared with prompts. OAuth and command status and OAuth
+  completion no longer look the integration up first (#70997). GUI manifests: the plugin helper takes 2.6.4's
+  `Host.resolve` (`gui` as a Psychoscript `plugin.toml` or a legacy bundle, `guiError`) and ports `loadGui` (legacy
+  `.cjs` warned and dropped, the manifest's real path kept inside the package, a local manifest watched and hashed
+  into the revision, `GuiBundle {directory, manifest, revision, options}`); a plugin with only an invalid GUI entry
+  still loads; `plugin.gui` serves the active plugin's bundle, and a changed GUI revision alone announces
+  `plugin.updated`. The helper is rebuilt from `v2.6.4` with Bun 1.4.4 (2,810,888 bytes, sha256   `4450e18b…f69e33`,
+  the same bytes twice); its tool runtime's `@opencode/codemode` import resolves to Code Mode's   `tool-schema.ts`
+  alone (otherwise Code Mode and psychoscript add 0.7 MiB), plugins get   `experimental.generate.transcription` (its
+  handler is S7's), Promise plugins get `SessionNotFoundError` for a missing session (#70874), and the "Requires the
+  identities flag." texts are   gone. merman (#71250): a horizontal state diagram whose vertical fold fails keeps its
+  horizontal drawing, and layout   failures show the source. Tests ported: `etag.test.ts` and `process.test.ts`
+  (oc-server `api.rs`, `stream.rs` and   `etag.rs` unit tests), `pty-socket.test.ts` (keepalive), `job.test.ts`
+  (quiet), `integration-oauth` statuses,   `session-generate.test.ts` (oc-backend `session_generate.rs`),
+  persistent-PTY shell selection   (`persistent_pty_shell.rs`), `module.test.ts`/`plugin.test.ts`/`host.test.ts` GUI
+  cases (oc-plugin `sidecar.rs`,   oc-backend `plugins.rs`), `markdown.test.ts` state layouts (oc-merman `limits.rs`).
+  Workspace suite: 4,771 passed, 14 ignored and 2 failed: `plugin_instructions`, which expected
+  `Session.NotFoundError` where 2.6.4's Promise adapter now gives a plugin the public `SessionNotFoundError` (#70874,
+  arriving with the rebuilt helper; updated, it passes), and the load-sensitive TUI perf test (passes alone).   Side
+  by side: the new `server264` group is 8 of 8 identical against the 2.6.4 binary (see PARITY.md); its first run
+  differed in a compressed answer's framing (fixed), the HTTP/1.0 status line (hyper's; compared without the
+  protocol) and a race in the job scenario (fixed). Left for later: push's `hasDevices` with an empty first page and a
+  next cursor came with S3's #70271 port; the scan-time plugin entrypoint pass (upstream's `hasGui` and mtimes) has no
+  counterpart in ocd, which loads every discovered directory; `release.yml` still pins 2.5.1, so the `Plugin helper`
+  workflow matches the committed bundle only once S28 moves the pin; an empty 404 of an unknown `/api` route is
+  chunked upstream and `content-length: 0` in ocd (from before 2.6.4); `Session.FolderNotFoundError` and its 400 are
+  S3's, `blob.remove` 409 S20's, the automation PATCH route S2's, nested worktree plugin shadowing (#71382) S4's,
+  `plugin add` replace, service stop wait and the Windows port owner S17's, speech and transcription S7's.
