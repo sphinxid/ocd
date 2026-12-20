@@ -2692,6 +2692,7 @@ dependencies = [
  "hex",
  "html2md",
  "ignore",
+ "image",
  "indexmap",
  "json5",
  "libc",

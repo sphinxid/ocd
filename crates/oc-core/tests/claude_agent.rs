@@ -314,6 +314,7 @@ async fn probe_reports_version_account_and_context_windows() {
         // 2.3.0: earlier thinking is dropped when the prompt or tools change mid-session.
         ("CLAUDE_CODE_POLISHED_DEWDROP", "drop"),
         ("CLAUDE_CODE_ENTRYPOINT", "opencode"),
+        ("CLAUDE_CODE_DISABLE_ARTIFACT", "1"),
         ("CLAUDE_AGENT_SDK_VERSION", "0.3.301"),
         ("CLAUDE_CODE_SDK_READS_SESSION_STATE", "1"),
     ] {

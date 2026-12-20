@@ -134,9 +134,13 @@ async fn plan_mode_is_sent_as_agent_instructions() {
     // "puts a starting agent's instructions in the system prompt"
     let started = app.sessions.create(CreateInput { location: location(), agent: Some("plan".into()), ..Default::default() }).await.unwrap();
     let first = run(started.id.clone(), "First").await;
-    // The `core/agent` source comes last among the instructions, after the environment.
+    // The `core/agent` source comes last among the instructions, after the environment and its temporary directory.
     let prompt = system(&first);
-    assert!(prompt.contains(&format!("</env>\n\n{selected}")), "{prompt}");
+    assert!(prompt.contains(&format!("</env>\n\nPrefer {} over generic", app.global.tmp.display())), "{prompt}");
+    assert!(prompt.contains(&format!("approved for external access.\n\n{selected}")), "{prompt}");
+    // plan.test.ts (2.6.4, #71301)
+    assert!(selected.contains("use the `question` tool when available"));
+    assert!(!selected.contains("directly in the conversation"));
     assert_eq!(conversation(&first), [("user".to_string(), "First".to_string())]);
 
     // "adds instructions before the next prompt when switching in, keeping the system prompt"

@@ -105,9 +105,20 @@ pub struct CompactionSettings {
     pub keep: Option<u64>,
 }
 
+/// The documents a field-merged setting folds (`layers` of `config/plugin/observers.ts`, 2.6.4): an integration's
+/// defaults (the Console's) apply only when no higher layer sets the key; ordinary files still merge field by field.
+fn layers<'a>(entries: &'a [Entry], set: impl Fn(&Info) -> bool) -> impl Iterator<Item = &'a Info> {
+    let last = entries.iter().rposition(|e| e.info().is_some_and(&set));
+    entries.iter().enumerate().filter_map(move |(index, entry)| match entry {
+        Entry::Document { integration: Some(_), .. } if Some(index) != last => None,
+        Entry::Document { info, .. } => Some(info),
+        Entry::Directory { .. } => None,
+    })
+}
+
 pub fn compaction(entries: &[Entry]) -> CompactionSettings {
     let mut out = CompactionSettings::default();
-    for (_, info) in documents(entries) {
+    for info in layers(entries, |i| i.compaction.is_some()) {
         let Some(c) = &info.compaction else { continue };
         if c.auto.is_some() {
             out.auto = c.auto;
@@ -142,7 +153,7 @@ impl Default for ImageSettings {
 
 pub fn media_image(entries: &[Entry]) -> ImageSettings {
     let mut out = ImageSettings::default();
-    for (_, info) in documents(entries) {
+    for info in layers(entries, |i| i.media.is_some()) {
         let Some(c) = info.media.as_ref().and_then(|m| m.image.as_ref()) else { continue };
         if let Some(v) = c.auto_resize {
             out.auto_resize = v;

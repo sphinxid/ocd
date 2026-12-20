@@ -707,7 +707,7 @@ pub fn persist(bus: &Bus, project: &Resolved) -> anyhow::Result<()> {
     {
         bus.publish("project.updated", info, None);
     }
-    crate::project_icon::spawn_refresh(bus, &project.id);
+    crate::project_icon::spawn_refresh(bus, &project.id, &project.directory);
     let Some(vcs) = &project.vcs else { return Ok(()) };
     let mut directories: Vec<(PathBuf, Option<&str>)> = vec![(project.canonical.clone(), None)];
     if project.directory != project.canonical {

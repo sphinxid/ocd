@@ -517,6 +517,28 @@ fn strips_mdm_payload_metadata_from_managed_preferences() {
     assert_eq!(serde_json::from_str::<serde_json::Value>(&stripped).unwrap(), json!({ "share": "disabled" }));
 }
 
+// config.test.ts (2.6.4, #69529): the Windows Group Policy key's `Config` string is a managed document. The host's
+// registry is never read here: the value is handed in as the reader would return it.
+#[test]
+fn reads_managed_config_from_the_policy_registry_value() {
+    use oc_config::load::{References, load_registry};
+    assert_eq!(oc_config::host::REGISTRY_KEY, "HKLM\\SOFTWARE\\Policies\\opencode");
+    let references = References::default();
+    let entries = load_registry(Ok(Some("{\r\n  \"share\": \"disabled\"\r\n}".into())), &references);
+    let [Entry::Document { path: None, info, .. }] = &entries[..] else { panic!("{entries:?}") };
+    assert_eq!(serde_json::to_value(&info.share).unwrap(), json!("disabled"));
+    // No value, a failed read and a value that isn't config give nothing.
+    assert!(load_registry(Ok(None), &references).is_empty());
+    assert!(load_registry(Err("RegGetValueW failed with status 5".into()), &references).is_empty());
+    assert!(load_registry(Ok(Some("not json".into())), &references).is_empty());
+    // Group Policy is platform discovery: only on Windows, and never with a custom system directory or `system: false`.
+    let tmp = Tmp::new();
+    let dir = tmp.mkdir("project");
+    let custom = Options { system: oc_config::discovery::System::Path(tmp.path().join("system")), ..Options::default() };
+    assert!(!discover(&tmp.path().join("global"), &tmp.path().join("home"), &dir, &custom).registry);
+    assert!(!discover(&tmp.path().join("global"), &tmp.path().join("home"), &dir, &Options::default()).registry);
+}
+
 #[test]
 fn global_directory_as_location_skips_the_walk() {
     let tmp = Tmp::new();
@@ -557,6 +579,7 @@ fn watch_sources() -> (PathBuf, PathBuf, Sources) {
     let sources = Sources {
         system: None,
         preferences: None,
+        registry: false,
         global: None,
         explicit: None,
         direct: vec![project.join("opencode.json"), project.join("opencode.jsonc")],
@@ -957,6 +980,79 @@ fn plugin_directory_discovery_and_operations() {
     ]));
     let bad = vec![Entry::Document { integration: None, path: None, info: Info::from_value(&json!({ "plugins": ["-"] })).unwrap(), wellknown: None }];
     assert_eq!(sources::plugin_operations(&bad, tmp.path()).unwrap_err(), "Plugin remove operation requires a target");
+}
+
+// supervisor-reload.test.ts (2.6.4, #71382) "prefers nested git worktree plugins without shadowing unrelated or
+// ineligible canonical plugins", at the operations the location's config yields.
+#[test]
+fn a_nested_git_worktree_plugin_shadows_the_canonical_copy() {
+    let tmp = Tmp::new();
+    let plugin = "export default {}\n";
+    tmp.write(".opencode/plugin/demo.ts", plugin);
+    tmp.write("repo/.opencode/plugin/demo.ts", plugin);
+    tmp.write("repo/.opencode/plugin/only-canonical.ts", plugin);
+    tmp.write("repo/.opencode/plugins/empty-pkg/index.ts", plugin);
+    tmp.write("repo/.opencode/plugins/tui-pkg/index.ts", plugin);
+    tmp.write("repo/explicit-plugin/index.ts", plugin);
+    let doc_path = tmp.write("repo/.opencode/opencode.json", r#"{ "plugins": ["../explicit-plugin"] }"#);
+    tmp.write("repo/sessions/dev/.opencode/plugin/demo.ts", plugin);
+    tmp.mkdir("repo/sessions/dev/.opencode/plugins/empty-pkg");
+    tmp.write(
+        "repo/sessions/dev/.opencode/plugins/tui-pkg/package.json",
+        r#"{ "name": "tui-pkg", "type": "module", "exports": { "./tui": "./tui.js" } }"#,
+    );
+    tmp.write("repo/sessions/dev/.opencode/plugins/tui-pkg/tui.js", plugin);
+    tmp.write("repo/sessions/dev/sub/.opencode/plugin/demo.ts", plugin);
+    let repo = tmp.path().join("repo");
+    let worktree = repo.join("sessions/dev");
+    let sub = worktree.join("sub");
+    let doc = Entry::Document {
+        integration: None,
+        path: Some(doc_path),
+        info: Info::from_value(&json!({ "plugins": ["../explicit-plugin"] })).unwrap(),
+        wellknown: None,
+    };
+    // Farthest first, as discovery orders them.
+    let entries = vec![
+        Entry::Directory { path: tmp.path().join(".opencode") },
+        Entry::Directory { path: repo.join(".opencode") },
+        doc,
+        Entry::Directory { path: worktree.join(".opencode") },
+        Entry::Directory { path: sub.join(".opencode") },
+    ];
+    let targets = |worktree: Option<sources::GitWorktree>| -> Vec<String> {
+        sources::plugin_operations_in(&entries, &sub, worktree)
+            .unwrap()
+            .into_iter()
+            .map(|op| match op {
+                sources::PluginOperation::Add { target, .. } => target,
+                sources::PluginOperation::Remove { target } => format!("-{target}"),
+            })
+            .collect()
+    };
+    let at = |p: PathBuf| p.to_string_lossy().to_string();
+    let all = targets(None);
+    assert!(all.contains(&at(repo.join(".opencode/plugin/demo.ts"))));
+    let nested = targets(Some(sources::GitWorktree { canonical: &repo, directory: &worktree }));
+    assert_eq!(
+        nested,
+        [
+            at(tmp.path().join(".opencode/plugin/demo.ts")),
+            at(repo.join(".opencode/plugin/only-canonical.ts")),
+            at(repo.join(".opencode/plugins/empty-pkg")),
+            at(repo.join(".opencode/plugins/tui-pkg")),
+            at(worktree.join(".opencode/plugin/demo.ts")),
+            at(worktree.join(".opencode/plugins/empty-pkg")),
+            at(worktree.join(".opencode/plugins/tui-pkg")),
+            at(sub.join(".opencode/plugin/demo.ts")),
+            at(repo.join("explicit-plugin")),
+        ]
+    );
+    assert_eq!(all.len(), nested.len() + 1);
+    // The canonical checkout itself, and a worktree outside it, shadow nothing.
+    assert_eq!(targets(Some(sources::GitWorktree { canonical: &repo, directory: &repo })), all);
+    let outside = tmp.mkdir("elsewhere");
+    assert_eq!(targets(Some(sources::GitWorktree { canonical: &repo, directory: &outside })), all);
 }
 
 // --- Folds ------------------------------------------------------------------------------------------

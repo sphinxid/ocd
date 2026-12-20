@@ -210,8 +210,27 @@ pub fn js_platform() -> &'static str {
     }
 }
 
-pub fn environment_source(directory: &str, project_directory: &str, is_git: bool, tmp: &str) -> Source {
-    environment_source_at(None, directory, project_directory, is_git, tmp)
+pub fn environment_source(directory: &str, project_directory: &str, is_git: bool) -> Source {
+    environment_source_at(None, directory, project_directory, is_git)
+}
+
+fn prefer_temporary(path: &str) -> String {
+    format!("Prefer {path} over generic system temporary directories such as /tmp; it is pre-created and approved for external access.")
+}
+
+/// `core/temp-dir` (2.6.4, #72317): the server's temporary directory, out of the environment block so a session
+/// whose cwd moves to a paired machine is told it no longer applies.
+pub fn temp_dir_source(cwd: Option<&Cwd>, tmp: &str) -> Source {
+    let read = if cwd.is_some_and(|c| c.machine.is_some()) { Read::Removed } else { Read::Value(Value::String(tmp.to_string())) };
+    Source {
+        key: "core/temp-dir".into(),
+        read,
+        initial: Box::new(|v| Some(prefer_temporary(v.as_str()?))),
+        changed: Box::new(|_, v| Some(prefer_temporary(v.as_str()?))),
+        removed: Box::new(|p| {
+            Some(format!("The server temporary directory {} no longer applies while running on another machine.", p.as_str()?))
+        }),
+    }
 }
 
 /// A session's working directory as the model writes it (`InstructionBuiltIns.Cwd`): a path here, or `machine:/path`
@@ -225,8 +244,7 @@ pub struct Cwd {
 /// [`environment_source`] with the session's working directory, when it set one (2.4.5): a cwd on a paired machine
 /// is a different computer, so this server's workspace, repository and platform are left out rather than claimed
 /// for it.
-pub fn environment_source_at(cwd: Option<&Cwd>, directory: &str, project_directory: &str, is_git: bool, tmp: &str) -> Source {
-    let prefer = format!("  Prefer {tmp} over generic system temporary directories such as /tmp; it is pre-created and approved for external access.");
+pub fn environment_source_at(cwd: Option<&Cwd>, directory: &str, project_directory: &str, is_git: bool) -> Source {
     let lines: Vec<String> = match cwd {
         Some(Cwd { path, machine: Some(machine) }) => vec![
             format!("  Working directory: {path}"),
@@ -234,14 +252,13 @@ pub fn environment_source_at(cwd: Option<&Cwd>, directory: &str, project_directo
             format!("  Commands and relative paths run on {machine}, not on this server."),
         ],
         Some(Cwd { path, machine: None }) if path != directory => {
-            vec![format!("  Working directory: {path}"), format!("  Platform: {}", js_platform()), prefer]
+            vec![format!("  Working directory: {path}"), format!("  Platform: {}", js_platform())]
         }
         _ => vec![
             format!("  Working directory: {directory}"),
             format!("  Workspace root folder: {project_directory}"),
             format!("  Is directory a git repo: {}", if is_git { "yes" } else { "no" }),
             format!("  Platform: {}", js_platform()),
-            prefer,
         ],
     };
     let env = std::iter::once("<env>".to_string()).chain(lines).chain(std::iter::once("</env>".to_string())).collect::<Vec<_>>().join("\n");
@@ -536,6 +553,7 @@ pub fn agent_source(agent: &crate::agent::Agent) -> Source {
         }
     };
     let field = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_string);
+    let agent_id = agent.id.to_string();
     Source {
         key: "core/agent".into(),
         read,
@@ -549,7 +567,9 @@ pub fn agent_source(agent: &crate::agent::Agent) -> Source {
             }
             field(c, "changed")
         }),
-        removed: Box::new(move |p| field(p, "inactive")),
+        // An agent can lose its instructions while still selected, such as when config defines it without the plugin
+        // that adds them. It hasn't been left, so the model isn't told it has (2.6.4, #69617).
+        removed: Box::new(move |p| if field(p, "id").as_deref() == Some(agent_id.as_str()) { None } else { field(p, "inactive") }),
     }
 }
 
@@ -705,24 +725,60 @@ mod tests {
         assert_eq!((one.removed)(&Value::Null).unwrap(), "The previous working directory instructions no longer apply.");
     }
 
-    // builtins.test.ts (2.4.5): the environment block for a cwd on this server and on a paired machine.
+    // builtins.test.ts (2.4.5, 2.6.4): the environment block for a cwd on this server and on a paired machine; the
+    // temporary directory is its own source (#72317).
     #[test]
     fn the_environment_block_follows_the_session_cwd() {
         let block = |cwd: Option<Cwd>| {
-            let source = environment_source_at(cwd.as_ref(), "/work", "/work", true, "/tmp/oc");
+            let source = environment_source_at(cwd.as_ref(), "/work", "/work", true);
             rendered(&source).unwrap().1
         };
-        let prefer = "  Prefer /tmp/oc over generic system temporary directories such as /tmp; it is pre-created and approved for external access.";
         let full = block(None);
-        assert!(full.contains("  Workspace root folder: /work\n  Is directory a git repo: yes"));
+        assert_eq!(
+            full,
+            format!("Here is some useful information about the environment you are running in:\n<env>\n  Working directory: /work\n  Workspace root folder: /work\n  Is directory a git repo: yes\n  Platform: {}\n</env>", js_platform())
+        );
         assert_eq!(block(Some(Cwd { path: "/work".into(), machine: None })), full);
         assert_eq!(
             block(Some(Cwd { path: "/elsewhere".into(), machine: None })),
-            format!("Here is some useful information about the environment you are running in:\n<env>\n  Working directory: /elsewhere\n  Platform: {}\n{prefer}\n</env>", js_platform())
+            format!("Here is some useful information about the environment you are running in:\n<env>\n  Working directory: /elsewhere\n  Platform: {}\n</env>", js_platform())
         );
         assert_eq!(
             block(Some(Cwd { path: "gpu:/srv".into(), machine: Some("gpu".into()) })),
             "Here is some useful information about the environment you are running in:\n<env>\n  Working directory: gpu:/srv\n  Machine: gpu\n  Commands and relative paths run on gpu, not on this server.\n</env>"
+        );
+        let local = temp_dir_source(None, "/tmp/oc");
+        let (value, text) = rendered(&local).unwrap();
+        assert_eq!(value, Value::String("/tmp/oc".into()));
+        assert_eq!(
+            text,
+            "Prefer /tmp/oc over generic system temporary directories such as /tmp; it is pre-created and approved for external access."
+        );
+        let elsewhere = Cwd { path: "/elsewhere".into(), machine: None };
+        assert!(rendered(&temp_dir_source(Some(&elsewhere), "/tmp/oc")).is_some());
+    }
+
+    // builtins.test.ts (2.6.4) "omits and removes the server temporary directory when running on a paired machine".
+    #[test]
+    fn the_temporary_directory_is_removed_on_a_paired_machine() {
+        let gpu = Cwd { path: "gpu:/work/app".into(), machine: Some("gpu".into()) };
+        let remote = temp_dir_source(Some(&gpu), "/tmp/oc");
+        assert!(matches!(remote.read, Read::Removed));
+        assert!(diff(&[temp_dir_source(Some(&gpu), "/tmp/oc")], None).unwrap().delta.is_empty());
+        let local = temp_dir_source(None, "/tmp/oc");
+        let value = Value::String("/tmp/oc".into());
+        assert_eq!(
+            (remote.removed)(&value).unwrap(),
+            "The server temporary directory /tmp/oc no longer applies while running on another machine."
+        );
+        let stored: Map<String, Value> = [("core/temp-dir".to_string(), value.clone())].into_iter().collect();
+        assert_eq!(
+            render_update(&[remote], &stored, &[("core/temp-dir".to_string(), None)]),
+            "The server temporary directory /tmp/oc no longer applies while running on another machine."
+        );
+        assert_eq!(
+            render_update(&[local], &Map::new(), &[("core/temp-dir".to_string(), Some(value))]),
+            "Prefer /tmp/oc over generic system temporary directories such as /tmp; it is pre-created and approved for external access."
         );
     }
 
@@ -779,8 +835,14 @@ mod tests {
         let entered = "You are the Plan agent. Follow these instructions while you are the Plan agent:\n\nPlan rules";
         let left = "You are no longer the Plan agent. Stop following the instructions you were given as the Plan agent. Keep following anything the user asked for.";
         assert_eq!((source.initial)(&value(&plan)).unwrap(), entered);
-        assert_eq!((source.removed)(&value(&plan)).unwrap(), left);
-        assert!(matches!(agent_source(&agent("build", "Build", None)).read, Read::Removed));
+        let build = agent_source(&agent("build", "Build", None));
+        assert!(matches!(build.read, Read::Removed));
+        assert_eq!((build.removed)(&value(&plan)).unwrap(), left);
+        // session-runner.test.ts (2.6.4, #69617) "does not tell the model it left an agent that is still selected":
+        // the plan agent losing its instructions while selected sends nothing.
+        let bare_plan = agent_source(&agent("plan", "Plan", None));
+        assert!(matches!(bare_plan.read, Read::Removed));
+        assert_eq!((bare_plan.removed)(&value(&plan)), None);
         // The same agent's text unchanged is no update; a changed one replaces it.
         assert_eq!((source.changed)(&value(&plan), &value(&plan)), None);
         let edited = agent("plan", "Plan", Some(Instructions::Text("New plan rules".into())));
@@ -798,7 +860,7 @@ mod tests {
         };
         assert_eq!((source.initial)(&value(&own("Left Plan mode"))).unwrap(), "Plan rules");
         assert_eq!((source.changed)(&value(&own("Left Plan mode")), &value(&own("You have left Plan mode"))), None);
-        assert_eq!((source.removed)(&value(&own("You have left Plan mode"))).unwrap(), "You have left Plan mode");
+        assert_eq!((build.removed)(&value(&own("You have left Plan mode"))).unwrap(), "You have left Plan mode");
     }
 
     #[test]

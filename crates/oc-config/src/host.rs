@@ -25,6 +25,63 @@ fn read_windows_directory() -> Option<String> {
     None
 }
 
+/// Windows Group Policy key whose `Config` string value holds managed config; only administrators can write HKLM
+/// (`ConfigDiscovery.registryKey`, 2.6.4 #69529).
+pub const REGISTRY_KEY: &str = "HKLM\\SOFTWARE\\Policies\\opencode";
+
+/// The `Config` string of `HKLM\SOFTWARE\Policies\opencode` in the 64-bit registry view, or `None` when it isn't
+/// set (`ConfigHost.registryConfig` of the Bun build, which reads it through advapi32 as this does). Nothing outside
+/// Windows has the key.
+pub fn registry_config() -> Result<Option<String>, String> {
+    read_registry_config()
+}
+
+#[cfg(windows)]
+fn read_registry_config() -> Result<Option<String>, String> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY, RegGetValueW};
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let key = wide("SOFTWARE\\Policies\\opencode");
+    let value = wide("Config");
+    let flags = RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY;
+    let mut size: u32 = 0;
+    // SAFETY: the key and value names are NUL-terminated UTF-16; a null data pointer asks for the size only.
+    let status = unsafe {
+        RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), value.as_ptr(), flags, std::ptr::null_mut(), std::ptr::null_mut(), &mut size)
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if status != ERROR_SUCCESS {
+        return Err(format!("RegGetValueW failed with status {status}"));
+    }
+    let mut data = vec![0u16; (size as usize).div_ceil(2)];
+    let mut read_size = (data.len() * 2) as u32;
+    // SAFETY: `data` holds `read_size` bytes.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            flags,
+            std::ptr::null_mut(),
+            data.as_mut_ptr().cast(),
+            &mut read_size,
+        )
+    };
+    if read != ERROR_SUCCESS {
+        return Err(format!("RegGetValueW failed with status {read}"));
+    }
+    data.truncate((read_size as usize) / 2);
+    let text = String::from_utf16_lossy(&data);
+    Ok(Some(text.strip_suffix('\0').unwrap_or(&text).to_string()))
+}
+
+#[cfg(not(windows))]
+fn read_registry_config() -> Result<Option<String>, String> {
+    Ok(None)
+}
+
 /// The effective user's account name from the user database (`getpwuid(geteuid())`), never `$USER`; empty when the
 /// database has no entry. Only macOS reads it, for the per-user managed preferences.
 pub fn user_name() -> String {

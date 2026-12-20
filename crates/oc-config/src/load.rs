@@ -193,6 +193,33 @@ async fn load_preferences_with(plist: &Path, references: &References) -> Vec<Ent
         .collect()
 }
 
+/// `Config.loadRegistry` (2.6.4, #69529): the `Config` string of the Windows Group Policy key
+/// (`HKLM\SOFTWARE\Policies\opencode`), substituted with `{file:}` paths relative to the system directory. A read
+/// that fails is logged and skipped.
+pub fn load_registry(value: Result<Option<String>, String>, references: &References) -> Vec<Entry> {
+    let source = crate::host::REGISTRY_KEY;
+    let value = match value {
+        Ok(Some(value)) => value,
+        Ok(None) => return vec![],
+        Err(error) => {
+            tracing::warn!(source = %source, error = %error, "failed to read managed registry config");
+            return vec![];
+        }
+    };
+    let dir = crate::discovery::system_directory(std::env::consts::OS, crate::host::windows_directory);
+    let text = oc_util::variable::substitute(oc_util::variable::Input {
+        text: &value,
+        dir: &dir,
+        source,
+        env: None,
+        references: Some(references),
+    });
+    parse_info(&text, source)
+        .map(|info| Entry::Document { path: None, info, integration: None, wellknown: None })
+        .into_iter()
+        .collect()
+}
+
 /// Inline content (`OPENCODE_CONFIG_CONTENT`) document; `{file:}` base dir = location directory.
 pub fn load_content(content: &str, directory: &Path) -> Result<Option<Entry>, LoadError> {
     load_content_with(content, directory, &References::default())
@@ -338,7 +365,7 @@ impl Loader {
     /// [`Loader::load_with`] that also returns the sources it used: `sources` plus the project overlay dir, when
     /// `project_overlay` is on.
     pub async fn load_effective(&self, sources: &Sources, references: &References) -> Result<(Vec<Entry>, Sources), LoadError> {
-        // Managed settings load last so they override everything, and MDM preferences outrank the
+        // Managed settings load last so they override everything, and MDM preferences and Group Policy outrank the
         // system directory as in V1. Policies evaluate in reverse load order, so managed policies split
         // off and load first to keep final file-based authority.
         let mut managed = match sources.system.as_ref().filter(|s| s.present) {
@@ -347,6 +374,11 @@ impl Loader {
         };
         if let Some(plist) = &sources.preferences {
             managed.extend(load_preferences_with(plist, references).await);
+        }
+        // Group Policy outranks the system directory too (2.6.4).
+        if sources.registry {
+            let value = tokio::task::spawn_blocking(crate::host::registry_config).await.unwrap_or_else(|e| Err(e.to_string()));
+            managed.extend(load_registry(value, references));
         }
         let mut managed_policies: Vec<Entry> = managed
             .iter()

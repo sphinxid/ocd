@@ -147,8 +147,10 @@ pub fn start_models_refresh(engine: &Arc<Engine>) {
     });
 }
 
-/// Start the hourly project archive sweep (`Project.sweepNode`): once at startup, then an hour after each run.
+/// Start the hourly project archive sweep (`Project.sweepNode`): once at startup, then an hour after each run. At
+/// startup it also discovers every project's icon again once per discovery version (`ProjectIcon.refreshStale`).
 fn start_project_sweep(engine: &Arc<Engine>) {
+    oc_core::project_icon::spawn_refresh_stale(&engine.app.bus);
     let engine = Arc::downgrade(engine);
     tokio::spawn(async move {
         loop {

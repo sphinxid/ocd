@@ -17,6 +17,37 @@ pub struct ConfigWatch {
     active: HashMap<String, WatchTarget>,
     /// Each planned target with its real path, and the paths whose changes feed the config.
     filter: Arc<parking_lot::RwLock<(Vec<(WatchTarget, PathBuf)>, Inputs)>>,
+    /// The identity a directory root had when it was watched, so a root deleted and created again is watched again
+    /// (2.6.4, #72755).
+    identities: HashMap<String, String>,
+}
+
+/// `Watcher.directoryIdentity` (2.6.4): a directory root's filesystem identity (device, inode, birth time and real
+/// path), so a root deleted and created again is told apart from the one watched. `None` when it can't be read.
+pub fn directory_identity(target: &Path) -> Option<String> {
+    let info = std::fs::metadata(target).ok()?;
+    let real = oc_util::fs::canonicalize(target).ok()?;
+    let real = real.display();
+    let birth = info
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .filter(|n| *n > 0)
+        .map(|n| n.to_string())
+        .unwrap_or_default();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if info.ino() != 0 {
+            return Some(if birth.is_empty() {
+                format!("{}:{}:{real}", info.dev(), info.ino())
+            } else {
+                format!("{}:{}:{birth}:{real}", info.dev(), info.ino())
+            });
+        }
+    }
+    (!birth.is_empty()).then(|| format!("birth:{birth}:{real}"))
 }
 
 /// `FSUtil.ignoreGlobs`: a path inside an ignored directory (`node_modules`, `.git`, `.venv`, `venv`,
@@ -74,7 +105,7 @@ impl ConfigWatch {
                 let _ = changes.send(());
             }
         })?;
-        Ok(ConfigWatch { watcher, active: HashMap::new(), filter })
+        Ok(ConfigWatch { watcher, active: HashMap::new(), filter, identities: HashMap::new() })
     }
 
     /// Reconcile watches (keys = JSON of target; removed when no longer planned), and the config inputs of the
@@ -83,13 +114,25 @@ impl ConfigWatch {
         let keys: HashMap<String, &WatchTarget> = plan.iter().map(|t| (t.key(), t)).collect();
         let stale: Vec<String> = self.active.keys().filter(|k| !keys.contains_key(*k)).cloned().collect();
         for key in stale {
+            self.identities.remove(&key);
             if let Some(target) = self.active.remove(&key) {
                 let _ = self.watcher.unwatch(target.path());
             }
         }
         for (key, target) in keys {
+            let identity = match target {
+                WatchTarget::Directory { path, .. } => directory_identity(path),
+                WatchTarget::Entries { .. } => None,
+            };
             if self.active.contains_key(&key) {
-                continue;
+                // A root replaced since it was watched: drop the old watch before watching it again.
+                let replaced = matches!((self.identities.get(&key), &identity), (Some(previous), Some(current)) if previous != current);
+                if !replaced {
+                    continue;
+                }
+                let _ = self.watcher.unwatch(target.path());
+                self.active.remove(&key);
+                self.identities.remove(&key);
             }
             let mode = match target {
                 WatchTarget::Directory { .. } => RecursiveMode::Recursive,
@@ -97,6 +140,9 @@ impl ConfigWatch {
             };
             match self.watcher.watch(target.path(), mode) {
                 Ok(()) => {
+                    if let Some(identity) = identity {
+                        self.identities.insert(key.clone(), identity);
+                    }
                     self.active.insert(key, target.clone());
                 }
                 Err(error) => tracing::debug!(path = %target.path().display(), error = %error, "config watch failed"),
@@ -108,6 +154,11 @@ impl ConfigWatch {
             (t, real)
         });
         *self.filter.write() = (targets.collect(), inputs);
+    }
+
+    /// Drops every watch: a local location whose directory is gone watches nothing (2.6.4, #72721).
+    pub fn clear(&mut self) {
+        self.reconcile(Vec::new(), Inputs::default());
     }
 
     pub fn paths(&self) -> Vec<PathBuf> {
@@ -178,4 +229,45 @@ mod tests {
         assert!(reports(&entries, Path::new("/p/.claude")));
         assert!(!reports(&entries, Path::new("/p/src/main.rs")));
     }
+
+    /// watcher.test.ts (2.6.4, #72721 #72755): a directory root deleted and created again has a new identity, and the
+    /// next reconcile watches it again instead of keeping the dead watch; clearing drops every watch.
+    #[tokio::test]
+    async fn rewatches_a_replaced_root_and_clears() {
+        use oc_config::discovery::{ProjectRoot, Sources};
+        let base = std::env::temp_dir().join(format!("oc-config-watch-{}", uuid::Uuid::new_v4()));
+        let root = base.join(".opencode");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = oc_util::fs::canonicalize(&root).unwrap();
+        let sources = Sources { project: vec![ProjectRoot { path: root.clone(), present: true }], ..Default::default() };
+        let inputs = oc_config::discovery::inputs(&sources, &Default::default());
+        let plan = vec![WatchTarget::Directory { path: root.clone(), kind: DirectoryKind::Directory, ignore: vec![] }];
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut watch = ConfigWatch::new(tx).unwrap();
+        watch.reconcile(plan.clone(), inputs.clone());
+        let first = directory_identity(&root).unwrap();
+        assert_eq!(watch.paths(), vec![root.clone()]);
+        async fn changed(rx: &mut mpsc::UnboundedReceiver<()>) -> bool {
+            tokio::time::timeout(Duration::from_secs(20), rx.recv()).await.is_ok()
+        }
+        std::fs::write(root.join("opencode.json"), "{}").unwrap();
+        assert!(changed(&mut rx).await);
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while rx.try_recv().is_ok() {}
+        let second = directory_identity(&root).unwrap();
+        // Inodes can be reused at once; the birth time or the inode tells them apart where the platform gives one.
+        if first != second {
+            watch.reconcile(plan.clone(), inputs.clone());
+            assert_eq!(watch.paths(), vec![root.clone()]);
+            std::fs::write(root.join("opencode.json"), "{\"share\": \"disabled\"}").unwrap();
+            assert!(changed(&mut rx).await, "the replaced root is watched again");
+        }
+        watch.clear();
+        assert!(watch.paths().is_empty());
+        assert!(directory_identity(&base.join("missing")).is_none());
+        std::fs::remove_dir_all(&base).ok();
+    }
 }
+

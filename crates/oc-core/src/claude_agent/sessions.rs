@@ -24,7 +24,7 @@ pub const IDLE: Duration = Duration::from_millis(5 * 60_000);
 const START: Duration = Duration::from_secs(60);
 
 /// Claude Code features that duplicate opencode's. opencode's version wins.
-pub const ISOLATION_ENV: [(&str, &str); 11] = [
+pub const ISOLATION_ENV: [(&str, &str); 12] = [
     ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"),
     ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
     ("DISABLE_AUTO_COMPACT", "1"),
@@ -41,6 +41,9 @@ pub const ISOLATION_ENV: [(&str, &str); 11] = [
     // The SDK's default `sdk-ts` label uses the 5-hour plan limit about 1.8x faster (2.4.1). It replaces any label
     // inherited from the shell.
     ("CLAUDE_CODE_ENTRYPOINT", "opencode"),
+    // The agent CLI turns its scratchpad off only for sdk-* entrypoints, so the label above turns it back on; it is
+    // turned off here so the model follows OpenCode's temporary directory instruction instead (2.6.4).
+    ("CLAUDE_CODE_DISABLE_ARTIFACT", "1"),
 ];
 
 /// Removed from the environment: `CLAUDE_CODE_SIMPLE` skips OAuth, `CLAUDE_CODE_EFFORT_LEVEL` would

@@ -81,7 +81,8 @@ pub async fn run(global: &Global, input: &Input) -> anyhow::Result<i32> {
             if e.is_transport() { anyhow::anyhow!("Could not reach server at {url}") } else { e.into() }
         };
         let range = stats_range(days, year, all, Local::now());
-        let project = input.str("project");
+        // An empty `--project` is no filter (2.6.4, #71304).
+        let project = input.str("project").filter(|p| !p.is_empty());
         let project_id = match project.as_deref() {
             Some(".") => client
                 .call("location.get", Req::new().location(&cwd()).timeout(Duration::from_secs(30)))

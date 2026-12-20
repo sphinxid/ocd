@@ -3,7 +3,7 @@
 //! (`config/plugin/skill.ts`, `skill-file.ts`, `compatibility.ts`) and plugin directories
 //! (`plugin/source-directory.ts`, `config/plugin/source.ts`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
@@ -542,11 +542,32 @@ pub fn parse_plugin(input: &Plugin) -> Result<PluginOperation, String> {
 /// directory or the location directory). Absolute targets that are files are skipped with
 /// `"configured plugin path must be a directory"`. Entrypoint/mtime resolution is left to core.
 pub fn plugin_operations(entries: &[Entry], location: &Path) -> Result<Vec<PluginOperation>, String> {
-    let mut out: Vec<PluginOperation> = entries
+    plugin_operations_in(entries, location, None)
+}
+
+/// A Git worktree's own directory and its canonical checkout (`location.project.directory` and `.canonical`).
+#[derive(Debug, Clone, Copy)]
+pub struct GitWorktree<'a> {
+    pub canonical: &'a Path,
+    pub directory: &'a Path,
+}
+
+/// [`plugin_operations`] for a location in a Git worktree: a worktree nested inside its canonical checkout inherits
+/// the canonical `.opencode` root as an ancestor, so a canonical directory plugin shadowed at the same relative path
+/// by an eligible plugin of the worktree's own `.opencode` is dropped (2.6.4, #71382).
+pub fn plugin_operations_in(entries: &[Entry], location: &Path, worktree: Option<GitWorktree>) -> Result<Vec<PluginOperation>, String> {
+    let discovered: Vec<(PathBuf, PathBuf)> = entries
         .iter()
         .filter_map(Entry::directory)
-        .flat_map(|d| discover_plugin_directory(d))
-        .map(|t| PluginOperation::Add { target: t.to_string_lossy().to_string(), options: Map::new() })
+        .flat_map(|d| discover_plugin_directory(d).into_iter().map(move |t| (d.to_path_buf(), t)))
+        .collect();
+    let discovered = match worktree {
+        Some(worktree) => shadow_nested_worktree(discovered, worktree),
+        None => discovered,
+    };
+    let mut out: Vec<PluginOperation> = discovered
+        .into_iter()
+        .map(|(_, t)| PluginOperation::Add { target: t.to_string_lossy().to_string(), options: Map::new() })
         .collect();
     for entry in entries {
         let Entry::Document { path, info, .. } = entry else { continue };
@@ -580,4 +601,120 @@ pub fn plugin_operations(entries: &[Entry], location: &Path) -> Result<Vec<Plugi
         }
     }
     Ok(out)
+}
+
+/// `comparablePathKey`: forward slashes and no trailing slash, Windows drive and UNC paths without case.
+fn comparable_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let windows = raw.as_bytes().get(1) == Some(&b':') || raw.starts_with("\\\\");
+    let value = if windows { raw.replace('\\', "/") } else { raw.into_owned() };
+    let trimmed = value.trim_end_matches('/');
+    let key = if trimmed.is_empty() && value.starts_with('/') {
+        "/".to_string()
+    } else if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' && trimmed.as_bytes()[0].is_ascii_alphabetic() {
+        format!("{trimmed}/")
+    } else {
+        trimmed.to_string()
+    };
+    let drive = key.len() >= 3 && key.as_bytes()[0].is_ascii_alphabetic() && &key[1..3] == ":/";
+    if drive || key.starts_with("//") { key.to_lowercase() } else { key }
+}
+
+/// `containsDirectory`: `child` is `parent` or inside it.
+fn contains_directory(parent: &Path, child: &Path) -> bool {
+    let root = comparable_path_key(parent);
+    let target = comparable_path_key(child);
+    target == root || target.starts_with(&if root.ends_with('/') { root.clone() } else { format!("{root}/") })
+}
+
+fn same_directory(a: &Path, b: &Path) -> bool {
+    contains_directory(a, b) && contains_directory(b, a)
+}
+
+fn real(path: &Path) -> PathBuf {
+    oc_util::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// `ConfigPluginSource.shadowNestedWorktree` over the discovered `(root, target)` pairs.
+fn shadow_nested_worktree(items: Vec<(PathBuf, PathBuf)>, worktree: GitWorktree) -> Vec<(PathBuf, PathBuf)> {
+    if worktree.canonical == worktree.directory {
+        return items;
+    }
+    let canonical = real(worktree.canonical);
+    let directory = real(worktree.directory);
+    if same_directory(&canonical, &directory) || !contains_directory(&canonical, &directory) {
+        return items;
+    }
+    let mut roots: HashMap<PathBuf, PathBuf> = HashMap::new();
+    for (root, _) in &items {
+        if root.file_name().is_some_and(|n| n == ".opencode") && !roots.contains_key(root) {
+            roots.insert(root.clone(), real(root.parent().unwrap_or(root)));
+        }
+    }
+    let relative = |root: &Path, target: &Path| target.strip_prefix(root).map(Path::to_path_buf).unwrap_or_else(|_| target.to_path_buf());
+    // Only a plugin the worktree would load shadows the canonical copy: an empty directory or a package with no
+    // server or GUI part does not.
+    let shadowed: HashSet<PathBuf> = items
+        .iter()
+        .filter(|(root, target)| roots.get(root).is_some_and(|parent| same_directory(parent, &directory)) && eligible_plugin(target))
+        .map(|(root, target)| relative(root, target))
+        .collect();
+    items
+        .into_iter()
+        .filter(|(root, target)| match roots.get(root) {
+            Some(parent) => !same_directory(parent, &canonical) || !shadowed.contains(&relative(root, target)),
+            None => true,
+        })
+        .collect()
+}
+
+const MODULE_EXTENSIONS: [&str; 8] = ["tsx", "ts", "jsx", "js", "mjs", "cjs", "mts", "cts"];
+
+/// Whether a module specifier at `base` resolves: the file, the file with a module extension, or a directory's
+/// `package.json` `main` or `index` file.
+fn module_resolves(base: &Path) -> bool {
+    if base.is_file() {
+        return true;
+    }
+    let name = base.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    if MODULE_EXTENSIONS.iter().any(|ext| base.with_file_name(format!("{name}.{ext}")).is_file()) {
+        return true;
+    }
+    if !base.is_dir() {
+        return false;
+    }
+    let main = std::fs::read_to_string(base.join("package.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|v| v.get("main").and_then(Value::as_str).map(str::to_string));
+    if main.is_some_and(|main| base.join(&main).is_file() || MODULE_EXTENSIONS.iter().any(|ext| base.join(format!("{main}.{ext}")).is_file())) {
+        return true;
+    }
+    MODULE_EXTENSIONS.iter().any(|ext| base.join(format!("index.{ext}")).is_file())
+}
+
+/// Whether a discovered plugin has a server or GUI part (`Host.resolve` as the scan uses it): a source file, a
+/// package whose `exports` name `.`, `./server` or `./gui-experimental`, or a local directory with a root `server`
+/// or `index` module, `plugin.toml` or a `gui-experimental` bundle. A missing target is kept as is.
+fn eligible_plugin(target: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(target) else { return true };
+    if !meta.is_dir() {
+        return true;
+    }
+    let manifest = std::fs::read_to_string(target.join("package.json")).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    if let Some(manifest) = manifest.as_ref().filter(|m| m.get("name").is_some_and(Value::is_string))
+        && let Some(exports) = manifest.get("exports")
+    {
+        return match exports {
+            Value::Object(map) if map.keys().any(|k| k.starts_with('.')) => {
+                [".", "./server", "./gui-experimental"].iter().any(|k| map.get(*k).is_some_and(|v| !v.is_null()))
+            }
+            Value::Null => false,
+            _ => true,
+        };
+    }
+    module_resolves(&target.join("server"))
+        || module_resolves(&target.join("index"))
+        || target.join("plugin.toml").exists()
+        || ["gui-experimental.cjs", "gui-experimental.js"].iter().any(|f| target.join(f).is_file())
 }

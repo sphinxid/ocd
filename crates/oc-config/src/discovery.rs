@@ -15,9 +15,11 @@ pub enum System {
     /// config by accident; the server process sets [`System::Platform`] (upstream's default).
     #[default]
     Off,
-    /// The platform directory ([`system_directory`]) plus, on macOS, MDM managed preferences.
+    /// The platform directory ([`system_directory`]) plus, on macOS, MDM managed preferences and, on Windows, the
+    /// Group Policy registry key.
     Platform,
-    /// A custom directory (`system: "<path>"`); it replaces platform discovery and skips MDM preferences.
+    /// A custom directory (`system: "<path>"`); it replaces platform discovery and skips MDM preferences and Group
+    /// Policy.
     Path(PathBuf),
 }
 
@@ -179,6 +181,8 @@ pub struct Sources {
     pub system: Option<ProjectRoot>,
     /// macOS MDM managed preferences plist (`ai.opencode.managed`), when one is deployed.
     pub preferences: Option<PathBuf>,
+    /// Read the Windows Group Policy registry key (`HKLM\SOFTWARE\Policies\opencode`, 2.6.4).
+    pub registry: bool,
     pub global: Option<PathBuf>,
     pub explicit: Option<PathBuf>,
     pub direct: Vec<PathBuf>,
@@ -318,8 +322,9 @@ pub fn discover(global_config: &Path, home: &Path, directory: &Path, options: &O
     if options.claude == Some(false) {
         claude.clear();
     }
-    // A custom system directory replaces platform discovery, so it also skips host MDM preferences.
-    let preferences = if global_enabled && options.system == System::Platform && cfg!(target_os = "macos") {
+    // A custom system directory replaces platform discovery, so it also skips host MDM preferences and Group Policy.
+    let platform_managed = global_enabled && options.system == System::Platform;
+    let preferences = if platform_managed && cfg!(target_os = "macos") {
         preference_paths(&crate::host::user_name()).into_iter().find(|p| p.is_file())
     } else {
         None
@@ -331,6 +336,7 @@ pub fn discover(global_config: &Path, home: &Path, directory: &Path, options: &O
             .filter(|_| global_enabled)
             .map(|path| ProjectRoot { present: is_dir(&path), path }),
         preferences,
+        registry: platform_managed && cfg!(windows),
         global: global_enabled.then_some(global_directory),
         explicit: options.file.as_deref().filter(|f| !f.is_empty()).map(|f| absolute(Path::new(f))),
         direct,

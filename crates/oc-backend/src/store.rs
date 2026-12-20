@@ -30,8 +30,16 @@ pub fn list_sessions(db: &Database, q: &SessionListQuery, limit: Option<i64>) ->
         cond.push("project_id = ?".into());
         args.push(Sql::Text(p.clone()));
         if let Some(s) = &q.subpath {
-            cond.push("path = ?".into());
-            args.push(Sql::Text(s.clone()));
+            if s.is_empty() {
+                // V1 could leave path unset. Only the project's own directory proves that such a row is at the root
+                // (2.6.4, #70891).
+                cond.push("(path = ? OR (path IS NULL AND directory = (SELECT worktree FROM project WHERE id = ?)))".into());
+                args.push(Sql::Text(s.clone()));
+                args.push(Sql::Text(p.clone()));
+            } else {
+                cond.push("path = ?".into());
+                args.push(Sql::Text(s.clone()));
+            }
         }
     }
     if let Some(s) = q.search.as_ref().filter(|s| !s.is_empty()) {
@@ -553,4 +561,36 @@ pub fn title_pattern(search: &str) -> String {
     }
     out.push('*');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// session-store.test.ts (2.6.4, #70891) "includes migrated root sessions without treating every missing subpath
+    /// as the root".
+    #[test]
+    fn lists_migrated_root_sessions_without_a_subpath() {
+        let db = Database::memory().unwrap();
+        db.with(|c| {
+            c.execute_batch(
+                "INSERT INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('repo', '/repo', 0, 0, '[]');
+                 INSERT INTO session_v2 (id, project_id, slug, directory, path, version, time_created, time_updated) VALUES
+                   ('ses_legacy', 'repo', 'test', '/repo', NULL, 'test', 0, 0),
+                   ('ses_root', 'repo', 'test', '/repo', '', 'test', 0, 0),
+                   ('ses_nested', 'repo', 'test', '/repo/src', NULL, 'test', 0, 0);",
+            )
+        })
+        .unwrap();
+        let query = |subpath: Option<&str>, parent: Option<ParentFilter>| SessionListQuery {
+            project: Some("repo".into()),
+            subpath: subpath.map(str::to_string),
+            parent_id: parent,
+            ..Default::default()
+        };
+        let mut ids: Vec<String> = list_sessions(&db, &query(Some(""), Some(ParentFilter::Root)), None).unwrap().into_iter().map(|s| s.id).collect();
+        ids.sort();
+        assert_eq!(ids, ["ses_legacy", "ses_root"]);
+        assert_eq!(list_sessions(&db, &query(None, None), None).unwrap().len(), 3);
+    }
 }

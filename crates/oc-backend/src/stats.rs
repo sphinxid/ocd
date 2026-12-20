@@ -120,6 +120,11 @@ const FORK_FILTER: &str = "(session.fork_session_id IS NULL OR message.time_crea
 
 /// `SessionStats.get`.
 pub fn get(db: &Database, input: Input) -> anyhow::Result<Result<Value, InvalidRange>> {
+    // An empty project filter is no filter (2.6.4, #71304).
+    let mut input = input;
+    if input.project.as_deref() == Some("") {
+        input.project = None;
+    }
     let to = input.to.unwrap_or_else(crate::util::now_ms);
     if input.from.is_some_and(|f| f >= to) {
         return Ok(Err(InvalidRange));
@@ -198,13 +203,10 @@ pub fn get(db: &Database, input: Input) -> anyhow::Result<Result<Value, InvalidR
                 continue;
             }
             steps += 1;
-            let row_tokens = Tokens {
-                input: t[0].unwrap_or(0.0),
-                output: t[1].unwrap_or(0.0),
-                reasoning: t[2].unwrap_or(0.0),
-                read: t[3].unwrap_or(0.0),
-                write: t[4].unwrap_or(0.0),
-            };
+            // Stored rows can predate the non-negative clamp in `SessionUsage` (from V1, say), so they are clamped
+            // here too (2.6.4, #70887).
+            let count = |v: Option<f64>| v.unwrap_or(0.0).max(0.0);
+            let row_tokens = Tokens { input: count(t[0]), output: count(t[1]), reasoning: count(t[2]), read: count(t[3]), write: count(t[4]) };
             tokens.add(&row_tokens);
             cost += c.unwrap_or(0.0);
             *activity.entry(date_key(&input.timezone, created)).or_default() += 1;
@@ -377,6 +379,65 @@ mod tests {
         assert_eq!(date_key(&chrono_tz::UTC, 1_767_236_400_000), "2026-01-01");
         assert!(parse_timezone("Not/AZone").is_none());
         assert!(parse_timezone("utc").is_some());
+    }
+
+    fn stats_fixture(db: &Database, messages: &[(&str, i64, Value)]) {
+        db.with(|c| {
+            c.execute_batch(
+                "INSERT INTO project (id, worktree, name, time_created, time_updated, sandboxes) VALUES ('stats-project', '/stats', 'stats', 0, 0, '[]');
+                 INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated) VALUES ('ses_stats_root', 'stats-project', 'root', '/stats', 'test', 0, 0);",
+            )?;
+            for (seq, (id, created, tokens)) in messages.iter().enumerate() {
+                let data = json!({"agent": "build", "model": {"id": "m", "providerID": "p"}, "content": [], "tokens": tokens, "cost": 0,
+                    "time": {"created": created, "completed": created + 1_000}});
+                c.execute(
+                    "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, 'ses_stats_root', 'assistant', ?, ?, ?, ?)",
+                    rusqlite::params![id, seq as i64 + 1, created, created, data.to_string()],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// `session-stats.test.ts` (2.6.4, #70887) "never returns negative token counters from stored messages".
+    #[test]
+    fn never_returns_negative_token_counters_from_stored_messages() {
+        let db = Database::memory().unwrap();
+        let created: i64 = 1_767_348_000_000;
+        let valid = json!({"input": 10, "output": 5, "reasoning": 2, "cache": {"read": 4, "write": 1}});
+        let negative = json!({"input": 100, "output": -1, "reasoning": 2, "cache": {"read": -3, "write": 0}});
+        stats_fixture(&db, &[("msg_stats_valid", created, valid), ("msg_stats_negative", created + 1_000, negative)]);
+        let stats = get(
+            &db,
+            Input { from: Some(1_767_225_600_000), to: Some(1_769_904_000_000), project: None, timezone: chrono_tz::UTC, tools: ToolMode::None },
+        )
+        .unwrap()
+        .ok()
+        .unwrap();
+        let expected = json!({"input": 110.0, "output": 5.0, "reasoning": 4.0, "cache": {"read": 4.0, "write": 1.0}});
+        assert_eq!(stats["tokens"], expected);
+        let models: Vec<&Value> = stats["models"].as_array().unwrap().iter().map(|m| &m["tokens"]).collect();
+        assert_eq!(models, [&expected]);
+    }
+
+    /// `session-stats.test.ts` (2.6.4, #71304) "treats an empty projectID like an omitted project".
+    #[test]
+    fn an_empty_project_is_an_omitted_one() {
+        let db = Database::memory().unwrap();
+        let tokens = json!({"input": 10, "output": 5, "reasoning": 2, "cache": {"read": 4, "write": 1}});
+        stats_fixture(&db, &[("msg_stats_empty_project", 1_767_348_000_000, tokens)]);
+        let input = |project: Option<&str>| Input {
+            from: None,
+            to: Some(1_769_904_000_000),
+            project: project.map(str::to_string),
+            timezone: chrono_tz::UTC,
+            tools: ToolMode::Summary,
+        };
+        let omitted = get(&db, input(None)).unwrap().ok().unwrap();
+        let empty = get(&db, input(Some(""))).unwrap().ok().unwrap();
+        assert_eq!(empty["sessions"], json!(1));
+        assert_eq!(empty, omitted);
     }
 
     /// `session-stats.test.ts` "counts tool calls in both session_part rows and inline content an older build

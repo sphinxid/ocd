@@ -28,7 +28,7 @@ async fn initial_then_update() {
         })
         .await
         .unwrap();
-    let env = || environment_source("/w", "/w", false, "/tmp/opencode");
+    let env = || environment_source("/w", "/w", false);
     instruction_state::prepare(&bus, &[date("Mon Oct 12 2026"), env()], &s.id).unwrap();
     let base = instruction_state::initial(&bus, &s.id, &[date("x"), env()]).unwrap();
     assert!(base.starts_with("Today's date: Mon Oct 12 2026\n\nHere is some useful information"));

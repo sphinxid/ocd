@@ -570,7 +570,14 @@ impl Engine {
         let handle = tokio::spawn(async move {
             while crate::config_watch::debounced(&mut rx).await.is_some() {
                 let Some(engine) = me.upgrade() else { break };
-                match engine.reload_location(&key).await {
+                let reloaded = engine.reload_location(&key).await;
+                // A local location whose directory is gone watches nothing, rather than its ancestor and global
+                // roots (2.6.4, #72721).
+                if !std::path::Path::new(&key).is_dir() {
+                    watch.clear();
+                    continue;
+                }
+                match reloaded {
                     Ok(location) => watch.reconcile(location.sources.watch_plan(), location.inputs.clone()),
                     Err(error) => tracing::error!(directory = %key, error = %error, "failed to reload config"),
                 }
@@ -1128,8 +1135,9 @@ impl Engine {
                 &session.location.directory,
                 &location.project.canonical.display().to_string(),
                 matches!(location.project.vcs, Some(crate::project::Vcs::Git { .. })),
-                &g.tmp.display().to_string(),
             ),
+            // `core/temp-dir` (2.6.4): left out, and removed, while the cwd is on a paired machine.
+            instructions::temp_dir_source(cwd, &g.tmp.display().to_string()),
             cwd_instructions,
             // `core/secrets` (2.5.1, `env_secrets`).
             crate::env_secret::instruction_source(&self.app.plugins, location),

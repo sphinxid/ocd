@@ -27,6 +27,9 @@ pub fn render(prompt: &str, tools: &[&str]) -> String {
     if tools.contains(&"edit") {
         lines.push("- Use the edit tool for targeted changes to existing text files. It replaces the exact text in `oldString` with `newString`, and the values must differ. By default, `oldString` must occur exactly once. If it occurs multiple times, include more surrounding context to make it unique or set `replaceAll` to true to replace every occurrence.");
     }
+    if tools.contains(&"question") {
+        lines.push("- When a decision or clarification genuinely needs the user's input, including at the end of a turn (such as choosing a direction, picking between plan options, or confirming an action that needs approval), use the `question` tool instead of asking in plain text. Do not ask unnecessary questions that you can resolve from the codebase or context.");
+    }
     prompt.replacen("${OPENCODE_TOOL_GUIDANCE}", &lines.join("\n"), 1)
 }
 
@@ -869,6 +872,32 @@ mod tests {
         assert!(matches!(count[0].content[0], ContentPart::Text(_)));
         assert!(matches!(count[1].content[0], ContentPart::Text(_)));
         assert_eq!(count[2..], [first, last]);
+    }
+
+    #[test]
+    fn question_guidance_follows_the_question_tool() {
+        // session-system-prompt.test.ts (2.6.4, #71301)
+        let plain = render(SYSTEM, &["edit", "read", "shell"]);
+        assert!(!plain.contains("${OPENCODE_TOOL_GUIDANCE}"));
+        assert!(plain.contains("Use the edit tool for targeted changes to existing text files"));
+        assert!(!plain.contains("use the `question` tool"));
+        let with = render(SYSTEM, &["execute", "question"]);
+        assert!(with.contains("use the `question` tool instead of asking in plain text"));
+        assert!(with.contains("at the end of a turn"));
+        let without = render(SYSTEM, &["execute", "subagent"]);
+        assert!(!without.contains("${OPENCODE_TOOL_GUIDANCE}"));
+        assert!(!without.contains("use the `question` tool"));
+        // optimize.test.ts (2.6.4) "gates question guidance on question tool availability across override and append
+        // prompts", for the family prompts ocd has.
+        for id in ["gpt-5", "gpt-6.2-sol", "gpt-6-astra", "trinity", "claude-sonnet-4", "meta/muse-spark-1.1", "muse-ember-1.1"] {
+            let m = ModelIdentity { id, name: id, provider_id: "test" };
+            let with = system_parts(None, &["execute", "question"], &m, "");
+            assert!(with[0].contains("use the `question` tool instead of asking in plain text"), "{id}");
+            assert!(!with[0].contains("${OPENCODE_TOOL_GUIDANCE}"), "{id}");
+            let without = system_parts(None, &["execute"], &m, "");
+            assert!(!without[0].to_lowercase().contains("question tool") && !without[0].contains("`question` tool"), "{id}");
+            assert!(!without[0].contains("${OPENCODE_TOOL_GUIDANCE}"), "{id}");
+        }
     }
 
     #[test]

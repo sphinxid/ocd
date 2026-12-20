@@ -236,7 +236,11 @@ pub fn domain_event(domain: &str) -> Option<&'static str> {
 
 /// Turns a configured operation into the sidecar's [`Operation`].
 pub fn operations(location: &Location) -> Vec<Operation> {
-    match oc_config::sources::plugin_operations(&location.entries, &location.directory) {
+    let worktree = matches!(location.project.vcs, Some(crate::project::Vcs::Git { .. })).then(|| oc_config::sources::GitWorktree {
+        canonical: &location.project.canonical,
+        directory: &location.project.directory,
+    });
+    match oc_config::sources::plugin_operations_in(&location.entries, &location.directory, worktree) {
         Ok(ops) => ops
             .into_iter()
             .map(|op| match op {

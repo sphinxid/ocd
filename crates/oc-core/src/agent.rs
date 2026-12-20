@@ -223,7 +223,7 @@ impl Agents {
 }
 
 /// 2.4.3 `plugin/plan.ts`: Plan mode is the plan agent's instructions, not synthetic reminder messages.
-pub const PLAN_SELECTED: &str = "You are in Plan mode. Discuss the plan with the user directly in the conversation. Do not create or update plan files unless the user explicitly asks you to; when they do, write them only in:\n${directory}\n\nDo not modify any other files or ask a subagent to do so.\n\nYou remain in Plan mode until the user switches agents. If the user asks you to implement changes, do not do so. Tell them they need to switch agents.";
+pub const PLAN_SELECTED: &str = "You are in Plan mode. Share and discuss the plan in the conversation, and use the `question` tool when available for decisions or clarifications that need the user's input. Do not create or update plan files unless the user explicitly asks you to; when they do, write them only in:\n${directory}\n\nDo not modify any other files or ask a subagent to do so.\n\nYou remain in Plan mode until the user switches agents. If the user asks you to implement changes, do not do so. Tell them they need to switch agents.";
 pub const PLAN_UNSELECTED: &str = "You are no longer the Plan agent, so you are NO LONGER in Plan mode. The previous Plan restrictions no longer apply. Any Plan mode instructions from earlier in this conversation are no longer active.";
 
 pub fn plan_selected(home: &std::path::Path) -> String {
