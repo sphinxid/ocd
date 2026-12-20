@@ -357,3 +357,45 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   Left: the Code Mode corpora re-record (after S12); the REPL description line and `globalThis` (S23);
   background-result wording, fingerprint and `codemode_shell_timeout` (S22); ArrayBuffers and typed arrays crossing as
   themselves (S12); the question tool's 2.6.4 description (S1).
+- **S8** (done): the models.dev catalog has 2.6.4's v9 shape. The ChatGPT plan lists (`openai-codex`,
+  `openai-chatgpt`) carry each model's modalities, which the sign-ins apply to their models. A model's declared
+  reasoning default becomes `experimental.defaultVariant` when its API offers that variant, on speeds too: `none` for
+  a toggle, nothing for a default it doesn't offer. The catalog request asks for `speech` models, which are routed to
+  `/speech` entrypoints. Transcription models keep a loadable `transcriptions` entrypoint, or else a Chat Completions
+  one. Image models that name or only offer Google's `interactions-images` packages use them. `Model.realtime` is
+  read from models.dev and config. A v1 provider in a v2 catalog is kept. A catalog row that isn't JSON (the KV cache
+  reads it as null, #70271), beside fresh check metadata, is evicted with that metadata: the bundled catalog serves
+  first, then a forced refresh fetches without `If-None-Match` (#71455). The bundled catalog is the compiled one the
+  2.6.4 binary embeds: 332 providers and 11,014 models (was 10,639), 49 dated prices (was 39); `compiled.json` grows
+  by 34,863 bytes (+4.5%, 807,793), and decoded by 345 KB. It is still decoded once under its lock and shared as
+  `Arc<Vec<…>>`. `snapshot.txt` is 2.6.4's raw catalog. The package registry is 2.6.4's 131 generated entrypoints plus
+  the `openai-compatible-responses` alias (`PACKAGE_ALIASES`). Provider plugins:   - The OpenAI context caps cover
+  every provider. ChatGPT sign-ins, and direct API keys for newer Sol and Terra, get     Codex's 272k, or 500k from
+  GPT-6.1 on (Astra stays at 272k). Elsewhere a GPT model gets its first priced context     tier.   - A second
+  context-caps plugin gives any provider's 1M-window models of that family a 432k context.   - GPT-6.3 Astra offers
+  the Persistent variant, with effort off. Its reminders wait for the step hook (S3).   - Copilot lists the account's
+  image models (`capabilities.type: "image"`) on OpenAI Images under `/v1`, with     editing when `/v1/images/edits`
+  is listed. They are enabled, carry Copilot's User-Agent and API-version headers     (configured headers win), and
+  Auto and the title model never pick one. A thinking budget is sent only on     Messages.   - Zen/Go: a free-limit
+  refusal naming Go (429 `FreeLimitGoActiveError`) fetches the Console config again at once,     at most every 30 s,
+  bounded to 8 s, and reloads the location if it changed. Usage limits that report Go reload a     config that doesn't
+  list `opencode-go`, at most once a minute per workspace. Removing a Console sign-in revokes     its refresh token.
+  - Perplexity is a web search provider (`X-Pplx-Integration: opencode/<version>`). It is listed only while a key
+  resolves. Web search providers now read their integration's environment variable when no credential is saved.
+  MCP SSE answers are read as complete events.   - The Google AI Ultra plan's sign-in carries 2.6.4's Unpaid Services
+  `notice`, as a plugin's OAuth sign-in may.   - An Azure provider that names an identity is left alone by the Azure
+  CLI hooks.    BUILTIN_PLUGINS has 110 entries (the second caps plugin and `opencode.websearch.perplexity`).
+  Tests: the v9 decode cases cross-checked with upstream's `decodeSnapshot` under Bun (defaults and toggles, embed,
+  transcription and speech, promotions, a v1 provider, interactions-images, the plan lists with modalities); the
+  declared default, transcription entrypoints and malformed-row repair ports; the bundled counts; the context caps of
+  both plugins; Copilot image models; the Console revoke; the Azure identity; Perplexity listing and request; SSE
+  events.    Updated: the bundled counts, the plan list type, the API-key caps (GPT-6.1 Sol 500k), Copilot's no-list
+  packages,   the plugin counts (110 built in, 109 listed without the browser) and the web search registrations.
+  Workspace suite (before rebasing onto S1): 4,708 passed, 14 ignored and 2 failed. The backend plugin count still
+  said 107; updated, it passes. The TUI's `perf_frame_cost_independent_of_transcript_length` is a frame-time budget
+  that fails under this machine's load (it fails alone too); S8 doesn't touch oc-tui.    Side by side: the new
+  `catalog264` group is 3 of 3 identical against the 2.6.4 binary on its first run, and   again after rebasing onto
+  S1, where S1's `tools264` is 6 of 6 identical. With 2.6.4's catalog, the `opencode`   provider's newest image model
+  is `muse-image-2.0`, the default 2.6.4 picks.    Left for later: Persistent reminders (S3's step hook); the provider
+  taking its integration's name (#71024) and   gateway discovery (S9); `catalog251` keeps checking the `v7` row
+  against 2.5.1 until S28.
