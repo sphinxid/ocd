@@ -25,11 +25,16 @@ pub struct ToolCall {
     pub input: serde_json::Value,
 }
 
+#[derive(Clone)]
 pub enum ToolRun {
     Ok { content: Vec<ToolContent>, metadata: Option<Metadata> },
     Failed { error: SessionError, metadata: Option<Metadata> },
-    /// User declined (`Permission.DeclinedError`), question dismissed (message), or location closed.
+    /// User declined (`Permission.DeclinedError`) or question dismissed (message; a form a location shutdown
+    /// closed reads the same).
     Declined { question: Option<String> },
+    /// `Permission.CancelledError` (2.6.4, #71748): the location shut down or reloaded before the request was
+    /// answered (its message). Not the user's stop.
+    Cancelled(String),
     Interrupted,
     Defect(String),
 }
@@ -443,13 +448,21 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
         results.into_iter().map(|r| r.unwrap_or(ToolRun::Interrupted)).collect()
     };
 
-    let mut declines: Vec<(String, Option<String>)> = Vec::new();
+    // `classifyInteraction`: (call, the user's stop?, message).
+    let closed = (input.location_closed)();
+    let mut declines: Vec<(String, bool, String)> = Vec::new();
     let mut tools_interrupted = interrupted_while_waiting;
     let mut tool_defect: Option<String> = None;
     for (r, result) in runs.drain(..).zip(results) {
         match result {
             ToolRun::Ok { .. } | ToolRun::Failed { .. } => {}
-            ToolRun::Declined { question } => declines.push((r.id, question)),
+            ToolRun::Declined { question: None } => declines.push((r.id, true, "The user declined this tool call".into())),
+            // Questions use the same error for a dismissal and for a form closed by shutdown.
+            ToolRun::Declined { question: Some(_) } if closed => {
+                declines.push((r.id, false, "Interaction cancelled because the location shut down".into()))
+            }
+            ToolRun::Declined { question: Some(message) } => declines.push((r.id, true, message)),
+            ToolRun::Cancelled(message) => declines.push((r.id, false, message)),
             ToolRun::Interrupted => tools_interrupted = true,
             ToolRun::Defect(m) => {
                 tool_defect.get_or_insert(m);
@@ -589,13 +602,8 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
     if let Some(e) = &llm_error {
         publisher.fail_assistant(e.clone()).await?;
     }
-    for (id, question) in &declines {
-        let message = if (input.location_closed)() {
-            "Interaction cancelled because the location shut down".to_string()
-        } else {
-            question.clone().unwrap_or_else(|| "The user declined this tool call".into())
-        };
-        publisher.fail_tool(id, aborted(&message), None)?;
+    for (id, _, message) in &declines {
+        publisher.fail_tool(id, aborted(message), None)?;
     }
     let interrupted = !declines.is_empty() || stream_interrupted || tools_interrupted;
     let tool_failure = if interrupted {
@@ -671,13 +679,17 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
         return Err(StepError::Defect(defect));
     }
     if !declines.is_empty() {
-        if (input.location_closed)() {
-            return Ok(Outcome::Completed { needs_continuation: true });
+        // A user rejection still stops the session if a sibling was cancelled by a reload: it must release the
+        // claim, not resume on restart (#68079).
+        if declines.iter().any(|(_, user, _)| *user) {
+            if let Some(stop) = &input.stop_reason {
+                stop().await;
+            }
+            return Err(StepError::Interrupted);
         }
-        // A decline is the user stopping the turn, not a shutdown: it must release the claim, not resume on restart
-        // (#68079).
-        if let Some(stop) = &input.stop_reason {
-            stop().await;
+        // Only a closed location hands off to a new one. Otherwise keep the claim for restart.
+        if closed {
+            return Ok(Outcome::Completed { needs_continuation: true });
         }
         return Err(StepError::Interrupted);
     }

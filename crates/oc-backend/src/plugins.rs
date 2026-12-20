@@ -258,6 +258,10 @@ impl BackendApi {
             Err(oc_core::permission::PermissionError::Declined) => {
                 Err(ApiError::named(oc_plugin::Decline::Permission.name(), oc_plugin::Decline::Permission.message()))
             }
+            // A location shutdown cancelled the prompt (2.6.4, #71748).
+            Err(error @ oc_core::permission::PermissionError::Cancelled) => {
+                Err(ApiError::named("Permission.CancelledError", error.to_string()))
+            }
         }
     }
 

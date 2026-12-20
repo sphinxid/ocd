@@ -21,6 +21,9 @@ pub enum SessionError {
     /// `Session.ClosedError` (2.4.5): a closed Code Mode worker, or one being torn down, takes no new input.
     #[error("Session is closed and read-only: {0}")]
     Closed(String),
+    /// `Session.FolderNotFoundError` (2.6.4, #70244): a child can't start in a parent's folder that is gone.
+    #[error("Session folder {0} no longer exists. Move this session to an existing folder with session.move or recreate it, then retry.")]
+    FolderNotFound(String),
     #[error("{0}")]
     Other(#[from] anyhow::Error),
 }
@@ -105,6 +108,14 @@ impl Sessions {
             Some(p) => Some(self.get(p)?),
             None => None,
         };
+        // Removed outside opencode, so the parent still points at it. A workspace's folder can't be checked from
+        // here, and an unreachable environment doesn't count as missing.
+        if let Some(parent) = &parent
+            && parent.location.workspace_id.is_none()
+            && !Path::new(&parent.location.directory).exists()
+        {
+            return Err(SessionError::FolderNotFound(parent.location.directory.clone()));
+        }
         // A new root session stores its directory canonically, so `/p/` and `/p` list together.
         let location = parent
             .as_ref()
@@ -258,6 +269,34 @@ impl Sessions {
         }
         inbox::admit(&self.bus, &self.locks, session_id, &id, "synthetic", Value::Object(payload), delivery.unwrap_or(Delivery::Steer)).await?;
         Ok(self.inbox_item(session_id, &id)?.map(|r| r.to_api()).unwrap_or(Value::Null))
+    }
+
+    /// `Session.synthetic`'s wake (2.6.4, #69719): a notice admitted to wake its session (not reverted, `resume` not
+    /// false) is marked `wake_on_restart` before the wake, so a wake lost to a shutdown or crash is replayed by the
+    /// next boot until a turn delivers the notice. Callers wake right after.
+    pub fn mark_wake_on_restart(&self, session_id: &str, id: &str) -> anyhow::Result<()> {
+        self.bus.db().with(|c| {
+            c.execute(
+                "UPDATE session_inbox SET wake_on_restart = 1 WHERE id = ?1 AND session_id = ?2 AND type = 'synthetic'",
+                rusqlite::params![id, session_id],
+            )
+        })?;
+        Ok(())
+    }
+
+    /// After [`Sessions::synthetic`] admitted `admitted` to wake its session: unless the session is reverted, marks
+    /// the notice to wake on restart and returns true, and the caller wakes the session.
+    pub fn should_wake_synthetic(&self, session_id: &str, admitted: &Value) -> bool {
+        let Ok(session) = self.get(session_id) else { return false };
+        if session.revert.is_some() {
+            return false;
+        }
+        if let Some(id) = admitted.get("id").and_then(Value::as_str)
+            && let Err(error) = self.mark_wake_on_restart(session_id, id)
+        {
+            tracing::warn!(sessionID = session_id, %error, "failed to mark a notice to wake on restart");
+        }
+        true
     }
 
     pub async fn compact(&self, session_id: &str, delivery: Option<Delivery>) -> Result<Value, SessionError> {

@@ -126,7 +126,7 @@ impl Location {
 
     /// Built-in agents with configuration applied (AgentPlugin → PlanPlugin → ConfigAgent).
     pub fn agents(&self, home: &Path) -> Agents {
-        self.agents_from(Agents::builtin(home), home, true)
+        self.agents_from(Agents::builtin_with(home, crate::runner::full_codemode(&self.entries)), home, true)
     }
 
     /// `agents` after the built-in agents went through plugin transforms: configuration

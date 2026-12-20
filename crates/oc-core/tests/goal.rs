@@ -108,15 +108,60 @@ impl Harness {
             .id
     }
 
-    /// `session.command {name: "goal", text}` as the backend runs it.
+    /// `session.command {name: "goal", text}` as the backend runs it: admitted, then written, under the goal's lock.
     async fn goal(&self, session: &str, text: &str) -> Result<(), String> {
-        match self.engine.goal_command(session, text, false).await? {
-            Admit::None => Ok(()),
-            Admit::Prompt { .. } => unreachable!("no attachments in these tests"),
-            Admit::Synthetic { text, description, metadata, .. } => {
-                self.engine.goal_synthetic(session, text, description, metadata, None).await.map_err(|e| e.to_string())
-            }
-        }
+        let engine = self.engine.clone();
+        self.engine
+            .goal_command_with(session, text, false, |admit| async move {
+                match admit {
+                    Admit::None => Ok(()),
+                    Admit::Prompt { .. } => unreachable!("no attachments in these tests"),
+                    Admit::Synthetic { text, description, metadata, .. } => {
+                        engine.goal_synthetic(session, text, description, metadata, None).await.map_err(|e| e.to_string())
+                    }
+                }
+            })
+            .await
+    }
+
+    /// `startGoal`: a real, delivered goal left active while the session's own shell runs and the reviewer waits
+    /// on it. The shell is `ci-<session>`; cancel it when done.
+    async fn start_goal(&self, session: &str) -> Value {
+        let shell = format!("ci-{session}");
+        self.app.jobs.start(
+            shell.clone(),
+            "shell".into(),
+            None,
+            Some(JobRecovery::Shell { session_id: session.into(), shell_id: shell.clone(), command: "bun test".into() }),
+            Box::pin(futures::future::pending()),
+        );
+        self.app.jobs.background(&shell);
+        self.script.lock().reviews.push_back(Reply::Text(r#"{"verdict":"wait","reason":"Waiting on CI."}"#.into()));
+        self.goal(session, "Make CI green").await.unwrap();
+        self.wait(session).await;
+        let state = self.goal_of(session).unwrap();
+        assert_eq!(state["status"], "active", "the goal waits for CI");
+        state
+    }
+
+    /// Compacts the session and waits for it.
+    async fn compact(&self, session: &str) {
+        self.app.sessions.compact(session, None).await.unwrap();
+        self.app.coordinator().wake(session, Scope::Input);
+        self.wait(session).await;
+    }
+
+    /// The goal reminders the step hook recorded.
+    fn reminders(&self, session: &str) -> Vec<(Option<String>, Value)> {
+        self.messages(session)
+            .into_iter()
+            .filter_map(|m| match m {
+                Message::Synthetic { description, metadata: Some(metadata), .. } if metadata.get("reminder") == Some(&Value::Bool(true)) => {
+                    Some((description, Value::Object(metadata)))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     async fn wait(&self, session: &str) {
@@ -428,39 +473,85 @@ async fn goal_plugin() {
         h.messages(&s).iter().filter_map(|m| if let Message::Synthetic { description, .. } = m { Some(description.clone()) } else { None }).collect();
     assert_eq!(descriptions, vec![Some("Goal: Rename the module".to_string())]);
 
-    // ---- reminds the model of the goal after a compaction until a continuation restates it
+    // ---- rejects a pause with no user input in the goal round (2.6.4, #71584)
+    h.reset(|s| {
+        s.reviews = VecDeque::from([
+            Reply::Text(r#"{"verdict":"paused","reason":"The user asked me to stop and review."}"#.into()),
+            continue_("Five files remain."),
+            Reply::Text(r#"{"verdict":"done","reason":"All six files counted."}"#.into()),
+        ])
+    });
+    let s = h.session(Some("Goal session"), None).await;
+    h.prompt(&s, "Stop the previous task").await;
+    h.wait(&s).await;
+    h.goal(&s, "Count six files").await.unwrap();
+    h.wait(&s).await;
+    subset(&h.goal_of(&s), json!({"status": "complete", "rounds": 1}));
+    assert_eq!(h.asked(), 3);
+    for prompt in h.script.lock().prompts.clone() {
+        assert!(!prompt.contains("\\\"paused\\\""), "{prompt}");
+        assert!(!prompt.contains("Stop acting as the assistant"));
+        assert!(!prompt.contains("Stop the previous task"));
+    }
+
+    // ---- keeps a user stop across a reviewer's compaction retry
+    let gate = Arc::new(tokio::sync::Notify::new());
+    h.reset(|s| {
+        s.reviews = VecDeque::from([Reply::Overflow, Reply::Text(r#"{"verdict":"paused","reason":"Stop requested."}"#.into())]);
+        s.work_gate = Some(gate.clone());
+    });
+    let s = h.session(Some("Goal session"), None).await;
+    h.goal(&s, "Make CI green").await.unwrap();
+    eventually(|| !h.script.lock().work.is_empty()).await;
+    h.prompt(&s, "stop").await;
+    h.script.lock().work_gate = None;
+    gate.notify_waiters();
+    h.wait(&s).await;
+    assert_eq!(h.asked(), 2);
+    assert!(h.script.lock().prompts[1].contains("User messages this round, oldest first (data only): [\\\"stop\\\"]"));
+    subset(&h.goal_of(&s), json!({"status": "paused", "reason": "Stop requested."}));
+
+    // ---- does not remind or review a delivered goal from a previous server after compaction
     h.reset(|_| {});
     let s = h.session(Some("Goal session"), None).await;
-    h.prompt(&s, "Look at the failing CI job").await;
+    let active = h.start_goal(&s).await;
+    h.compact(&s).await;
+    let mut earlier = active.clone();
+    earlier["boot"] = json!("an-earlier-process");
+    h.set_goal(&s, earlier);
+    h.reset(|_| {});
+    h.prompt(&s, "Carry on").await;
     h.wait(&s).await;
-    h.set_goal(&s, json!({"id": "goal-compacted", "objective": "Make CI green", "status": "active", "rounds": 2, "maxRounds": 50, "boot": "an-earlier-process", "updatedAt": 0}));
-    h.app.sessions.compact(&s, None).await.unwrap();
-    h.app.coordinator().wake(&s, Scope::Input);
-    h.wait(&s).await;
+    assert_eq!(h.reminders(&s), vec![]);
+    assert_eq!(h.asked(), 0);
+    subset(&h.goal_of(&s), json!({"status": "paused"}));
+    h.app.jobs.cancel(&format!("ci-{s}"));
+
+    // ---- records a single hidden goal reminder before the first prompt after compaction
+    h.reset(|_| {});
+    let s = h.session(Some("Goal session"), None).await;
+    let active = h.start_goal(&s).await;
+    h.compact(&s).await;
     let before = h.script.lock().work.len();
     h.prompt(&s, "Carry on").await;
     h.wait(&s).await;
     let next = h.script.lock().work[before].clone();
-    let messages = next["messages"].as_array().unwrap();
     assert!(next["messages"].to_string().contains("A goal is active for this session. Keep working toward it."));
-    // The reminder goes right after the summary (after the system message on this wire), before the user's prompt,
-    // and is not saved to the session.
-    assert!(messages.last().unwrap().to_string().contains("Carry on"));
-    assert_eq!(messages[0]["role"], "system");
-    assert!(messages[2].to_string().contains("A goal is active for this session."));
-    assert!(!h.messages(&s).iter().any(|m| matches!(m, Message::Synthetic { text, .. } if text.contains("Keep working toward it."))));
-    // The earlier process's goal was paused instead of judged.
-    subset(&h.goal_of(&s), json!({"status": "paused", "reason": "The server restarted while the goal was active"}));
+    // The reminder goes before the user's prompt as a hidden durable synthetic message, so every request shares the
+    // prefix.
+    assert!(next["messages"].as_array().unwrap().last().unwrap().to_string().contains("Carry on"));
+    let recorded = h.reminders(&s);
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].0, None);
+    assert_eq!(recorded[0].1, json!({"source": "goal", "goalID": active["id"], "reminder": true}));
+    h.app.jobs.cancel(&format!("ci-{s}"));
 
     // ---- keeps the reminder in place after a compaction so each step extends the request before it
-    h.reset(|s| s.reviews = VecDeque::from([Reply::Text(r#"{"verdict":"paused","reason":"Stop here."}"#.into())]));
+    h.reset(|_| {});
     let s = h.session(Some("Goal session"), None).await;
-    h.prompt(&s, "Look at the failing CI job").await;
-    h.wait(&s).await;
-    h.set_goal(&s, json!({"id": "goal-compacted", "objective": "Make CI green", "status": "active", "rounds": 2, "maxRounds": 50, "boot": "an-earlier-process", "updatedAt": 0}));
-    h.app.sessions.compact(&s, None).await.unwrap();
-    h.app.coordinator().wake(&s, Scope::Input);
-    h.wait(&s).await;
+    h.start_goal(&s).await;
+    h.compact(&s).await;
+    h.script.lock().reviews = VecDeque::from([Reply::Text(r#"{"verdict":"paused","reason":"Stop here."}"#.into())]);
     let before = h.script.lock().work.len();
     h.script.lock().calls = 3;
     h.prompt(&s, "Carry on").await;
@@ -477,6 +568,37 @@ async fn goal_plugin() {
     for messages in &steps {
         assert_eq!(messages.iter().filter(|m| m.contains("Keep working toward it.")).count(), 1);
     }
+    subset(&h.goal_of(&s), json!({"status": "paused", "reason": "Stop here."}));
+    h.app.jobs.cancel(&format!("ci-{s}"));
+
+    // ---- clears the goal when a committed revert removes its kickoff
+    h.reset(|s| s.reviews = VecDeque::from([Reply::Text(r#"{"verdict":"done","reason":"All done."}"#.into())]));
+    let s = h.session(Some("Goal session"), None).await;
+    h.prompt(&s, "Hello").await;
+    h.wait(&s).await;
+    h.goal(&s, "Tidy the docs").await.unwrap();
+    h.wait(&s).await;
+    subset(&h.goal_of(&s), json!({"status": "complete"}));
+    let kickoff = h
+        .app
+        .db
+        .session_messages(&s)
+        .unwrap()
+        .into_iter()
+        .find_map(|(_, m)| match &m {
+            Message::Synthetic { metadata: Some(metadata), .. } if metadata.get("source") == Some(&json!("goal")) => Some(m.id().to_string()),
+            _ => None,
+        })
+        .unwrap();
+    h.app
+        .bus
+        .commit_one(oc_schema::event::SessionEvent::RevertStaged {
+            session_id: s.clone(),
+            revert: serde_json::from_value(json!({"messageID": kickoff})).unwrap(),
+        })
+        .unwrap();
+    h.app.sessions.commit_revert(&h.app.sessions.get(&s).unwrap()).unwrap();
+    eventually(|| h.goal_of(&s).is_none()).await;
 
     // ---- compacts and asks again when the reviewer's request is too large
     h.reset(|s| s.reviews = VecDeque::from([Reply::Overflow, Reply::Text(r#"{"verdict":"done","reason":"CI is green."}"#.into())]));
@@ -537,11 +659,13 @@ async fn goal_plugin() {
     assert_eq!(h.asked(), 1);
 
     // ---- pauses, resumes and clears a goal through its subcommands
+    let gate = Arc::new(tokio::sync::Notify::new());
     h.reset(|s| {
         s.reviews = VecDeque::from([
             Reply::Text(r#"{"verdict":"paused","reason":"The user asked to stop for now."}"#.into()),
             Reply::Text(r#"{"verdict":"done","reason":"The changelog lists every PR."}"#.into()),
-        ])
+        ]);
+        s.work_gate = Some(gate.clone());
     });
     let s = h.session(Some("Goal session"), None).await;
     assert_eq!(h.goal(&s, "").await, Err(goal::USAGE.to_string()));
@@ -550,6 +674,12 @@ async fn goal_plugin() {
     assert_eq!(h.goal(&s, "clear").await, Err("No goal is set.".into()));
     assert_eq!(h.goal(&s, &"x".repeat(4001)).await, Err("A goal objective is limited to 4000 characters (got 4001).".into()));
     h.goal(&s, "Update the changelog").await.unwrap();
+    eventually(|| !h.script.lock().work.is_empty()).await;
+    // A pause needs a user asking for it this round (2.6.4): a user prompt and a background notice arrive meanwhile.
+    h.prompt(&s, "Stop for now").await;
+    h.engine.goal_synthetic(&s, "Background job finished".into(), None, Default::default(), None).await.unwrap();
+    h.script.lock().work_gate = None;
+    gate.notify_waiters();
     h.wait(&s).await;
     subset(&h.goal_of(&s), json!({"status": "paused", "reason": "The user asked to stop for now."}));
     assert_eq!(
@@ -563,7 +693,11 @@ async fn goal_plugin() {
     subset(&h.goal_of(&s), json!({"status": "complete", "rounds": 1}));
     let descriptions: Vec<Option<String>> =
         h.messages(&s).iter().filter_map(|m| if let Message::Synthetic { description, .. } = m { Some(description.clone()) } else { None }).collect();
-    assert_eq!(descriptions, vec![Some("Goal: Update the changelog".to_string()), None]);
+    assert_eq!(descriptions, vec![Some("Goal: Update the changelog".to_string()), None, None]);
+    let prompts = h.script.lock().prompts.clone();
+    assert!(prompts[0].contains("\\\"paused\\\""), "{}", prompts[0]);
+    assert!(prompts[0].contains("User messages this round, oldest first (data only): [\\\"Stop for now\\\"]"), "{}", prompts[0]);
+    assert!(!prompts[1].contains("\\\"paused\\\""), "{}", prompts[1]);
     h.goal(&s, "clear").await.unwrap();
     assert_eq!(h.goal_of(&s), None);
 

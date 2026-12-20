@@ -156,6 +156,10 @@ pub enum PermissionError {
     Corrected { feedback: String },
     #[error("The user declined this tool call")]
     Declined,
+    /// `Permission.CancelledError` (2.6.4, #71748): the request's location shut down (or reloaded) before anyone
+    /// answered, or a prompt was asked of a closed location. Not the user's stop.
+    #[error("Permission request cancelled because the location shut down.")]
+    Cancelled,
 }
 
 #[derive(Debug, Clone)]
@@ -360,9 +364,20 @@ impl Permissions {
 
     /// `create`: fails with `Permission.AlreadyExistsError` (the request's ID) while a request with its ID is pending.
     fn create(&self, request: Request, agent: Option<String>) -> Result<oneshot::Receiver<Result<(), PermissionError>>, AlreadyExists> {
+        self.create_at(request, agent, false)
+    }
+
+    /// [`Self::create`] for a caller whose location may have closed (`location_closed`): only creating a prompt needs
+    /// an open location (2.6.4, #71748).
+    fn create_at(
+        &self,
+        request: Request,
+        agent: Option<String>,
+        location_closed: bool,
+    ) -> Result<oneshot::Receiver<Result<(), PermissionError>>, AlreadyExists> {
         let (tx, rx) = oneshot::channel();
-        if *self.closed.lock() {
-            let _ = tx.send(Err(PermissionError::Declined));
+        if location_closed || *self.closed.lock() {
+            let _ = tx.send(Err(PermissionError::Cancelled));
             return Ok(rx);
         }
         // Registered before it is announced, so a reply that follows the event at once finds it (`pending.set`, then
@@ -381,9 +396,13 @@ impl Permissions {
 
     /// `assert`: Ok when allowed, waits for a reply when `ask`.
     pub async fn assert(&self, input: AssertInput) -> Result<(), PermissionError> {
-        if *self.closed.lock() {
-            return Err(PermissionError::Declined);
-        }
+        self.assert_at(input, &|| false).await
+    }
+
+    /// `assert` from a location that may have closed since the caller started: a running step still borrows its
+    /// location after a reload, so the rules keep being evaluated, and only an `ask` of a closed location is
+    /// cancelled (`Permission.CancelledError`, 2.6.4, #71748).
+    pub async fn assert_at(&self, input: AssertInput, location_closed: &(dyn Fn() -> bool + Send + Sync)) -> Result<(), PermissionError> {
         let Some(hooked) = self.evaluate_hooked(&input).await else {
             return Err(PermissionError::Blocked {
                 rules: vec![],
@@ -404,7 +423,7 @@ impl Permissions {
             Evaluated::Ask(_) => {
                 let id = request.id.clone();
                 // Internal callers never supply a request ID, so a duplicate is a defect here, not caller input.
-                let rx = match self.create(request, input.agent.clone()) {
+                let rx = match self.create_at(request, input.agent.clone(), location_closed()) {
                     Ok(rx) => rx,
                     Err(error) => {
                         tracing::error!(%error, "permission request ID reused");
@@ -449,9 +468,6 @@ impl Permissions {
     }
 
     pub async fn allows(&self, input: AssertInput) -> bool {
-        if *self.closed.lock() {
-            return false;
-        }
         matches!(self.evaluate_hooked(&input).await, Some(Hooked { evaluated: Evaluated::Allow(_), .. }))
     }
 
@@ -574,7 +590,8 @@ impl Permissions {
         self.reject_where(|_| true);
     }
 
-    /// Reject pending requests of the matching sessions (a location scope closing).
+    /// Reject pending requests of the matching sessions (a location scope closing): each waiting assert fails with
+    /// `Permission.CancelledError`.
     pub fn reject_where(&self, mut matches: impl FnMut(&str) -> bool) {
         let drained: Vec<Pending> = {
             let mut pending = self.pending.lock();
@@ -586,7 +603,7 @@ impl Permissions {
                 "permission.replied",
                 serde_json::json!({"sessionID": item.request.session_id, "requestID": item.request.id, "reply": "reject"}),
             );
-            let _ = item.tx.send(Err(PermissionError::Declined));
+            let _ = item.tx.send(Err(PermissionError::Cancelled));
         }
     }
 
@@ -1044,8 +1061,51 @@ mod tests {
         assert!(!perms.allows(input("per_c", "ses_1", "veto.env", false)).await);
         assert!(!perms.allows(input("per_d", "ses_deny", "a.txt", false)).await);
         assert!(!perms.allows(input("per_e", "ses_gone", "a.txt", false)).await);
+        // Closing prompts leaves the rules in force (2.6.4, #71748).
         perms.close();
-        assert!(!perms.allows(input("per_f", "ses_1", "a.txt", false)).await);
+        assert!(perms.allows(input("per_f", "ses_1", "a.txt", false)).await);
+    }
+
+    /// permission.test.ts "keeps evaluating allow and deny rules after closing prompts" (2.6.4, #71748).
+    #[tokio::test]
+    async fn keeps_evaluating_allow_and_deny_rules_after_closing_prompts() {
+        let ctx = Arc::new(PolicyCtx::default());
+        *ctx.rules.lock() = vec![rule("read", "*", Effect::Allow), rule("read", "private", Effect::Deny)];
+        let perms = Permissions::new(ctx.clone());
+        perms.close();
+        perms.assert(input("per_a", "ses_1", "a.txt", false)).await.unwrap();
+        assert!(perms.allows(input("per_b", "ses_1", "a.txt", false)).await);
+        assert!(!perms.allows(input("per_c", "ses_1", "private", false)).await);
+        let error = perms.assert(input("per_d", "ses_1", "private", false)).await.unwrap_err();
+        assert!(matches!(error, PermissionError::Blocked { .. }), "{error:?}");
+    }
+
+    /// permission.test.ts "cancels pending and new prompts on location shutdown" (2.6.4, #71748): a pending ask and
+    /// one made after the close fail with `Permission.CancelledError`, and `ask` reads as a deny.
+    #[tokio::test]
+    async fn cancels_pending_and_new_prompts_on_location_shutdown() {
+        let perms = Arc::new(Permissions::new(Arc::new(Ctx::default())));
+        let waiting = {
+            let perms = perms.clone();
+            tokio::spawn(async move { perms.assert(input("per_wait", "ses_1", "a.txt", false)).await })
+        };
+        while perms.list().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        perms.close();
+        let pending = waiting.await.unwrap().unwrap_err();
+        let late = perms.assert(input("per_late", "ses_1", "a.txt", false)).await.unwrap_err();
+        for error in [pending, late] {
+            assert!(matches!(error, PermissionError::Cancelled), "{error:?}");
+            assert_eq!(error.to_string(), "Permission request cancelled because the location shut down.");
+        }
+        assert!(perms.list().is_empty());
+        assert_eq!(perms.ask(input("per_ask", "ses_1", "a.txt", false)).await.unwrap().1, Effect::Deny);
+        // A location of its own that closed cancels a new prompt there while the service stays open.
+        let open = Permissions::new(Arc::new(Ctx::default()));
+        let error = open.assert_at(input("per_closed", "ses_1", "a.txt", false), &|| true).await.unwrap_err();
+        assert!(matches!(error, PermissionError::Cancelled));
+        assert!(open.list().is_empty());
     }
 
     #[tokio::test]

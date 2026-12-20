@@ -32,6 +32,9 @@ pub struct CoreHost {
     /// The paired machines and the session's cwd, while `machines` is on and the session is on this server's own
     /// Location; `None` keeps every path on this server.
     pub environments: Option<oc_tools::environment::Environments>,
+    /// Whether the location the calls borrow has closed (a reload or shutdown): a new permission prompt is then
+    /// cancelled, while allow and deny rules keep applying (2.6.4, #71748).
+    pub location_closed: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl CoreHost {
@@ -142,6 +145,7 @@ impl ToolHost for CoreHost {
         };
         self.app.permissions.assert_not_denied(input).await.map_err(|e| match e {
             CoreError::Declined => PermissionError::Declined,
+            CoreError::Cancelled => PermissionError::LocationClosed,
             CoreError::Corrected { feedback } => PermissionError::Corrected { feedback },
             blocked @ CoreError::Blocked { .. } => PermissionError::Blocked { message: blocked.to_string() },
         })
@@ -176,8 +180,12 @@ impl ToolHost for CoreHost {
             source: Some(Source { kind: "tool".into(), message_id: r.source.message_id, id: r.source.call_id }),
             agent: r.agent,
         };
-        self.app.permissions.assert(input).await.map_err(|e| match e {
+        // A running step still borrows its location after a reload: only a new prompt needs the location open.
+        let location_closed = self.location_closed.clone();
+        let closed = move || location_closed.as_ref().is_some_and(|closed| closed());
+        self.app.permissions.assert_at(input, &closed).await.map_err(|e| match e {
             CoreError::Declined => PermissionError::Declined,
+            CoreError::Cancelled => PermissionError::LocationClosed,
             CoreError::Corrected { feedback } => PermissionError::Corrected { feedback },
             blocked @ CoreError::Blocked { .. } => PermissionError::Blocked { message: blocked.to_string() },
         })
@@ -379,8 +387,10 @@ impl ToolHost for CoreHost {
     async fn session_synthetic(&self, m: SyntheticMessage) -> Result<(), String> {
         let admit = self.app.sessions.synthetic(&m.session_id, m.id, m.text, Some(m.description), Some(m.metadata), None);
         let admitted = if m.unlocated { crate::bus::without_location_async(admit).await } else { admit.await };
-        admitted.map_err(|e| e.to_string())?;
-        if let Some(c) = self.app.coordinator.get() {
+        let admitted = admitted.map_err(|e| e.to_string())?;
+        if self.app.sessions.should_wake_synthetic(&m.session_id, &admitted)
+            && let Some(c) = self.app.coordinator.get()
+        {
             c.wake(&m.session_id, crate::inbox::Scope::Input);
         }
         Ok(())

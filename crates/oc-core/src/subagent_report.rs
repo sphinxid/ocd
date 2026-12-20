@@ -14,6 +14,7 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension};
 
 use oc_schema::Message;
+use oc_schema::event::SessionEvent;
 use oc_tools::host::{JobRecovery, JobStatus};
 
 use crate::app::App;
@@ -160,6 +161,11 @@ impl SubagentReport {
 }
 
 impl Settlement {
+    /// `mode === "background"`: the busy period settles a claimed background job.
+    pub fn background(&self) -> bool {
+        matches!(self.job, SubagentReportState::Background { .. })
+    }
+
     /// Runs inside the terminal event's `BEGIN IMMEDIATE` commit: SQL on that connection only.
     pub fn commit(&self, c: &Connection) -> anyhow::Result<()> {
         *self.post.lock() = PostCommit::None;
@@ -249,6 +255,30 @@ impl Settlement {
             PostCommit::Deliver(report) => crate::bus::without_location_async(deliver_report(app, report)).await,
         }
     }
+}
+
+/// `publishTerminal` with its fallback: the terminal event commits with the settlement. A claimed background job
+/// skips its own persistence (2.6.4, #71245), so its publication is retried once after 100 ms and, if both roll
+/// back, the idle summary, claim release and outbox are saved together without the event.
+pub async fn publish_terminal(app: &App, session: &str, event: SessionEvent, settlement: &Settlement) -> anyhow::Result<()> {
+    let outcome = match &event {
+        SessionEvent::ExecutionSucceeded { .. } => "succeeded",
+        SessionEvent::ExecutionInterrupted { .. } => "interrupted",
+        _ => "failed",
+    };
+    let publish = || app.bus.commit_with(vec![event.clone().into()], |c, _, _| settlement.commit(c)).map(|_| ());
+    let Err(error) = publish() else { return Ok(()) };
+    if !settlement.background() {
+        return Err(error);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let Err(error) = publish() else { return Ok(()) };
+    tracing::error!(sessionID = session, %error, "Failed to publish subagent terminal event");
+    let time = oc_schema::id::now_ms() as i64;
+    app.db.immediate(|c| {
+        oc_storage::projector::set_idle(c, session, outcome, time)?;
+        settlement.commit(c)
+    })
 }
 
 async fn deliver_report(app: &Arc<App>, report: SubagentOutboxReport) -> anyhow::Result<()> {

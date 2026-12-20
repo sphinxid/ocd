@@ -109,8 +109,14 @@ impl Agents {
         f(entry);
     }
 
-    /// Built-in agents (AgentPlugin then PlanPlugin order).
+    /// Built-in agents (AgentPlugin then PlanPlugin order), as without `full_codemode`.
     pub fn builtin(home: &std::path::Path) -> Agents {
+        Agents::builtin_with(home, false)
+    }
+
+    /// Built-in agents. With `full_codemode`, where scripts reach files and the web through the same policy, explore
+    /// may run `execute`; without it explore keeps its direct tools (2.6.4, #69849).
+    pub fn builtin_with(home: &std::path::Path, full_codemode: bool) -> Agents {
         use Effect::*;
         let mut a = Agents::default();
         a.update(DEFAULT_ID, |i| {
@@ -123,11 +129,12 @@ impl Agents {
             i.name = "General".into();
             i.description = Some("General-purpose agent for researching complex questions and executing multi-step tasks. Use this agent to execute multiple units of work in parallel.".into());
             i.mode = Mode::Subagent;
-            i.permissions.extend([rule("question", "*", Deny), rule("subagent", "*", Deny)]);
+            // Two levels of subagents, general's included (2.6.4, #70264).
+            i.permissions.push(rule("question", "*", Deny));
         });
         a.update("explore", |i| {
             i.name = "Explore".into();
-            i.description = Some("Fast agent specialized for exploring codebases. Use this when you need to quickly find files by patterns (eg. \"src/components/**/*.tsx\"), search code for keywords (eg. \"API endpoints\"), or answer questions about the codebase (eg. \"how do API endpoints work?\"). When calling this agent, specify the desired thoroughness level: \"quick\" for basic searches, \"medium\" for moderate exploration, or \"very thorough\" for comprehensive analysis across multiple locations and naming conventions.".into());
+            i.description = Some("Read-only search agent for broad searches, when an answer means looking across many files, directories, or naming conventions and you only need the conclusion, not the file contents. It works from excerpts rather than whole files, so it finds code but doesn't review or audit it.".into());
             i.system = Some(PROMPT_EXPLORE.into());
             i.mode = Mode::Subagent;
             i.permissions.extend([
@@ -144,6 +151,9 @@ impl Agents {
                 rule("subagent", "*", Deny),
                 rule("external_directory", "*", Allow),
             ]);
+            if full_codemode {
+                i.permissions.push(rule("execute", "*", Allow));
+            }
         });
         a.update("compaction", |i| {
             i.name = "Compaction".into();

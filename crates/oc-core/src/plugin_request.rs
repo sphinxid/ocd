@@ -109,10 +109,6 @@ pub async fn shape(
 ) -> Result<Shaped, HookError> {
     let mut shaped = Shaped::default();
     let hook = kind.hook();
-    // The goal plugin's `context` hook (a `pre` plugin, after the command plugin).
-    if kind == Kind::Primary && plugins.builtin_enabled(key, crate::goal::PLUGIN_ID) {
-        crate::goal::remind(plugins.db(), session_id, &mut req.messages);
-    }
     omit_openai_output_limit(plugins, key, kind, model, req);
     // The Claude Agent plugin's `context` / `generate` / `compaction` hooks (a provider plugin).
     if claude_agent_applies(plugins, key, &model.provider_id) {
@@ -122,6 +118,10 @@ pub async fn shape(
     // The Copilot plugin's `compaction` hook: the request after a compaction routes Auto again.
     if kind == Kind::Compaction && model.provider_id == oc_ai::catalog::copilot::PROVIDER_ID && plugins.copilot_enabled(key) {
         plugins.copilot.compacted(key, session_id);
+    }
+    // The cross-session tools' `context` / `compaction` / `generate` hooks: the origin notice.
+    if kind != Kind::Title && plugins.builtin_enabled(key, crate::cross_session::PLUGIN_ID) {
+        crate::cross_session::notice(&mut req.messages);
     }
     // The warming plugin's `context` / `compaction` / `generate` hooks (the last `pre` plugin).
     if kind != Kind::Title && plugins.builtin_enabled(key, crate::warming::PLUGIN_ID) {

@@ -368,7 +368,9 @@ impl PushList {
 
     /// Whether any phone entry exists, live or not (the watcher's cheap check before it builds a notification).
     pub fn has_devices(&self) -> anyhow::Result<bool> {
-        Ok(!self.db.kv_scan(DEVICE_PREFIX, None, Some(1))?.0.is_empty())
+        // A page whose one row is invalid JSON still says more rows follow (2.6.4).
+        let (entries, next) = self.db.kv_scan(DEVICE_PREFIX, None, Some(1))?;
+        Ok(!entries.is_empty() || next.is_some())
     }
 
     fn require_device(&self, id: &str) -> anyhow::Result<Result<Stored, ListError>> {

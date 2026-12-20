@@ -77,7 +77,7 @@ pub enum Decision {
     Warm(Settings),
     /// Neither the top-level `warming` nor the model's `cache.warming` turns it on.
     Off,
-    /// `"auto"` timing on a cache that lasts longer than `duration`, so no ping is needed before the window closes.
+    /// `"auto"` timing on a cache that lasts at least `duration`, so no ping is needed before the window closes.
     CacheOutlivesWindow,
     /// An explicit interval that isn't positive and shorter than a finite `duration`.
     InvalidInterval { interval: f64, duration: f64 },
@@ -142,8 +142,8 @@ pub fn decide(cache: Option<&serde_json::Map<String, Value>>, global: Option<&Co
         WarmingInterval::Auto => ttl.map_or(FALLBACK_INTERVAL_MS, |t| t * 0.9),
         WarmingInterval::Duration(d) => d.to_millis(),
     };
-    // A cache that outlives the window, such as "1h" with the 30-minute default, needs no keep-alive.
-    if auto && duration.is_finite() && interval >= duration {
+    // The full TTL can cover the window even when the 90% interval falls inside it (2.6.4, #71285).
+    if auto && duration.is_finite() && ttl.unwrap_or(interval) >= duration {
         return Decision::CacheOutlivesWindow;
     }
     if duration.is_finite() && interval > 0.0 && interval < duration {
@@ -447,6 +447,17 @@ mod tests {
         assert_eq!(decided, Decision::InvalidInterval { interval: 1_800_000.0, duration: 1_800_000.0 });
         let decided = decide(Some(&cache(json!({"warming": {"interval": "0 millis"}}))), Some(&on), "m");
         assert_eq!(decided, Decision::InvalidInterval { interval: 0.0, duration: 1_800_000.0 });
+        // warming.test.ts "skips auto warming when a 20m/21m cache covers the 20-minute window" (2.6.4, #71285): the
+        // full TTL covers the window although its 90% interval falls inside it.
+        for ttl in ["20m", "21m"] {
+            let decided = decide(Some(&cache(json!({"ttl": ttl, "warming": {"duration": "20 minutes"}}))), Some(&on), "m");
+            assert_eq!(decided, Decision::CacheOutlivesWindow, "{ttl}");
+        }
+        let decided = decide(Some(&cache(json!({"ttl": "19m", "warming": {"duration": "20 minutes"}}))), Some(&on), "m");
+        assert!(matches!(decided, Decision::Warm(_)), "{decided:?}");
+        // "keeps an explicit interval even when the cache outlives the window".
+        let decided = decide(Some(&cache(json!({"ttl": "1h", "warming": {"interval": "2 minutes"}}))), Some(&on), "m");
+        assert_eq!(decided, Decision::Warm(Settings { prompt: DEFAULT_PROMPT.into(), interval: 120_000.0, duration: DEFAULT_DURATION_MS, ttl: 3_600_000.0 }));
         // An "auto" interval with an infinite window is invalid, not outlived.
         let decided = decide(Some(&cache(json!({"warming": {"duration": "Infinity"}}))), Some(&on), "m");
         assert!(matches!(decided, Decision::InvalidInterval { interval, duration } if interval == 240_000.0 && duration.is_infinite()), "{decided:?}");

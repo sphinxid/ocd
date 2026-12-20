@@ -38,11 +38,27 @@ pub enum ProjectError {
     Other(String),
 }
 
-/// Sequence handling shared by every durable aggregate.
+/// `Bus.latestSequence`: sequence handling shared by every durable aggregate. For a session (an ID starting with
+/// `ses`), a missing or rewound cursor must not reuse a sequence still occupied by a projection: event retention is
+/// optional, so each indexed tail (retained events, messages, inbox rows) is checked in the same statement (2.6.4,
+/// #70879).
 pub fn latest_seq(c: &Connection, aggregate: &str) -> rusqlite::Result<i64> {
-    Ok(c.query_row("SELECT seq FROM event_sequence WHERE aggregate_id = ?", [aggregate], |r| r.get::<_, i64>(0))
-        .optional()?
-        .unwrap_or(-1))
+    if !aggregate.starts_with("ses") {
+        return Ok(c
+            .query_row("SELECT seq FROM event_sequence WHERE aggregate_id = ?", [aggregate], |r| r.get::<_, i64>(0))
+            .optional()?
+            .unwrap_or(-1));
+    }
+    c.query_row(
+        "SELECT max(
+            coalesce((SELECT seq FROM event_sequence WHERE aggregate_id = ?1), -1),
+            coalesce((SELECT max(seq) FROM event WHERE aggregate_id = ?1), -1),
+            coalesce((SELECT max(seq) FROM session_message WHERE session_id = ?1), -1),
+            coalesce((SELECT max(enqueued_seq) FROM session_inbox WHERE session_id = ?1), -1)
+        )",
+        [aggregate],
+        |r| r.get::<_, i64>(0),
+    )
 }
 
 pub fn store_seq(c: &Connection, aggregate: &str, seq: i64) -> rusqlite::Result<()> {
@@ -448,6 +464,16 @@ fn terminal_summary(c: &Connection, session: &str, advance: bool) -> rusqlite::R
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
+    apply_terminal(c, session, terminal, advance)
+}
+
+/// `SessionProjector.setIdle(db, sessionID, {outcome, time})` (2.6.4, #71245): the idle summary of a terminal that
+/// could not be published, saved without its event.
+pub fn set_idle(c: &Connection, session: &str, outcome: &str, time: i64) -> rusqlite::Result<()> {
+    apply_terminal(c, session, Some((Some(outcome.to_string()), time)), true)
+}
+
+fn apply_terminal(c: &Connection, session: &str, terminal: Option<(Option<String>, i64)>, advance: bool) -> rusqlite::Result<()> {
     let running = "time_busy > coalesce(time_idle, -1)";
     match terminal {
         None => c.execute(

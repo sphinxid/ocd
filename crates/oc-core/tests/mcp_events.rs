@@ -147,7 +147,7 @@ impl H {
             stop: Default::default(),
             progress: Arc::new(|_| {}),
             config: Arc::new(oc_tools::tool::ToolConfig::default()),
-            host: Arc::new(oc_core::host::CoreHost { app: self.app.clone(), skills: Arc::new(Vec::new()), mcp: None, location: None, engine: None, blocking_parent: None, durable: false, automation: false, environments: None }),
+            host: Arc::new(oc_core::host::CoreHost { app: self.app.clone(), skills: Arc::new(Vec::new()), mcp: None, location: None, engine: None, blocking_parent: None, durable: false, automation: false, environments: None, location_closed: None }),
         };
         tool.execute(input, ctx).await
     }

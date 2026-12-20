@@ -68,6 +68,8 @@ pub struct SnapshotLocation {
     pub directory: PathBuf,
     /// `location.vcs?.type`; snapshots run only for `"git"`.
     pub vcs: Option<String>,
+    /// `Global.home`: a home folder opened as a Git worktree is never snapshotted (2.6.4, #69455).
+    pub home: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +87,7 @@ struct Inner {
     enabled: AtomicBool,
     repository: Mutex<Option<RepoFuture>>,
     last_pack_check: Mutex<Option<Instant>>,
+    too_broad: once_cell::sync::OnceCell<bool>,
 }
 
 /// The `Snapshot` service for one Location.
@@ -107,6 +110,7 @@ impl Snapshots {
                 enabled: AtomicBool::new(true),
                 repository: Mutex::new(None),
                 last_pack_check: Mutex::new(None),
+                too_broad: once_cell::sync::OnceCell::new(),
             }),
         }
     }
@@ -118,6 +122,29 @@ impl Snapshots {
 
     fn enabled(&self) -> bool {
         self.inner.location.vcs.as_deref() == Some("git") && self.inner.enabled.load(Ordering::SeqCst)
+    }
+
+    /// A home folder or the filesystem root, opened as a Git worktree (a dotfiles repository), would be copied into
+    /// the store on every turn, the store's own files included. Such a folder isn't snapshotted (cached).
+    fn too_broad(&self) -> bool {
+        *self.inner.too_broad.get_or_init(|| {
+            let location = &self.inner.location;
+            let directory = paths::real_or_resolved(&location.directory);
+            let root = directory.ancestors().last().map(Path::to_path_buf).unwrap_or_default();
+            let reason = if directory == root {
+                Some("the filesystem root")
+            } else if directory == paths::real_or_resolved(&location.home) {
+                Some("the home folder")
+            } else if paths::contains(&directory, &paths::real_or_resolved(&location.data)) {
+                Some("a folder that holds OpenCode's own data")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                tracing::warn!("snapshots are off because {} is {reason}", directory.display());
+            }
+            reason.is_some()
+        })
     }
 
     /// Lazily discovered and cached (including failure). Runs in its own task so a cancelled
@@ -174,7 +201,7 @@ impl Snapshots {
     /// Capture the current Location-scoped filesystem state as a content-addressed tree. Returns
     /// `None` when snapshots are disabled, unsupported, or the best-effort capture fails.
     pub async fn capture(&self) -> Option<TreeId> {
-        if !self.enabled() {
+        if !self.enabled() || self.too_broad() {
             return None;
         }
         let result: Result<TreeId, String> = async {

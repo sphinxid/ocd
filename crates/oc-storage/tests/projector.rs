@@ -581,3 +581,80 @@ fn a_step_records_the_credential_that_served_it() {
     started(None, 1300);
     assert_eq!(assistant(&db, &sid, &aid).credential_id, None);
 }
+
+fn synthetic(sid: &str, text: &str) -> SessionEvent {
+    SessionEvent::Synthetic { session_id: sid.into(), text: text.into(), description: None, metadata: None }
+}
+
+fn stored_seq(db: &Database, sid: &str) -> i64 {
+    db.with(|c| c.query_row("SELECT seq FROM event_sequence WHERE aggregate_id = ?", [sid], |r| r.get::<_, i64>(0))).unwrap()
+}
+
+/// session-projector.test.ts "publishes after existing messages when the session counter is missing" (2.6.4,
+/// #70879).
+#[test]
+fn publishes_after_existing_messages_when_the_session_counter_is_missing() {
+    let (db, sid) = setup();
+    db.with(|c| {
+        c.execute("DELETE FROM event_sequence WHERE aggregate_id = ?", [&sid])?;
+        c.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, 'assistant', 9, 0, 0, '{}')",
+            [id::message(), sid.clone()],
+        )
+    })
+    .unwrap();
+    let (_, seq) = commit(&db, synthetic(&sid, "after recovery"), 2000);
+    assert_eq!(seq, 10);
+    assert_eq!(stored_seq(&db, &sid), 10);
+}
+
+/// "respects reserved sequences and retained events without a message projection" (2.6.4, #70879).
+#[test]
+fn respects_reserved_sequences_and_retained_events() {
+    let (db, sid) = setup();
+    db.with(|c| oc_storage::projector::reserve_seq(c, &sid, 8)).unwrap();
+    let (event, seq) = commit(&db, SessionEvent::Renamed { session_id: sid.clone(), title: "renamed".into() }, 2000);
+    assert_eq!(seq, 9);
+    // ocd keeps no event log of its own; a retained row (upstream's optional retention) counts like one.
+    db.with(|c| {
+        c.execute(
+            "INSERT INTO event (id, aggregate_id, seq, created, type, data) VALUES (?, ?, 9, 0, 'session.renamed.1', '{}')",
+            [event, sid.clone()],
+        )?;
+        c.execute("UPDATE event_sequence SET seq = 0 WHERE aggregate_id = ?", [&sid])
+    })
+    .unwrap();
+    assert_eq!(db.session_seq(&sid).unwrap(), 9);
+    let (_, seq) = commit(&db, synthetic(&sid, "after rename"), 2100);
+    assert_eq!(seq, 10);
+}
+
+/// "keeps batches above pending inputs after a session counter is rewound" (2.6.4, #70879).
+#[test]
+fn keeps_batches_above_pending_inputs_after_a_rewound_counter() {
+    let (db, sid) = setup();
+    commit(&db, synthetic(&sid, "first"), 2000);
+    let (_, enqueued) = commit(
+        &db,
+        SessionEvent::InboxEnqueued {
+            session_id: sid.clone(),
+            inbox_id: id::message(),
+            item: InboxItem { kind: "user".into(), payload: json!({"text": "pending"}), delivery: Delivery::Queue },
+        },
+        2100,
+    );
+    // Without retained events the pending inbox entry is the only record of its sequence.
+    db.with(|c| c.execute("UPDATE event_sequence SET seq = 0 WHERE aggregate_id = ?", [&sid])).unwrap();
+    // `setup` used sequence 0 and "first" 1, so the inbox row holds 2 (upstream's seeded session starts at -1).
+    assert_eq!(enqueued, 2);
+    let events = [synthetic(&sid, "second"), synthetic(&sid, "third")];
+    let ids = [id::event(), id::event()];
+    let committing: Vec<Committing> = events
+        .iter()
+        .zip(&ids)
+        .map(|(event, eid)| Committing { id: eid, created: 2200, metadata: None, event, media: false, part_rows: false })
+        .collect();
+    let seqs = db.commit_session_events(&committing, |_, _, _| Ok(())).unwrap();
+    assert_eq!(seqs, vec![3, 4]);
+    assert_eq!(db.session_seq(&sid).unwrap(), 4);
+}

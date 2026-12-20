@@ -597,7 +597,7 @@ fn acp_streams_turns_woken_by_background_shells() {
 #[test]
 fn acp_pushes_goal_changes() {
     let env = common::Env::new();
-    let (port, _script) = scripted_provider(vec![text_turn("Stop acting as the assistant", r#"{"verdict": "done", "reason": "the pool is healthy"}"#)]);
+    let (port, _script) = scripted_provider(vec![text_turn("You are now the reviewer for the session's goal", r#"{"verdict": "done", "reason": "the pool is healthy"}"#)]);
     let mut client = Client::start(&env, port, json!({}));
     let sid = client.open_session(&env);
     let goal = |v: &Value| v.pointer("/params/update/sessionUpdate") == Some(&json!("session_info_update")) && v.pointer("/params/update/_meta/opencode~1goal").is_some();

@@ -60,13 +60,20 @@ impl Database {
                 .collect();
             r
         })?;
-        let more = rows.len() > limit;
+        // A row whose value isn't JSON is skipped with a warning; the page still ends at the last row read, so a
+        // page of invalid rows has no entries but a `next` (2.6.4).
+        let next = if rows.len() > limit { Some(rows[limit - 1].0.clone()) } else { None };
         let entries: Vec<(String, Value)> = rows
             .into_iter()
             .take(limit)
-            .map(|(k, v)| (k, serde_json::from_str(&v).unwrap_or(Value::Null)))
+            .filter_map(|(k, v)| match serde_json::from_str(&v) {
+                Ok(value) => Some((k, value)),
+                Err(_) => {
+                    tracing::warn!(key = %k, "Invalid JSON in KV entry");
+                    None
+                }
+            })
             .collect();
-        let next = if more { entries.last().map(|(k, _)| k.clone()) } else { None };
         Ok((entries, next))
     }
 }
@@ -110,5 +117,17 @@ mod tests {
         assert!(db.kv_get("mcp/tools/fresh").unwrap().is_some());
         assert!(db.kv_get("mcp/tools/later").unwrap().is_some());
         assert!(db.kv_get("other/old").unwrap().is_some());
+    }
+
+    /// kv.test.ts "advances past a page of invalid JSON" (2.6.4), and an invalid row read as a miss.
+    #[test]
+    fn advances_past_a_page_of_invalid_json() {
+        let db = Database::memory().unwrap();
+        db.with(|c| c.execute("INSERT INTO kv VALUES ('bad:a', '{', 0, 0)", [])).unwrap();
+        db.kv_set("bad:b", &json!(false)).unwrap();
+        assert_eq!(db.kv_get("bad:a").unwrap(), None);
+        let (entries, next) = db.kv_scan("bad:", None, Some(1)).unwrap();
+        assert_eq!((entries, next.as_deref()), (vec![], Some("bad:a")));
+        assert_eq!(db.kv_scan("bad:", Some("bad:a"), None).unwrap(), (vec![("bad:b".to_string(), json!(false))], None));
     }
 }

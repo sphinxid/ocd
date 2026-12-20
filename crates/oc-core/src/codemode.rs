@@ -718,9 +718,10 @@ impl ExecuteHost {
                 return Err(ToolCallError::failure("Execute context is unavailable"));
             };
             // The program sees the same failure text the model gets for a direct call (#60109); a defect such as
-            // a declined permission ends the execution instead.
+            // a declined permission ends the execution instead. A permission request a location reload cancelled
+            // reaches the program as an error (2.6.4, #71748): the script's result says the location shut down.
             let fail = |e: ToolError| {
-                if e.is_defect() {
+                if e.is_defect() && e.kind != oc_tools::tool::ToolErrorKind::LocationClosed {
                     let message = e.model_message();
                     stop.stop(e);
                     return ToolCallError::Failure(message);

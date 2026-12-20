@@ -27,6 +27,8 @@ pub fn session_error(e: SessionError) -> ApiError {
         ),
         // `Session.ClosedError` → `409 ConflictError` naming the session (2.4.5).
         SessionError::Closed(id) => ApiError::conflict(format!("Session is closed and read-only: {id}"), Some(id)),
+        // `Session.FolderNotFoundError` → `400 InvalidRequestError` (2.6.4, #70244).
+        e @ SessionError::FolderNotFound(_) => ApiError::invalid_request(e.to_string()),
         SessionError::Other(e) => defect_chain(e),
     }
 }
@@ -499,7 +501,7 @@ impl Engine {
                 SessionError::Other(e) if is_lifecycle_conflict(&e) => conflict(body.id.as_deref().unwrap_or_default()),
                 other => session_error(other),
             })?;
-        if body.resume != Some(false) && self.session(id)?.revert.is_none() {
+        if body.resume != Some(false) && self.app.sessions.should_wake_synthetic(id, &admitted) {
             self.wake(id, Scope::Input);
         }
         from_json(admitted)
@@ -797,8 +799,10 @@ impl Engine {
         // plan: files touched by assistant steps after the boundary, first start snapshot wins.
         let boundary = store::message_seq(&self.app.db, id, message_id).map_err(defect)?;
         let Some(boundary) = boundary else { return Err(ApiError::message_not_found(id, message_id)) };
+        // A metadata-only stage (`files: false`) plans no files and takes no git snapshot (2.6.4, #72170).
+        let revert_files = files != Some(false);
         let mut next: IndexMap<String, String> = IndexMap::new();
-        for row in store::rows_of_types(&self.app.db, id, &["assistant"]).map_err(defect)? {
+        for row in if revert_files { store::rows_of_types(&self.app.db, id, &["assistant"]).map_err(defect)? } else { Vec::new() } {
             if row.seq <= boundary {
                 continue;
             }
@@ -831,7 +835,8 @@ impl Engine {
         repl.forget(id);
         let original = match session.revert.as_ref().and_then(|r| r.snapshot.clone()) {
             Some(s) => Some(oc_git::git::TreeId(s)),
-            None => snapshots.capture().await,
+            None if revert_files => snapshots.capture().await,
+            None => None,
         };
         let mut restore: IndexMap<String, String> = IndexMap::new();
         if let Some(o) = &original {
@@ -839,7 +844,7 @@ impl Engine {
                 restore.insert(f.file.clone(), o.0.clone());
             }
         }
-        if files != Some(false) {
+        if revert_files {
             for (f, t) in &next {
                 restore.insert(f.clone(), t.clone());
             }
@@ -849,18 +854,17 @@ impl Engine {
             let plan: Vec<(String, oc_git::git::TreeId)> = restore.into_iter().map(|(f, t)| (f, oc_git::git::TreeId(t))).collect();
             snapshots.restore(&plan).await.map_err(snapshot_err)?;
         }
-        let paths: Vec<String> = if files == Some(false) { vec![] } else { next.keys().cloned().collect() };
         let diffs = match &original {
-            Some(o) => {
+            Some(o) if revert_files => {
                 let to = snapshots.capture().await.unwrap_or_else(|| o.clone());
-                snapshots.diff(o, &to, None, Some(paths)).await.map_err(snapshot_err)?
+                snapshots.diff(o, &to, None, Some(next.keys().cloned().collect())).await.map_err(snapshot_err)?
             }
-            None => vec![],
+            _ => vec![],
         };
         let revert = Revert {
             message_id: message_id.to_string(),
             part_id: None,
-            snapshot: original.map(|o| o.0),
+            snapshot: if revert_files { original.map(|o| o.0) } else { None },
             files: Some(diffs),
         };
         self.app
@@ -1231,43 +1235,50 @@ impl Engine {
         lines.push(String::new());
         lines.push("The backgrounded work is still unfinished. Move on to other work if you can. If there is nothing else useful to do, finish your response. Do not wait, sleep, poll, or report the backgrounded work as complete until a later completion notification is added to the conversation.".to_string());
         // The route runs outside any location since 2.2, so the admitted input's events carry none.
-        oc_core::bus::without_location_async(self.app.sessions.synthetic(id, None, lines.join("\n"), None, None, None))
+        let admitted = oc_core::bus::without_location_async(self.app.sessions.synthetic(id, None, lines.join("\n"), None, None, None))
             .await
             .map_err(session_error)?;
-        if self.session(id)?.revert.is_none() {
+        if self.app.sessions.should_wake_synthetic(id, &admitted) {
             self.wake(id, Scope::Input);
         }
         Ok(())
     }
 
-    /// The `goal` command (`GoalPlugin` `execute`): write the goal, then admit what it asks for through the
-    /// session API (`ctx.session.prompt` / `ctx.session.synthetic`).
+    /// The `goal` command (`GoalPlugin` `execute`): admit what it asks for through the session API
+    /// (`ctx.session.prompt` / `ctx.session.synthetic`), then write the goal.
     async fn goal_command(&self, id: &str, body: api::SessionCommandBody) -> Result<(), String> {
         let Some(runner) = self.runner.clone() else { return Err("Session runner is not available".into()) };
         let attached = body.files.as_ref().is_some_and(|f| !f.is_empty())
             || body.agents.as_ref().is_some_and(|a| !a.is_empty())
             || body.skills.as_ref().is_some_and(|s| !s.is_empty());
         let error = |e: ApiError| e.to_string();
-        match runner.goal_command(id, &body.text, attached).await? {
-            oc_core::goal::Admit::None => Ok(()),
-            oc_core::goal::Admit::Prompt { text, metadata } => {
-                let prompt = api::SessionPromptBody {
-                    id: None,
-                    text,
-                    files: body.files,
-                    agents: body.agents,
-                    skills: body.skills,
-                    metadata: Some(from_json(Value::Object(metadata)).map_err(error)?),
-                    delivery: body.delivery,
-                    resume: None,
-                };
-                self.prompt(id, prompt).await.map(|_| ()).map_err(error)
-            }
-            oc_core::goal::Admit::Synthetic { text, description, metadata, delivery } => {
-                let delivery = if delivery { self::delivery(body.delivery) } else { None };
-                runner.goal_synthetic(id, text, description, metadata, delivery).await.map_err(|e| e.to_string())
-            }
-        }
+        let text = body.text.clone();
+        let admitting = runner.clone();
+        // The goal is written only once its message is admitted, under the goal's lock (2.6.4, #72057).
+        runner
+            .goal_command_with(id, &text, attached, |admit| async move {
+                match admit {
+                    oc_core::goal::Admit::None => Ok(()),
+                    oc_core::goal::Admit::Prompt { text, metadata } => {
+                        let prompt = api::SessionPromptBody {
+                            id: None,
+                            text,
+                            files: body.files,
+                            agents: body.agents,
+                            skills: body.skills,
+                            metadata: Some(from_json(Value::Object(metadata)).map_err(error)?),
+                            delivery: body.delivery,
+                            resume: None,
+                        };
+                        self.prompt(id, prompt).await.map(|_| ()).map_err(error)
+                    }
+                    oc_core::goal::Admit::Synthetic { text, description, metadata, delivery } => {
+                        let delivery = if delivery { self::delivery(body.delivery) } else { None };
+                        admitting.goal_synthetic(id, text, description, metadata, delivery).await.map_err(|e| e.to_string())
+                    }
+                }
+            })
+            .await
     }
 
     /// Config command run as a subagent: child session + background `SubagentJob`.

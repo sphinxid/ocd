@@ -1527,7 +1527,9 @@ async fn code_bad_targets_and_session_or_agent_policy_never_deliver_or_commit_th
     with_models(&h, json!({}), None).await;
     let s = h.session_in("enabled", Some(vec![rule("*", "*", "allow"), rule("subagent", "helper", "ask")])).await;
     let other = h.session().await;
-    let nested = h.app.sessions.create(SessionInput { parent_id: Some(s.clone()), ..Default::default() }).await.unwrap().id;
+    // Two generations down: the default depth limit is 2 (2.6.4, #70264).
+    let middle = h.app.sessions.create(SessionInput { parent_id: Some(s.clone()), ..Default::default() }).await.unwrap().id;
+    let nested = h.app.sessions.create(SessionInput { parent_id: Some(middle.clone()), ..Default::default() }).await.unwrap().id;
     let program = r#"if (runs === 0) return { state: "before" }; return { state: "after", done: true, send: { prompt: "act", to: args } }"#;
     let create = |owner: &str, to: Value| h.create(json!({"sessionID": owner, "name": "invalid", "trigger": every("1 minute"), "action": code_args(program, to)}));
     let mut rows = Vec::new();
@@ -1560,7 +1562,7 @@ async fn code_bad_targets_and_session_or_agent_policy_never_deliver_or_commit_th
     for row in rows[1..5].iter().chain([&rows[6], &deep, &blocked]) {
         subset(&h.get(id(row)), json!({"status": "paused", "lastOutcome": "failed", "runCount": 1, "state": "before"}));
     }
-    assert_eq!(h.get(id(&deep))["lastOutput"], "Subagent depth limit reached (1)");
+    assert_eq!(h.get(id(&deep))["lastOutput"], "Subagent depth limit reached (2)");
     assert_eq!(h.get(id(&blocked))["lastOutput"], "Cannot start subagent helper: Permission denied: subagent");
     let outputs: Vec<String> = rows.iter().map(|r| h.get(id(r))["lastOutput"].as_str().unwrap().to_string()).collect();
     assert_eq!(outputs[1..4], ["Subagent internal is hidden", "Agent build is primary-only", "Unknown subagent: missing"]);
@@ -1573,7 +1575,8 @@ async fn code_bad_targets_and_session_or_agent_policy_never_deliver_or_commit_th
     let mut expected = vec![s.clone(), s.clone(), s.clone(), s.clone(), s.clone(), nested.clone(), denied.clone()];
     expected.sort();
     assert_eq!(wakes, expected);
-    assert_eq!(h.children(&s), vec![nested.clone()]);
+    assert_eq!(h.children(&s), vec![middle.clone()]);
+    assert_eq!(h.children(&middle), vec![nested.clone()]);
     assert!(h.children(&nested).is_empty());
     assert!(h.children(&denied).is_empty());
 }
@@ -1830,7 +1833,7 @@ fn tool_context(h: &H, session: &str, call: &str) -> ToolContext {
         stop: Default::default(),
         progress: Arc::new(|_| {}),
         config: Arc::new(oc_tools::tool::ToolConfig::default()),
-        host: Arc::new(oc_core::host::CoreHost { app: h.app.clone(), skills: Arc::new(Vec::new()), mcp: None, location: None, engine: None, blocking_parent: None, durable: false, automation: false, environments: None }),
+        host: Arc::new(oc_core::host::CoreHost { app: h.app.clone(), skills: Arc::new(Vec::new()), mcp: None, location: None, engine: None, blocking_parent: None, durable: false, automation: false, environments: None, location_closed: None }),
     }
 }
 

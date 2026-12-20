@@ -302,7 +302,7 @@ impl Engine {
         self.home_memory_check(&loc);
         // The goal plugin's activation pauses goals an earlier process left active.
         if inserted && self.app.plugins.builtin_enabled(&loc.key, crate::goal::PLUGIN_ID) {
-            self.goal_scan();
+            self.goal_scan().await;
         }
         self.watch(directory, &loc);
         self.console_watch(directory);
@@ -783,6 +783,7 @@ impl Engine {
                         project_directory: project.directory.clone(),
                         directory: PathBuf::from(&dir),
                         vcs: Some("git".into()),
+                        home: self.app.global.home.clone(),
                     },
                 ))
             })
@@ -825,7 +826,18 @@ impl Engine {
         // agent that can't run `execute` (such as explore) keeps every tool direct and gets the flag-off policy.
         let websearch_disabled = self.websearch_disabled(&location).await;
         let policy_model = self.policy_model(&session, &agent, &location).await;
-        let hidden = model_hidden_tools(policy_model.as_ref().map(|(a, b)| (a.as_str(), b.as_str())), websearch_disabled, snapshot.full);
+        let mut hidden = model_hidden_tools(policy_model.as_ref().map(|(a, b)| (a.as_str(), b.as_str())), websearch_disabled, snapshot.full);
+        // A session that may not delegate, by its permissions or the subagent depth limit, isn't offered `subagent`
+        // (2.6.4, #70264).
+        let delegate = !oc_tools::policy::is_action_denied("subagent", &permissions)
+            && crate::subagent_depth::reached(&self.app.db, &session, &location.entries).is_none();
+        if !delegate {
+            hidden.push("subagent");
+        }
+        // The cross-session tools are only for local sessions, never a workspace's (2.6.4, #71503).
+        if session.location.workspace_id.is_some() {
+            hidden.extend(["opencode_session_create", "opencode_session_prompt"]);
+        }
         snapshot.direct.retain(|(name, _)| !hidden.contains(&name.as_str()));
         snapshot.codemode.retain(|(name, _)| !hidden.contains(&name.as_str()));
         let skills = self.app.plugins.skills(&location, &self.app.global, &self.app.version).await;
@@ -840,10 +852,7 @@ impl Engine {
         sources.insert(0, crate::codemode::instruction_source(&snapshot));
         sources.insert(
             1,
-            crate::codemode_agents::instruction_source(
-                snapshot.agents && snapshot.execute_enabled,
-                !oc_tools::policy::is_action_denied("subagent", &permissions),
-            ),
+            crate::codemode_agents::instruction_source(snapshot.agents && snapshot.execute_enabled, delegate),
         );
         // Last: it changes whenever the user switches agents, so the sources above stay cached.
         sources.push(instructions::agent_source(&agent));
@@ -999,6 +1008,11 @@ impl Engine {
                     oc_tools::tools::machine::machine_tools(self.app.machines()),
                 );
             }
+        }
+        // `opencode.tool.cross-session` adds `opencode.session.create` and `prompt`, Code Mode tools of local sessions
+        // (2.6.4, #71503).
+        if self.app.plugins.enabled(key).is_none_or(|enabled| enabled.iter().any(|e| e == crate::cross_session::PLUGIN_ID)) {
+            crate::plugins::insert_tools(&mut registry, crate::cross_session::PLUGIN_ID, crate::cross_session::tools(&self.app));
         }
         // `opencode.tool.session-interrupt` adds `opencode.session.interrupt`, a Code Mode tool (2.4.6, #68976: without
         // `full_codemode` too).
@@ -1494,6 +1508,7 @@ impl Engine {
             full_codemode: full_codemode(entries),
             environments: environments(&self.app, entries, &sel.session),
             skills: Arc::new(sel.skills.iter().map(crate::host::skill_info).collect()),
+            location: sel.location.clone(),
         }
     }
 
@@ -1527,6 +1542,8 @@ impl Engine {
         let mut continuing = continued;
         let mut step: u32 = 1;
         let mut entering = true;
+        // A control can take over a boundary after its step hook ran; the rerun isn't the first step again.
+        let mut hooked = false;
         // Whether a step ran in this drain: only drains that ran the model reach the idle hook.
         let mut stepped = false;
         if !force {
@@ -1646,6 +1663,11 @@ impl Engine {
                     continue;
                 }
                 let selected = self.prepare_context(session_id).await?;
+                // Before the prompt this step delivers, so taking back an interrupted prompt still finds it
+                // unanswered. The first step is a fresh drain's, or a new turn's that no steer started.
+                let steered = pending.as_ref().is_some_and(|p| p.delivery == oc_schema::event::Delivery::Steer);
+                self.record_step(&selected, !hooked && !continuing && (!stepped || !steered)).await.map_err(DrainError::Failed)?;
+                hooked = true;
                 let scope = if entering && !continuing { promotable } else { Scope::Steer };
                 let Some(promoted) = inbox::promote(bus, locks, session_id, scope).await? else { continue };
                 if promoted > 0
@@ -1664,6 +1686,7 @@ impl Engine {
                 }
                 break self.load_context(selected).await?;
             };
+            hooked = false;
             // Boxed: a step (its compaction, the provider stream, the tools) is the turn's largest future.
             continuing = Box::pin(self.run_step(ready, step, cancel.clone())).await?;
             stepped = true;
@@ -1693,6 +1716,37 @@ impl Engine {
             self.app.plugins.trigger(&key, "session.experimental.idle", event).await.map_err(|e| anyhow::anyhow!("{e}"))?;
         }
         Ok(())
+    }
+
+    /// `recordStep` (2.6.4, #70824): `hooks.trigger("session", "experimental.step", {sessionID, first, messages})`, the
+    /// built-in goal plugin's hook, then the plugins'. Each message a hook pushed is written straight to history as
+    /// a synthetic message: hook output is context, not input, so it never wakes the session or counts as a prompt.
+    /// Whether anything was recorded.
+    async fn record_step(&self, sel: &Selected, first: bool) -> anyhow::Result<bool> {
+        let session_id = sel.session.id.as_str();
+        let mut messages: Vec<serde_json::Value> = Vec::new();
+        if self.goal_enabled(&sel.session)
+            && let Some((text, metadata)) = self.goal_step(sel).await
+        {
+            messages.push(serde_json::json!({ "text": text, "metadata": metadata }));
+        }
+        if self.app.plugins.has_hook(&sel.location.key, "session.experimental.step", None) {
+            let event = serde_json::json!({ "sessionID": session_id, "first": first, "messages": messages });
+            let out = self.app.plugins.trigger(&sel.location.key, "session.experimental.step", event).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            if let Some(list) = out.get("messages").and_then(serde_json::Value::as_array) {
+                messages = list.clone();
+            }
+        }
+        for item in &messages {
+            let Some(text) = item.get("text").and_then(serde_json::Value::as_str) else { continue };
+            self.app.bus.commit_one(SessionEvent::Synthetic {
+                session_id: session_id.into(),
+                text: text.into(),
+                description: item.get("description").and_then(serde_json::Value::as_str).map(str::to_string),
+                metadata: item.get("metadata").and_then(serde_json::Value::as_object).cloned(),
+            })?;
+        }
+        Ok(!messages.is_empty())
     }
 
     /// `FiberMap.run(titles, sessionID, title.generate(sessionID), { onlyIfMissing: true })`; false when one
@@ -1725,6 +1779,7 @@ impl Engine {
         // Trims after a media-count or payload-too-large rejection (`MAX_MEDIA_RECOVERIES`, 2.4.6 #68824).
         let mut media_recoveries = MAX_MEDIA_RECOVERIES;
         let mut retrying = false;
+        let mut compacted_since_step = false;
         loop {
             let loaded = match initial.take() {
                 Some(l) => l,
@@ -1739,12 +1794,21 @@ impl Engine {
                 Ok(crate::compaction::CompactOutcome::Completed) => {
                     crate::media_limit::clear_session(&session_id);
                     assistant = oc_schema::id::message();
+                    compacted_since_step = true;
                     continue;
                 }
                 Ok(crate::compaction::CompactOutcome::Skipped) => {}
                 Err(e) if e.downcast_ref::<crate::compaction::Interrupted>().is_some() => return Err(DrainError::Interrupted),
                 Err(e) => return Err(DrainError::Failed(e)),
             }
+            // The step hook runs again right after a compaction inside the step, once the check has passed, so what
+            // it records can't start another compaction.
+            let loaded = if std::mem::take(&mut compacted_since_step) && self.record_step(&loaded.sel, false).await.map_err(DrainError::Failed)? {
+                let sel = self.prepare_context(&session_id).await?;
+                self.load(sel).await?
+            } else {
+                loaded
+            };
             self.precompute(&loaded, false).await.map_err(DrainError::Failed)?;
             let step_limit = loaded.sel.agent.steps.is_some_and(|s| step >= s);
             let (mut request, _) = self.request(&loaded, step_limit);
@@ -1935,6 +1999,7 @@ impl Engine {
                     recover_overflow = false;
                     crate::media_limit::clear_session(&session_id);
                     assistant = oc_schema::id::message();
+                    compacted_since_step = true;
                 }
                 Ok(Outcome::TrimMedia) => media_recoveries -= 1,
                 Ok(Outcome::RecoverFull) => recover_continuation = false,
@@ -2194,6 +2259,7 @@ impl Engine {
             // `Tool.check` runs automation code (`context.automation`).
             automation: true,
             environments: environments(&self.app, &env.location.entries, session),
+            location_closed: None,
         });
         let ctx = ToolContext {
             codemode: false,
@@ -2251,6 +2317,8 @@ struct LocalTools {
     full_codemode: bool,
     /// The paired machines and the session's cwd at this step, while `machines` is on.
     environments: Option<oc_tools::environment::Environments>,
+    /// The location the step borrows: once it closes, a new permission prompt is cancelled (2.6.4, #71748).
+    location: Arc<crate::location::Location>,
 }
 
 impl LocalTools {
@@ -2265,6 +2333,10 @@ impl LocalTools {
             durable: self.full_codemode,
             automation: false,
             environments: self.environments.clone(),
+            location_closed: Some({
+                let location = self.location.clone();
+                Arc::new(move || location.is_closed())
+            }),
         })
     }
 }
@@ -2557,7 +2629,8 @@ impl ToolRunner for LocalTools {
                         .join("\n");
                     ToolRun::Failed { error: SessionError::new(s.kind, message), metadata: e.metadata.clone() }
                 }
-                ToolErrorKind::Declined | ToolErrorKind::LocationClosed => ToolRun::Declined { question: None },
+                ToolErrorKind::Declined => ToolRun::Declined { question: None },
+                ToolErrorKind::LocationClosed => ToolRun::Cancelled(e.message.clone()),
                 ToolErrorKind::QuestionDismissed => ToolRun::Declined { question: Some(e.message.clone()) },
                 ToolErrorKind::Interrupted => ToolRun::Interrupted,
             },
@@ -3012,7 +3085,7 @@ impl Driver for ExecutionDriver {
             // `settled` hook runs outside any Location, so its `experimental.job.updated` has none.
             app.jobs.cancel_unlocated(key);
         }
-        if let Err(e) = bus.commit_with(vec![event.into()], |c, _, _| settlement.commit(c)) {
+        if let Err(e) = crate::subagent_report::publish_terminal(app, key, event, &settlement).await {
             tracing::error!(sessionID = key, error = %e, "Failed to publish Session execution lifecycle");
             return;
         }

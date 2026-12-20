@@ -37,7 +37,7 @@ use crate::location::Location;
 
 /// Built-in (internal) plugin ids in activation order (`core/src/plugin/internal.ts` `pre`, the
 /// provider and web-search plugins, `post`), as `plugin.list` reports them.
-pub const BUILTIN_PLUGINS: [&str; 112] = [
+pub const BUILTIN_PLUGINS: [&str; 113] = [
     "opencode.tool.input.repair",
     "opencode.config.worktree",
     "opencode.config.mcp",
@@ -129,6 +129,8 @@ pub const BUILTIN_PLUGINS: [&str; 112] = [
     // Mode tool, `full_codemode` until 2.4.6) and session search (`sqlite_fts`).
     "opencode.tool.cd",
     "opencode.tool.machine",
+    // 2.6.4: `opencode.session.create` and `prompt` for local sessions.
+    "opencode.tool.cross-session",
     "opencode.tool.session-interrupt",
     "opencode.tool.session-search",
     "opencode.tool.shell",
@@ -171,7 +173,7 @@ pub const BUILTIN_PLUGINS: [&str; 112] = [
 ];
 
 /// Index of the first `post` internal plugin in [`BUILTIN_PLUGINS`].
-const POST_START: usize = 90;
+const POST_START: usize = 91;
 
 /// The ocd-native internal plugins in upstream order.
 pub fn internal_plugins() -> InternalPlugins {
@@ -292,6 +294,7 @@ pub fn tool_plugin(tool: &dyn Tool) -> Option<&'static str> {
         }
         _ if crate::console_watches::is_watch_tool(tool) => crate::console_config::PLUGIN_ID,
         _ if crate::session_interrupt_tool::is_interrupt_tool(tool) => crate::session_interrupt_tool::PLUGIN_ID,
+        _ if crate::cross_session::is_cross_session_tool(tool) => crate::cross_session::PLUGIN_ID,
         "cd" if tool.options().namespace.is_none() => oc_tools::tools::machine::CD_PLUGIN_ID,
         _ if oc_tools::tools::machine::is_machine_tool(tool) => oc_tools::tools::machine::MACHINE_PLUGIN_ID,
         crate::cancel_tool::NAME if tool.options().namespace.is_none() && !tool.options().codemode => crate::cancel_tool::PLUGIN_ID,
@@ -1622,7 +1625,7 @@ impl Plugins {
 
     /// Agents: built-in (`opencode.agent`, `opencode.plan`) → plugins → configuration and browser.
     pub async fn agents(&self, location: &Location, home: &Path) -> crate::agent::Agents {
-        let mut builtin = crate::agent::Agents::builtin(home);
+        let mut builtin = crate::agent::Agents::builtin_with(home, crate::runner::full_codemode(&location.entries));
         // Built-in plugins removed by configuration (`-opencode.agent`, `-opencode.plan`).
         if !self.builtin_enabled(&location.key, "opencode.agent") {
             builtin.items.retain(|id, _| id == "plan");
@@ -3295,6 +3298,9 @@ mod tests {
         assert_eq!(after(&ids.pre, "opencode.provider.gitlab"), "opencode.provider.google-ai-plan");
         assert_eq!(after(&ids.pre, "opencode.provider.google-ai-plan"), "opencode.provider.google.vertex");
         assert_eq!(after(&ids.pre, "opencode.tool.cd"), "opencode.tool.machine");
+        // 2.6.4: the cross-session tools between the machine tools and `opencode.session.interrupt`.
+        assert_eq!(after(&ids.pre, "opencode.tool.machine"), "opencode.tool.cross-session");
+        assert_eq!(after(&ids.pre, "opencode.tool.cross-session"), "opencode.tool.session-interrupt");
         // 2.5.1: `opencode.provider.litellm` between Kilo and LLM Gateway; 2.6.4: Kong between Kilo and LiteLLM.
         assert_eq!(after(&ids.pre, "opencode.provider.kilo"), "opencode.provider.kong");
         assert_eq!(after(&ids.pre, "opencode.provider.kong"), "opencode.provider.litellm");

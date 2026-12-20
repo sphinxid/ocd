@@ -383,7 +383,8 @@ pub enum ToolErrorKind {
     Declined,
     /// User dismissed a question without a message (`The user dismissed this question`; ends the step).
     QuestionDismissed,
-    /// Location shut down while waiting for an interaction.
+    /// A permission request its location's shutdown or reload cancelled (`Permission.CancelledError`, 2.6.4): ends
+    /// the step without being the user's stop.
     LocationClosed,
     /// Cancelled via the context's cancellation token.
     Interrupted,
@@ -429,7 +430,7 @@ impl ToolError {
     }
 
     pub fn location_closed() -> Self {
-        Self { kind: ToolErrorKind::LocationClosed, ..Self::new("Interaction cancelled because the location shut down") }
+        Self { kind: ToolErrorKind::LocationClosed, ..Self::new("Permission request cancelled because the location shut down.") }
     }
 
     pub fn interrupted() -> Self {

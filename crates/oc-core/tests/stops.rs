@@ -244,7 +244,8 @@ async fn runs_do_not_stop_early() {
     assert_eq!(counts.lock().get("case-retry"), Some(&1));
 
     // 3. The location shuts down (`location.reload`, `debug.location.evict`, `vcs.init`) while a permission ask is
-    //    pending: the cancelled ask is not a user decline, so the run continues on a fresh load of the location.
+    //    pending: the cancelled ask is not a user decline, so the run continues on a fresh load of the location
+    //    (`Permission.CancelledError`, 2.6.4).
     let s = session("close").await;
     cases.lock().insert(s.id.clone(), "case-close");
     app.sessions.prompt(&s.id, PromptInput { text: "case-close".into(), ..Default::default() }).await.unwrap();
@@ -259,7 +260,7 @@ async fn runs_do_not_stop_early() {
     let msgs = messages(&app, &s.id);
     match tool_state(&msgs, "call_1") {
         Some(ToolState::Error { error, .. }) => {
-            assert_eq!(error.message, "Interaction cancelled because the location shut down");
+            assert_eq!(error.message, "Permission request cancelled because the location shut down.");
         }
         other => panic!("{other:?}"),
     }

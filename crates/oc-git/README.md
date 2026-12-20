@@ -70,8 +70,8 @@ Free helpers: `nuls`, `literal_pathspec`, `can_batch_restore`, `path_groups`,
 ## `Snapshots`
 
 ```rust
-let snapshots = Snapshots::new(git, SnapshotLocation { data, project_id, project_directory, directory, vcs });
-snapshots.capture().await                          // Option<TreeId>; None if disabled, not git, or the capture failed
+let snapshots = Snapshots::new(git, SnapshotLocation { data, project_id, project_directory, directory, vcs, home });
+snapshots.capture().await                          // Option<TreeId>; None if disabled, not git, too broad (root, home, holds the data folder) or the capture failed
 snapshots.files(&from, &to).await                  // Result<Vec<String>, SnapshotError>
 snapshots.diff(&from, &to, context, paths).await   // Result<Vec<FileDiff>, SnapshotError>
 snapshots.restore(&[(path, tree), ...]).await      // absent paths are deleted

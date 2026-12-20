@@ -848,7 +848,7 @@ impl Engine {
                 .sessions
                 .synthetic(&session_id, info.notification_id.clone(), notice(&video_id, state, &body), Some("Video generation".into()), Some(metadata), None)
                 .await;
-            if admitted.is_ok()
+            if admitted.is_ok_and(|admitted| app.sessions.should_wake_synthetic(&session_id, &admitted))
                 && let Some(c) = app.coordinator.get()
             {
                 c.wake(&session_id, crate::inbox::Scope::Input);

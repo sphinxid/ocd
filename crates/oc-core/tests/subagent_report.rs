@@ -701,6 +701,53 @@ async fn settlement_cases(h: &Harness) {
     assert_eq!(stored, ("ses_outbox_child".into(), "ses_outbox_parent".into(), "ses_outbox_child".into(), "error".into(), None, Some("failed".into()), 1234));
     h.app.db.with(|c| Jobs::delete_background_row(c, "msg_outbox")).unwrap();
     assert!(h.app.jobs.pending_background().iter().all(|v| v["notificationID"] != "msg_outbox"));
+
+    // subagent-report.test.ts "settles a failed child when the terminal transaction fails on every publish" (2.6.4,
+    // #71245): a claimed background job's terminal event retries once, then the idle summary, claim release and
+    // outbox are saved without the event and the report is delivered. The trigger fails the outbox update while
+    // the terminal event's idle message is in the same transaction, so both publications roll back.
+    let p = h.session("Retry parent", None).await;
+    let child = h.session("Retry child", Some(&p)).await;
+    claim(&h.app, &child, 0);
+    let started = Arc::new(tokio::sync::Notify::new());
+    h.app.jobs.start_input(oc_core::job::StartInput {
+        id: child.clone(),
+        kind: "subagent".into(),
+        title: Some("Check storage".into()),
+        metadata_session: None,
+        recovery: Some(recovery(&p, &child, "Check storage")),
+        notification_id: Some("msg_report_retry".into()),
+        background: true,
+        run: {
+            let s = started.clone();
+            Box::pin(async move {
+                s.notified().await;
+                Ok(String::new())
+            })
+        },
+    });
+    let trigger = format!(
+        "CREATE TRIGGER fail_settlement BEFORE UPDATE ON job WHEN EXISTS (SELECT 1 FROM session_message WHERE session_id = '{child}' AND type = 'idle') BEGIN SELECT RAISE(ABORT, 'forced'); END"
+    );
+    h.app.db.with(|c| c.execute(&trigger, [])).unwrap();
+    let event = SessionEvent::ExecutionFailed { session_id: child.clone(), error: oc_schema::types::SessionError::new("unknown", "Child failed") };
+    let settlement = report.prepare(&h.app, &child, Outcome::Failed("Child failed".into()));
+    oc_core::subagent_report::publish_terminal(&h.app, &child, event, &settlement).await.unwrap();
+    settlement.deliver(&h.app).await.unwrap();
+    h.app.db.with(|c| c.execute("DROP TRIGGER fail_settlement", [])).unwrap();
+    let reports = h.wait_reports(&p, 1).await;
+    assert_eq!(reports[0].0, "msg_report_retry");
+    assert!(reports[0].1.contains("state=\"error\"") && reports[0].1.contains("Child failed"), "{}", reports[0].1);
+    assert!(!h.suspended(&child));
+    assert!(h.job_rows(&p).is_empty());
+    let (outcome, idle, busy): (Option<String>, Option<i64>, Option<i64>) = h
+        .app
+        .db
+        .with(|c| c.query_row("SELECT idle_outcome, time_idle, time_busy FROM session_v2 WHERE id = ?", [&child], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))
+        .unwrap();
+    assert_eq!(outcome.as_deref(), Some("failed"));
+    assert!(idle.unwrap_or(-1) >= busy.unwrap_or(0));
+    started.notify_waiters();
 }
 
 async fn restart_cases(h: &Harness) {

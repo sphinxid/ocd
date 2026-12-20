@@ -793,7 +793,7 @@ impl Run {
             depth += 1;
             current = app.sessions.get(&parent_id).map_err(|e| fail(e.to_string()))?;
         }
-        let limit = self.ctx.config.subagent_depth.unwrap_or(1);
+        let limit = self.ctx.config.subagent_depth.unwrap_or(2);
         if depth >= limit {
             return Err(fail(format!(
                 "agent() cannot start agents this deep (limit {limit}). Increase \"experimental.subagent_depth\" to allow nested agents."

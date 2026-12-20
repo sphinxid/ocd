@@ -97,7 +97,7 @@ impl Error {
                 | oc_tools::host::PermissionError::Other { message }
                 | oc_tools::host::PermissionError::Corrected { feedback: message } => message.clone(),
                 oc_tools::host::PermissionError::Declined => "The user declined this tool call".into(),
-                oc_tools::host::PermissionError::LocationClosed => "Location closed".into(),
+                oc_tools::host::PermissionError::LocationClosed => "Permission request cancelled because the location shut down.".into(),
             },
             Error::Defect(m) => m.clone(),
         }

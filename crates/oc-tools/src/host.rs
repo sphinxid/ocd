@@ -42,7 +42,7 @@ pub enum PermissionError {
     Corrected { feedback: String },
     /// A deny rule matched (`Permission.BlockedError`): its message.
     Blocked { message: String },
-    /// Location shut down while waiting.
+    /// `Permission.CancelledError`: the location shut down or reloaded before the request was answered.
     LocationClosed,
     /// Session not found or other error.
     Other { message: String },

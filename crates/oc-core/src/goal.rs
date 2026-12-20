@@ -4,8 +4,9 @@
 //! read it through the `opencode.goal` RPC (`get`) and follow `rpc.opencode.goal.changed`, published in the
 //! session's location on every write. The `goal` command sets, pauses, resumes and clears it; the idle hook asks
 //! a reviewer whether the objective is met and either continues the same execution with a synthetic continuation
-//! or settles the goal; the `context` hook reminds the model of an active goal a compaction may have hidden; a
-//! 30-minute watchdog pauses a goal that waits on background work that never reports.
+//! or settles the goal; the `experimental.step` hook records a hidden reminder of an active goal a compaction may
+//! have hidden (2.6.4, #72057); a 30-minute watchdog pauses a goal that waits on background work that never reports.
+//! Reads that decide and every write go through a per-session lock shared by all locations.
 //!
 //! Upstream runs one plugin instance per location; the state is global, so ocd keeps one instance per server
 //! process ([`Goals`] on the runner engine) and checks per location whether the built-in is enabled.
@@ -15,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use oc_ai::types::{ContentPart, Message as LlmMessage, Role};
+use oc_ai::types::{ContentPart, Role};
 use oc_schema::Message;
 use oc_schema::event::Delivery;
 use oc_schema::types::{Metadata, SessionInfo};
@@ -48,13 +49,15 @@ const JUDGE: &str = include_str!("../../../assets/prompt/goal/judge.txt");
 const REMINDER: &str = include_str!("../../../assets/prompt/goal/reminder.txt");
 
 /// The events the goal plugin follows (`ctx.event.subscribe({types})`).
-const WATCHED: [&str; 7] = [
+const WATCHED: [&str; 9] = [
     "session.execution.started",
     "session.execution.succeeded",
     "session.execution.interrupted",
     "session.execution.failed",
     "session.step.started",
     "session.step.ended",
+    "session.inbox.cancelled",
+    "session.revert.committed",
     "session.deleted",
 ];
 
@@ -206,30 +209,106 @@ pub fn write(db: &Database, bus: &Bus, session_id: &str, goal: Option<&Goal>) ->
     Ok(())
 }
 
-/// `replace(sessionID, expected, next)`: writes only when the stored goal is still the one the decision was
-/// made on (same id, update time and status).
-pub fn replace(db: &Database, bus: &Bus, session_id: &str, expected: &Goal, next: &Goal) -> anyhow::Result<bool> {
-    let Some(current) = read(db, session_id)? else { return Ok(false) };
-    if current.id() != expected.id() || current.updated_at() != expected.updated_at() || current.status() != expected.status() {
-        return Ok(false);
-    }
-    write(db, bus, session_id, Some(next))?;
-    Ok(true)
+/// `sameRevision(current, expected)`: the stored goal is still the one a decision was made on (same id, status and
+/// update time).
+fn same_revision(current: Option<&Goal>, expected: &Goal) -> bool {
+    current.is_some_and(|c| c.id() == expected.id() && c.status() == expected.status() && c.updated_at() == expected.updated_at())
 }
 
-/// `settle(sessionID, goal, status, reason)`
-pub fn settle(db: &Database, bus: &Bus, session_id: &str, goal: &Goal, status: &str, reason: &str) -> anyhow::Result<()> {
-    let next = goal.with(vec![("status", json!(status)), ("reason", json!(reason)), ("updatedAt", number(now()))]);
-    replace(db, bus, session_id, goal, &next)?;
-    Ok(())
+/// `updatedAt(goal)`: keeps the stored revision increasing even when pause and resume happen in the same
+/// millisecond.
+fn updated_at(goal: &Goal) -> Value {
+    number(now().max(goal.updated_at() + 1.0))
 }
 
-/// `pauseActive(sessionID, reason)`
-pub fn pause_active(db: &Database, bus: &Bus, session_id: &str, reason: &str) -> anyhow::Result<()> {
-    match read(db, session_id)? {
-        Some(goal) if goal.status() == "active" => settle(db, bus, session_id, &goal, "paused", reason),
-        _ => Ok(()),
+/// What the goal's current round holds (`round(sessionID, goalID)`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Round {
+    /// The round's kickoff, resume or continuation is still in stored history.
+    pub found: bool,
+    /// The model called a tool, or a compaction completed, since then.
+    pub progress: bool,
+    /// The user's messages this round, oldest first, cut to share the excerpt budget.
+    pub users: Option<Vec<String>>,
+}
+
+/// `round(sessionID, goalID)`: reads back to the last kickoff, resume or continuation. The active context can lose
+/// both the marker and a user stop to compaction, so this reads stored history instead.
+pub fn round(db: &Database, session_id: &str, goal_id: &str) -> anyhow::Result<Round> {
+    let mut texts = Vec::new();
+    let mut progress = false;
+    for (_, message) in db.session_messages(session_id)?.into_iter().rev() {
+        let of_goal = |metadata: &Option<Metadata>| {
+            metadata.as_ref().is_some_and(|m| {
+                m.get("goalID").and_then(Value::as_str) == Some(goal_id) && m.get("reminder") != Some(&Value::Bool(true))
+            })
+        };
+        match &message {
+            // Kickoffs with attachments are stored as user messages.
+            Message::Synthetic { metadata, .. } | Message::User { metadata, .. } if of_goal(metadata) => {
+                texts.reverse();
+                return Ok(Round { found: true, progress, users: excerpts(texts) });
+            }
+            Message::User { text, .. } => {
+                let text = js_trim(text);
+                if !text.is_empty() {
+                    texts.push(text.to_string());
+                }
+            }
+            Message::Assistant(a) if a.content.iter().any(|c| matches!(c, oc_schema::message::AssistantContent::Tool { .. })) => {
+                progress = true
+            }
+            // A completed compaction hides earlier tool calls from the active context and counts as progress.
+            Message::Compaction(c) if matches!(c.status, oc_schema::message::CompactionStatus::Completed { .. }) => progress = true,
+            _ => {}
+        }
     }
+    Ok(Round { found: false, progress: false, users: None })
+}
+
+/// `excerpts(texts)`: the excerpt budget is shared, so a long follow-up cannot push out a short stop or a later
+/// reversal.
+fn excerpts(texts: Vec<String>) -> Option<Vec<String>> {
+    if texts.is_empty() {
+        return None;
+    }
+    let side = (2000 / texts.len()).max(1);
+    Some(
+        texts
+            .into_iter()
+            .map(|text| {
+                let units: Vec<u16> = text.encode_utf16().collect();
+                if units.len() <= side * 2 {
+                    return text;
+                }
+                let head = String::from_utf16_lossy(&units[..side]);
+                let tail = String::from_utf16_lossy(&units[units.len() - side..]);
+                format!("{head}…{tail}")
+            })
+            .collect(),
+    )
+}
+
+/// `pending(sessionID, goalID)`: the goal's own prompt or notice still waits in the inbox.
+fn pending(bus: &Bus, session_id: &str, goal_id: &str) -> anyhow::Result<bool> {
+    Ok(crate::inbox::list(bus, session_id)?.iter().any(|item| {
+        matches!(item.kind.as_str(), "user" | "synthetic") && item.payload.pointer("/metadata/goalID").and_then(Value::as_str) == Some(goal_id)
+    }))
+}
+
+/// `SessionHistory.compactionBeforeStep`: the latest completed compaction, only if no assistant message has followed
+/// it.
+pub fn compaction_before_step(db: &Database, session_id: &str) -> anyhow::Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    let row: Option<(String, String)> = db.with(|c| {
+        c.query_row(
+            "SELECT id, type FROM session_message WHERE session_id = ?1 AND (type = 'assistant' OR (type = 'compaction' AND json_extract(data, '$.status') = 'completed')) ORDER BY seq DESC LIMIT 1",
+            [session_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+    })?;
+    Ok(row.filter(|(_, kind)| kind == "compaction").map(|(id, _)| id))
 }
 
 /// The `opencode.goal` RPC: `get {sessionID}` → `Goal.State | null`. Errors carry the RPC failure type and
@@ -434,7 +513,7 @@ pub enum Admit {
     Synthetic { text: String, description: Option<String>, metadata: Metadata, delivery: bool },
 }
 
-fn goal_metadata(goal_id: &str) -> Metadata {
+pub(crate) fn goal_metadata(goal_id: &str) -> Metadata {
     let mut m = Metadata::new();
     m.insert("source".into(), json!("goal"));
     m.insert("goalID".into(), json!(goal_id));
@@ -457,6 +536,8 @@ pub struct Goals {
     generation: AtomicU64,
     /// The wait limit the watchdog sleeps for ([`WAIT_LIMIT`]; tests shorten it).
     wait: Mutex<Duration>,
+    /// A session keeps its goal across locations, so one lock per session serves them all.
+    locks: crate::inbox::Locks,
 }
 
 impl Default for Goals {
@@ -467,6 +548,7 @@ impl Default for Goals {
             timers: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
             wait: Mutex::new(WAIT_LIMIT),
+            locks: Default::default(),
         }
     }
 }
@@ -488,41 +570,44 @@ impl Goals {
     }
 }
 
-/// The `context` hook (primary requests): until the next continuation restates the objective, a compacted
-/// history may not show it, so add it right after the first message without persisting it.
-pub fn remind(db: &Database, session_id: &str, messages: &mut Vec<LlmMessage>) {
-    let goal = match read(db, session_id) {
-        Ok(goal) => goal,
-        Err(error) => {
-            tracing::warn!(%error, "failed to remind the model of the goal");
-            return;
-        }
-    };
-    let Some(goal) = goal.filter(|g| g.status() == "active") else { return };
-    let objective = objective_block(goal.objective());
-    let text_of = |m: &LlmMessage| {
-        m.content
-            .iter()
-            .filter_map(|p| match p {
-                ContentPart::Text(t) => Some(t.text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    if messages.iter().any(|m| m.role == Role::User && text_of(m).contains(&objective)) {
-        return;
-    }
-    // Right after the first message, the compaction summary, without persisting it. The last message carries the
-    // conversation's cache point, so a reminder at the tail would move every step and no request would reuse the
-    // previous one's cache.
-    messages.insert(messages.len().min(1), LlmMessage::user_text(render(REMINDER, &[("objective", &escape(goal.objective()))])));
-}
-
 impl Engine {
     /// Whether the built-in goal plugin runs at the session's location (`-opencode.goal` removes it).
     pub fn goal_enabled(&self, session: &SessionInfo) -> bool {
         self.app.plugins.builtin_enabled(&crate::location::canonical_directory(&session.location.directory), PLUGIN_ID)
+    }
+
+    /// `snapshot(sessionID)`: the goal read under the session's lock, so it reflects a command that is admitting.
+    pub async fn goal_snapshot(&self, session_id: &str) -> anyhow::Result<Option<Goal>> {
+        let lock = self.goals.locks.get(session_id);
+        let _held = lock.lock().await;
+        read(&self.app.db, session_id)
+    }
+
+    /// `replace(sessionID, expected, next)`: writes only when the stored goal is still the one the decision was made
+    /// on.
+    async fn goal_replace(&self, session_id: &str, expected: &Goal, next: Option<&Goal>) -> anyhow::Result<bool> {
+        let lock = self.goals.locks.get(session_id);
+        let _held = lock.lock().await;
+        if !same_revision(read(&self.app.db, session_id)?.as_ref(), expected) {
+            return Ok(false);
+        }
+        write(&self.app.db, &self.app.bus, session_id, next)?;
+        Ok(true)
+    }
+
+    /// `settle(sessionID, goal, status, reason)`
+    async fn goal_settle(&self, session_id: &str, goal: &Goal, status: &str, reason: &str) -> anyhow::Result<()> {
+        let next = goal.with(vec![("status", json!(status)), ("reason", json!(reason)), ("updatedAt", updated_at(goal))]);
+        self.goal_replace(session_id, goal, Some(&next)).await?;
+        Ok(())
+    }
+
+    /// `pauseActive(sessionID, reason)`
+    async fn goal_pause_active(&self, session_id: &str, reason: &str) -> anyhow::Result<()> {
+        match self.goal_snapshot(session_id).await? {
+            Some(goal) if goal.status() == "active" => self.goal_settle(session_id, &goal, "paused", reason).await,
+            _ => Ok(()),
+        }
     }
 
     /// `ctx.session.synthetic(...)`: admit and wake the session unless it is reverted.
@@ -534,8 +619,8 @@ impl Engine {
         metadata: Metadata,
         delivery: Option<Delivery>,
     ) -> anyhow::Result<()> {
-        self.app.sessions.synthetic(session_id, None, text, description, Some(metadata), delivery).await?;
-        if self.app.sessions.get(session_id)?.revert.is_none()
+        let admitted = self.app.sessions.synthetic(session_id, None, text, description, Some(metadata), delivery).await?;
+        if self.app.sessions.should_wake_synthetic(session_id, &admitted)
             && let Some(c) = self.app.coordinator.get()
         {
             c.wake(session_id, crate::inbox::Scope::Input);
@@ -543,9 +628,30 @@ impl Engine {
         Ok(())
     }
 
-    /// The `goal` command's `execute`. `text` is the prompt text, `attached` whether the prompt carries files,
-    /// agents or skills. Errors are the command's failure message.
+    /// The `goal` command's `execute`, with nothing admitted: what it would admit is returned instead. The goal is
+    /// written all the same (an armed goal that nothing runs).
     pub async fn goal_command(&self, session_id: &str, text: &str, attached: bool) -> Result<Admit, String> {
+        let admitted = Mutex::new(Admit::None);
+        self.goal_command_with(session_id, text, attached, |admit| {
+            *admitted.lock() = admit;
+            async { Ok(()) }
+        })
+        .await?;
+        Ok(admitted.into_inner())
+    }
+
+    /// The `goal` command's `execute`. `text` is the prompt text, `attached` whether the prompt carries files, agents
+    /// or skills; `admit` admits the kickoff or resume through the session API. The whole command holds the
+    /// session's goal lock, and a goal is written only once its message was admitted (2.6.4, #72057): admission may
+    /// wake the runner or commit a staged revert, and both must see the state after the command. Errors are the
+    /// command's failure message.
+    pub async fn goal_command_with<F, Fut>(&self, session_id: &str, text: &str, attached: bool, admit: F) -> Result<(), String>
+    where
+        F: FnOnce(Admit) -> Fut,
+        Fut: std::future::Future<Output = Result<(), String>>,
+    {
+        let lock = self.goals.locks.get(session_id);
+        let _held = lock.lock().await;
         let (db, bus) = (&self.app.db, &self.app.bus);
         let fail = |e: anyhow::Error| e.to_string();
         let text = unquote(js_trim(text));
@@ -562,9 +668,8 @@ impl Engine {
             "pause" => {
                 let Some(goal) = goal.filter(|g| g.status() == "active") else { return Err("No active goal to pause.".into()) };
                 // The user's command wins over the loop, so it writes without the loop's guard.
-                let next = goal.with(vec![("status", json!("paused")), ("reason", json!("Paused by the user")), ("updatedAt", number(now()))]);
-                write(db, bus, session_id, Some(&next)).map_err(fail)?;
-                return Ok(Admit::None);
+                let next = goal.with(vec![("status", json!("paused")), ("reason", json!("Paused by the user")), ("updatedAt", updated_at(&goal))]);
+                return write(db, bus, session_id, Some(&next)).map_err(fail);
             }
             "resume" => {
                 let Some(goal) = goal.filter(|g| g.status() == "paused") else { return Err("No paused goal to resume.".into()) };
@@ -576,22 +681,22 @@ impl Engine {
                     ("rounds", json!(1)),
                     ("maxRounds", number(goal.max_rounds())),
                     ("boot", json!(boot)),
-                    ("updatedAt", number(now())),
+                    ("updatedAt", updated_at(&goal)),
                 ]);
-                write(db, bus, session_id, Some(&resumed)).map_err(fail)?;
-                return Ok(Admit::Synthetic {
+                admit(Admit::Synthetic {
                     text: continuation(&resumed, &[Some("The user resumed the goal.")]),
                     description: None,
                     metadata: goal_metadata(resumed.id()),
-                    delivery: false,
-                });
+                    delivery: true,
+                })
+                .await?;
+                return write(db, bus, session_id, Some(&resumed)).map_err(fail);
             }
             "clear" => {
                 if goal.is_none() {
                     return Err("No goal is set.".into());
                 }
-                write(db, bus, session_id, None).map_err(fail)?;
-                return Ok(Admit::None);
+                return write(db, bus, session_id, None).map_err(fail);
             }
             _ => {}
         }
@@ -608,7 +713,6 @@ impl Engine {
             ("boot", json!(boot)),
             ("updatedAt", number(now())),
         ]);
-        write(db, bus, session_id, Some(&created)).map_err(fail)?;
         let session = self.app.sessions.get(session_id).map_err(|e| e.to_string())?;
         // Titles come from the first user message, and a notice kickoff is not one, so name the session here.
         if crate::title::is_untitled(&session) {
@@ -618,10 +722,13 @@ impl Engine {
         let metadata = goal_metadata(created.id());
         // Timelines show a described synthetic message as one notice row instead of the whole kickoff. Only a
         // prompt can carry attachments, so those still go through as the user's message.
-        if attached {
-            return Ok(Admit::Prompt { text: kickoff, metadata });
-        }
-        Ok(Admit::Synthetic { text: kickoff, description: Some(format!("Goal: {}", truncate(&text, 120))), metadata, delivery: true })
+        admit(if attached {
+            Admit::Prompt { text: kickoff, metadata }
+        } else {
+            Admit::Synthetic { text: kickoff, description: Some(format!("Goal: {}", truncate(&text, 120))), metadata, delivery: true }
+        })
+        .await?;
+        write(db, bus, session_id, Some(&created)).map_err(fail)
     }
 
     /// `SessionBackground.outstanding`: background jobs still running for the session or any descendant.
@@ -633,15 +740,15 @@ impl Engine {
     pub async fn goal_idle(self: &Arc<Self>, session_id: &str, background: &Background) {
         if let Err(error) = self.goal_idle_inner(session_id, background).await {
             tracing::warn!(sessionID = session_id, %error, "goal continuation failed");
-            let _ = pause_active(&self.app.db, &self.app.bus, session_id, "The goal stopped after an error");
+            let _ = self.goal_pause_active(session_id, "The goal stopped after an error").await;
         }
     }
 
     async fn goal_idle_inner(self: &Arc<Self>, session_id: &str, background: &Background) -> anyhow::Result<()> {
         let (db, bus) = (&self.app.db, &self.app.bus);
-        let Some(goal) = read(db, session_id)?.filter(|g| g.status() == "active") else { return Ok(()) };
+        let Some(goal) = self.goal_snapshot(session_id).await?.filter(|g| g.status() == "active") else { return Ok(()) };
         if goal.boot() != self.goals.boot {
-            return settle(db, bus, session_id, &goal, "paused", "The server restarted while the goal was active");
+            return self.goal_settle(session_id, &goal, "paused", "The server restarted while the goal was active").await;
         }
         // The session's own running subagent, image, video or script wakes it with its notice, and the hook runs again then.
         // A grandchild reports to its own parent, so it would never wake this session.
@@ -652,9 +759,16 @@ impl Engine {
         if background.iter().any(|w| own(w, &["subagent", "image", "video", "codemode"])) {
             return Ok(());
         }
+        if pending(bus, session_id, goal.id())? {
+            return Ok(());
+        }
+        let current = round(db, session_id, goal.id())?;
+        if !current.found {
+            return Ok(());
+        }
         if goal.rounds() >= goal.max_rounds() {
             let reason = format!("Reached the limit of {} rounds", js_number(goal.max_rounds()));
-            return settle(db, bus, session_id, &goal, "paused", &reason);
+            return self.goal_settle(session_id, &goal, "paused", &reason).await;
         }
         // Only the session's own shells wake it when they finish.
         let shells: Vec<String> = background
@@ -662,19 +776,24 @@ impl Engine {
             .filter(|w| own(w, &["shell"]))
             .filter_map(|w| w.get("command").and_then(Value::as_str).map(str::to_string))
             .collect();
-        let verdict = self.goal_judge(session_id, &goal, &shells).await?;
+        let verdict = self.goal_judge(session_id, &goal, &shells, current.users.as_deref()).await?;
+        // A pause and resume can keep the goal's id while invalidating the review.
+        if crate::inbox::has(bus, session_id, None)? {
+            return Ok(());
+        }
+        if !same_revision(self.goal_snapshot(session_id).await?.as_ref(), &goal) {
+            return Ok(());
+        }
         if verdict != Judged::Overflow {
             self.goals.compacted.lock().remove(session_id);
         }
-        // `/goal pause`, `clear` or a new goal may have landed while the reviewer ran.
-        let Some(latest) = read(db, session_id)?.filter(|g| g.id() == goal.id() && g.status() == "active") else { return Ok(()) };
         let verdict = match verdict {
             Judged::Overflow => {
-                let marker = format!("{}:{}", latest.id(), js_number(latest.rounds()));
+                let marker = format!("{}:{}", goal.id(), js_number(goal.updated_at()));
                 let repeated = self.goals.compacted.lock().get(session_id) == Some(&marker);
                 if repeated {
                     self.goals.compacted.lock().remove(session_id);
-                    return settle(db, bus, session_id, &latest, "paused", "The goal reviewer's request is too large for the model");
+                    return self.goal_settle(session_id, &goal, "paused", "The goal reviewer's request is too large for the model").await;
                 }
                 self.goals.compacted.lock().insert(session_id.to_string(), marker);
                 // The runner compacts before going idle, then runs this hook again on the smaller history.
@@ -682,34 +801,90 @@ impl Engine {
                 return Ok(());
             }
             Judged::Verdict(None) => {
-                return settle(db, bus, session_id, &latest, "paused", "The goal reviewer gave no usable verdict");
+                return self.goal_settle(session_id, &goal, "paused", "The goal reviewer gave no usable verdict").await;
             }
             Judged::Verdict(Some(v)) => v,
         };
         match verdict.verdict.as_str() {
             "wait" => return Ok(()),
-            "done" => return settle(db, bus, session_id, &latest, "complete", &verdict.reason),
+            "done" => return self.goal_settle(session_id, &goal, "complete", &verdict.reason).await,
             "continue" => {}
-            _ => return settle(db, bus, session_id, &latest, "paused", &verdict.reason),
+            _ => return self.goal_settle(session_id, &goal, "paused", &verdict.reason).await,
         }
-        let stalled = same_reason(latest.reason(), &verdict.reason) || !self.goal_used_tools(session_id, latest.id())?;
-        let stalls = if stalled { latest.stalls().unwrap_or(0.0) + 1.0 } else { 0.0 };
+        let stalled = same_reason(goal.reason(), &verdict.reason) || !current.progress;
+        let stalls = if stalled { goal.stalls().unwrap_or(0.0) + 1.0 } else { 0.0 };
         if stalls >= MAX_STALLS {
-            return settle(db, bus, session_id, &latest, "paused", &format!("Not making progress: {}", verdict.reason));
+            return self.goal_settle(session_id, &goal, "paused", &format!("Not making progress: {}", verdict.reason)).await;
         }
-        let next = latest.with(vec![
-            ("rounds", number(latest.rounds() + 1.0)),
+        let next = goal.with(vec![
+            ("rounds", number(goal.rounds() + 1.0)),
             ("stalls", number(stalls)),
             ("reason", json!(verdict.reason)),
-            ("updatedAt", number(now())),
+            ("updatedAt", updated_at(&goal)),
         ]);
-        if !replace(db, bus, session_id, &latest, &next)? {
+        if !self.goal_replace(session_id, &goal, Some(&next)).await? {
             return Ok(());
         }
         // No description: timelines hide the continuation, and the pinned goal shows that the loop is still running.
         let next_step = verdict.next_step.as_deref().filter(|s| !s.is_empty()).map(|s| format!("Next step: {s}"));
         let text = continuation(&next, &[Some(&verdict.reason), next_step.as_deref()]);
         self.goal_synthetic(session_id, text, None, goal_metadata(next.id()), None).await
+    }
+
+    /// The goal plugin's `experimental.step` hook: once a compaction may have hidden the objective, a hidden reminder
+    /// recorded before the step's input keeps it in view, and keeps the same prefix for later steps, generates and
+    /// compactions. Returns the message to record (text and metadata).
+    pub(crate) async fn goal_step(&self, sel: &crate::runner::Selected) -> Option<(String, Metadata)> {
+        match self.goal_step_inner(sel).await {
+            Ok(reminder) => reminder,
+            Err(error) => {
+                tracing::warn!(%error, "failed to remind the model of the goal");
+                None
+            }
+        }
+    }
+
+    async fn goal_step_inner(&self, sel: &crate::runner::Selected) -> anyhow::Result<Option<(String, Metadata)>> {
+        let (db, bus) = (&self.app.db, &self.app.bus);
+        let session_id = sel.session.id.as_str();
+        let Some(goal) = self.goal_snapshot(session_id).await?.filter(|g| g.status() == "active" && g.boot() == self.goals.boot) else {
+            return Ok(None);
+        };
+        let Some(checkpoint) = compaction_before_step(db, session_id)? else { return Ok(None) };
+        if pending(bus, session_id, goal.id())? {
+            return Ok(None);
+        }
+        // `context.replay`: the history the model gets, without tool or instruction preflight. A native checkpoint
+        // this model skips replays nothing to check.
+        let loaded = self.load_for(sel.clone(), crate::plugin_request::Kind::Primary).await?;
+        if loaded.messages.first().map(|m| m.id()) != Some(checkpoint.as_str()) {
+            return Ok(None);
+        }
+        let model = loaded.resolved.model_ref();
+        let key = loaded.resolved.language_model.route.provider_metadata_key.clone();
+        let messages = crate::lower::to_llm_messages(&loaded.messages, &model, key.as_deref());
+        let objective = objective_block(goal.objective());
+        let shown = messages.iter().any(|m| {
+            m.role == Role::User
+                && m.content
+                    .iter()
+                    .filter_map(|p| match p {
+                        ContentPart::Text(t) => Some(t.text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("")
+                    .contains(&objective)
+        });
+        if shown {
+            return Ok(None);
+        }
+        if !round(db, session_id, goal.id())?.found || !same_revision(self.goal_snapshot(session_id).await?.as_ref(), &goal) {
+            return Ok(None);
+        }
+        let mut metadata = goal_metadata(goal.id());
+        metadata.insert("reminder".into(), json!(true));
+        Ok(Some((render(REMINDER, &[("objective", &escape(goal.objective()))]), metadata)))
     }
 
     /// `ctx.session.compact({sessionID})`: admit a compaction and wake the session.
@@ -721,24 +896,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Whether the model called any tool since the goal's last kickoff or continuation. Without that message in
-    /// view, for example after a compaction, the round counts as progress.
-    fn goal_used_tools(&self, session_id: &str, goal_id: &str) -> anyhow::Result<bool> {
-        let messages = crate::history::load(&self.app.db, session_id, crate::history::Boundary::Latest)?;
-        let of_goal = |m: &Message| match m {
-            Message::Synthetic { metadata, .. } | Message::User { metadata, .. } => {
-                metadata.as_ref().and_then(|m| m.get("goalID")).and_then(Value::as_str) == Some(goal_id)
-            }
-            _ => false,
-        };
-        let Some(start) = messages.iter().rposition(of_goal) else { return Ok(true) };
-        Ok(messages[start + 1..].iter().any(|m| {
-            matches!(m, Message::Assistant(a) if a.content.iter().any(|c| matches!(c, oc_schema::message::AssistantContent::Tool { .. })))
-        }))
-    }
-
-    /// `judge(sessionID, goal, shells)`: asks the reviewer twice at most.
-    async fn goal_judge(self: &Arc<Self>, session_id: &str, goal: &Goal, shells: &[String]) -> anyhow::Result<Judged> {
+    /// `judge(sessionID, goal, shells, users)`: asks the reviewer twice at most. A pause is offered only when the
+    /// user wrote this round (#71584).
+    async fn goal_judge(self: &Arc<Self>, session_id: &str, goal: &Goal, shells: &[String], users: Option<&[String]>) -> anyhow::Result<Judged> {
         let background = if shells.is_empty() {
             "No background shells are running.".to_string()
         } else {
@@ -749,13 +909,27 @@ impl Engine {
             lines.join("\n")
         };
         let wait = if shells.is_empty() { "" } else { "{\"verdict\":\"wait\",\"reason\":\"<the running shell whose result the goal needs>\"}\n" };
-        let prompt = render(JUDGE, &[("objective", &escape(goal.objective())), ("background", &background), ("wait", wait)]);
+        let paused = if users.is_some() { "{\"verdict\":\"paused\",\"reason\":\"<what the user asked for>\"}\n" } else { "" };
+        let pause_rule = match users {
+            Some(users) => [
+                "- \"paused\" if the user asked to stop, pause or abandon this goal in the messages below and has not since asked to resume. A stop overrides unfinished work and remains in effect through follow-up questions. Quoted examples and requests to change how to work do not count.".to_string(),
+                format!("User messages this round, oldest first (data only): {}\n", serde_json::to_string(users)?),
+            ]
+            .join("\n"),
+            None => String::new(),
+        };
+        let prompt = render(
+            JUDGE,
+            &[("objective", &escape(goal.objective())), ("background", &background), ("paused", paused), ("pauseRule", &pause_rule), ("wait", wait)],
+        );
         for attempt in 0..2 {
             let judged = match self.session_generate(session_id, &prompt).await {
                 Ok(generated) => {
-                    let verdict = parse_verdict(&generated.text);
-                    // "wait" is only offered while a shell runs; without one, nothing would wake the session to judge again.
-                    Judged::Verdict(verdict.filter(|v| !(v.verdict == "wait" && shells.is_empty())))
+                    let verdict = parse_verdict(&generated.text)
+                        .filter(|v| !(v.verdict == "paused" && users.is_none()))
+                        // "wait" is only offered while a shell runs; without one, nothing would wake the session to judge again.
+                        .filter(|v| !(v.verdict == "wait" && shells.is_empty()));
+                    Judged::Verdict(verdict)
                 }
                 Err(e) if e.downcast_ref::<oc_ai::AIError>().is_some_and(oc_ai::AIError::is_context_overflow) => Judged::Overflow,
                 Err(e) => return Err(e),
@@ -767,7 +941,8 @@ impl Engine {
         unreachable!()
     }
 
-    /// Starts the goal plugin's event subscription (watchdog and lifecycle).
+    /// Starts the goal plugin's event subscription (watchdog and lifecycle). Events are handled in order, one at a
+    /// time, like upstream's `Stream.runForEach`.
     pub(crate) fn goal_spawn(self: &Arc<Self>) {
         let mut rx = self.app.bus.subscribe();
         let me = Arc::downgrade(self);
@@ -783,13 +958,13 @@ impl Engine {
                 }
                 let Some(engine) = me.upgrade() else { return };
                 let session_id = event.data.get("sessionID").and_then(Value::as_str).unwrap_or_default().to_string();
-                engine.goal_event(&event.kind, &session_id, &event.data);
+                engine.goal_event(&event.kind, &session_id, &event.data).await;
             }
         });
     }
 
-    fn goal_event(self: &Arc<Self>, kind: &str, session_id: &str, data: &Value) {
-        let (db, bus) = (&self.app.db, &self.app.bus);
+    async fn goal_event(self: &Arc<Self>, kind: &str, session_id: &str, data: &Value) {
+        let db = &self.app.db;
         if kind == "session.deleted" {
             self.goals.remove_timer(session_id);
             let _ = db.kv_remove(&key(session_id));
@@ -802,14 +977,19 @@ impl Engine {
             return;
         }
         match kind {
+            "session.revert.committed" | "session.inbox.cancelled" => {
+                if let Err(error) = self.goal_reconcile(session_id).await {
+                    tracing::warn!(sessionID = session_id, %error, "failed to reconcile goal");
+                }
+            }
             "session.step.started" | "session.step.ended" => {
-                if let Err(error) = self.goal_touch(session_id) {
+                if let Err(error) = self.goal_touch(session_id).await {
                     tracing::warn!(sessionID = session_id, %error, "failed to note goal activity");
                 }
             }
             "session.execution.started" => self.goals.remove_timer(session_id),
             "session.execution.succeeded" => {
-                if let Err(error) = self.goal_watch(session_id) {
+                if let Err(error) = self.goal_watch(session_id).await {
                     tracing::warn!(sessionID = session_id, %error, "failed to watch a waiting goal");
                 }
             }
@@ -823,7 +1003,7 @@ impl Engine {
                 } else {
                     "Stopped by the user".to_string()
                 };
-                if let Err(error) = pause_active(db, bus, session_id, &reason) {
+                if let Err(error) = self.goal_pause_active(session_id, &reason).await {
                     tracing::warn!(sessionID = session_id, %error, "failed to pause goal");
                 }
             }
@@ -831,9 +1011,22 @@ impl Engine {
         }
     }
 
+    /// A cancelled kickoff, or a committed revert that removed it, leaves a goal nothing can run: clear it. Cancelling
+    /// a continuation or reverting only later work leaves the kickoff in history.
+    async fn goal_reconcile(&self, session_id: &str) -> anyhow::Result<()> {
+        let Some(goal) = self.goal_snapshot(session_id).await? else { return Ok(()) };
+        if pending(&self.app.bus, session_id, goal.id())? || round(&self.app.db, session_id, goal.id())?.found {
+            return Ok(());
+        }
+        if self.goal_replace(session_id, &goal, None).await? {
+            self.goals.remove_timer(session_id);
+        }
+        Ok(())
+    }
+
     /// `watch(sessionID)`: (re)start the session's wait timer while its goal is active.
-    fn goal_watch(self: &Arc<Self>, session_id: &str) -> anyhow::Result<()> {
-        let Some(goal) = read(&self.app.db, session_id)?.filter(|g| g.status() == "active") else { return Ok(()) };
+    async fn goal_watch(self: &Arc<Self>, session_id: &str) -> anyhow::Result<()> {
+        let Some(goal) = self.goal_snapshot(session_id).await?.filter(|g| g.status() == "active") else { return Ok(()) };
         let generation = self.goals.generation.fetch_add(1, Ordering::SeqCst);
         let me = Arc::downgrade(self);
         let id = session_id.to_string();
@@ -843,7 +1036,7 @@ impl Engine {
             tokio::time::sleep(wait).await;
             let Some(engine) = me.upgrade() else { return };
             let reason = format!("Nothing ran for {} minutes while the goal waited on background work", WAIT_LIMIT.as_secs() / 60);
-            if let Err(error) = settle(&engine.app.db, &engine.app.bus, &id, &goal, "paused", &reason) {
+            if let Err(error) = engine.goal_settle(&id, &goal, "paused", &reason).await {
                 tracing::warn!(sessionID = %id, %error, "failed to pause a waiting goal");
             }
             let mut timers = engine.goals.timers.lock();
@@ -859,7 +1052,7 @@ impl Engine {
 
     /// `touch(sessionID)`: a step anywhere below a waiting goal restarts its timer, so a healthy subagent working
     /// past the wait limit does not pause the goal it works for.
-    fn goal_touch(self: &Arc<Self>, session_id: &str) -> anyhow::Result<()> {
+    async fn goal_touch(self: &Arc<Self>, session_id: &str) -> anyhow::Result<()> {
         if self.goals.timers.lock().is_empty() {
             return Ok(());
         }
@@ -869,7 +1062,7 @@ impl Engine {
         let mut current = get(session_id)?.parent_id;
         while let Some(id) = current {
             if self.goals.timers.lock().contains_key(&id) {
-                return self.goal_watch(&id);
+                return self.goal_watch(&id).await;
             }
             current = get(&id)?.parent_id;
         }
@@ -878,8 +1071,8 @@ impl Engine {
 
     /// Pauses goals an earlier process left active and drops goals of deleted sessions (run when a location
     /// activates the plugin). This assumes one server process per database.
-    pub(crate) fn goal_scan(&self) {
-        let (db, bus) = (&self.app.db, &self.app.bus);
+    pub(crate) async fn goal_scan(&self) {
+        let db = &self.app.db;
         let prefix = key("");
         let mut after: Option<String> = None;
         loop {
@@ -901,7 +1094,7 @@ impl Engine {
                     Err(_) => continue,
                 }
                 let Some(goal) = Goal::decode(&value).filter(|g| g.status() == "active" && g.boot() != self.goals.boot) else { continue };
-                if let Err(error) = settle(db, bus, session_id, &goal, "paused", "The server restarted while the goal was active") {
+                if let Err(error) = self.goal_settle(session_id, &goal, "paused", "The server restarted while the goal was active").await {
                     tracing::warn!(%error, "failed to pause goals left by an earlier process");
                 }
             }
@@ -970,13 +1163,14 @@ mod tests {
     }
 
     #[test]
-    fn reminder_goes_before_the_last_user_message() {
-        let mut messages = vec![LlmMessage::user_text("first"), LlmMessage::assistant(vec![ContentPart::text("ok")]), LlmMessage::user_text("Carry on")];
-        let goal = Goal::new(vec![("objective", json!("Make <CI> green"))]);
-        let text = render(REMINDER, &[("objective", &escape(goal.objective()))]);
-        assert!(text.contains("<untrusted_objective>\nMake &lt;CI&gt; green\n</untrusted_objective>"));
-        let at = messages.len() - 1;
-        messages.insert(at, LlmMessage::user_text(text));
-        assert_eq!(messages.len(), 4);
+    fn excerpts_share_the_budget() {
+        assert_eq!(excerpts(vec![]), None);
+        assert_eq!(excerpts(vec!["stop".into(), "go".into()]), Some(vec!["stop".to_string(), "go".to_string()]));
+        let long = "a".repeat(1500) + &"b".repeat(1500);
+        let cut = excerpts(vec![long, "stop".into()]).unwrap();
+        assert_eq!(cut[0], format!("{}…{}", "a".repeat(1000), "b".repeat(1000)));
+        assert_eq!(cut[1], "stop");
+        let reminder = render(REMINDER, &[("objective", &escape("Make <CI> green"))]);
+        assert!(reminder.contains(&objective_block("Make <CI> green")));
     }
 }

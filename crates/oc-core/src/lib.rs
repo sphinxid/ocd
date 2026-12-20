@@ -87,6 +87,8 @@ pub mod automation;
 pub mod services;
 pub mod session;
 pub mod session_interrupt_tool;
+pub mod subagent_depth;
+pub mod cross_session;
 pub mod session_search;
 pub mod shell_cmd;
 pub mod skill_discovery;

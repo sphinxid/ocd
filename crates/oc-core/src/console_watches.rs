@@ -1534,8 +1534,8 @@ impl Host for AppHost {
             .sessions
             .synthetic(&session_id, Some(input.id.clone()), input.text, input.description, Some(input.metadata), Some(oc_schema::event::Delivery::Steer))
             .await;
-        match admitted {
-            Ok(_) => {}
+        let admitted = match admitted {
+            Ok(admitted) => admitted,
             Err(crate::session::SessionError::PromptConflict(_)) => return Err(SyntheticError::Conflict),
             Err(crate::session::SessionError::Other(e))
                 if e.chain().any(|c| matches!(c.downcast_ref::<oc_storage::projector::ProjectError>(), Some(oc_storage::projector::ProjectError::LifecycleConflict(_)))) =>
@@ -1543,9 +1543,9 @@ impl Host for AppHost {
                 return Err(SyntheticError::Conflict);
             }
             Err(e) => return Err(SyntheticError::Other(e.to_string())),
-        }
+        };
         if input.resume != Some(false)
-            && app.sessions.get(&session_id).is_ok_and(|s| s.revert.is_none())
+            && app.sessions.should_wake_synthetic(&session_id, &admitted)
             && let Some(coordinator) = app.coordinator.get()
         {
             coordinator.wake(&session_id, crate::inbox::Scope::Input);

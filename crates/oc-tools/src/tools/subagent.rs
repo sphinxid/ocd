@@ -64,6 +64,11 @@ struct Input {
 
 pub struct SubagentTool;
 
+/// Whether a session API failure is `Session.FolderNotFoundError`'s message.
+pub fn is_folder_not_found(message: &str) -> bool {
+    message.starts_with("Session folder ") && message.contains(" no longer exists. Move this session to an existing folder")
+}
+
 /// The model types `Model.resolveRef` names when a reference is not a chat model, in the order it lists them
 /// (`models.available(["image", "video", "decision"])`).
 pub const OTHER_MODEL_TYPES: [&str; 3] = ["image", "video", "decision"];
@@ -170,7 +175,7 @@ impl Tool for SubagentTool {
                 .await
                 .map_err(|m| ToolError::with_cause(format!("Parent session not found: {parent_id}"), ErrorCause::Error(m)))?;
         }
-        let limit = ctx.config.subagent_depth.unwrap_or(1);
+        let limit = ctx.config.subagent_depth.unwrap_or(2);
         if depth >= limit {
             return Err(ToolError::new(format!(
                 "Subagent depth limit reached ({limit}). Increase \"experimental.subagent_depth\" to allow nested subagents."
@@ -218,10 +223,16 @@ impl Tool for SubagentTool {
         let child = match &existing {
             Some(existing) => existing.clone(),
             None => {
-                let model = override_model.clone().or_else(|| agent.model.clone()).or_else(|| parent.model.clone());
-                host.session_create(&ctx.session_id, &input.description, &input.agent, model)
-                    .await
-                    .map_err(|m| ToolError::with_cause(format!("Parent session not found: {}", ctx.session_id), ErrorCause::Error(m)))?
+                // A subagent is an independent conversation; don't implicitly inherit persistent reasoning (2.6.4).
+                let inherited = parent.model.clone().map(|m| {
+                    if m.provider_id == "openai" && m.variant.as_deref() == Some("persistent") { ModelRef { variant: None, ..m } } else { m }
+                });
+                let model = override_model.clone().or_else(|| agent.model.clone()).or(inherited);
+                host.session_create(&ctx.session_id, &input.description, &input.agent, model).await.map_err(|m| {
+                    // `Session.FolderNotFoundError` keeps its own message (2.6.4, #70244).
+                    let message = if is_folder_not_found(&m) { m.clone() } else { format!("Parent session not found: {}", ctx.session_id) };
+                    ToolError::with_cause(message, ErrorCause::Error(m))
+                })?
             }
         };
         // A child that is not draining yet must be admitted without waking: the job's resume owns the start, so the

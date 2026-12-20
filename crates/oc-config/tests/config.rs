@@ -1031,7 +1031,8 @@ fn per_key_folds() {
     let later = [doc(json!({ "warming": { "interval": "auto" } })), doc(json!({ "warming": true }))];
     assert_eq!(fold::warming(&later), Some(&oc_config::schema::Warming::Enabled(true)));
     assert_eq!(fold::warming(&[doc(json!({}))]), None);
-    assert_eq!(fold::subagent_depth(&entries), 1);
+    // 2.6.4 (#70264): two levels by default.
+    assert_eq!(fold::subagent_depth(&entries), 2);
 }
 
 #[test]

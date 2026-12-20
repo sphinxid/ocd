@@ -10,6 +10,10 @@ use oc_git::worktree::{GitWorktreeStrategy, ListEntryType, allocate_directory};
 use oc_git::{EnsureInput, Git, Kv, MemoryKv, Refresh, RepositoryCache, SnapshotLocation, Snapshots, Status, TreeId};
 
 fn snapshots(data: &Path, project: &Path, directory: &Path) -> Snapshots {
+    snapshots_with_home(data, project, directory, &data.join("home"))
+}
+
+fn snapshots_with_home(data: &Path, project: &Path, directory: &Path, home: &Path) -> Snapshots {
     Snapshots::new(
         Git::new(),
         SnapshotLocation {
@@ -18,8 +22,34 @@ fn snapshots(data: &Path, project: &Path, directory: &Path) -> Snapshots {
             project_directory: project.to_path_buf(),
             directory: directory.to_path_buf(),
             vcs: Some("git".to_string()),
+            home: home.to_path_buf(),
         },
     )
+}
+
+/// snapshot.test.ts "doesn't snapshot a home folder, or a folder that holds OpenCode's data, as a Git worktree"
+/// (2.6.4, #69455).
+#[tokio::test]
+async fn does_not_snapshot_a_home_folder_or_one_holding_the_data_folder() {
+    let root = tmp();
+    let base = real(root.path());
+    let home = base.join("home");
+    let data = base.join("data");
+    let plain = base.join("plain");
+    // A project that holds the data folder, as a home folder holds ~/.local/share/opencode.
+    let holder = base.join("holder");
+    let held = holder.join(".local").join("share").join("opencode");
+    for directory in [&home, &plain, &holder] {
+        write(directory.join("tracked.txt"), "one\n");
+        init_git(directory, false);
+    }
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&held).unwrap();
+    assert!(snapshots_with_home(&data, &home, &home, &home).capture().await.is_none());
+    assert!(snapshots_with_home(&held, &holder, &holder, &home).capture().await.is_none());
+    assert!(!data.join("snapshot").exists());
+    assert!(!held.join("snapshot").exists());
+    assert!(snapshots_with_home(&data, &plain, &plain, &home).capture().await.is_some());
 }
 
 fn strings(items: &[&str]) -> Vec<String> {

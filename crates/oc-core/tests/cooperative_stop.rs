@@ -158,6 +158,21 @@ impl ToolRunner for FirstFails {
     }
 }
 
+/// session-step.test.ts `failTools`: call `i` ends as `runs[i]`, once every call has made its decision.
+struct FailTools {
+    runs: Vec<ToolRun>,
+    ready: tokio::sync::Barrier,
+}
+
+#[async_trait]
+impl ToolRunner for FailTools {
+    async fn run(&self, call: ToolCall, _progress: Progress, _cancel: CancellationToken, _stop: oc_tools::Stop) -> ToolRun {
+        let run = self.runs[call.id.parse::<usize>().unwrap()].clone();
+        self.ready.wait().await;
+        run
+    }
+}
+
 struct NoStore;
 #[async_trait]
 impl oc_tools::websearch::WebSearchStore for NoStore {
@@ -224,6 +239,8 @@ async fn user_stop_lets_tools_settle_their_own_calls() {
                 match command.as_deref() {
                     None => text("Title"),
                     Some("two tools") => calls(&[("call-cooperative", "test", json!({})), ("call-stuck", "test", json!({}))]),
+                    Some("one failing") => calls(&[("0", "test", json!({}))]),
+                    Some("two failing") => calls(&[("0", "test", json!({})), ("1", "test", json!({}))]),
                     Some(command) => calls(&[("call_1", "shell", json!({"command": command}))]),
                 }
             }
@@ -468,6 +485,95 @@ async fn user_stop_lets_tools_settle_their_own_calls() {
         } else {
             assert!(matches!(outcome, Err(StepError::Defect(ref e)) if e.to_string() == "tool broke"), "{label}");
             assert_eq!(stops.load(Ordering::SeqCst), 0, "{label}");
+        }
+    }
+
+    // ---- how a step's interactions end it (2.6.4, #71748, session-step.test.ts `failTools`) ----
+    let cancelled = || ToolRun::Cancelled("Permission request cancelled because the location shut down.".into());
+    let dismissed = || ToolRun::Declined { question: Some("The user dismissed this question".into()) };
+    let declined = || ToolRun::Declined { question: None };
+    for closed in [false, true] {
+        for (label, runs) in [
+            ("records a permission decline as a user stop", vec![declined()]),
+            ("continues a cancelled permission only after reload", vec![cancelled()]),
+            ("distinguishes question dismissal from reload", vec![dismissed()]),
+            ("a user rejection takes precedence over a sibling cancelled by reload", vec![cancelled(), declined()]),
+        ] {
+            if label.starts_with("a user rejection") && !closed {
+                continue;
+            }
+            let label = format!("{label} (location closed: {closed})");
+            let s = session(&project, if runs.len() == 1 { "one failing" } else { "two failing" }).await;
+            let selected = engine.select(&s.id).await.unwrap();
+            oc_core::instruction_state::prepare(&app.bus, &selected.sources, &s.id).unwrap();
+            let loaded = engine.load(selected).await.unwrap();
+            let (request, _) = engine.request(&loaded, false);
+            let mut policy = oc_core::retry::Policy::default();
+            let first = runs[0].clone();
+            let tools = Arc::new(FailTools { ready: tokio::sync::Barrier::new(runs.len()), runs });
+            let stops = Arc::new(Mutex::new(Vec::<&str>::new()));
+            let counted = stops.clone();
+            let stop_reason: step::StopReason = Arc::new(move || {
+                counted.lock().push("user");
+                Box::pin(async {})
+            });
+            let outcome = step::attempt(step::Input {
+                bus: app.bus.clone(),
+                client: engine.client.clone(),
+                session_id: s.id.clone(),
+                assistant_message_id: oc_schema::id::message(),
+                agent: loaded.sel.agent.id.clone(),
+                model: loaded.resolved.model_ref(),
+                credential_id: None,
+                provider_metadata_key: "mock".into(),
+                cost: vec![],
+                request,
+                last_step: false,
+                tools: tools.clone(),
+                snapshots: None,
+                recover_continuation: true,
+                retry: &mut policy,
+                cancel: CancellationToken::new(),
+                location_closed: Arc::new(move || closed),
+                interruption: Some(Arc::new(|| None)),
+                stop_reason: Some(stop_reason),
+                retry_hook: None,
+                http_hook: None,
+                web_socket: None,
+                recover_overflow: Box::new(|| Box::pin(async { false })),
+                recover_media: Box::new(|_, _| false),
+                recover_signature: Box::new(|| false),
+                handing_off: None,
+                ends_turn_tool: None,
+            })
+            .await;
+            let msgs = messages(&app, &s.id);
+            let message = |call: &str| match tool_state(&msgs, call) {
+                Some(ToolState::Error { error, .. }) => error.message,
+                other => panic!("{label}: {other:?}"),
+            };
+            let stopped = stops.lock().clone();
+            let user = !matches!(first, ToolRun::Cancelled(_)) && !(closed && matches!(first, ToolRun::Declined { question: Some(_) }));
+            if tools.runs.len() == 2 {
+                assert!(matches!(outcome, Err(StepError::Interrupted)), "{label}");
+                assert_eq!(stopped, ["user"], "{label}");
+                assert!(message("0").contains("location shut down"), "{label}");
+                assert_eq!(message("1"), "The user declined this tool call", "{label}");
+                continue;
+            }
+            assert_eq!(stopped, if user { vec!["user"] } else { vec![] }, "{label}");
+            if !user && closed {
+                assert!(matches!(outcome, Ok(step::Outcome::Completed { needs_continuation: true })), "{label}");
+            } else {
+                assert!(matches!(outcome, Err(StepError::Interrupted)), "{label}");
+            }
+            let expected = match first {
+                ToolRun::Cancelled(_) => "Permission request cancelled because the location shut down.",
+                ToolRun::Declined { question: None } => "The user declined this tool call",
+                _ if closed => "Interaction cancelled because the location shut down",
+                _ => "The user dismissed this question",
+            };
+            assert_eq!(message("0"), expected, "{label}");
         }
     }
 

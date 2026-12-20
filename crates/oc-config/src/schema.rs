@@ -2012,7 +2012,7 @@ pub struct Experimental {
     /// Settings for the image generation tool: `false` turns the tool off, `{model}` sets its preferred model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_generate: Option<ImageGenerate>,
-    /// Maximum subagent nesting depth. Defaults to 1.
+    /// Maximum subagent nesting depth. Defaults to 2.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagent_depth: Option<u64>,
     /// How long a location can go without session activity before its services are unloaded

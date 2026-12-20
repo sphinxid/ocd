@@ -498,9 +498,10 @@ async fn deliver(
     let admitted =
         app.sessions.synthetic(session_id, Some(notification_id.to_string()), text, Some(description), Some(metadata), None).await;
     match admitted {
-        Ok(_) => {
-            if let (true, Some(c), Ok(session)) = (wake, app.coordinator.get(), app.sessions.get(session_id))
-                && session.revert.is_none()
+        Ok(admitted) => {
+            if wake
+                && app.sessions.should_wake_synthetic(session_id, &admitted)
+                && let Some(c) = app.coordinator.get()
             {
                 c.wake(session_id, crate::inbox::Scope::Input);
             }

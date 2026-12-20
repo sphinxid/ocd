@@ -256,6 +256,7 @@ impl Locations {
                 project_directory: location.project.directory.clone(),
                 directory: location.directory.clone(),
                 vcs: location.project.vcs.as_ref().map(|v| v.kind().to_string()),
+                home: self.app.global.home.clone(),
             },
         );
         let loc = Arc::new(Loc { key: directory.to_string(), location, snapshots, vcs_state: Default::default() });

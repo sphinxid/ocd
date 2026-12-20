@@ -440,9 +440,16 @@ fn bound(messages: &mut [Message], matches: impl Fn(&str) -> bool, trigger: Budg
         if !matches(&m.mime) {
             return None;
         }
-        let removed = index < cut;
+        let position = index;
         index += 1;
-        removed.then(|| MediaUpdate::Text(removed_note(&m.mime, m.name)))
+        if position >= cut {
+            return None;
+        }
+        // Remote media in the trimmed prefix only helps satisfy a count limit (2.6.4, #70868).
+        if trigger.count.is_none() && sizes[position] == 0 {
+            return None;
+        }
+        Some(MediaUpdate::Text(removed_note(&m.mime, m.name)))
     });
 }
 
@@ -833,6 +840,35 @@ mod tests {
         assert!(matches!(second[0].content[0], ContentPart::Text(_)));
         assert_eq!(second[1], small);
         assert_eq!(measure_media(&second).1, 100);
+    }
+
+    /// media-limit.test.ts "remote images count toward image limits but not inline byte limits" (2.6.4, #70868).
+    #[test]
+    fn remote_images_count_toward_image_limits_but_not_inline_bytes() {
+        use crate::media_limit::{Bounds, Window};
+        let asset = |media: oc_ai::MediaAsset| {
+            Message::user(vec![ContentPart::Media(oc_ai::types::MediaPart { media, filename: None, cache: None, metadata: None, provider_metadata: None })])
+        };
+        let url = asset(oc_ai::MediaAsset::url("https://example.com/a.png", Some("image/png".into())));
+        let reference = asset(oc_ai::MediaAsset::reference("openai", "file-1", Some("image/png".into())));
+        let first = asset(oc_ai::MediaAsset::base64("AAAA".to_string(), "image/png".to_string()));
+        let last = asset(oc_ai::MediaAsset::base64("BBBB".to_string(), "image/png".to_string()));
+        let messages = vec![url.clone(), reference.clone(), first.clone(), last.clone()];
+
+        let mut bytes = messages.clone();
+        bound_media(&mut bytes, Some(&Bounds { counts: None, total_bytes: Some(Window { trigger: 7, target: 4 }) }));
+        assert_eq!(bytes[0], url);
+        assert_eq!(bytes[1], reference);
+        assert!(matches!(bytes[2].content[0], ContentPart::Text(_)));
+        assert_eq!(bytes[3], last);
+
+        let mut counts = [None; 4];
+        counts[0] = Some(Window { trigger: 3, target: 2 });
+        let mut count = messages.clone();
+        bound_media(&mut count, Some(&Bounds { counts: Some(counts), total_bytes: None }));
+        assert!(matches!(count[0].content[0], ContentPart::Text(_)));
+        assert!(matches!(count[1].content[0], ContentPart::Text(_)));
+        assert_eq!(count[2..], [first, last]);
     }
 
     #[test]

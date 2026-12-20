@@ -140,6 +140,8 @@ impl AutomationError {
             blocked @ PermissionError::Blocked { .. } => AutomationError::Blocked(blocked.to_string()),
             PermissionError::Corrected { feedback } => AutomationError::Corrected(feedback),
             PermissionError::Declined => AutomationError::Declined,
+            // A location shutdown cancelled the prompt (2.6.4): a defect, as upstream lets it die.
+            cancelled @ PermissionError::Cancelled => AutomationError::Defect(cancelled.to_string()),
         }
     }
 }
