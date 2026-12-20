@@ -64,12 +64,15 @@ The web UI is upstream's web app, about 24 MB, so it isn't committed. Without it
 pages, the same as an upstream build made with `--skip-web-ui`. The TUI and CLI don't need it.
 
 To include it, build it from the pinned upstream checkout (see [Upstream pin](#upstream-pin)), then rebuild ocd. The archive is
-embedded at compile time. If `node` is on your `PATH`, it must be Node 22.12 or newer (or 20.19+), because the
-app's bundler runs under it.
+embedded at compile time. From upstream 2.6 the web UI is Rune Web (Rust compiled to WebAssembly): building it
+needs PowerShell 7 (`pwsh`), the Rust toolchain the checkout's `packages/desktop/rust-toolchain.toml` names with
+the `wasm32-unknown-unknown` target, and `wasm-bindgen-cli` at the version `packages/desktop/Cargo.lock` pins
+(see the header of `scripts/build-web-ui.sh`). It takes a long time; `OPENCODE_WEB_DIR` can name a build made
+elsewhere instead.
 
 ```sh
 git clone https://github.com/anomalyco/opencode.git ../opencode
-(cd ../opencode && git checkout d98c6c183c72d0f9aa66108721b2a27c04936df2 && bun install --frozen-lockfile)
+(cd ../opencode && git checkout a448ad5c1c124f63b3395a2099a9f19269282247 && bun install --frozen-lockfile)
 BUN=bun scripts/build-web-ui.sh ../opencode     # writes crates/ocd/web-ui/app-archive.bin
 cargo build --release -p ocd
 ```
@@ -97,7 +100,7 @@ if the result differs from the committed file by a byte.
 ## Upstream pin
 
 `.github/workflows/release.yml` is the one place that names the upstream version ocd tracks: `UPSTREAM_COMMIT`
-(currently `d98c6c1`, tag `v2.5.1`) and `BUN_VERSION` (currently 1.4.4). The release builds its web UI from them,
+(currently `a448ad5`, tag `v2.6.4`) and `BUN_VERSION` (currently 1.4.4). The release builds its web UI from them,
 the `Plugin helper` workflow checks the committed `host.js` against them and `scripts/build-plugin-host.sh` reads
 them too. Moving to a new upstream release means changing them there and rebuilding `host.js`.
 

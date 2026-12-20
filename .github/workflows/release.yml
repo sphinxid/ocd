@@ -25,7 +25,7 @@ env:
   RUST_VERSION: "1.99.0"
   # The upstream opencode commit ocd replicates (tag v2.5.1), and the bun it builds with.
   UPSTREAM_REPO: https://github.com/anomalyco/opencode.git
-  UPSTREAM_COMMIT: d98c6c183c72d0f9aa66108721b2a27c04936df2
+  UPSTREAM_COMMIT: a448ad5c1c124f63b3395a2099a9f19269282247
   BUN_VERSION: "1.4.4"
   CARGO_TERM_COLOR: always
 
