@@ -260,3 +260,34 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   identical against the 2.6.4 binary   (`scripts/parity/language264.py`). Left: S12   re-records the language corpora
   as `language-2.6.4/` and `psychoscript-0.20.0.json` (then running TypeScript);   S23 parses REPL cells as TypeScript
   (with `n!` and annotated cells) and records `repl-0.20.0.json`.
+- **S1** (done): tools and shell. `tool_output::truncate` follows 2.6.4's `ToolOutput`: the text parts merge into one
+  at the first text's place and over the limits keep their head and tail (`keep_ends`) around "[lines a-b of N cut
+  (size); full output saved to …]" ("part of" inside a line), the helpers shared with the shell's capture; the   2.3.0
+  single cut, `(last line cut)` and the "[showing lines 1-N …]" marker are gone, and a failed call's message   is
+  bounded the same way (#69535). Pipe shells (tool, `POST /api/shell`, automations, the backend) get
+  `NON_INTERACTIVE_ENV` (`TERM=dumb`, `NO_COLOR=1`, empty `COLORTERM`, pagers `cat`, `GIT_TERMINAL_PROMPT=0`, git
+  editors `false`, `DEBIAN_FRONTEND`, cargo and pip progress off, `OPENCODE_TERMINAL=1`); PTYs keep
+  `xterm-256color`. A direct call's foreground wait is capped at 600,000 ms with the new `timeout` text; the
+  structured output always has `truncated` (schema and key order); a Code Mode or automation command its timeout
+  stopped fails with `timedOut`'s text; background notices carry `outputLength`; `reattach_shell` is idempotent.   The
+  last step keeps its tools (no `toolChoice: "none"`, `max-steps` prompt removed): "This is your last step:   tools
+  won't run…" (or the `structured_output` wording for a structured `codemode_agents` child), `step::Input`
+  `last_step` refuses other calls with "Tools are disabled on the last step." and ends the turn. Jobs carry
+  `Job.Progress` (`progress`, `total`, `message`, `phase`, `etaSeconds`, `previews`; deduplicated, published as
+  `experimental.job.updated`, listed after `time` and kept after the job ends), fed by video statuses through
+  `to_job_progress` (windows, rendered seconds, refining steps, queue); xAI's status decodes `window`,
+  `total_windows`, `rendered_s`, `eta_s`, `phase`, `refine_*`, `preview_urls` and `completed`, and the result info
+  carries width and height. `generate_image`: up to 16 images, `aspect` (checked) and `resolution`, every image saved
+  (`-1`, `-2`, …; a later write failure stops and says so), detected-then-declared type with svg/avif/heic/heif/bmp/
+  tiff, provider `warnings` as `Note:` lines, the format list and path texts, pinned. `generate_video`: `#variant`
+  (call and configured default), `experimental.video_generate.duration` (new config field) for the configured model,
+  pinned, the model text; a restart that can't resume a video names why (session gone, folder gone). Tool texts: read
+  media "…read successfully: <path> [<mime>]", glob `null`/`undefined` directories, ripgrep keeps POSIX   backslashes,
+  patch NFC, `PATCH_CONTEXT_LINES` 1,000,000, grep `literal` text, `worktree_list` refreshes first,   report skill
+  from 2.6.4. New side-by-side group `tools264`, 6 of 6 identical against 2.6.4 (without a named image   model 2.6.4
+  picks `opencode/muse-image-2.0` from its catalog where ocd picks `grok-imagine-image-2.0`: S8). Left: the
+  `wait`-aware texts (`startedHint`,   `backgroundInstruction`, `jobs.deliver`, `outputLength` in job metadata) for
+  S24; `codemode_shell_timeout`'s capped   wording and Code Mode timeout input for S22; persistent shells for S18; xAI
+  queue/step decoding and cancel, and   #72418's OpenAI Chat media half for S5/S6; #70299 (no retry of paid queued
+  image jobs) has nothing to guard until   an image route polls (S6); the "worker went offline" capture text with
+  machines.
