@@ -205,16 +205,20 @@ execution is interrupted.
   `JSON.stringify(_, null, 2)`, the sections apart; the TUI's execute dialog uses it); `execute_tool::output(...)` builds the
   `{ output, toolCalls, error?, files }` structure; `ProgressRows` tracks `{ tool, status, input? }` progress rows
   from the host hooks (fetch rows show `{ method, url }`); `display_input`, `fetch_display`, `output_file`.
-- `catalog::inventory(&catalog, &namespaces, &pinned)` builds the catalog tree; `catalog::summarize(&inventory,
-  None)` applies the inline budget, 0 since 2.4.5 (#68086), so only namespace lines and pinned listings are shown and
-  unpinned tools are found with `search`; a caller may pass a budget (inline descriptions cut at 2 000 UTF-16 units since 2.4.1, #65493; 500 in 2.3.1; a pinned tool shows its whole description, each further line as a `    // ` comment) (chars/4 rounded; every namespace line shown; pinned listings always
-  shown; remaining listings round-robin per namespace in path order, a listing that does not fit skipped and selection
-  going on, #67441). A catalog of only pinned tools is complete. The stored summary is `{total, namespaces: [{name, description?, tools: [every path], entries}]}`
-  (2.2.7); a 2.2.5 summary does not decode, so core restates the whole catalog. `catalog::render(&summary)` produces
-  the `core/codemode` instruction text; `catalog::update(&previous, &current, &lookup(&inventory))` the change delta
-  (#62176): new namespaces restated with the current summary's selection, and tools added to existing namespaces (their
-  listings share one 1 000-token budget while the catalog is partial, the rest counted, #67483), the `search` note when the catalog becomes partial, changed listings the model saw, and removed tools and
-  namespaces — or the whole catalog when that is shorter, or `None` when nothing the model was told changed.
+- `catalog::inventory(&catalog, &namespaces, &pinned, &order)` builds the catalog tree; `catalog::build(&inventory)`
+  the catalog as blocks (2.6.4, #68798): a search-first header, then `## Tools` (pinned top-level tools with their
+  signatures, then under "Other tools (look up the signature with `search(...)` before calling):" the unpinned ones a
+  sentence each, in registration order within about 2,000 tokens (chars/4 rounded) and listed by name, with "More tools
+  aren't listed here…" when some don't fit) and `## Namespaces` (one line each, " (more: search)" when some of its tools
+  aren't shown, pinned tools under it with their signatures and nested namespaces with a description on their own
+  line). Each block (`tool`, `namespace`, `unlisted`, `other`, `more`) keeps its exact text, so the stored value
+  `{header, blocks}` is what the model was shown. `catalog::render(&catalog)` produces the `core/codemode` instruction
+  text; `catalog::update(&previous, &current)` the change: the blocks added or updated grouped by kind (nested ones one
+  level up), signatures removed, tools no longer listed, namespace entries removed and namespaces gone, "Every other
+  tool is listed now." / "No other tools are listed now." — or the whole catalog when the header changed, a side is
+  empty or the delta isn't shorter, or `None` when nothing the model was shown changed. `Catalog::decode` reads a
+  catalog stored before blocks (2.2.7 to 2.5.1, `{total, namespaces: [{name, description?, tools, entries}]}`) into the
+  new layout (`fromLegacy`); a 2.2.5 summary decodes as neither, so core restates the whole catalog.
   `catalog::{EMPTY_CATALOG, REMOVED_CATALOG}`.
 - `input_blocks::prepare(code)` (`CodeModeTool.prepare`, 2.4.5, #67579, #68369, #67627) takes `// @input: name <<'TAG'`
   … `TAG` blocks out of a program (lenient about spacing and the tag's quotes; each block becomes blank lines, so line

@@ -204,10 +204,22 @@ async fn full_codemode_end_to_end() {
         }
     };
 
-    // The tools the model sees.
-    let listings = |snapshot: &oc_tools::Snapshot| -> Vec<oc_codemode::catalog::Listing> {
-        let inventory = oc_core::codemode::catalog_inventory(snapshot);
-        oc_codemode::catalog::summarize(&inventory, Some(1_000_000)).namespaces.into_iter().flat_map(|n| n.entries).collect()
+    // The tools the model can find, by path.
+    fn paths_of(entries: &[oc_codemode::catalog::CatalogEntry], parent: &str, out: &mut Vec<String>) {
+        for entry in entries {
+            match entry {
+                oc_codemode::catalog::CatalogEntry::Tool(tool) => out.push(format!("{parent}{}", tool.name)),
+                oc_codemode::catalog::CatalogEntry::Namespace(namespace) => {
+                    paths_of(&namespace.tools, &format!("{parent}{}.", namespace.name), out)
+                }
+            }
+        }
+    }
+    let listed = |snapshot: &oc_tools::Snapshot| -> Vec<String> {
+        let mut out = Vec::new();
+        paths_of(&oc_core::codemode::catalog_inventory(snapshot), "", &mut out);
+        out.sort();
+        out
     };
     let s_on = session(&on).await;
     let selected = engine.select(&s_on.id).await.unwrap();
@@ -221,7 +233,7 @@ async fn full_codemode_end_to_end() {
     for name in ["grep", "glob", "webfetch"] {
         assert!(registered.contains(&name), "{name} is not registered: {registered:?}");
     }
-    let paths: Vec<String> = listings(&selected.snapshot).into_iter().map(|l| l.path).collect();
+    let paths: Vec<String> = listed(&selected.snapshot);
     for name in ["shell", "read", "edit", "write", "websearch", "hold"] {
         assert!(paths.contains(&name.to_string()), "{name} is not listed: {paths:?}");
     }
@@ -246,14 +258,21 @@ async fn full_codemode_end_to_end() {
         execute.description.lines().next(),
         Some("Run JavaScript in a confined Code Mode runtime to work with files and data, script tool calls and HTTP requests, and compose results.")
     );
-    // Pinned: listed even when the catalog has no room for other tools, with the result contract in the field
-    // annotations and no background parameter.
-    let pinned: Vec<oc_codemode::catalog::Listing> =
-        oc_codemode::catalog::summarize(&oc_core::codemode::catalog_inventory(&selected.snapshot), Some(0))
-            .namespaces
-            .into_iter()
-            .flat_map(|n| n.entries)
-            .collect();
+    // Pinned: listed with their signatures, with the result contract in the field annotations and no background
+    // parameter.
+    struct Listing {
+        path: String,
+        line: String,
+    }
+    let pinned: Vec<Listing> = oc_core::codemode::catalog_blocks(&selected.snapshot)
+        .unwrap()
+        .blocks
+        .into_iter()
+        .filter_map(|block| match block {
+            oc_codemode::catalog::Block::Tool { path, text } => Some(Listing { path: path.join("."), line: text }),
+            _ => None,
+        })
+        .collect();
     let builtins: Vec<&str> = pinned.iter().map(|l| l.path.as_str()).filter(|p| !p.contains('.')).collect();
     // 2.6.4 pins `generate_image` and `generate_video` too (tool-image-generate.test.ts,
     // tool-video-generate.test.ts).
@@ -307,7 +326,7 @@ async fn full_codemode_end_to_end() {
             assert!(direct.contains(&name), "{name} is not direct: {direct:?}");
         }
         assert!(!direct.contains(&"patch"), "{direct:?}");
-        let paths: Vec<String> = listings(&selected.snapshot).into_iter().map(|l| l.path).filter(|p| !p.contains('.')).collect();
+        let paths: Vec<String> = listed(&selected.snapshot).into_iter().filter(|p| !p.contains('.')).collect();
         // The media tools are Code Mode tools since 2.4.3 (#66465), with or without the flag. `all_flags` turns on
         // `machines` too, which adds `cd` (2.4.5). `classify` (2.4.6) is there while a decision model is available, and
         // the bundled catalog's free OpenCode models include one.

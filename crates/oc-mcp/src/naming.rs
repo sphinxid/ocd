@@ -164,7 +164,12 @@ pub fn tool_output(result: &ToolResult, output_schema: Option<&Value>) -> Result
             .collect::<Vec<_>>()
             .join("\n");
         let text = text.trim();
-        return Err(if text.is_empty() { "MCP tool returned an error".to_string() } else { text.to_string() });
+        // A direct call falls back to the failure's structured content when there is no text (2.6.4, #71425).
+        return Err(match result.structured.as_ref().filter(|value| !value.is_null()) {
+            Some(structured) if text.is_empty() => serde_json::to_string(structured).unwrap_or_default(),
+            _ if text.is_empty() => "MCP tool returned an error".to_string(),
+            _ => text.to_string(),
+        });
     }
     let content: Vec<ToolContentPart> = result
         .content
@@ -384,6 +389,11 @@ mod tests {
         assert_eq!(err.unwrap_err(), "bad");
         let err = tool_output(&result(vec![], None, true), None);
         assert_eq!(err.unwrap_err(), "MCP tool returned an error");
+        // tool.test.ts (2.6.4, #71425): a failure's structured content stands in for missing text.
+        let conflict = Some(json!({"code": "CONFLICT"}));
+        assert_eq!(tool_output(&result(vec![], conflict.clone(), true), None).unwrap_err(), "{\"code\":\"CONFLICT\"}");
+        let text = vec![CallToolContent::Text { text: "Conflict".into() }];
+        assert_eq!(tool_output(&result(text, conflict, true), None).unwrap_err(), "Conflict");
         let ok = tool_output(&result(vec![CallToolContent::Text { text: "{\"a\":1}".into() }], None, false), None).unwrap();
         assert_eq!(ok.output, json!({"a": 1}));
         let ok = tool_output(

@@ -207,8 +207,10 @@ async fn repl_in_a_session() {
     // A fork through the latest message shares the state.
     let s2 = app.sessions.fork(&s1.id, None).unwrap();
     assert!(saved(&app, &s2.id).is_some());
-    prompt(s2.id.clone(), vec![execute("call_3", "[x * 2, note]"), text("Forked.")]).await;
-    assert!(output(&app, &s2.id, "call_3").contains("2"), "{}", output(&app, &s2.id, "call_3"));
+    // 2.6.4 (#70429): every cell gets the calling session's `sessionID`, the fork's own here.
+    prompt(s2.id.clone(), vec![execute("call_3", "[x * 2, note, sessionID]"), text("Forked.")]).await;
+    let forked = output(&app, &s2.id, "call_3");
+    assert!(forked.contains("2") && forked.contains(&format!("\"{}\"", s2.id)), "{forked}");
 
     // A revert to before the first call drops the fork's state; the parent keeps its own.
     let first_user = app

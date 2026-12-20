@@ -11,11 +11,12 @@ use crate::host::{CallResult, ExtensionInvocation, HostValue, ToolInvocation};
 
 pub const NAME: &str = "execute";
 
-/// Invariant model-facing guidance; the changing tool catalog is delivered through the catalog instructions. 2.5.1
-/// (#69169) keeps every variant within 2,048 characters, where the local agent CLI's MCP bridge cuts descriptions.
+/// Invariant model-facing guidance; the changing tool catalog is delivered through the catalog instructions. Scripts
+/// have the calling session's ID as the `sessionID` global (2.6.4, #70429).
 pub const DESCRIPTION: &str = concat!(
     "Run JavaScript in a confined Code Mode runtime to script tool calls and HTTP requests and compose their results.\n",
     "Send plain JavaScript exactly as written: no code fence, JSON or other wrapper.\n",
+    "The `sessionID` global is the calling session's ID.\n",
     "Each call is a fresh program; nothing carries over from earlier calls.\n",
     "`fetch` does HTTP. No imports, direct filesystem access or timers (no `setTimeout` or sleep). All other external access is via `tools`.\n",
     "Inside `execute`, call only tools listed in the Code Mode catalog instructions or returned by `search`, via `tools` with their exact paths and signatures; ignore tools shown outside that catalog, which this runtime lacks. Don't infer or normalize names; keep bracket notation like `tools.<namespace>[\"tool-name\"](input)`.\n",
@@ -28,6 +29,7 @@ pub const DESCRIPTION: &str = concat!(
 pub const FULL_DESCRIPTION: &str = concat!(
     "Run JavaScript in a confined Code Mode runtime to work with files and data, script tool calls and HTTP requests, and compose results.\n",
     "Send plain JavaScript exactly as written: no code fence, JSON or other wrapper.\n",
+    "The `sessionID` global is the calling session's ID.\n",
     "Each call is a fresh program; nothing carries over from earlier calls.\n",
     "`fetch` does HTTP; `Bun.file`, `Bun.write` and `Bun.Glob` replace Node's `fs`. No imports or timers (no `setTimeout` or sleep). All other external access is via `tools`.\n",
     "Inside `execute`, call only tools listed in the Code Mode catalog instructions or returned by `search`, via `tools` with their exact paths and signatures; ignore tools shown outside that catalog, which this runtime lacks. Don't infer or normalize names; keep bracket notation like `tools.<namespace>[\"tool-name\"](input)`.\n",
@@ -214,7 +216,7 @@ pub fn format_result(result: &ExecResult) -> String {
 }
 
 /// [`format_result`] with the execution's progress rows: a script stopped by a tool failure also names the call that
-/// failed and what already ran (2.4.3, #67075).
+/// failed (2.4.3, #67075), and a failed script lists the calls that already ran (2.6.4, #69795).
 pub fn format_result_with(result: &ExecResult, calls: &[ExecuteCall]) -> String {
     let output = match result {
         ExecResult::Success { value, .. } => format_value(value),
@@ -228,6 +230,7 @@ pub fn format_result_with(result: &ExecResult, calls: &[ExecuteCall]) -> String 
             if error.kind == crate::interp::errors::DiagnosticKind::ToolFailure {
                 parts.extend(failed_call(calls));
             }
+            parts.extend(ran_calls(calls));
             js_trim(&parts.join("\n")).to_string()
         }
     };
@@ -250,23 +253,45 @@ pub fn format_result_with(result: &ExecResult, calls: &[ExecuteCall]) -> String 
     [output, warnings, logs].into_iter().flatten().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n")
 }
 
-/// `failedCall`: which call failed and what already ran, since a script's earlier calls aren't undone. Only when one
-/// of several calls failed: the row is then the one that stopped the script, and a single call needs no pointing out.
+/// `failedCall`: which call failed, only when one of several calls failed: the row is then the one that stopped the
+/// script, and a single call needs no pointing out.
 fn failed_call(calls: &[ExecuteCall]) -> Vec<String> {
     let failed: Vec<&ExecuteCall> = calls.iter().filter(|call| call.status == CallStatus::Error).collect();
     if failed.len() != 1 || calls.len() < 2 {
         return Vec::new();
     }
-    let call = failed[0];
-    let input = crate::data::stringify(&Json::Object(call.input.clone().unwrap_or_default()), "");
-    let units = crate::data::marked_units(&input);
-    let shown = if units.len() > 300 { format!("{}…", crate::data::marked_string(head_units(&units, 300))) } else { input };
-    let completed = calls.iter().filter(|call| call.status == CallStatus::Completed).count();
-    let mut lines = vec![String::new(), format!("Failed call: {}({shown})", call.tool)];
-    if completed > 0 {
-        lines.push(format!("Other calls completed: {completed}. A failed script doesn't undo them."));
+    vec![String::new(), format!("Failed call: {}", call_line(failed[0], 300))]
+}
+
+/// The calls a failed script lists.
+const RAN_CALLS_SHOWN: usize = 10;
+
+/// `ranCalls`: what already ran, whatever stopped the script, since a failed script's earlier calls aren't undone and
+/// rerunning it would repeat them. The latest calls are closest to the failure, so those are the ones listed (2.6.4,
+/// #69795).
+fn ran_calls(calls: &[ExecuteCall]) -> Vec<String> {
+    let ran: Vec<&ExecuteCall> =
+        calls.iter().filter(|call| matches!(call.status, CallStatus::Completed | CallStatus::Interrupted)).collect();
+    if ran.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![String::new(), "Tool calls that already ran; a failed script doesn't undo them:".to_string()];
+    if ran.len() > RAN_CALLS_SHOWN {
+        lines.push(format!("- … {} earlier calls", ran.len() - RAN_CALLS_SHOWN));
+    }
+    for call in &ran[ran.len().saturating_sub(RAN_CALLS_SHOWN)..] {
+        let interrupted = if call.status == CallStatus::Interrupted { " (interrupted; it may have partly run)" } else { "" };
+        lines.push(format!("- {}{interrupted}", call_line(call, 150)));
     }
     lines
+}
+
+/// `callLine`: `tool(input)`, the compact JSON input cut to `limit` UTF-16 units and an ellipsis.
+fn call_line(call: &ExecuteCall, limit: usize) -> String {
+    let input = crate::data::stringify(&Json::Object(call.input.clone().unwrap_or_default()), "");
+    let units = crate::data::marked_units(&input);
+    let shown = if units.len() > limit { format!("{}…", crate::data::marked_string(head_units(&units, limit))) } else { input };
+    format!("{}({shown})", call.tool)
 }
 
 /// `TextBoundary.head`: the first `limit` UTF-16 code units, without a high surrogate whose pair the limit cut off.
@@ -592,15 +617,16 @@ mod tests {
         );
     }
 
-    // tool-execute.test.ts (#69169): the local agent CLI serves tools over MCP, which cuts every description at
-    // 2,048 characters; the longest variant is full Code Mode with the REPL.
+    // tool-execute.test.ts (2.6.4): the local agent CLI no longer cuts descriptions at 2,048 characters (#71009); the
+    // longest variant, full Code Mode with the REPL, stays within the default MCP client budget.
     #[test]
-    fn every_description_fits_2048_characters() {
+    fn every_description_fits_4096_characters() {
         let longest = description_for(true, true);
         assert!(longest.contains("Persistent REPL"), "{longest}");
         for (full, repl) in [(false, false), (true, false), (true, true)] {
             let text = description_for(full, repl);
-            assert!(text.chars().count() <= 2048, "{full} {repl}: {}", text.chars().count());
+            assert!(text.encode_utf16().count() <= 4096, "{full} {repl}: {}", text.chars().count());
+            assert!(text.contains("\nThe `sessionID` global is the calling session's ID.\n"), "{text}");
         }
         assert_eq!(description_for(false, true), DESCRIPTION);
     }

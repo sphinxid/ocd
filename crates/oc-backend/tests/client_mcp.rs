@@ -258,8 +258,9 @@ async fn attaches_a_client_mcp_server_for_the_lifetime_of_its_socket() {
     // Through Code Mode by default, like any MCP server's tools.
     assert!(tool_names(&bodies[0]).contains(&"execute".to_string()));
     assert!(!tool_names(&bodies[0]).iter().any(|t| t.contains("open_terminal")));
-    // 2.4.5 lists only the namespace (#68086); the model finds the tools with `search`.
-    assert!(offered(&bodies[0]).contains("- tui (1 tool, none shown)"), "Code Mode lists the tui namespace");
+    // The catalog lists only the namespace (2.6.4, #68798); the model finds the tools with `search`.
+    let catalog = offered(&bodies[0]);
+    assert!(catalog.contains("## Namespaces") && catalog.contains("\\n- tui\\n"), "Code Mode lists the tui namespace: {catalog}");
     assert!(bodies[1].to_string().contains("opened by binary"), "{}", bodies[1]);
 
     // Once the socket closes the tools are gone.
@@ -271,7 +272,7 @@ async fn attaches_a_client_mcp_server_for_the_lifetime_of_its_socket() {
     assert!(tool_names(bodies.last().unwrap()).contains(&"execute".to_string()));
     // The session's catalog says the namespace went away.
     let last = bodies.last().unwrap()["messages"].to_string();
-    assert!(last.contains("The following tool namespaces are no longer available and must not be used: `tui`."), "{last}");
+    assert!(last.contains("Namespaces no longer available (do not call): `tui`."), "{last}");
 }
 
 #[tokio::test]

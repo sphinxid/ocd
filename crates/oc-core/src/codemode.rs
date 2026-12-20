@@ -1,11 +1,11 @@
 //! CodeMode exposure as the `execute` tool, its catalog instructions, and the `fetch` extension
 //! (`core/src/codemode/{tool,catalog,instructions,fetch}.ts`). The interpreter lives in `oc-codemode`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
-use oc_codemode::catalog::{self, Summary};
+use oc_codemode::catalog::{self, Catalog};
 use oc_codemode::codemode::{CodeMode, ExecutionLimits};
 use oc_codemode::execute_tool::{self, ExecuteFile, ProgressRows};
 use oc_codemode::host::{CallResult, ExtensionInvocation, Host, HostValue, Json, ToolCallError, ToolInvocation};
@@ -134,18 +134,7 @@ fn entries(snapshot: &Snapshot) -> Vec<ToolEntry> {
             out.push(ToolEntry::Namespace { path: path.join("."), description: Some(description.clone()) });
         }
         if let Some((_, tool)) = &node.tool {
-            let definition = tool.codemode_definition().unwrap_or_else(|| tool.definition(&DefinitionContext::default()));
-            out.push(ToolEntry::Tool(ToolDef {
-                path: path.join("."),
-                description: definition.description,
-                input: ToolSchema::Json(definition.input_schema),
-                freeform: definition.freeform.is_some(),
-                // Without a declared output the value is the joined text or null. JSON Schema, which Code Mode renders
-                // but does not check: a plugin may have renamed the call to a tool with another output (#64333).
-                output: Some(ToolSchema::Json(
-                    definition.output_schema.unwrap_or_else(|| json!({ "type": ["string", "null"] })),
-                )),
-            }));
+            out.push(ToolEntry::Tool(tool_def(path.join("."), tool.as_ref())));
         }
         for (name, child) in &node.children {
             path.push(name.clone());
@@ -156,6 +145,62 @@ fn entries(snapshot: &Snapshot) -> Vec<ToolEntry> {
     let mut out = Vec::new();
     walk(&root, &mut Vec::new(), &mut out);
     out
+}
+
+/// `adaptTool`: a registered tool as a program calls it at `path`, with its Code Mode definition (the direct one when it
+/// has none).
+fn tool_def(path: String, tool: &dyn Tool) -> ToolDef {
+    let definition = tool.codemode_definition().unwrap_or_else(|| tool.definition(&DefinitionContext::default()));
+    ToolDef {
+        path,
+        description: definition.description,
+        input: ToolSchema::Json(definition.input_schema),
+        freeform: definition.freeform.is_some(),
+        // Without a declared output the value is the joined text or null. JSON Schema, which Code Mode renders but
+        // does not check: a plugin may have renamed the call to a tool with another output (#64333).
+        output: Some(ToolSchema::Json(definition.output_schema.unwrap_or_else(|| json!({ "type": ["string", "null"] })))),
+    }
+}
+
+/// The tools a program reaches outside the catalog (`unlisted(inventory)`, 2.6.4 #69434): the direct tools its request
+/// offers, by registry ID or dotted path, hidden from `tools`' keys, `search` and the catalog.
+#[derive(Clone)]
+struct Direct {
+    /// The request's direct tools, by registry ID.
+    tools: Arc<Vec<(String, Arc<dyn Tool>)>>,
+    /// The registry IDs of the request's Code Mode tools, which are never unlisted.
+    codemode: Arc<HashSet<String>>,
+    /// `DirectOffers`: the direct tools the request advertised; `None` offers them all.
+    offered: Option<Arc<HashSet<String>>>,
+}
+
+impl Direct {
+    fn of(snapshot: &Snapshot) -> Direct {
+        Direct {
+            tools: Arc::new(snapshot.direct.clone()),
+            codemode: Arc::new(snapshot.codemode.iter().map(|(id, _)| id.clone()).collect()),
+            offered: snapshot.offered.clone(),
+        }
+    }
+
+    /// The direct tool at `path`, with its registry ID, and whether the request offers it.
+    fn find(&self, path: &str) -> Option<(String, Arc<dyn Tool>, bool)> {
+        let id = path.replace('.', "_");
+        if self.codemode.contains(&id) {
+            return None;
+        }
+        let (_, tool) = self.tools.iter().find(|(name, _)| *name == id)?;
+        if path != id && path != qualified_name(tool.as_ref()) {
+            return None;
+        }
+        let offered = self.offered.as_ref().is_none_or(|offered| offered.contains(&id));
+        Some((id, tool.clone(), offered))
+    }
+
+    fn unlisted(&self, path: &str) -> Option<oc_codemode::host::Unlisted> {
+        let (_, tool, offered) = self.find(path)?;
+        Some(oc_codemode::host::Unlisted { tool: tool_def(path.to_string(), tool.as_ref()), offered })
+    }
 }
 
 type FetchChecks = (oc_codemode::web::Authorize, oc_codemode::web::CheckRedirect, oc_codemode::web::ApiAuthorize);
@@ -268,10 +313,6 @@ fn fetch_authorize(ctx: ToolContext, stop: Stopper) -> oc_codemode::web::Authori
 /// saves for it.
 fn opencode_authorize(ctx: ToolContext, stop: Stopper) -> oc_codemode::web::ApiAuthorize {
     Arc::new(move |url: String, method: String, path: String, args: Vec<HostValue>| {
-        let path = match path.strip_prefix("/api/session/current") {
-            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("/api/session/{}{rest}", ctx.session_id),
-            _ => path,
-        };
         let mut shown = args;
         match shown.first_mut() {
             Some(first) => *first = HostValue::String(url.clone()),
@@ -352,7 +393,8 @@ impl Host for CatalogOnly {
     }
 }
 
-/// The catalog inventory of a snapshot (core's `CodeModeTool.catalog`).
+/// The catalog inventory of a snapshot (core's `CodeModeTool.catalog`): each tool with its registration order, so the
+/// other top-level tools that fit the catalog's budget are the first registered (2.6.4, #68798).
 pub fn catalog_inventory(snapshot: &Snapshot) -> Vec<catalog::CatalogEntry> {
     let pinned: HashSet<String> = snapshot
         .codemode
@@ -360,53 +402,59 @@ pub fn catalog_inventory(snapshot: &Snapshot) -> Vec<catalog::CatalogEntry> {
         .filter(|(_, tool)| tool.options().pinned)
         .map(|(_, tool)| qualified_name(tool.as_ref()))
         .collect();
+    // `new Map(...)`: a path registered twice keeps its last place.
+    let order: HashMap<String, usize> =
+        snapshot.codemode.iter().enumerate().map(|(index, (_, tool))| (qualified_name(tool.as_ref()), index)).collect();
     let namespaces: Vec<(String, Option<String>)> =
         snapshot.namespaces.iter().map(|n| (n.name.clone(), Some(n.description.clone()))).collect();
     let descriptions = runtime(snapshot, Arc::new(CatalogOnly), None, None, None, None, None).catalog();
-    catalog::inventory(&descriptions, &namespaces, &pinned)
+    catalog::inventory(&descriptions, &namespaces, &pinned, &order)
 }
 
-/// The summarized catalog advertised for a snapshot, or `None` when `execute` is wholly disabled.
-pub fn catalog_summary(snapshot: &Snapshot) -> Option<Summary> {
+/// The catalog advertised for a snapshot, or `None` when `execute` is wholly disabled.
+pub fn catalog_blocks(snapshot: &Snapshot) -> Option<Catalog> {
     if !snapshot.execute_enabled {
         return None;
     }
-    Some(catalog::summarize(&catalog_inventory(snapshot), None))
+    Some(catalog::build(&catalog_inventory(snapshot)))
+}
+
+/// `CodeModeInstructions.render` of a stored catalog, in either layout; `None` when it doesn't decode.
+pub fn render_stored(value: &Value) -> Option<String> {
+    Some(catalog::render(&Catalog::decode(value)?))
 }
 
 /// The `core/codemode` instruction source (`CodeModeInstructions.make`).
-/// `CodeModeInstructions.render` of a stored catalog summary, `None` when it doesn't decode.
-pub fn render_stored(value: &Value) -> Option<String> {
-    Some(catalog::render(&serde_json::from_value::<Summary>(value.clone()).ok()?))
-}
-
 pub fn instruction_source(snapshot: &Snapshot) -> Source {
-    let inventory = snapshot.execute_enabled.then(|| catalog_inventory(snapshot));
-    let read = match &inventory {
-        Some(inventory) => Read::Value(serde_json::to_value(catalog::summarize(inventory, None)).unwrap_or(Value::Null)),
+    let read = match catalog_blocks(snapshot) {
+        Some(catalog) => Read::Value(serde_json::to_value(catalog).unwrap_or(Value::Null)),
         None => Read::Removed,
     };
-    // Rendered once, against the inventory that produced `current`, and stored with the update.
-    let lookup: Box<dyn Fn(&str) -> Option<catalog::Listing> + Send + Sync> = match &inventory {
-        Some(inventory) => Box::new(catalog::lookup(inventory)),
-        None => Box::new(|_| None),
-    };
-    let parse = |v: &Value| serde_json::from_value::<Summary>(v.clone()).ok();
     Source {
         key: KEY.into(),
         read,
-        initial: Box::new(move |v| Some(catalog::render(&parse(v)?))),
-        // A previous value that no longer decodes (a 2.2.5 summary) restates the whole catalog; an update that names
-        // nothing new is still committed, without a message.
-        changed: Box::new(move |previous, current| {
-            let after = parse(current)?;
-            match parse(previous) {
+        initial: Box::new(|v| Some(catalog::render(&Catalog::decode(v)?))),
+        // A catalog stored before blocks decodes into the new layout, so moving a session to it says only what the
+        // model wasn't shown; a previous value that doesn't decode at all (a 2.2.5 summary) restates the whole catalog.
+        // An update that names nothing new is still committed, without a message.
+        changed: Box::new(|previous, current| {
+            let after = Catalog::decode(current)?;
+            match Catalog::decode(previous) {
                 None => Some(catalog::render(&after)),
-                Some(before) => catalog::update(&before, &after, &lookup),
+                Some(before) => catalog::update(&before, &after),
             }
         }),
         removed: Box::new(|_| Some(catalog::REMOVED_CATALOG.into())),
     }
+}
+
+/// `bindings(sessionID, inputs, extra)`: a program's globals, the calling session's ID always among them (2.6.4,
+/// #70429), and its input blocks as `inputs`.
+fn program_bindings(session_id: &str, inputs: Option<Value>, extra: Vec<(String, Value)>) -> Vec<(String, Value)> {
+    let mut out: Vec<(String, Value)> = extra.into_iter().filter(|(name, _)| name != "sessionID" && name != "inputs").collect();
+    out.push(("sessionID".into(), Value::String(session_id.to_string())));
+    out.extend(inputs.map(|inputs| ("inputs".to_string(), inputs)));
+    out
 }
 
 struct Collected {
@@ -428,6 +476,8 @@ struct Throttle {
 /// The host bridging programs to the registry's CodeMode tools.
 struct ExecuteHost {
     tools: Arc<Vec<(String, String, Arc<dyn Tool>)>>,
+    /// The direct tools the program may call too.
+    direct: Direct,
     ctx: ToolContext,
     /// The program's calls, marked as made by the `execute` call until it ends: their permission requests show on its
     /// row (2.3.1, #64324).
@@ -542,8 +592,10 @@ impl ExecuteHost {
 
 /// The tool a call runs after the plugin hooks: a plugin may rename a call in a Code Mode program, as it may a direct
 /// call, to another of the program's tools (2.3.1, #63633).
+/// It may rename it to any tool the request offers, directly or inside Code Mode (2.6.4: `reachable`).
 fn renamed(
     tools: &[(String, String, Arc<dyn Tool>)],
+    direct: &[(String, Arc<dyn Tool>)],
     name: String,
     tool: Arc<dyn Tool>,
     hooked: String,
@@ -551,8 +603,13 @@ fn renamed(
     if hooked == name {
         return Ok((name, tool));
     }
-    match tools.iter().find(|(_, registered, _)| *registered == hooked) {
-        Some((_, registered, tool)) => Ok((registered.clone(), tool.clone())),
+    let found = direct
+        .iter()
+        .find(|(registered, _)| *registered == hooked)
+        .map(|(registered, tool)| (registered, tool))
+        .or_else(|| tools.iter().find(|(_, registered, _)| *registered == hooked).map(|(_, registered, tool)| (registered, tool)));
+    match found {
+        Some((registered, tool)) => Ok((registered.clone(), tool.clone())),
         None => Err(ToolError::new(format!("Tool is not available for this request: {hooked}"))),
     }
 }
@@ -587,7 +644,9 @@ impl ExecuteHost {
     /// [`Host::call`]; `row` is the call's progress row, which takes the call's metadata once it returns.
     fn call_row(&self, row: Option<u64>, path: &str, input: Option<Json>) -> BoxFuture<'static, Result<Option<Json>, ToolCallError>> {
         let shown = input.clone();
-        let found = self.tools.iter().find(|(qualified, _, _)| qualified == path).cloned();
+        let found = self.tools.iter().find(|(qualified, _, _)| qualified == path).cloned().or_else(|| {
+            self.direct.find(path).filter(|(_, _, offered)| *offered).map(|(id, tool, _)| (path.to_string(), id, tool))
+        });
         // A durable run's shell call runs as upstream's durable phases (`Tool.durable`), whose result never reaches the
         // row, so its row keeps no metadata.
         let row = row.filter(|_| self.journal.is_none() || found.as_ref().is_none_or(|(_, name, _)| name != "shell"));
@@ -614,6 +673,7 @@ impl ExecuteHost {
         let hooks = self.hooks.clone();
         let stop = self.stop.clone();
         let tools = self.tools.clone();
+        let direct = self.direct.tools.clone();
         // A durable full run journals the call: a re-run after a restart answers it from there, and a call that may
         // run again (`codemode: { idempotent }`) keeps what its before hook produced.
         let token = match &self.journal {
@@ -682,7 +742,7 @@ impl ExecuteHost {
                     }
                 }
             }
-            let (name, tool) = renamed(&tools, name, tool, hooked).map_err(fail)?;
+            let (name, tool) = renamed(&tools, &direct, name, tool, hooked).map_err(fail)?;
             let called = input.clone();
             let executed = run_tool(tool.as_ref(), &name, input, ctx, hooks.as_ref()).await;
             if let Some(token) = token {
@@ -721,6 +781,10 @@ impl ExecuteHost {
 impl Host for ExecuteHost {
     fn call(&self, path: &str, input: Option<Json>) -> BoxFuture<'static, Result<Option<Json>, ToolCallError>> {
         self.call_row(None, path, input)
+    }
+
+    fn unlisted(&self, path: &str) -> Option<oc_codemode::host::Unlisted> {
+        self.direct.unlisted(path)
     }
 
     fn call_invocation(&self, call: &ToolInvocation) -> BoxFuture<'static, Result<Option<Json>, ToolCallError>> {
@@ -873,6 +937,7 @@ pub async fn execute_run(
     let stop = Stopper::default();
     let host = Arc::new_cyclic(|this| ExecuteHost {
         tools,
+        direct: Direct::of(snapshot),
         nested: Mutex::new(Vec::new()),
         ctx: ctx.clone(),
         hooks,
@@ -931,9 +996,10 @@ pub async fn execute_run(
                 let extensions =
                     extensions(Some(checks), path, bun.as_ref(), agents.as_ref().map(|run| run.extension()), journal.as_ref());
                 let runtime = crate::codemode_repl::Runtime::new(entries(snapshot), ExecutionLimits::default(), host.clone(), extensions);
-                let bindings = parsed.inputs.as_ref().map(|inputs| {
-                    vec![("inputs".to_string(), Value::Object(inputs.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect()))]
-                });
+                let inputs = parsed
+                    .inputs
+                    .as_ref()
+                    .map(|inputs| Value::Object(inputs.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect()));
                 let explain = parsed.clone();
                 let cell = crate::codemode_repl::Cell {
                     db: repl.db.clone(),
@@ -945,7 +1011,7 @@ pub async fn execute_run(
                     location: Some(ctx.directory.to_string_lossy().into_owned()),
                     subagent: Some(snapshot.subagent),
                     code: parsed.code,
-                    bindings: bindings.unwrap_or_default(),
+                    bindings: program_bindings(&ctx.session_id, inputs, Vec::new()),
                     on_parse_error: Some(Box::new(move |error| oc_codemode::input_blocks::explain(&explain, error))),
                     journal: journal.clone(),
                 };
@@ -974,10 +1040,7 @@ pub async fn execute_run(
         match oc_codemode::input_blocks::prepare(&code) {
         Err(error) => oc_codemode::codemode::ExecResult::Failure { error, logs: None, truncated: false, tool_calls: Vec::new() },
         Ok(prepared) => {
-            let runtime = match prepared.inputs_value() {
-                Some(inputs) => runtime.with_bindings(vec![("inputs".into(), inputs)]),
-                None => runtime,
-            };
+            let runtime = runtime.with_bindings(program_bindings(&ctx.session_id, prepared.inputs_value(), Vec::new()));
             let result = run_prepared(&runtime, &prepared.code, &cancel, &stop, &host).await;
             // However the script ends, its workers close and the agents it still waited on stop.
             if let Some(run) = &agents {
@@ -1055,7 +1118,7 @@ impl Host for CheckHost {
             let mut hooked = name.clone();
             let fail = |e: ToolError| ToolCallError::Failure(e.model_message());
             hooks.before(&mut hooked, &mut input, &ctx).await.map_err(fail)?;
-            let (name, tool) = renamed(&tools, name, tool, hooked).map_err(fail)?;
+            let (name, tool) = renamed(&tools, &[], name, tool, hooked).map_err(fail)?;
             let executed = run_tool(tool.as_ref(), &name, input, ctx, hooks.as_ref()).await.map_err(fail)?;
             Ok(Some(result_value(&executed)))
         };
@@ -1115,6 +1178,7 @@ pub async fn check(
             .collect(),
     );
     let unattended = crate::permission::current_unattended();
+    let session_id = ctx.session_id.clone();
     let mut execution = ctx.clone();
     execution.call_id = format!("call_{}_execute", ctx.message_id);
     let stop = Stopper::default();
@@ -1142,10 +1206,7 @@ pub async fn check(
         Ok(prepared) => prepared,
         Err(error) => return oc_codemode::codemode::ExecResult::Failure { error, logs: None, truncated: false, tool_calls: Vec::new() },
     };
-    let mut bindings = bindings;
-    if let Some(inputs) = prepared.inputs_value() {
-        bindings.push(("inputs".into(), inputs));
-    }
+    let bindings = program_bindings(&session_id, prepared.inputs_value(), bindings);
     let runtime = match CodeMode::new(entries(snapshot), host, extensions, limits) {
         Ok(runtime) => runtime.with_bindings(bindings),
         Err(e) => {

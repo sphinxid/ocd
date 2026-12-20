@@ -199,6 +199,7 @@ impl Registry {
             agents: false,
             repl: false,
             subagent: false,
+            offered: None,
         }
     }
 }
@@ -241,6 +242,9 @@ pub struct Snapshot {
     pub repl: bool,
     /// `mode.subagent`: the REPL's session is a subagent's, whose idle interpreter is evicted sooner.
     pub subagent: bool,
+    /// `DirectOffers` (2.6.4, #69434): the direct tools the model's request advertised (after the session hooks), which
+    /// a Code Mode program may also call by registry ID or dotted path. `None`: every direct tool.
+    pub offered: Option<Arc<HashSet<String>>>,
 }
 
 impl Snapshot {
@@ -368,7 +372,12 @@ pub async fn execute_tool(tool: &dyn Tool, name: &str, input: Value, ctx: ToolCo
 pub async fn run(tool: &dyn Tool, name: &str, input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
     let issues = tool.validate(&input);
     if !issues.is_empty() {
-        return Err(ToolError::new(validate::format_input_issues(name, &issues, &input)));
+        // A Code Mode call's error names the input expected, which a direct call's definition already shows.
+        let signature = ctx.codemode.then(|| {
+            let schema = tool.codemode_definition().unwrap_or_else(|| tool.definition(&DefinitionContext::default())).input_schema;
+            oc_codemode::tool_schema::json_schema_to_typescript(&schema, false)
+        });
+        return Err(ToolError::new(validate::format_input_issues_with(name, &issues, &input, signature.as_deref())));
     }
     let cancel = ctx.cancel.clone();
     let result = tokio::select! {

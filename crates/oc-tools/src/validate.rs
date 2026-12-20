@@ -55,6 +55,12 @@ pub enum Flavor {
 
 /// `formatInputIssues`.
 pub fn format_input_issues(tool: &str, issues: &[Issue], value: &Value) -> String {
+    format_input_issues_with(tool, issues, value, None)
+}
+
+/// `formatInputIssues` with the input the call should have sent, as TypeScript: a Code Mode program sees only the
+/// error, so it also names the expected input (2.6.4, #69165).
+pub fn format_input_issues_with(tool: &str, issues: &[Issue], value: &Value, signature: Option<&str>) -> String {
     let mut details: Vec<String> =
         issues.iter().take(5).map(|issue| format!("- {}: {}", issue.path_text(), issue.message)).collect();
     if issues.len() > 5 {
@@ -64,8 +70,9 @@ pub fn format_input_issues(tool: &str, issues: &[Issue], value: &Value) -> Strin
             if issues.len() == 6 { "issue" } else { "issues" }
         ));
     }
+    let expected = signature.map(|signature| format!("\n\nExpected input: {signature}")).unwrap_or_default();
     format!(
-        "Invalid arguments for tool \"{tool}\":\n{}\n\nArguments provided:\n{}\n\nUpdate the arguments and call the tool again.",
+        "Invalid arguments for tool \"{tool}\":\n{}{expected}\n\nArguments provided:\n{}\n\nUpdate the arguments and call the tool again.",
         details.join("\n"),
         js::stringify_pretty(value)
     )

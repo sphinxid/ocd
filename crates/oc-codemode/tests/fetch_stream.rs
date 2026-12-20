@@ -7,6 +7,8 @@
 //! `blob()`, `formData()` and the body's `tee`, `pipeTo` and `pipeThrough` are refused. Since 2.4.5 (psychoscript
 //! 0.11.0) a Uint8Array's `buffer` is an ArrayBuffer, which a body sends as its bytes. Since 2.5.1 `redirect: "manual"`
 //! returns a redirect response itself and `redirect: "error"` fails on it (#69042).
+//! Until the corpus is re-recorded from 2.6.4, the one failing program that ran a `fetch` has 2.6.4's list of calls that
+//! already ran (#69795) added to its 2.5.1 output by hand.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

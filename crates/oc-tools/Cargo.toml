@@ -9,6 +9,8 @@ oc-util = { path = "../oc-util" }
 oc-schema = { path = "../oc-schema" }
 oc-persistent-pty = { path = "../oc-persistent-pty" }
 oc-machine = { path = "../oc-machine" }
+# The TypeScript rendering of a tool's input that a Code Mode call's input error names (2.6.4, #69165).
+oc-codemode = { path = "../oc-codemode" }
 uuid = { version = "1", features = ["v4"] }
 tokio.workspace = true
 indexmap.workspace = true

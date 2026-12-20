@@ -1006,7 +1006,7 @@
   {
    "code": "const res = await fetch(BASE + \"/moved\", { redirect: \"manual\" }); console.log(res.status); throw new Error(\"after \" + res.status)",
    "output": {
-    "output": "Error: after 301\n    at <program>:1:137\n\nLogs:\n301",
+    "output": "Error: after 301\n    at <program>:1:137\n\nTool calls that already ran; a failed script doesn't undo them:\n- fetch({\"method\":\"GET\",\"url\":\"http://BASE/moved\"})\n\nLogs:\n301",
     "toolCalls": [
      {
       "tool": "fetch",

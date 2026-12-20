@@ -1,20 +1,28 @@
-//! Model-facing Code Mode catalog: inline-budget summarization and the instruction texts. Port of
-//! `packages/core/src/codemode/{catalog,instructions}.ts` and the catalog half of `codemode/tool.ts`.
+//! Model-facing Code Mode catalog: the catalog as blocks, its instruction texts and their updates. Port of
+//! `packages/core/src/codemode/{catalog,instructions}.ts` (2.6.4, #68798) and the catalog half of `codemode/tool.ts`.
+//!
+//! The stored value is exactly the text the model was shown, as a header and keyed blocks, so an update is a diff of
+//! two stored values. A catalog stored before blocks (2.2.7 to 2.5.1, [`Summary`]) still decodes, into the new layout.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
 
 use crate::tool_runtime::{tool_expression, ToolDescription, SEARCH_SIGNATURE};
 
-/// A catalog tool leaf.
+/// A catalog tool leaf (`CodeModeCatalog.Tool`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogTool {
     pub name: String,
     pub description: String,
+    /// Read only for pinned tools, the only ones the catalog lists with a signature.
     pub signature: String,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub pinned: Option<bool>,
+    /// Registration order: OpenCode's own plugins register before others, so their tools come first.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub order: Option<usize>,
 }
 
 /// A catalog namespace with nested entries.
@@ -33,14 +41,104 @@ pub enum CatalogEntry {
     Namespace(CatalogNamespace),
 }
 
+impl CatalogEntry {
+    fn name(&self) -> &str {
+        match self {
+            CatalogEntry::Tool(tool) => &tool.name,
+            CatalogEntry::Namespace(namespace) => &namespace.name,
+        }
+    }
+}
+
+/// One block of the catalog (`CodeModeCatalog.Block`): its exact text, keyed so an update replaces or retracts it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "_tag", rename_all = "lowercase")]
+pub enum Block {
+    /// A tool listed with its signature.
+    Tool { path: Vec<String>, text: String },
+    Namespace { path: Vec<String>, text: String },
+    /// A top-level tool listed without its signature, under the `other` heading.
+    Unlisted { path: Vec<String>, text: String },
+    /// The heading over the top-level tools listed without signatures.
+    Other { text: String },
+    /// Ends that list when some didn't fit.
+    More { text: String },
+}
+
+impl Block {
+    pub fn text(&self) -> &str {
+        match self {
+            Block::Tool { text, .. }
+            | Block::Namespace { text, .. }
+            | Block::Unlisted { text, .. }
+            | Block::Other { text }
+            | Block::More { text } => text,
+        }
+    }
+
+    pub fn path(&self) -> Option<&[String]> {
+        match self {
+            Block::Tool { path, .. } | Block::Namespace { path, .. } | Block::Unlisted { path, .. } => Some(path),
+            Block::Other { .. } | Block::More { .. } => None,
+        }
+    }
+
+    fn joined(&self) -> String {
+        self.path().map(|path| path.join(".")).unwrap_or_default()
+    }
+
+    /// `key(block)`: a top-level tool has one key whether it's listed with its signature or without, so pinning or
+    /// unpinning it replaces its line.
+    pub fn key(&self) -> String {
+        match self {
+            Block::Other { .. } => "other".into(),
+            Block::More { .. } => "more".into(),
+            Block::Tool { path, .. } | Block::Unlisted { path, .. } => format!("tool:{}", path.join(".")),
+            Block::Namespace { path, .. } => format!("namespace:{}", path.join(".")),
+        }
+    }
+}
+
+/// `CodeModeCatalog.Catalog`: exactly the text the model was shown. No blocks means no tools.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Catalog {
+    pub header: String,
+    pub blocks: Vec<Block>,
+}
+
+#[derive(Deserialize)]
+struct Rendered {
+    header: String,
+    blocks: Vec<Block>,
+}
+
+impl<'de> Deserialize<'de> for Catalog {
+    /// A catalog as stored, or one stored before blocks ([`Summary`]) in the new layout (`fromLegacy`).
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Json::deserialize(deserializer)?;
+        if let Ok(rendered) = serde_json::from_value::<Rendered>(value.clone()) {
+            return Ok(Catalog { header: rendered.header, blocks: rendered.blocks });
+        }
+        serde_json::from_value::<Summary>(value).map(|legacy| from_legacy(&legacy)).map_err(serde::de::Error::custom)
+    }
+}
+
+impl Catalog {
+    /// A stored value as a catalog: either layout; `None` when it decodes as neither.
+    pub fn decode(value: &Json) -> Option<Catalog> {
+        serde_json::from_value(value.clone()).ok()
+    }
+}
+
+/// A listing of the catalog stored before blocks.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Listing {
     pub path: String,
     pub line: String,
 }
 
-/// A namespace as the stored summary records it. `tools` holds every tool's path, so an update can tell a new tool
-/// from one that was not shown. Field order is the hashed JSON's.
+/// A namespace of a catalog stored before blocks: namespaces were first path segments with counts, and a one-tool
+/// namespace named after its tool was a top-level tool.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamespaceSummary {
     pub name: String,
@@ -50,396 +148,452 @@ pub struct NamespaceSummary {
     pub entries: Vec<Listing>,
 }
 
-/// `CodeModeCatalog.Summary` (2.2.7): a summary stored in the older shape (no namespace `tools`) does not decode, so
-/// a resumed session gets the whole catalog again. Unknown keys are ignored, as Effect's decoding does.
+/// `CodeModeCatalog.Summary` (2.2.7 to 2.5.1), read only: a session that stored one gets the new layout. A summary in
+/// the older shape (no namespace `tools`) does not decode, so a resumed session gets the whole catalog again. Unknown
+/// keys are ignored, as Effect's decoding does.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
     pub total: usize,
     pub namespaces: Vec<NamespaceSummary>,
 }
 
-const DESCRIPTION_LIMIT: usize = 2_000;
-const CHARACTERS_PER_TOKEN: f64 = 4.0;
-/// Inline budget in "tokens" (characters / 4, rounded). Unpinned tools are found with `search` unless a caller passes
-/// a budget for inline listings (2.4.5, #68086).
-pub const INLINE_BUDGET: usize = 0;
-/// What the new listings of an update may cost while the catalog is partial.
-const UPDATE_BUDGET: f64 = 1_000.0;
+/// `Token.estimate`: `max(0, round(length / 4))`.
+pub fn estimate(text: &str) -> usize {
+    (utf16_len(text) + 2) / 4
+}
 
 fn utf16_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
-/// `cost(text)`: `Math.round(length / 4)`.
-pub fn cost(text: &str) -> i64 {
-    ((utf16_len(text) as f64 / CHARACTERS_PER_TOKEN) + 0.5).floor() as i64
-}
-
-fn js_lt(a: &str, b: &str) -> std::cmp::Ordering {
+fn js_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
 
+fn is_ws(c: char) -> bool {
+    (c as u32) < 0x10000 && crate::number::is_js_whitespace(c as u16)
+}
+
 fn js_trim(s: &str) -> &str {
-    s.trim_matches(|c: char| (c as u32) < 0x10000 && crate::number::is_js_whitespace(c as u16))
+    s.trim_matches(is_ws)
 }
 
 fn js_trim_end(s: &str) -> &str {
-    s.trim_end_matches(|c: char| (c as u32) < 0x10000 && crate::number::is_js_whitespace(c as u16))
+    s.trim_end_matches(is_ws)
 }
 
-fn utf16_prefix(s: &str, units: usize) -> String {
-    let u: Vec<u16> = s.encode_utf16().take(units).collect();
-    String::from_utf16_lossy(&u)
+fn line_terminator(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
-struct FlatTool {
-    path: String,
-    description: String,
-    signature: String,
-    pinned: bool,
-}
-
-fn flatten(entries: &[CatalogEntry], path: &[String], tools: &mut Vec<FlatTool>, namespaces: &mut Vec<(String, Option<String>)>) {
-    for entry in entries {
-        match entry {
-            CatalogEntry::Tool(t) => {
-                let mut p = path.to_vec();
-                p.push(t.name.clone());
-                tools.push(FlatTool {
-                    path: p.join("."),
-                    description: t.description.clone(),
-                    signature: t.signature.clone(),
-                    pinned: t.pinned == Some(true),
-                });
-            }
-            CatalogEntry::Namespace(ns) => {
-                let mut next = path.to_vec();
-                next.push(ns.name.clone());
-                let key = next.join(".");
-                if let Some(existing) = namespaces.iter_mut().find(|(k, _)| *k == key) {
-                    existing.1 = ns.description.clone();
-                } else {
-                    namespaces.push((key, ns.description.clone()));
-                }
-                flatten(&ns.tools, &next, tools, namespaces);
-            }
+/// The lines of `text` as a JavaScript multiline `^` sees them: each line with the terminator that ends it.
+fn lines(text: &str) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (index, c) in text.char_indices() {
+        if line_terminator(c) {
+            let end = index + c.len_utf8();
+            out.push((&text[start..index], &text[index..end]));
+            start = end;
         }
     }
-}
-
-/// `listing(entry)`: the tool's signature and the first line of its description, cut to 1997 UTF-16 units plus
-/// `...`. A pinned tool shows its whole description, each further line as a `    // ` comment (2.4.1, #65493).
-fn listing(tool: &FlatTool) -> Listing {
-    if tool.pinned {
-        let mut lines = js_trim(&tool.description).split('\n');
-        let first = lines.next().unwrap_or("");
-        let suffix = if first.is_empty() { String::new() } else { format!(" // {}", js_trim_end(first)) };
-        let mut out = vec![format!("  - {}{}", tool.signature, suffix)];
-        out.extend(lines.map(|line| js_trim_end(&format!("    // {line}")).to_string()));
-        return Listing { path: tool.path.clone(), line: out.join("\n") };
-    }
-    Listing { path: tool.path.clone(), line: format!("  - {}{}", tool.signature, unpinned_suffix(&tool.description)) }
-}
-
-/// ` // ` and the first line of an unpinned tool's description, cut to 1997 UTF-16 units plus `...` (`unpinnedSuffix`).
-fn unpinned_suffix(description: &str) -> String {
-    let first_line = js_trim(description.split('\n').next().unwrap_or("")).to_string();
-    let text =
-        if utf16_len(&first_line) > DESCRIPTION_LIMIT { format!("{}...", utf16_prefix(&first_line, DESCRIPTION_LIMIT - 3)) } else { first_line };
-    if text.is_empty() {
-        String::new()
-    } else {
-        format!(" // {text}")
-    }
-}
-
-/// `- name (N tools[, K shown | , none shown])[ // description]`, where `shown` defaults to the listed entries.
-pub fn namespace_line(namespace: &NamespaceSummary, shown: Option<usize>) -> String {
-    let shown = shown.unwrap_or(namespace.entries.len());
-    let total = namespace.tools.len();
-    let count = if total == 1 { "1 tool".to_string() } else { format!("{total} tools") };
-    let label = if shown == total {
-        count
-    } else if shown == 0 {
-        format!("{count}, none shown")
-    } else {
-        format!("{count}, {shown} shown")
-    };
-    match &namespace.description {
-        None => format!("- {} ({label})", namespace.name),
-        Some(d) => format!("- {} ({label}) // {d}", namespace.name),
-    }
-}
-
-/// Keeps every namespace visible, then selects full listings one per namespace per round, in path order, skipping
-/// candidates that exceed the remaining inline budget until the budget is exhausted or no candidates remain. Pinned
-/// listings are always shown. The selection depends only on the tools. With the default budget of 0 only namespaces
-/// and pinned tools are listed.
-pub fn summarize(inventory: &[CatalogEntry], budget: Option<usize>) -> Summary {
-    let budget = i64::try_from(budget.unwrap_or(INLINE_BUDGET)).unwrap_or(i64::MAX / 2);
-    let mut tools = Vec::new();
-    let mut namespace_meta = Vec::new();
-    flatten(inventory, &[], &mut tools, &mut namespace_meta);
-    let mut groups: Vec<(String, Vec<&FlatTool>)> = Vec::new();
-    for tool in &tools {
-        let name = tool.path.split('.').next().unwrap_or(&tool.path).to_string();
-        match groups.iter_mut().find(|(n, _)| *n == name) {
-            Some(g) => g.1.push(tool),
-            None => groups.push((name, vec![tool])),
-        }
-    }
-    groups.sort_by(|a, b| js_lt(&a.0, &b.0));
-
-    struct Ns<'a> {
-        summary: NamespaceSummary,
-        order: Vec<&'a FlatTool>,
-        index: usize,
-    }
-    let mut namespaces: Vec<Ns> = groups
-        .into_iter()
-        .map(|(name, mut entries)| {
-            let description = namespace_meta.iter().find(|(k, _)| *k == name).and_then(|(_, d)| d.clone());
-            entries.sort_by(|a, b| js_lt(&a.path, &b.path));
-            let summary = NamespaceSummary {
-                name,
-                description,
-                tools: entries.iter().map(|e| e.path.clone()).collect(),
-                entries: entries.iter().filter(|e| e.pinned).map(|e| listing(e)).collect(),
-            };
-            Ns { summary, order: entries.into_iter().filter(|e| !e.pinned).collect(), index: 0 }
-        })
-        .collect();
-
-    let mut remaining = budget
-        - namespaces.iter().map(|ns| cost(&namespace_line(&NamespaceSummary { entries: Vec::new(), ..ns.summary.clone() }, None))).sum::<i64>()
-        - namespaces.iter().flat_map(|ns| ns.summary.entries.iter()).map(|l| cost(&l.line)).sum::<i64>();
-    let mut active: Vec<bool> = vec![true; namespaces.len()];
-    while remaining > 0 && active.iter().any(|a| *a) {
-        for (i, ns) in namespaces.iter_mut().enumerate() {
-            if remaining <= 0 {
-                break;
-            }
-            if !active[i] {
-                continue;
-            }
-            let Some(tool) = ns.order.get(ns.index) else {
-                active[i] = false;
-                continue;
-            };
-            ns.index += 1;
-            if ns.index == ns.order.len() {
-                active[i] = false;
-            }
-            // A candidate that does not fit is skipped; later ones may still fit (2.4.5, #67441).
-            let suffix = unpinned_suffix(&tool.description);
-            if cost(&format!("  - {suffix}")) > remaining {
-                continue;
-            }
-            let candidate = Listing { path: tool.path.clone(), line: format!("  - {}{}", tool.signature, suffix) };
-            let candidate_cost = cost(&candidate.line);
-            if candidate_cost > remaining {
-                continue;
-            }
-            remaining -= candidate_cost;
-            ns.summary.entries.push(candidate);
-        }
-    }
-    Summary { total: tools.len(), namespaces: namespaces.into_iter().map(|ns| ns.summary).collect() }
-}
-
-/// `lookup(inventory)`: any tool's listing as the catalog would show it (the last tool of a path wins).
-pub fn lookup(inventory: &[CatalogEntry]) -> impl Fn(&str) -> Option<Listing> + Send + Sync + 'static {
-    let mut tools = Vec::new();
-    flatten(inventory, &[], &mut tools, &mut Vec::new());
-    let mut listings: std::collections::HashMap<String, Listing> = std::collections::HashMap::new();
-    for tool in &tools {
-        listings.insert(tool.path.clone(), listing(tool));
-    }
-    move |path| listings.get(path).cloned()
-}
-
-fn prompt(has_more_tools: bool) -> String {
-    let mut out = String::from("# Code Mode\n\nThe tools listed below");
-    if has_more_tools {
-        out.push_str(", and `search`,");
-    }
-    out.push_str(" cannot be called directly: they only work as JavaScript inside the `execute` tool. Every other tool you have is a normal tool call: call it directly, never inside `execute`.\n\n");
-    if has_more_tools {
-        out.push_str("The catalog is partial. Before calling a tool that is not listed below, find it with the global `search(...)` function. Do not guess tool names. Each result's `path` is the complete call expression: write it out as code, for example `await tools.ns.tool_name({ ... })`. Do not use it as a key such as `tools[path]`.\n\n- ");
-        out.push_str(SEARCH_SIGNATURE);
-    } else {
-        out.push_str("The catalog is complete. Do not guess tool names.");
-    }
-    out.push_str("\n\n## Code Mode tools (call only inside `execute`)");
+    out.push((&text[start..], ""));
     out
 }
 
-/// Sent once, when tools arrive that the catalog cannot list in full, so the model learns about `search`.
-fn search_note() -> String {
+/// `text.replace(/^/gm, "  ")`.
+fn indent(text: &str) -> String {
+    lines(text).into_iter().map(|(line, end)| format!("  {line}{end}")).collect()
+}
+
+/// `text.replace(/^ {2}/gm, "")`.
+fn outdent(text: &str) -> String {
+    lines(text).into_iter().map(|(line, end)| format!("{}{end}", line.strip_prefix("  ").unwrap_or(line))).collect()
+}
+
+/// The `# Code Mode` header, with `search`'s signature.
+pub fn header() -> String {
     format!(
-        "You can also look up tools that aren't listed with the global `search(...)` function inside `execute`. Before calling a tool that is not listed, find it this way. Do not guess tool names. Each result's `path` is the complete call expression: write it out as code, for example `await tools.ns.tool_name({{ ... }})`. Do not use it as a key such as `tools[path]`.\n\n- {SEARCH_SIGNATURE}"
+        "# Code Mode\n\nThe tools and namespaces below, and `search`, cannot be called directly: they only work as JavaScript inside `execute`. Every other tool you have is a normal tool call: call it directly, never inside `execute`.\n\nTools with signatures below are ready to call on `tools` with `await`. For any other tool (standalone tools without signatures, or tools in a namespace) call `search(...)` first and use the exact `path` and `signature` it returns, for example `await tools.github.get_issue({{ ... }})`. Search before saying you can't do something. Never guess names or arguments.\n\n- {SEARCH_SIGNATURE}"
     )
+}
+
+/// Stable sort by name, as `toSorted(byName)` (code-unit order).
+fn by_name<T>(items: &mut [T], name: impl Fn(&T) -> &str) {
+    items.sort_by(|a, b| js_cmp(name(a), name(b)));
+}
+
+/// `build(inventory)`: pinned top-level tools with their signatures, the other top-level tools with a sentence each
+/// (within a budget), then namespaces with the pinned tools under them.
+pub fn build(inventory: &[CatalogEntry]) -> Catalog {
+    let mut entries: Vec<&CatalogEntry> = inventory.iter().collect();
+    by_name(&mut entries, |entry| entry.name());
+    let tools: Vec<&CatalogTool> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            CatalogEntry::Tool(tool) => Some(tool),
+            CatalogEntry::Namespace(_) => None,
+        })
+        .collect();
+    let mut blocks: Vec<Block> = tools
+        .iter()
+        .filter(|tool| tool.pinned == Some(true))
+        .map(|tool| listing(Tag::Tool, vec![tool.name.clone()], &tool.signature, Some(&tool.description), ""))
+        .collect();
+    let mut unpinned: Vec<&CatalogTool> = tools.iter().copied().filter(|tool| tool.pinned != Some(true)).collect();
+    unpinned.sort_by_key(|tool| tool.order.unwrap_or(0));
+    blocks.extend(other(unpinned.iter().map(|tool| (tool.name.as_str(), Some(tool.description.as_str())))));
+    for entry in entries {
+        if let CatalogEntry::Namespace(namespace) = entry {
+            blocks.extend(namespace_blocks(namespace, &[]));
+        }
+    }
+    Catalog { header: header(), blocks }
+}
+
+fn namespace_blocks(namespace: &CatalogNamespace, parent: &[String]) -> Vec<Block> {
+    if !has_tools(namespace) {
+        return Vec::new();
+    }
+    let mut path = parent.to_vec();
+    path.push(namespace.name.clone());
+    let mut out = Vec::new();
+    // Nested namespaces fold into their top-level one unless they describe themselves.
+    if parent.is_empty() || described(namespace) {
+        let suffix = more(folded(namespace).iter().map(|tool| tool.pinned == Some(true)));
+        out.push(listing(Tag::Namespace, path.clone(), &path.join("."), namespace.description.as_deref(), suffix));
+    }
+    let mut entries: Vec<&CatalogEntry> = namespace.tools.iter().collect();
+    by_name(&mut entries, |entry| entry.name());
+    for entry in entries {
+        match entry {
+            CatalogEntry::Namespace(nested) => out.extend(namespace_blocks(nested, &path)),
+            CatalogEntry::Tool(tool) if tool.pinned == Some(true) => {
+                let mut at = path.clone();
+                at.push(tool.name.clone());
+                out.push(listing(Tag::Tool, at, &tool.signature, Some(&tool.description), ""));
+            }
+            CatalogEntry::Tool(_) => {}
+        }
+    }
+    out
+}
+
+fn described(namespace: &CatalogNamespace) -> bool {
+    namespace.description.as_deref().is_some_and(|d| !js_trim(d).is_empty())
+}
+
+fn has_tools(namespace: &CatalogNamespace) -> bool {
+    namespace.tools.iter().any(|entry| match entry {
+        CatalogEntry::Tool(_) => true,
+        CatalogEntry::Namespace(nested) => has_tools(nested),
+    })
+}
+
+/// A namespace's own tools, with those of the nested namespaces that fold into it.
+fn folded(namespace: &CatalogNamespace) -> Vec<&CatalogTool> {
+    namespace
+        .tools
+        .iter()
+        .flat_map(|entry| match entry {
+            CatalogEntry::Tool(tool) => vec![tool],
+            CatalogEntry::Namespace(nested) if described(nested) => Vec::new(),
+            CatalogEntry::Namespace(nested) => folded(nested),
+        })
+        .collect()
+}
+
+/// Marks a namespace that shows some of its tools but not all, without counting them, so it changes only when that
+/// flips. One that shows none needs no mark: the namespace intro already says to search.
+fn more(pinned: impl Iterator<Item = bool>) -> &'static str {
+    let (mut some, mut not) = (false, false);
+    for pinned in pinned {
+        if pinned {
+            some = true;
+        } else {
+            not = true;
+        }
+    }
+    if some && not { " (more: search)" } else { "" }
+}
+
+#[derive(Clone, Copy)]
+enum Tag {
+    Tool,
+    Namespace,
+}
+
+/// Everything inside a namespace sits one level under it, with the description's further lines continuing under the
+/// first.
+fn listing(tag: Tag, path: Vec<String>, head: &str, description: Option<&str>, suffix: &str) -> Block {
+    let description = js_trim(description.unwrap_or(""));
+    let mut parts = description.split('\n');
+    let first = parts.next().unwrap_or("");
+    let first = if first.is_empty() { String::new() } else { format!(" // {}", js_trim_end(first)) };
+    let mut text = format!("- {head}{first}{suffix}");
+    for line in parts {
+        text.push('\n');
+        text.push_str(js_trim_end(&format!("  // {line}")));
+    }
+    let text = if path.len() == 1 { text } else { indent(&text) };
+    match tag {
+        Tag::Tool => Block::Tool { path, text },
+        Tag::Namespace => Block::Namespace { path, text },
+    }
+}
+
+/// What the other top-level tools may cost: about 2,000 tokens.
+const BUDGET: usize = 2_000;
+
+/// Listed in registration order, so OpenCode's own come first, until the next line would pass the budget; shown sorted
+/// by name so a change in load order alone changes nothing. Each line has the first sentence of the tool's description.
+/// Past the budget one fixed line says more exist, with no count, so adding or removing a tool that doesn't fit changes
+/// nothing.
+fn other<'a>(unpinned: impl Iterator<Item = (&'a str, Option<&'a str>)>) -> Vec<Block> {
+    let unpinned: Vec<(&str, Option<&str>)> = unpinned.collect();
+    if unpinned.is_empty() {
+        return Vec::new();
+    }
+    let mut shown: Vec<(&str, String)> = Vec::new();
+    let mut total = 0;
+    for (name, description) in &unpinned {
+        let sentence = sentence_of(description.unwrap_or(""));
+        let sentence = if sentence.is_empty() { String::new() } else { format!(" // {sentence}") };
+        let text = format!("- {}{sentence}", tool_expression(name));
+        total += estimate(&text);
+        if total > BUDGET {
+            break;
+        }
+        shown.push((name, text));
+    }
+    let complete = shown.len() == unpinned.len();
+    by_name(&mut shown, |(name, _)| name);
+    let mut out = vec![Block::Other { text: "Other tools (look up the signature with `search(...)` before calling):".into() }];
+    out.extend(shown.into_iter().map(|(name, text)| Block::Unlisted { path: vec![name.to_string()], text }));
+    if !complete {
+        out.push(Block::More { text: "More tools aren't listed here: find them with `search(...)`.".into() });
+    }
+    out
+}
+
+/// `sentenceOf`: the first line's first sentence (`/^.*?[.!?](?=\s|$)/`), else the whole first line.
+fn sentence_of(description: &str) -> &str {
+    let first = js_trim(js_trim(description).split('\n').next().unwrap_or(""));
+    let mut chars = first.char_indices().peekable();
+    while let Some((index, c)) = chars.next() {
+        if line_terminator(c) {
+            break;
+        }
+        if matches!(c, '.' | '!' | '?') && chars.peek().is_none_or(|(_, next)| is_ws(*next)) {
+            return &first[..index + 1];
+        }
+    }
+    first
+}
+
+/// `fromLegacy`: a catalog stored before blocks, in the new layout.
+fn from_legacy(legacy: &Summary) -> Catalog {
+    if legacy.total == 0 {
+        return Catalog { header: header(), blocks: Vec::new() };
+    }
+    let single = |namespace: &NamespaceSummary| namespace.tools.len() == 1 && namespace.tools[0] == namespace.name;
+    // Signature lines keep their indentation; only the listing and its description continue one level up.
+    let mut blocks: Vec<Block> = legacy
+        .namespaces
+        .iter()
+        .filter(|namespace| single(namespace))
+        .flat_map(|namespace| namespace.entries.iter())
+        .map(|entry| Block::Tool { path: vec![entry.path.clone()], text: legacy_top_level(&entry.line) })
+        .collect();
+    blocks.extend(other(
+        legacy
+            .namespaces
+            .iter()
+            .filter(|namespace| single(namespace) && namespace.entries.is_empty())
+            .map(|namespace| (namespace.name.as_str(), namespace.description.as_deref())),
+    ));
+    for namespace in legacy.namespaces.iter().filter(|namespace| !single(namespace)) {
+        let suffix = more(namespace.tools.iter().map(|tool| namespace.entries.iter().any(|entry| entry.path == *tool)));
+        blocks.push(listing(Tag::Namespace, vec![namespace.name.clone()], &namespace.name, namespace.description.as_deref(), suffix));
+        // Signature lines move under the listing; its description lines already are.
+        blocks.extend(namespace.entries.iter().map(|entry| Block::Tool {
+            path: entry.path.split('.').map(String::from).collect(),
+            text: legacy_nested(&entry.line),
+        }));
+    }
+    Catalog { header: header(), blocks }
+}
+
+/// `line.replace(/^ {2}(-| {2}\/\/)/gm, "$1")`.
+fn legacy_top_level(line: &str) -> String {
+    lines(line)
+        .into_iter()
+        .map(|(text, end)| {
+            let text = match text.strip_prefix("  ") {
+                Some(rest) if rest.starts_with('-') || rest.starts_with("  //") => rest,
+                _ => text,
+            };
+            format!("{text}{end}")
+        })
+        .collect()
+}
+
+/// `line.replace(/\n(?! {4}\/\/)/g, "\n  ")`.
+fn legacy_nested(line: &str) -> String {
+    let mut parts = line.split('\n');
+    let mut out = parts.next().unwrap_or("").to_string();
+    for part in parts {
+        out.push('\n');
+        if !part.starts_with("    //") {
+            out.push_str("  ");
+        }
+        out.push_str(part);
+    }
+    out
 }
 
 pub const EMPTY_CATALOG: &str = "No Code Mode tools are currently available. Later Code Mode catalog updates may add or remove tools. Do not call `execute` unless there is at least one available Code Mode tool.";
 pub const REMOVED_CATALOG: &str =
     "The `execute` tool is no longer available. Permitted tools are now available as direct tool calls.";
 
-/// Every tool is listed.
-fn complete(catalog: &Summary) -> bool {
-    catalog.namespaces.iter().all(|ns| ns.entries.len() == ns.tools.len())
+const NAMESPACES_INTRO: &str = "## Namespaces\n\nA namespace is not a tool. Call `search({ namespace })` to find its tools.";
+
+fn standalone(block: &Block) -> bool {
+    match block {
+        Block::Other { .. } | Block::Unlisted { .. } | Block::More { .. } => true,
+        Block::Tool { path, .. } => path.len() == 1,
+        Block::Namespace { .. } => false,
+    }
 }
 
-/// The initial catalog instruction (keyed `core/codemode` upstream).
-pub fn render(catalog: &Summary) -> String {
-    if catalog.total == 0 {
+/// `section(title, body, separator, end)`.
+fn section(title: &str, body: &str, separator: &str, end: &str) -> Option<String> {
+    (!body.is_empty()).then(|| format!("{title}{separator}{body}{end}"))
+}
+
+/// The initial catalog instruction (`CodeModeInstructions.render`, keyed `core/codemode` upstream).
+pub fn render(catalog: &Catalog) -> String {
+    if catalog.blocks.is_empty() {
         return EMPTY_CATALOG.into();
     }
-    let mut tools: Vec<String> = Vec::new();
-    for ns in &catalog.namespaces {
-        tools.push(namespace_line(ns, None));
-        tools.extend(ns.entries.iter().map(|e| e.line.clone()));
+    let text = |keep: bool| {
+        catalog.blocks.iter().filter(|block| standalone(block) == keep).map(Block::text).collect::<Vec<_>>().join("\n")
+    };
+    let mut parts = vec![catalog.header.clone()];
+    parts.extend(section("## Tools\n", &text(true), "\n", ""));
+    parts.extend(section(NAMESPACES_INTRO, &text(false), "\n", ""));
+    parts.join("\n\n")
+}
+
+/// The instruction text when the catalog changes between steps (`CodeModeInstructions.update`): changed and new blocks
+/// are sent as they are and removed ones by name, so the model ends up with exactly the blocks a fresh catalog shows. A
+/// changed header or an empty side restates the whole catalog instead, as does a delta no shorter than that. `None`
+/// when nothing the model was shown changed.
+pub fn update(previous: &Catalog, current: &Catalog) -> Option<String> {
+    if previous.blocks.is_empty() && current.blocks.is_empty() {
+        return None;
     }
-    format!("{}\n\n{}", prompt(!complete(catalog)), tools.join("\n"))
-}
-
-struct Diff<'a, A> {
-    added: Vec<&'a A>,
-    removed: Vec<&'a A>,
-    changed: Vec<(&'a A, &'a A)>,
-}
-
-/// `Instructions.diffByKey`.
-fn diff_by_key<'a, A>(
-    previous: &'a [A],
-    current: &'a [A],
-    key: impl Fn(&A) -> String,
-    changed: impl Fn(&A, &A) -> bool,
-) -> Diff<'a, A> {
-    let current_keys: HashSet<String> = current.iter().map(&key).collect();
-    // Map semantics: the last previous value for a key wins.
-    let previous_by_key = |k: &str| previous.iter().rev().find(|v| key(v) == k);
-    Diff {
-        added: current.iter().filter(|v| previous_by_key(&key(v)).is_none()).collect(),
-        removed: previous.iter().filter(|v| !current_keys.contains(&key(v))).collect(),
-        changed: current
-            .iter()
-            .filter_map(|v| previous_by_key(&key(v)).filter(|before| changed(before, v)).map(|before| (before, v)))
-            .collect(),
-    }
-}
-
-/// `fit(paths, lookup, budget)`: the leading listings whose cost fits `budget`, looked up only until it is spent.
-fn fit(paths: &[&str], lookup: &dyn Fn(&str) -> Option<Listing>, budget: f64) -> Vec<Listing> {
-    let mut listings = Vec::new();
-    let mut total = 0i64;
-    for path in paths {
-        let Some(listing) = lookup(path) else { continue };
-        total += cost(&listing.line);
-        if total as f64 > budget {
-            break;
-        }
-        listings.push(listing);
-    }
-    listings
-}
-
-/// The instruction text when the catalog changes between steps (`update`): what changed for the model — namespaces
-/// and tools that came or went, signatures it was shown that changed, even if they are no longer shown, and existing
-/// tools shown now but not before, such as newly pinned ones — when
-/// that is shorter than the whole catalog restated. `None` when nothing the model was told changed. `lookup` gives
-/// any current tool's listing.
-pub fn update(previous: &Summary, current: &Summary, lookup: &dyn Fn(&str) -> Option<Listing>) -> Option<String> {
-    let replacement = format!(
-        "The Code Mode tool catalog has changed. This catalog supersedes the previous Code Mode tool catalog.\n\n{}",
-        render(current)
-    );
-    if current.total == 0 || previous.total == 0 {
+    let replacement = format!("Code Mode catalog updated. This catalog replaces the previous one:\n\n{}", render(current));
+    if previous.blocks.is_empty() || current.blocks.is_empty() || previous.header != current.header {
         return Some(replacement);
     }
-    let namespaces = diff_by_key(&previous.namespaces, &current.namespaces, |n| n.name.clone(), |b, a| b.description != a.description);
-    // A namespace whose description changed is restated as if new.
-    let restated: Vec<&NamespaceSummary> = namespaces.added.iter().copied().chain(namespaces.changed.iter().map(|(_, c)| *c)).collect();
-    let unchanged: HashSet<&str> =
-        current.namespaces.iter().map(|n| n.name.as_str()).filter(|name| !restated.iter().any(|r| r.name == *name)).collect();
-    let kept = |path: &str| unchanged.contains(path.split('.').next().unwrap_or(path));
-    let before: indexmap::IndexSet<&str> = previous.namespaces.iter().flat_map(|n| n.tools.iter().map(String::as_str)).collect();
-    let after: indexmap::IndexSet<&str> = current.namespaces.iter().flat_map(|n| n.tools.iter().map(String::as_str)).collect();
-    let added: Vec<&str> = after.iter().copied().filter(|path| kept(path) && !before.contains(path)).collect();
-    let removed: Vec<&str> = before.iter().copied().filter(|path| kept(path) && !after.contains(path)).collect();
-    // Existing tools shown now but not before (newly pinned ones, for one) are listed too (2.4.6, #68677).
-    let shown_before: HashSet<&str> = previous.namespaces.iter().flat_map(|n| n.entries.iter().map(|e| e.path.as_str())).collect();
-    let changed: Vec<Listing> = previous
-        .namespaces
+    // Map semantics: the last block of a key wins.
+    let before: HashMap<String, &str> = previous.blocks.iter().map(|block| (block.key(), block.text())).collect();
+    let after: HashSet<String> = current.blocks.iter().map(Block::key).collect();
+    let upserted: Vec<&Block> =
+        current.blocks.iter().filter(|block| before.get(&block.key()).copied() != Some(block.text())).collect();
+    let removed: Vec<&Block> = previous.blocks.iter().filter(|block| !after.contains(&block.key())).collect();
+    // A namespace is gone, taking the blocks under it along, only when its top-level namespace is. A nested one whose
+    // line went under a listed top-level namespace may have been removed or may only have lost its description: the
+    // blocks can't tell, so the model is told to search instead of not to call.
+    let listed_top: HashSet<&str> = current
+        .blocks
         .iter()
-        .flat_map(|n| n.entries.iter())
-        .filter(|entry| kept(&entry.path) && after.contains(entry.path.as_str()))
-        .filter_map(|entry| lookup(&entry.path).filter(|listing| listing.line != entry.line))
-        .chain(
-            current
-                .namespaces
-                .iter()
-                .flat_map(|n| n.entries.iter())
-                .filter(|entry| kept(&entry.path) && before.contains(entry.path.as_str()) && !shown_before.contains(entry.path.as_str()))
-                .cloned(),
-        )
+        .filter_map(|block| match block {
+            Block::Namespace { path, .. } if path.len() == 1 => Some(path[0].as_str()),
+            _ => None,
+        })
         .collect();
-
-    let mut parts = vec!["The Code Mode tool catalog has changed.".to_string()];
-    if !restated.is_empty() {
-        // New namespaces are restated with the current summary's selection (2.4.5, #67483).
-        let mut lines = vec!["New tools are available:".to_string()];
-        for namespace in &restated {
-            lines.push(namespace_line(namespace, None));
-            lines.extend(namespace.entries.iter().map(|entry| entry.line.clone()));
-        }
+    let dropped: Vec<&[String]> = removed
+        .iter()
+        .filter_map(|block| match block {
+            Block::Namespace { path, .. } => Some(path.as_slice()),
+            _ => None,
+        })
+        .collect();
+    let gone: Vec<String> =
+        dropped.iter().filter(|path| !listed_top.contains(path[0].as_str())).map(|path| path.join(".")).collect();
+    let unlisted_entries: Vec<String> =
+        dropped.iter().filter(|path| listed_top.contains(path[0].as_str())).map(|path| path.join(".")).collect();
+    // Named once: a gone namespace's nested ones go with it.
+    let outer: Vec<String> =
+        gone.iter().filter(|name| !gone.iter().any(|parent| name.starts_with(&format!("{parent}.")))).cloned().collect();
+    let kept: Vec<&Block> = removed
+        .iter()
+        .copied()
+        .filter(|block| {
+            matches!(block, Block::Other { .. } | Block::More { .. })
+                || !gone.iter().any(|name| block.joined().starts_with(&format!("{name}.")))
+        })
+        .collect();
+    // Sent on their own, outside the namespace they sit under.
+    let listed = |namespace: bool| -> String {
+        upserted
+            .iter()
+            .filter(|block| matches!((block, namespace), (Block::Tool { .. }, false) | (Block::Namespace { .. }, true)))
+            .map(|block| if block.path().is_some_and(|p| p.len() == 1) { block.text().to_string() } else { outdent(block.text()) })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let names = |unlisted: bool| -> String {
+        kept.iter()
+            .filter(|block| matches!((block, unlisted), (Block::Tool { .. }, false) | (Block::Unlisted { .. }, true)))
+            .map(|block| tool_expression(&block.joined()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let heading = current.blocks.iter().find(|block| matches!(block, Block::Other { .. }));
+    // Other tools are restated under their heading; with the heading gone, every line under it went too.
+    let others: Vec<&Block> = upserted
+        .iter()
+        .copied()
+        .filter(|block| matches!(block, Block::Unlisted { .. } | Block::Other { .. } | Block::More { .. }))
+        .collect();
+    let unlisted = if heading.is_none() { String::new() } else { names(true) };
+    let quoted = |names: &[String]| names.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ");
+    let mut parts = vec!["Code Mode catalog updated.".to_string()];
+    parts.extend(section("Added or updated tools (replaces any earlier signature):", &listed(false), "\n", ""));
+    parts.extend(section("Added or updated namespaces (replaces any earlier entry):", &listed(true), "\n", ""));
+    if let Some(heading) = heading.filter(|_| !others.is_empty()) {
+        let mut lines = vec![heading.text()];
+        lines.extend(others.iter().filter(|block| matches!(block, Block::Unlisted { .. })).map(|block| block.text()));
+        lines.extend(others.iter().filter(|block| matches!(block, Block::More { .. })).map(|block| block.text()));
         parts.push(lines.join("\n"));
     }
-    if !added.is_empty() {
-        // Tools added to existing namespaces share one budget while the catalog is partial.
-        let budget = if complete(current) { f64::INFINITY } else { UPDATE_BUDGET };
-        let shown = fit(&added, lookup, budget);
-        let rest = added.len() - shown.len();
-        let mut lines = vec!["New tools are available in addition to those previously listed:".to_string()];
-        lines.extend(shown.into_iter().map(|entry| entry.line));
-        if rest != 0 {
-            lines.push(format!("  - {rest} more; search for them"));
-        }
-        parts.push(lines.join("\n"));
+    if heading.is_some() && kept.iter().any(|block| matches!(block, Block::More { .. })) {
+        parts.push("Every other tool is listed now.".into());
     }
-    if complete(previous) && !complete(current) {
-        parts.push(search_note());
+    if heading.is_none() && kept.iter().any(|block| matches!(block, Block::Other { .. })) {
+        parts.push("No other tools are listed now.".into());
     }
-    if !changed.is_empty() {
-        let mut lines = vec!["Changed tool listings supersede the previously listed ones:".to_string()];
-        lines.extend(changed.into_iter().map(|entry| entry.line));
-        parts.push(lines.join("\n"));
-    }
-    if !removed.is_empty() {
-        parts.push(format!(
-            "The following tools are no longer available and must not be called: {}.",
-            removed.iter().map(|path| tool_expression(path)).collect::<Vec<_>>().join(", ")
-        ));
-    }
-    if !namespaces.removed.is_empty() {
-        parts.push(format!(
-            "The following tool namespaces are no longer available and must not be used: {}.",
-            namespaces.removed.iter().map(|n| format!("`{}`", n.name)).collect::<Vec<_>>().join(", ")
-        ));
-    }
+    parts.extend(section("No longer listed (search before calling; the tool may be gone):", &unlisted, " ", "."));
+    parts.extend(section("Signatures removed (search before calling; the tool may be gone):", &names(false), " ", "."));
+    parts.extend(section("Namespaces no longer available (do not call):", &quoted(&outer), " ", "."));
+    parts.extend(section("Namespace entries removed (search before calling):", &quoted(&unlisted_entries), " ", "."));
     if parts.len() == 1 {
         return None;
     }
-    let delta = parts.join("\n\n");
-    Some(if utf16_len(&delta) < utf16_len(&replacement) { delta } else { replacement })
+    let text = parts.join("\n\n");
+    Some(if utf16_len(&text) < utf16_len(&replacement) { text } else { replacement })
 }
 
-/// Builds the catalog inventory tree from a runtime catalog, namespace metadata, and pinned paths (core's
-/// `CodeModeTool.catalog` + `renderCatalog`).
+/// Builds the catalog inventory tree from a runtime catalog, namespace metadata, pinned paths and each path's
+/// registration order (core's `CodeModeTool.catalog` + `renderCatalog`). A path not registered comes last.
 pub fn inventory(
     catalog: &[ToolDescription],
     namespaces: &[(String, Option<String>)],
     pinned: &HashSet<String>,
+    order: &HashMap<String, usize>,
 ) -> Vec<CatalogEntry> {
     #[derive(Default)]
     struct Node {
@@ -472,11 +626,12 @@ pub fn inventory(
             description: tool.description.clone(),
             signature: tool.signature.clone(),
             pinned: Some(pinned.contains(&tool.path)),
+            order: Some(order.get(&tool.path).copied().unwrap_or(order.len())),
         });
     }
     fn render_node(node: &Node) -> Vec<CatalogEntry> {
         let mut children: Vec<&(String, Node)> = node.children.iter().collect();
-        children.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+        children.sort_by(|a, b| js_cmp(&a.0, &b.0));
         let mut out = Vec::new();
         for (name, child) in children {
             let tools = render_node(child);
@@ -508,68 +663,34 @@ pub fn inventory(
 mod tests {
     use super::*;
 
-    fn tool(name: &str, sig: &str, desc: &str) -> CatalogEntry {
-        CatalogEntry::Tool(CatalogTool { name: name.into(), description: desc.into(), signature: sig.into(), pinned: None })
-    }
-
-    fn alpha(description: &str, pinned: bool) -> Vec<CatalogEntry> {
-        vec![CatalogEntry::Namespace(CatalogNamespace {
-            name: "alpha".into(),
-            description: None,
-            tools: vec![CatalogEntry::Tool(CatalogTool {
-                name: "one".into(),
-                description: description.into(),
-                signature: "tools.alpha.one(): Promise<void>".into(),
-                pinned: Some(pinned),
-            })],
-        })]
-    }
-
-    /// `codemode/catalog.test.ts` "limits inline descriptions to 2,000 characters" (2.4.1, #65493).
     #[test]
-    fn limits_inline_descriptions_to_2000_characters() {
-        let listing = lookup(&alpha(&"x".repeat(2_001), false))("alpha.one").unwrap();
-        let description = listing.line.split(" // ").nth(1).unwrap();
-        assert_eq!(description.len(), 2_000);
-        assert!(description.ends_with("..."));
-    }
-
-    /// "shows pinned tools' full descriptions"
-    #[test]
-    fn shows_pinned_tools_full_descriptions() {
-        let long = "x".repeat(2_001);
-        let summary = summarize(&alpha(&format!("Summary  \n\n  indented {long}\nLast\n"), true), Some(0));
+    fn indents_like_a_multiline_regex() {
+        assert_eq!(indent("a\nb"), "  a\n  b");
+        assert_eq!(indent("a\n"), "  a\n  ");
+        assert_eq!(indent("a\r\nb"), "  a\r  \n  b");
+        assert_eq!(outdent("  a\n    b\nc"), "a\n  b\nc");
+        assert_eq!(legacy_top_level("  - x\n    // y\n  z"), "- x\n  // y\n  z");
         assert_eq!(
-            summary.namespaces[0].entries[0].line,
-            format!("  - tools.alpha.one(): Promise<void> // Summary\n    //\n    //   indented {long}\n    // Last")
+            legacy_nested("  - x({\n  id: string,\n}) // X.\n    // More."),
+            "  - x({\n    id: string,\n  }) // X.\n    // More."
         );
     }
 
     #[test]
-    fn complete_catalog() {
-        let inv = vec![CatalogEntry::Namespace(CatalogNamespace {
-            name: "github".into(),
-            description: Some("GitHub".into()),
-            tools: vec![tool("list", "tools.github.list(): Promise<void>", "List things\nmore")],
-        })];
-        let summary = summarize(&inv, Some(2_000));
-        assert_eq!(summary.total, 1);
-        assert_eq!(summary.namespaces[0].entries.len(), 1);
-        let text = render(&summary);
-        assert!(text.ends_with("## Code Mode tools (call only inside `execute`)\n\n- github (1 tool) // GitHub\n  - tools.github.list(): Promise<void> // List things"));
-        assert!(text.contains("The catalog is complete."));
+    fn takes_the_first_sentence() {
+        assert_eq!(sentence_of("Plugin. It does things."), "Plugin.");
+        assert_eq!(sentence_of("  Read v1.2 files!\nMore."), "Read v1.2 files!");
+        assert_eq!(sentence_of("No end"), "No end");
+        assert_eq!(sentence_of("Odd.end here"), "Odd.end here");
+        assert_eq!(sentence_of(""), "");
     }
 
     #[test]
-    fn partial_catalog_respects_budget() {
-        let tools: Vec<CatalogEntry> =
-            (0..50).map(|i| tool(&format!("t{i:02}"), &format!("tools.ns.t{i:02}({{ x: string }}): Promise<void>"), "d")).collect();
-        let inv = vec![CatalogEntry::Namespace(CatalogNamespace { name: "ns".into(), description: None, tools })];
-        let summary = summarize(&inv, Some(100));
-        let shown = summary.namespaces[0].entries.len();
-        assert!(shown < 50);
-        let text = render(&summary);
-        assert!(text.contains("The catalog is partial."));
-        assert!(text.contains(&format!("- ns (50 tools, {} shown)", shown)));
+    fn estimates_like_math_round() {
+        assert_eq!(estimate(""), 0);
+        assert_eq!(estimate("a"), 0);
+        assert_eq!(estimate("ab"), 1);
+        assert_eq!(estimate("abcdef"), 2);
+        assert_eq!(estimate("abcdefg"), 2);
     }
 }

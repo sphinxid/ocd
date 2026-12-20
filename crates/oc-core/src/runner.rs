@@ -2081,6 +2081,8 @@ impl Engine {
             // Nor the REPL: each check is a program of its own.
             repl: false,
             subagent: false,
+            // `CodeModeTool.check` offers no direct tool.
+            offered: Some(Arc::default()),
         };
         let host: Arc<dyn oc_tools::ToolHost> = Arc::new(crate::host::CoreHost {
             app: self.app.clone(),
@@ -2387,8 +2389,10 @@ impl ToolRunner for LocalTools {
                             engine: Arc::downgrade(&self.engine),
                             full_codemode: self.full_codemode,
                         });
-                        let mut tool =
-                            crate::codemode::ExecuteTool(self.snapshot.clone(), hooks.clone(), self.full_codemode, durable(None), agents, repl);
+                        // A program may also call the direct tools this request advertised (`DirectOffers`, 2.6.4).
+                        let mut snapshot = self.snapshot.clone();
+                        snapshot.offered = Some(Arc::new(self.advertised.values().cloned().collect()));
+                        let mut tool = crate::codemode::ExecuteTool(snapshot, hooks.clone(), self.full_codemode, durable(None), agents, repl);
                         // Decoded as the tool will and prepared before a job starts, so bad code or invalid input fails
                         // on this call and starts no job (2.4.5).
                         let prepared = || {
@@ -2621,7 +2625,8 @@ impl CoreHooks {
             return None;
         }
         if ctx.codemode {
-            let tool = self.snapshot.codemode_tool(name)?;
+            // A program may call the direct tools its request offers too (2.6.4, #69434).
+            let tool = self.snapshot.codemode_tool(name).or_else(|| self.snapshot.direct_tool(name))?;
             return Some(crate::plugins::tool_json(name, tool.as_ref()));
         }
         if name == oc_codemode::execute_tool::NAME {

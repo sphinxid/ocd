@@ -724,8 +724,17 @@ fn tool_work(rt: &Rt, target: ToolTarget, args: Vec<HostValue>) -> LocalBoxFutur
                 if segments.len() == 1 && segments[0] == "search" && tools.prepared.lookup(&segments).is_none() {
                     ("search".to_string(), None)
                 } else {
-                    let def = tools.prepared.resolve(&segments)?;
-                    (segments.join("."), Some(def))
+                    let canonical = segments.join(".");
+                    // A path no listed tool has may name an unlisted one; one the request doesn't offer fails as unknown,
+                    // before its input is decoded, counted or seen by a hook (2.6.4, #69434).
+                    let def = match tools.prepared.resolve(&segments) {
+                        Ok(def) => def,
+                        Err(miss) => match tools.host.unlisted(&canonical) {
+                            Some(found) if found.offered => Arc::new(found.tool),
+                            _ => return Err(miss),
+                        },
+                    };
+                    (canonical, Some(def))
                 }
             }
         };

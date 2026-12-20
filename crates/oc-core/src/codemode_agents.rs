@@ -376,6 +376,11 @@ impl Tool for StructuredOutputTool {
     }
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
+        // A script can call the direct tools its request offers (2.6.4, #69434), but not this one, nor can a tool the
+        // script called reach it through `tool.call` (whose calls stay Code Mode calls).
+        if ctx.codemode {
+            return Err(ToolError::new(format!("{OUTPUT_TOOL} must be called directly, not inside execute.")));
+        }
         let session = self.app.upgrade().and_then(|app| app.sessions.get(&ctx.session_id).ok());
         let Some((stored, wrapped)) = session.as_ref().and_then(expected) else {
             return Err(ToolError::new(format!("{OUTPUT_TOOL} only works in an agent started by a Code Mode script with a schema.")));
@@ -1560,6 +1565,52 @@ mod tests {
         let e = parse_options("agent", &AGENT_OPTIONS, Some(&object(&[("a", HostValue::Number(1.0)), ("b", HostValue::Number(2.0))]))).unwrap_err();
         assert!(e.ends_with("Expected no excess property\n  at [\"a\"]\nExpected no excess property\n  at [\"b\"]"), "{e}");
         assert_eq!(parse_input("agent", &AGENT_OPTIONS, Some(&HostValue::str("  ")), None).unwrap_err(), "agent(prompt, options?) needs a non-empty prompt string.");
+    }
+
+    struct Allow;
+
+    #[async_trait::async_trait]
+    impl oc_tools::host::ToolHost for Allow {
+        async fn ask_permission(&self, _request: oc_tools::host::PermissionRequest) -> Result<(), PermissionError> {
+            Ok(())
+        }
+    }
+
+    // codemode-agents-e2e.test.ts (2.6.4, #69434) "rejects structured_output inside execute or nested
+    // context.tool.call": a script reaches the direct tools its request offers, but not this one.
+    #[tokio::test]
+    async fn structured_output_refuses_inside_execute() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext {
+            codemode: false,
+            parent_call_id: None,
+            calls: None,
+            session_id: "ses_so".into(),
+            message_id: "msg_so".into(),
+            call_id: "call-so".into(),
+            agent: "build".into(),
+            directory: dir.path().to_path_buf(),
+            worktree: dir.path().to_path_buf(),
+            project_id: "prj".into(),
+            workspace_id: None,
+            global: Arc::new(oc_util::Global::resolve()),
+            cancel: CancellationToken::new(),
+            stop: Default::default(),
+            progress: Arc::new(|_| {}),
+            config: Arc::new(oc_tools::tool::ToolConfig::default()),
+            host: Arc::new(Allow),
+        };
+        let mut registry = oc_tools::Registry::new();
+        registry.add(Arc::new(StructuredOutputTool { app: Weak::new(), schema: None })).unwrap();
+        let snapshot = registry.snapshot(&[]);
+        let code = "return await tools.structured_output({ ok: true }).catch((e) => e.message)";
+        let result = crate::codemode::execute(&snapshot, json!({ "code": code }), ctx.clone()).await.unwrap();
+        let message = "structured_output must be called directly, not inside execute.";
+        assert_eq!(result.output.unwrap()["output"], json!(message));
+        // A Code Mode tool's nested `tool.call` keeps the call a Code Mode call.
+        let nested = ToolContext { codemode: true, parent_call_id: Some("call-so".into()), ..ctx };
+        let error = StructuredOutputTool { app: Weak::new(), schema: None }.execute(json!({ "ok": true }), nested).await.unwrap_err();
+        assert_eq!(error.message, message);
     }
 
     #[test]

@@ -124,8 +124,16 @@ impl Tool for McpTool {
             .collect();
         if result.is_error {
             let joined = texts.join("\n");
-            let trimmed = crate::util::js::trim(&joined);
-            return Err(ToolError::new(if trimmed.is_empty() { "MCP tool returned an error".to_string() } else { trimmed.to_string() }));
+            let text = crate::util::js::trim(&joined);
+            // A failure's structured content is what a program can act on, so Code Mode gets it; a direct call uses it
+            // only when there is no text (2.6.4, #71425).
+            let structured = result.structured.as_ref().filter(|value| !value.is_null());
+            let message = match structured {
+                Some(structured) if ctx.codemode || text.is_empty() => serde_json::to_string(structured).unwrap_or_default(),
+                _ if text.is_empty() => "MCP tool returned an error".to_string(),
+                _ => text.to_string(),
+            };
+            return Err(ToolError::new(message));
         }
         // Upstream treats a failed write as a defect; here it fails the call.
         let content = result
@@ -270,6 +278,11 @@ mod tests {
                         uri: Some("file:///data.parquet".into()),
                     },
                 ],
+                // tool.test.ts (2.6.4, #71425): failures with structured content, with and without text.
+                "conflict" | "conflict_text" => {
+                    let content = if name == "conflict" { Vec::new() } else { vec![McpContent::Text("Conflict".into())] };
+                    return Ok(McpCallResult { content, structured: Some(json!({"code": "CONFLICT"})), is_error: true, ..Default::default() });
+                }
                 _ => vec![McpContent::Text("ok".into())],
             };
             Ok(McpCallResult { content, ..Default::default() })
@@ -400,6 +413,23 @@ mod tests {
         }
         ctx.host = Arc::new(Deciding(PermissionError::Declined));
         assert!(tool("lookup").execute(json!({}), ctx).await.unwrap_err().is_defect());
+    }
+
+    // tool.test.ts (2.6.4, #71425): a failure's structured content is what Code Mode gets; a direct call uses it only
+    // when there is no text.
+    #[tokio::test]
+    async fn structured_failures_reach_code_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = context(dir.path(), Arc::new(Host::default()));
+        let failure = |name: &str, ctx: &ToolContext| {
+            let ctx = ctx.clone();
+            let name = name.to_string();
+            async move { tool(&name).execute(json!({}), ctx).await.unwrap_err().message }
+        };
+        assert_eq!(failure("conflict", &ctx).await, "{\"code\":\"CONFLICT\"}");
+        assert_eq!(failure("conflict_text", &ctx).await, "Conflict");
+        ctx.codemode = true;
+        assert_eq!(failure("conflict_text", &ctx).await, "{\"code\":\"CONFLICT\"}");
     }
 
     // mcp.test.ts "waits for permission before calling an MCP tool": the ask carries the input.

@@ -32,7 +32,8 @@ pub type Authorize = Arc<dyn Fn(String, Vec<HostValue>) -> BoxFuture<'static, Re
 pub type CheckRedirect = Arc<dyn Fn(String, Vec<HostValue>, String) -> BoxFuture<'static, Result<(), HostValue>> + Send + Sync>;
 
 /// Checks an `opencode:///api/...` call once its URL is valid: `(url, method, path, args)`, where `method` is the
-/// call's method uppercased and `path` the API path and query the URL names (`/api/session/current` not yet replaced).
+/// call's method uppercased and `path` the API path and query the URL names. Scripts name the calling session
+/// with the `sessionID` global; `/api/session/current` is no alias (2.6.4, #70429).
 /// An `Err` is the rejection the program sees.
 pub type ApiAuthorize =
     Arc<dyn Fn(String, String, String, Vec<HostValue>) -> BoxFuture<'static, Result<(), HostValue>> + Send + Sync>;

@@ -294,6 +294,9 @@ impl Host for Router {
             None => Box::pin(async { Err(ToolCallError::failure(UNAVAILABLE)) }),
         }
     }
+    fn unlisted(&self, path: &str) -> Option<oc_codemode::host::Unlisted> {
+        self.target(None)?.host.unlisted(path)
+    }
     fn decode_input(&self, path: &str, input: Option<Json>) -> Result<Option<Json>, String> {
         match self.target(None) {
             Some(target) => target.host.decode_input(path, input),

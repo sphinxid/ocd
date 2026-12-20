@@ -1170,10 +1170,10 @@ async fn plugin_tools_with_codemode_overrides_and_hook_info() {
     assert!(offered(&tools, "shell_like").is_none() && offered(&tools, "plain_typed").is_none(), "{tools:?}");
     assert!(offered(&tools, "bad_codemode").is_none(), "{tools:?}");
     assert!(offered(&tools, "execute").is_some(), "{tools:?}");
-    // The Code Mode catalog (in the system prompt, JSON-escaped here) lists both namespaces but no signatures since
-    // 2.4.5 (#68086); `search` gives the override description and schemas.
+    // The Code Mode catalog (in the system prompt, JSON-escaped here) lists both top-level tools with the override
+    // description and no signature (2.6.4, #68798); `search` gives the override schemas.
     let catalog = s.mock.bodies.lock()[0]["messages"].to_string();
-    assert!(catalog.contains("- shell_like (1 tool, none shown)") && catalog.contains("- plain_typed (1 tool, none shown)"), "{catalog}");
+    assert!(catalog.contains("- tools.shell_like // Code Mode shell") && catalog.contains("- tools.plain_typed // Unchanged plain tool"), "{catalog}");
     assert!(!catalog.contains("Direct shell") && !catalog.contains("bad_codemode"), "{catalog}");
 
     // Inside Code Mode the tool decodes with the override input and encodes the override output.

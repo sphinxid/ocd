@@ -110,12 +110,14 @@ fn definition_is_verbatim_and_gated() {
     let snapshot = registry().snapshot(&[]);
     let definition = codemode::execute_definition(&snapshot).unwrap();
     assert_eq!(definition.name, "execute");
-    // 2.4.3 (#66007) adds the third line; 2.5.1 (#69169) rewords it to fit 2,048 characters.
+    // 2.4.3 (#66007) adds the fourth line; 2.5.1 (#69169) rewords it to fit 2,048 characters; 2.6.4 (#70429) adds
+    // the `sessionID` line.
     assert_eq!(
         definition.description,
         [
             "Run JavaScript in a confined Code Mode runtime to script tool calls and HTTP requests and compose their results.",
             "Send plain JavaScript exactly as written: no code fence, JSON or other wrapper.",
+            "The `sessionID` global is the calling session's ID.",
             "Each call is a fresh program; nothing carries over from earlier calls.",
             "`fetch` does HTTP. No imports, direct filesystem access or timers (no `setTimeout` or sleep). All other external access is via `tools`.",
             "Inside `execute`, call only tools listed in the Code Mode catalog instructions or returned by `search`, via `tools` with their exact paths and signatures; ignore tools shown outside that catalog, which this runtime lacks. Don't infer or normalize names; keep bracket notation like `tools.<namespace>[\"tool-name\"](input)`.",
@@ -146,16 +148,13 @@ fn instruction_source_renders_the_catalog() {
     assert_eq!(source.key, "core/codemode");
     let Read::Value(summary) = &source.read else { panic!("expected a catalog") };
     let text = (source.initial)(summary).unwrap();
-    // 2.4.5 (#68086): only namespaces and pinned tools are listed; unpinned ones are found with `search`.
-    assert!(text.starts_with("# Code Mode\n\nThe tools listed below, and `search`, cannot be called directly: they only work as JavaScript inside the `execute` tool."));
-    assert!(text.contains("The catalog is partial."));
-    // `orders.lookup` is pinned, so it is listed in full.
-    assert!(text.contains("- orders (1 tool) // Purchases and shipments"));
+    // 2.6.4 (#68798): the search-first header, then the namespaces with the pinned `orders.lookup` in full; unpinned
+    // tools are found with `search`.
+    assert!(text.starts_with("# Code Mode\n\nThe tools and namespaces below, and `search`, cannot be called directly: they only work as JavaScript inside `execute`."), "{text}");
     assert!(text.contains(
-        "  - tools.orders.lookup({\n  /** Order id */\n  id: string,\n}): Promise<{\n  id: string,\n  status: string,\n}> // Look up an order by ID"
-    ));
-    assert!(text.contains("- viz (1 tool, none shown)"));
-    assert!(!text.contains("tools.viz.chart("));
+        "\n## Namespaces\n\nA namespace is not a tool. Call `search({ namespace })` to find its tools.\n- orders // Purchases and shipments\n  - tools.orders.lookup({\n    /** Order id */\n    id: string,\n  }): Promise<{\n    id: string,\n    status: string,\n  }> // Look up an order by ID\n- viz"
+    ), "{text}");
+    assert!(!text.contains("tools.viz.chart"), "{text}");
     assert_eq!((source.removed)(summary).unwrap(), oc_codemode::catalog::REMOVED_CATALOG);
 }
 
@@ -460,11 +459,12 @@ fn recording(reply: Option<PermissionError>) -> (Arc<Recording>, ToolContext) {
 
 // tool-execute.test.ts (2.4.3, #65931) "asks as the opencode api command that would make the same call": a valid
 // `opencode://` call is checked as the shell command, and only then refused as off in a release build; a deny on shell
-// shows instead, and a correction reaches the program.
+// shows instead, and a correction reaches the program. The script names its session with the `sessionID` global
+// (2.6.4, #70429).
 #[tokio::test]
 async fn opencode_urls_ask_as_the_opencode_api_command_first() {
     let snapshot = registry().snapshot(&[]);
-    let code = "try { await fetch(\"opencode:///api/session/current/prompt?x=1#f\", { method: \"post\", body: \"{}\" }); return \"sent\" } catch (e) { return e.message }";
+    let code = "try { await fetch(`opencode:///api/session/${sessionID}/prompt?x=1#f`, { method: \"post\", body: \"{}\" }); return \"sent\" } catch (e) { return e.message }";
     let run = |reply: Option<PermissionError>| {
         let snapshot = snapshot.clone();
         async move {
@@ -482,12 +482,21 @@ async fn opencode_urls_ask_as_the_opencode_api_command_first() {
     assert_eq!(asked[0].save, Some(vec!["opencode *".to_string()]));
     assert_eq!(
         asked[0].metadata.as_ref().map(|m| Value::Object(m.clone().into_iter().collect())),
-        Some(json!({ "method": "POST", "url": "opencode:///api/session/current/prompt?x=1" }))
+        Some(json!({ "method": "POST", "url": "opencode:///api/session/ses_test/prompt?x=1" }))
     );
     let (denied, _) = run(Some(PermissionError::Blocked { message: "Permission denied: shell".into() })).await;
     assert_eq!(denied, "Permission denied: shell");
     let (corrected, _) = run(Some(PermissionError::Corrected { feedback: "not now".into() })).await;
-    assert_eq!(corrected, "The user rejected fetching opencode:///api/session/current/prompt?x=1: not now");
+    assert_eq!(corrected, "The user rejected fetching opencode:///api/session/ses_test/prompt?x=1: not now");
+    // `current` names no session any more: it is asked for as written (2.6.4 drops the alias).
+    let (_, asked) = {
+        let (host, ctx) = recording(None);
+        let code = "try { await fetch(\"opencode:///api/session/current\") } catch (e) { return e.message }";
+        codemode::execute(&snapshot, json!({ "code": code }), ctx).await.unwrap();
+        let asked = std::mem::take(&mut *host.asked.lock().unwrap());
+        ((), asked)
+    };
+    assert_eq!(asked[0].resources, vec!["opencode api get /api/session/current".to_string()]);
     // An invalid URL fails before anything is asked.
     let (invalid, asked) = {
         let (host, ctx) = recording(None);
@@ -530,7 +539,8 @@ async fn fetch_approval_saves_the_site() {
     assert!(host.asked.lock().unwrap().is_empty());
 }
 
-// tool-execute.test.ts (2.4.3, #67075): a script stopped by one of its calls names that call and what already ran.
+// tool-execute.test.ts (2.4.3, #67075; 2.6.4, #69795): a script stopped by one of its calls names that call, and any
+// failed script lists the calls that already ran.
 #[tokio::test]
 async fn a_failed_call_is_named_with_what_already_ran() {
     let mut registry = Registry::new();
@@ -546,19 +556,31 @@ async fn a_failed_call_is_named_with_what_already_ran() {
     };
     let failed = run("await tools.send(\"first\"); await tools.echo({ text: \"\" })").await;
     assert!(
-        failed.ends_with("\n\nFailed call: echo({\"text\":\"\"})\nOther calls completed: 1. A failed script doesn't undo them."),
+        failed.ends_with("\n\nFailed call: echo({\"text\":\"\"})\n\nTool calls that already ran; a failed script doesn't undo them:\n- send({\"text\":\"first\"})"),
         "{failed}"
     );
-    // A lone call needs no pointing out, and a call that failed first leaves nothing completed.
-    assert!(!run("await tools.echo({ text: \"\" })").await.contains("Failed call"));
+    let thrown = run("await tools.send(\"first\"); null.x").await;
+    assert!(thrown.ends_with("\n\nTool calls that already ran; a failed script doesn't undo them:\n- send({\"text\":\"first\"})"), "{thrown}");
+    // A lone call needs no pointing out, and a call that failed first leaves nothing that ran.
+    let lone = run("await tools.echo({ text: \"\" })").await;
+    assert!(!lone.contains("Failed call") && !lone.contains("already ran"), "{lone}");
     let first = run("await Promise.allSettled([tools.send(\"a\")]); await tools.echo({ text: \"\", long: \"x\".repeat(400) })").await;
     let line = first.lines().find(|l| l.starts_with("Failed call: ")).unwrap();
     assert_eq!(line.chars().count(), "Failed call: echo(".len() + 300 + "…)".chars().count(), "{line}");
-    assert!(first.contains("Other calls completed: 1."));
+    assert!(first.ends_with("\n- send({\"text\":\"a\"})"), "{first}");
     let only = run("try { await tools.echo({ text: \"\" }) } catch {} ; await tools.echo({ text: \"\" })").await;
-    assert!(!only.contains("Failed call"), "{only}");
-    // A program error is not a tool failure.
-    assert!(!run("await tools.send(\"a\"); await tools.send(\"b\"); throw new Error(\"boom\")").await.contains("Failed call"));
+    assert!(!only.contains("Failed call") && !only.contains("already ran"), "{only}");
+    // A program error is not a tool failure, but what ran is listed all the same.
+    let boom = run("await tools.send(\"a\"); await tools.send(\"b\"); throw new Error(\"boom\")").await;
+    assert!(!boom.contains("Failed call"), "{boom}");
+    assert!(boom.ends_with("already ran; a failed script doesn't undo them:\n- send({\"text\":\"a\"})\n- send({\"text\":\"b\"})"), "{boom}");
+    // The latest ten are listed, each cut to 150 characters of input.
+    let many = run("for (let i = 0; i < 12; i++) await tools.send(String(i)); await tools.send(\"y\".repeat(200)); null.x").await;
+    let listed: Vec<&str> = many.split("doesn't undo them:\n").nth(1).unwrap().lines().collect();
+    assert_eq!(listed.len(), 11, "{many}");
+    assert_eq!(listed[0], "- … 3 earlier calls");
+    assert_eq!(listed[1], "- send({\"text\":\"3\"})");
+    assert_eq!(listed[10].chars().count(), "- send(".len() + 150 + "…)".chars().count(), "{}", listed[10]);
 }
 
 // tool-execute.test.ts (2.4.3, #66816) "execute rows cap long input strings, and cut them to a preview once a script's
@@ -622,8 +644,9 @@ fn pinned_tools_show_their_full_description() {
     }
     let mut registry = Registry::new();
     registry.add(Arc::new(Pinned)).unwrap();
-    let summary = codemode::catalog_summary(&registry.snapshot(&[])).unwrap();
-    assert_eq!(summary.namespaces[0].entries[0].line, "  - tools.opencode.session.move(): Promise<string | null> // Move a session.\n    // The current session moves later.");
+    let catalog = codemode::catalog_blocks(&registry.snapshot(&[])).unwrap();
+    let listed = catalog.blocks.iter().find(|block| matches!(block, oc_codemode::catalog::Block::Tool { .. })).unwrap();
+    assert_eq!(listed.text(), "  - tools.opencode.session.move(): Promise<string | null> // Move a session.\n    // The current session moves later.");
 }
 
 /// The text of an `execute` call's result.
@@ -793,6 +816,12 @@ async fn interrupted_sibling_calls_are_not_errors() {
         ])
     );
     assert!(output["output"].as_str().unwrap().contains("Failed call: fail({\"path\":\"missing.ts\"})"), "{}", output["output"]);
+    // 2.6.4 (#69795): an interrupted call may have partly run.
+    assert!(
+        output["output"].as_str().unwrap().contains("- slow({\"name\":\"a\"}) (interrupted; it may have partly run)"),
+        "{}",
+        output["output"]
+    );
 }
 
 // execute-durable.test.ts (2.5.1, #69288) "a call's row keeps its metadata for the app, without the diffs the execute
@@ -826,4 +855,102 @@ async fn a_row_with_metadata_shows_the_whole_input_within_the_budget() {
     assert_eq!(rows[0]["status"], json!("completed"));
     assert!(rows[0].get("metadata").is_none(), "{}", rows[0]["metadata"]);
     assert_eq!(rows[0]["input"]["note"], json!(format!("{}… [1084000 more chars]", "x".repeat(16_000))));
+}
+
+// tool-execute.test.ts (2.6.4, #70429) "binds sessionID alongside input blocks": a program names its own session with
+// the `sessionID` global, in place of the `current` alias the opencode:// API had.
+#[tokio::test]
+async fn binds_session_id_alongside_input_blocks() {
+    let mut registry = Registry::new();
+    registry.add(Arc::new(EchoText)).unwrap();
+    let snapshot = registry.snapshot(&[]);
+    assert_eq!(run_code(&snapshot, "// @input: note <<'END'\nhello\nEND\nconst note = inputs.note; return note + sessionID").await, "helloses_test");
+    assert_eq!(run_code(&snapshot, "return sessionID").await, "ses_test");
+    let description = codemode::execute_definition(&snapshot).unwrap().description;
+    assert!(description.contains("\nThe `sessionID` global is the calling session's ID.\n"), "{description}");
+}
+
+/// A tool that returns its input, registered as `name` in `namespace`, directly or inside Code Mode.
+struct Returns {
+    name: &'static str,
+    namespace: Option<&'static str>,
+    codemode: bool,
+}
+
+#[async_trait]
+impl Tool for Returns {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn options(&self) -> ToolOptions {
+        ToolOptions { namespace: self.namespace.map(Into::into), codemode: self.codemode, ..ToolOptions::default() }
+    }
+    fn definition(&self, _ctx: &DefinitionContext) -> ToolDefinition {
+        let id = match self.namespace {
+            Some(namespace) => format!("{namespace}_{}", self.name),
+            None => self.name.to_string(),
+        };
+        ToolDefinition::new(&id, "Returns its input", json!({ "type": "object", "properties": { "text": { "type": "string" } }, "required": ["text"] }))
+            .with_output(Some(json!({ "type": "object" })))
+    }
+    async fn execute(&self, input: Value, _ctx: ToolContext) -> Result<ToolResult, ToolError> {
+        Ok(ToolResult::text(input.to_string()).with_output(input))
+    }
+}
+
+// tool-registry.test.ts (2.6.4, #69434) "allows offered direct tools inside execute without exposing them or splitting
+// catalog cache": a program calls a direct tool the request offers by its ID or dotted path; `tools` and `search`
+// never show it, and one the request doesn't offer is unknown, before any count, hook or row.
+#[tokio::test]
+async fn offered_direct_tools_are_callable_inside_execute() {
+    let mut registry = Registry::new();
+    registry.add(Arc::new(Returns { name: "visible", namespace: None, codemode: true })).unwrap();
+    registry.add(Arc::new(Returns { name: "direct", namespace: None, codemode: false })).unwrap();
+    registry.add(Arc::new(Returns { name: "secret", namespace: None, codemode: false })).unwrap();
+    registry.add(Arc::new(Returns { name: "echo", namespace: Some("acme"), codemode: false })).unwrap();
+    let full = registry.snapshot(&[]);
+    let denied = registry.snapshot(&[oc_schema::PermissionRule { action: "secret".into(), resource: "*".into(), effect: oc_schema::Effect::Deny }]);
+    assert_eq!(codemode::catalog_blocks(&full), codemode::catalog_blocks(&denied));
+    let catalog = codemode::catalog_blocks(&full).unwrap();
+    let paths: Vec<String> = catalog.blocks.iter().filter_map(|block| block.path().map(|path| path.join("."))).collect();
+    assert_eq!(paths, ["visible"]);
+    let run = |snapshot: oc_tools::Snapshot, code: &'static str| async move {
+        codemode::execute(&snapshot, json!({ "code": code }), context(Arc::default())).await.unwrap().output.unwrap()
+    };
+    let code = r#"return [Object.keys(tools), search({}).items.map((i) => i.path), await tools.direct({ text: "d" }), await tools.acme_echo({ text: "f" }), await tools.acme.echo({ text: "n" })]"#;
+    let output = run(full.clone(), code).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(output["output"].as_str().unwrap()).unwrap(),
+        json!([["visible"], ["tools.visible"], { "text": "d" }, { "text": "f" }, { "text": "n" }])
+    );
+    let rows: Vec<&str> = output["toolCalls"].as_array().unwrap().iter().map(|row| row["tool"].as_str().unwrap()).collect();
+    assert_eq!(rows, ["search", "direct", "acme_echo", "acme.echo"]);
+    // Denied, or not among the tools the request advertised.
+    let only_execute = oc_tools::Snapshot { offered: Some(Arc::new(["execute".to_string()].into_iter().collect())), ..full.clone() };
+    for (snapshot, name) in [(denied, "secret"), (only_execute, "direct")] {
+        let code = if name == "secret" {
+            r#"return await tools.secret({ text: "no" }).catch((e) => e.message)"#
+        } else {
+            r#"return await tools.direct({ text: "no" }).catch((e) => e.message)"#
+        };
+        let output = run(snapshot, code).await;
+        assert!(output["output"].as_str().unwrap().contains(&format!("Unknown tool '{name}'")), "{output}");
+        assert_eq!(output["toolCalls"], json!([]), "{output}");
+    }
+    // A direct tool's ID with dots for underscores, or its namespace path, but no other spelling.
+    let output = run(full, r#"return await tools.acme.ech({ text: "no" }).catch((e) => e.message)"#).await;
+    assert!(output["output"].as_str().unwrap().contains("Unknown tool"), "{output}");
+}
+
+// tool-schema.test.ts (2.6.4, #69165): a program sees only a call's error, so an invalid input names the expected one.
+#[tokio::test]
+async fn invalid_code_mode_arguments_name_the_expected_input() {
+    let mut registry = Registry::new();
+    registry.add(Arc::new(EchoText)).unwrap();
+    let snapshot = registry.snapshot(&[]);
+    let message = run_code(&snapshot, "return await tools.echo({ text: 1 }).catch((e) => e.message)").await;
+    assert!(
+        message.starts_with("Invalid arguments for tool \"echo\":\n- text: Expected string\n\nExpected input: { text: string }\n\nArguments provided:\n"),
+        "{message}"
+    );
 }

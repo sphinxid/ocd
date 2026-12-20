@@ -88,7 +88,11 @@ impl Tool for QuestionTool {
         let request = FormRequest {
             session_id: ctx.session_id.clone(),
             title: "Questions".into(),
-            metadata: meta(vec![("kind", json!("question")), ("tool", json!({"messageID": ctx.message_id, "id": ctx.call_id}))]),
+            // Inside Code Mode the form anchors to the execute call the transcript shows (2.6.4, #69434).
+            metadata: meta(vec![
+                ("kind", json!("question")),
+                ("tool", json!({"messageID": ctx.message_id, "id": ctx.parent_call_id.as_ref().filter(|_| ctx.codemode).unwrap_or(&ctx.call_id)})),
+            ]),
             fields: input.questions.iter().enumerate().map(|(i, q)| to_field(q, i)).collect(),
         };
         let response = ctx

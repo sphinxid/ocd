@@ -20,6 +20,8 @@ struct MockHost {
     requests: Mutex<Vec<PermissionRequest>>,
     deny: Mutex<Option<PermissionError>>,
     form: Mutex<Option<FormResponse>>,
+    /// The forms asked, in order.
+    forms: Mutex<Vec<FormRequest>>,
     /// `(type, model)` of every enabled model.
     models: Mutex<Vec<(&'static str, crate::host::ModelSummary)>>,
     skills: Mutex<Vec<crate::host::SkillInfo>>,
@@ -133,7 +135,8 @@ impl ToolHost for MockHost {
         }
     }
 
-    async fn ask_form(&self, _request: FormRequest) -> Result<FormResponse, String> {
+    async fn ask_form(&self, request: FormRequest) -> Result<FormResponse, String> {
+        self.forms.lock().push(request);
         Ok(self.form.lock().clone().unwrap_or(FormResponse::Cancelled { message: None }))
     }
 }
@@ -1349,4 +1352,59 @@ async fn configured_formatter_by_bare_name_on_path() {
     let env = FormatEnv { directory: dir.path(), worktree: dir.path(), bin: &bin, config: &config, host: &host };
     assert!(Formatter::new().file(&file, &env).await);
     assert_eq!(std::fs::read_to_string(&file).unwrap().trim_end(), "formatted");
+}
+
+// tool-schema.test.ts (2.6.4, #69165) "Code Mode input errors name the expected input".
+#[tokio::test]
+async fn code_mode_input_errors_name_the_expected_input() {
+    struct Closed;
+    #[async_trait]
+    impl Tool for Closed {
+        fn name(&self) -> &str {
+            "closed"
+        }
+        fn definition(&self, _ctx: &DefinitionContext) -> crate::tool::ToolDefinition {
+            crate::tool::ToolDefinition::new(
+                "closed",
+                "Closed tool",
+                json!({
+                    "type": "object",
+                    "properties": { "command": { "type": "string" }, "workdir": { "type": "string" } },
+                    "required": ["command"],
+                }),
+            )
+        }
+        async fn execute(&self, input: Value, _ctx: ToolContext) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::text(input.to_string()))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = context(dir.path(), Arc::new(MockHost::default()));
+    ctx.codemode = true;
+    let failure = run(&Closed, json!({ "workdir": 1 }), ctx.clone()).await.unwrap_err();
+    assert!(failure.message.contains("\n\nExpected input: { command: string; workdir?: string }\n\nArguments provided:\n"), "{}", failure.message);
+    // A direct call's tool definition already shows the model the schema.
+    ctx.codemode = false;
+    let failure = run(&Closed, json!({ "workdir": 1 }), ctx).await.unwrap_err();
+    assert!(!failure.message.contains("Expected input:"), "{}", failure.message);
+}
+
+// tool-question.test.ts (2.6.4, #69434) "anchors question form metadata to the execute call ID inside Code Mode".
+#[tokio::test]
+async fn question_form_anchors_to_the_execute_call_inside_code_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(MockHost::default());
+    let mut ctx = context(dir.path(), host.clone());
+    let mut answer = oc_schema::Metadata::new();
+    answer.insert("q0".into(), json!("Red"));
+    let input = json!({"questions": [{"question": "Color?", "header": "Color", "options": [{"label": "Red", "description": "r"}]}]});
+    // A call made through `tool.call` from a direct tool keeps its own ID.
+    for (codemode, parent, anchor) in [(false, None, "call_1"), (true, Some("call-ex-q"), "call-ex-q"), (false, Some("call_outer"), "call_1")] {
+        ctx.codemode = codemode;
+        ctx.parent_call_id = parent.map(Into::into);
+        *host.form.lock() = Some(FormResponse::Answered(answer.clone()));
+        run(&tools::question::QuestionTool, input.clone(), ctx.clone()).await.unwrap();
+        let request = host.forms.lock().pop().unwrap();
+        assert_eq!(request.metadata.get("tool"), Some(&json!({ "messageID": ctx.message_id, "id": anchor })));
+    }
 }

@@ -74,6 +74,16 @@ pub struct ExtensionInvocation {
     pub args: Vec<HostValue>,
 }
 
+/// A tool resolved outside the visible tree (`Unlisted`, 2.6.4 #69434): left out of the catalog, `search()` and
+/// `Object.keys(tools)`, and called by the canonical dotted path the program wrote.
+#[derive(Clone, Debug)]
+pub struct Unlisted {
+    pub tool: crate::tool_runtime::ToolDef,
+    /// When false, a call fails as one to an unknown path would, before its input is decoded, it is counted against
+    /// the tool-call limit, or any hook runs.
+    pub offered: bool,
+}
+
 /// The embedding application: executes tools and observes every call the program makes into the host.
 ///
 /// Futures returned here run on the caller's tokio runtime context (they are polled from the interpreter thread,
@@ -94,6 +104,12 @@ pub trait Host: Send + Sync + 'static {
     /// host can find the call's progress row again. Default: [`Host::call_keyed`].
     fn call_invocation(&self, call: &ToolInvocation) -> BoxFuture<'static, Result<Option<Json>, ToolCallError>> {
         self.call_keyed(call.key.as_deref(), &call.name, call.input.clone())
+    }
+
+    /// A tool outside the visible tree at the canonical dotted `path`, which a call reaches when no listed tool has that
+    /// path (the `unlisted` resolver). Default: none.
+    fn unlisted(&self, _path: &str) -> Option<Unlisted> {
+        None
     }
 
     /// Validates/decodes a tool input before the call is admitted. An `Err(message)` becomes

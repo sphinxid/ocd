@@ -120,6 +120,7 @@ fn registry(seen: &Seen) -> Registry {
     registry.add(tool("constant", true, Some(json!({ "text": "renamed" })))).unwrap();
     registry.add(tool("plain", true, None)).unwrap();
     registry.add(tool("direct", false, None)).unwrap();
+    registry.add(tool("denied", false, None)).unwrap();
     registry
 }
 
@@ -132,12 +133,15 @@ async fn output(snapshot: &oc_tools::Snapshot, code: &str, hooks: Arc<Rename>) -
 #[tokio::test]
 async fn a_hook_can_rename_a_call_inside_a_program_to_another_of_its_tools() {
     let seen = Seen::default();
-    let snapshot = registry(&seen).snapshot(&[]);
+    let denied = oc_schema::PermissionRule { action: "denied".into(), resource: "*".into(), effect: oc_schema::Effect::Deny };
+    let snapshot = registry(&seen).snapshot(&[denied]);
     let hooks = Arc::new(Rename::default());
     assert_eq!(output(&snapshot, r#"return await tools.echo({ text: "constant" })"#, hooks.clone()).await, r#"{"text":"renamed"}"#);
     assert!(hooks.after.lock().unwrap().contains(&"constant".to_string()));
-    // A program can only reach its own tools, however the call is renamed.
-    for name in ["direct", "missing"] {
+    // 2.6.4 (#69434): a direct tool the request offers is reachable too.
+    assert_eq!(output(&snapshot, r#"return await tools.echo({ text: "direct" })"#, hooks.clone()).await, "direct");
+    // A program can only reach tools offered by the request, however the call is renamed.
+    for name in ["denied", "missing"] {
         assert_eq!(
             output(&snapshot, &format!(r#"try {{ await tools.echo({{ text: "{name}" }}) }} catch (e) {{ return e.message }}"#), hooks.clone()).await,
             format!("Tool is not available for this request: {name}")
@@ -169,6 +173,24 @@ async fn a_check_renames_among_its_own_tools() {
     assert_eq!(run(only(&["echo"])).await["ok"], json!(false));
     let renamed = run(only(&["echo", "constant"])).await;
     assert_eq!((renamed["ok"].clone(), renamed["value"].clone()), (json!(true), json!({ "text": "renamed" })));
+}
+
+// 2.6.4 (#70429): an automation's code gets the `sessionID` global too, over any binding of that name.
+#[tokio::test]
+async fn a_check_binds_the_session_id() {
+    let seen = Seen::default();
+    let snapshot = registry(&seen).snapshot(&[]);
+    let result = codemode::check(
+        &snapshot,
+        "return [sessionID, state]",
+        vec![("state".into(), json!(1)), ("sessionID".into(), json!("other"))],
+        Default::default(),
+        context(),
+        Arc::new(Rename::default()),
+    )
+    .await
+    .to_json();
+    assert_eq!((result["ok"].clone(), result["value"].clone()), (json!(true), json!(["ses_231", 1])));
 }
 
 // tool-registry.test.ts "a call renamed inside a Code Mode program returns the renamed tool's structured output"

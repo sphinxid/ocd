@@ -2990,6 +2990,7 @@ dependencies = [
  "indexmap",
  "libc",
  "mime_guess",
+ "oc-codemode",
  "oc-machine",
  "oc-persistent-pty",
  "oc-schema",
