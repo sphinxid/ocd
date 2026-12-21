@@ -691,3 +691,37 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   (`openai.persistent-mode`), which neither main nor S8 has. The step hook they need is now in place (S8 or a
   follow-up).     - The `wait` tool's subagent wording (`waitOffered`) and `subagent_join`'s texts (S18).     - Idle
   compaction's anchor and window (S20).
+- **S4** (done): config, instructions and project. The server's temporary directory is its own instruction source
+  (`core/temp-dir`) after the environment block, removed (with 2.6.4's notice) while the session's cwd is on another
+  machine (#72317); an agent switch no longer says the agent "no longer applies" when it is still selected (#69617);
+  the `question` tool has 2.6.4's description, the system prompt adds the guidance to use it whenever it is offered
+  (all family prompts, trinity's text as upstream's), and plan mode says to use it for decisions (#71301). Stats clamp
+  negative token counters and treat an empty `project` filter as none (CLI too); root sessions whose `path` is null
+  (rows migrated before paths) are listed under the project root (#70892 #70891 #70887 #71304). Managed config: on
+  Windows the `HKLM\SOFTWARE\Policies\opencode` `Config` string value (64-bit view, read with advapi32 like the Bun
+  build; the Node `reg.exe` path isn't ported) is one more managed document after the managed directory and
+  preferences, with `{env:}`/`{file:}` substitution against the managed directory; a nested git worktree's own plugin
+  (file, folder or package that would load) hides the canonical checkout's copy under the same project-relative path
+  (#71382, left by S15; eligibility is approximated from the package's `exports`/entry files since ocd resolves
+  plugins at load, not at scan). Console workspace config also carries `model` (only for its own providers),
+  `default_agent`, `compaction`, `tool_output`, `media`, `warming` and `agents` (remote fields only, no `request`,
+  `allow` rules dropped), each key it gets wrong dropped on its own; compaction and media layer below user and project
+  config (#69529 #71263 #71019 #71372 #71223 #71268). Project icons are 2.6.4's (#69569): a bounded breadth-first walk
+  (depth 4, 400 directories, 8,000 entries) plus fixed probes (`build/icon.*`, `ios/App/Assets.xcassets`,
+  `resources/windows`), ranked app icons first then depth, tier, repo name; Icon Composer bundles composited into one
+  SVG (fills, gradients, masks, positions, specializations, no `rx`), `.icns` PNG chunks, Windows nearest-128 sets;
+  rasters over the 64 KB budget downsampled (128/96/64/48, transparency kept); the canonical checkout first and the
+  active worktree as fallback; a stored icon kept on any incomplete walk, unreadable directory or missing resizer and
+  cleared only on a complete one; `refreshStale` once per discovery version (KV `project.icon.discovery_version`) at
+  server start, newest-active first, skipping `scratch-` projects; one refresh at a time per project. Watchers: a
+  config watch whose directory is gone is dropped on reload, and a replaced root (new directory identity) is rewatched
+  (#72721 #72755; skill watcher resets don't apply, ocd rescans skills per request). Side by side: the new
+  `project264` group is 2 of 2 identical against the 2.6.4 binary (six fixture projects' icons byte for byte, an icon
+  cleared once deleted, the temporary-directory block, the `question` guidance, tool description and plan wording).
+  Left: `CLAUDE_CODE_AUTO_COMPACT_WINDOW` removal from the local agent CLI's isolation env (S10;
+  `CLAUDE_CODE_DISABLE_ARTIFACT=1` added here); scratch projects (`Project.scratch`, `visibleProject` in
+  list/update/sweep) are S20's (`no_project`); CLI config last-good (#70336) is S17's; identity rows are S9's. Fenced
+  suite (on a machine shared with other batches, load up to 98): 4,849 passed, 14 ignored, 3 failed in timing-bound
+  tests that pass alone (`local_providers`' announcement test, the TUI frame-cost perf test, `ocd` `e2e`
+  `run_stopped_by_a_signal_cancels_and_exits_at_once`; oc-core `e2e` `prompt_runs_tool_then_answers` also timed out
+  once in a rerun at load 57 and passes alone).
