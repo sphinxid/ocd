@@ -757,3 +757,36 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   `stops_the_stream_without_a_wake`, subagent_report `subagent_reports`, oc-tui
   `perf_frame_cost_independent_of_transcript_length`), each passing alone; the 7200 s fence ran out in oc-tui's lib
   tests, so the binaries it hadn't reached were run directly from the same build (all pass).
+- **S6** (done): media. **Audio input:** OpenAI Responses sends inline audio as `input_audio` (#70188), Chat
+  Completions as `input_audio` with its format name (Alibaba's as a data URL; audio hoisted out of a tool result keeps
+  its label), Mistral as base64 and Meta's Responses route as its own audio part (#70699); core's media filter now
+  lets the read tool's audio reach `responses` routes (video still only Gemini and Interactions), Muse models get
+  tool-result audio and video in a following user message (#70234), Cohere keeps tool-result images, and a malformed
+  Responses `image_generation_call` result is an invalid-output error (#70192). **Queued image jobs:** `ImageProtocol`
+  gains an optional job (start, status path, result, cancel); `image::generate_with` polls a queued route at once and
+  then every 5 s for up to 10 minutes ("Generation <id> did not finish within 10m"), cancels it best-effort (5 s,
+  errors ignored) only when the caller drops it while running (#70298), and counts its requests so core's one-shot
+  retry resubmits only an attempt that made one request (#70299: a paid job that started is never submitted twice).
+  The Interactions decoding is shared by images and video (`interactions_job`, #70225). **New entrypoints:** Google
+  image models on the Interactions API, `google/interactions-images` and `google-vertex/interactions-images` (#69944,
+  #70068: `response_format` with `0.5K` as `512`, `background`/`store`, `base_image` and mask annotations, one image
+  per request, the `model_output` steps' images, thinking counted in the output tokens, `minimal`/`high` thinking
+  variants, withheld/failed/text-only errors, a Files API URI downloaded with the route's key); DeepInfra images
+  (`deepinfra/images`, #69444: the `/openai` base path, one edit image in an `image` field); Meta Muse Video 2
+  (`meta/videos`, #71956: start frame first among the reference images, no end frame or silent video, the video from
+  `/videos/{id}/content`, metered seconds and cost, 30-day retention). **Fixes:** xAI video queue position and steps
+  as progress and cancel by `DELETE` (#71338); `imagine:content-moderated` and MiniMax's "contains sensitive content"
+  are content-policy refusals, and core fails a video job whose status read fails for any non-retryable reason but a
+  timeout (#69488); a Gemini Omni video at a Files API URI is downloaded with the API key and sent back as a URI
+  (#69887); OpenRouter keeps a job whose start status is new (#70194's video half); MiniMax `expired`; Gemini blocked
+  prompts and declined images and xAI moderated images named (some withheld: the rest with a warning, shown as
+  `Note:` lines) (#69491); a finished video's download is retried only for transient failures; URL download headers
+  never follow a redirect to another origin; Z.ai accepts `n: 1`. Side by side: the new `media264` group is 4 of 4
+  identical against 2.6.4 (Interactions images, DeepInfra, Meta video, Responses audio). Left: Gemini media usage
+  (#70200), AssemblyAI's unknown start status (#70194's other half) and prepared uploads' body and query (#70187) for
+  S7; library-only and not ported: `video_read`, Bedrock Converse audio and video (#70731, #70723).   Workspace suite
+  (fenced, load up to about 94): 4,848 passed, 5 failed and 13 ignored (the 7,200 s fence ran out   in oc-tui after an
+  hour of building, so oc-tui, oc-tunnel, oc-util and ocd ran as a second command); alone,   `local_providers`'
+  announcement test, the TUI frame-cost perf test and the two ACP child-follow tests pass, and   `e2e`'s
+  `run_stopped_by_a_signal_cancels_and_exits_at_once` (the background-shell case, untouched here) failed   again at a
+  load of 94.   After rebasing onto S15: the core image and video generation tests pass (8 of 8).
