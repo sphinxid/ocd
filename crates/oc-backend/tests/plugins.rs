@@ -686,7 +686,7 @@ async fn no_sidecar_without_plugins() {
     assert!(!s.h.app.plugins.host().is_some_and(|h| h.is_running()));
     let list = s.h.get("/api/plugin").await.json();
     let ids: Vec<&str> = list["data"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
-    assert_eq!(ids.len(), 115); // 2.6.4 adds the second context-caps plugin, Perplexity web search, Kong, gateway discovery, the cross-session tools, `wait`, Portkey and Bifrost.
+    assert_eq!(ids.len(), 117); // 2.6.4 adds the second context-caps plugin, Persistent reminders, the Kimi prompt, Perplexity web search, Kong, gateway discovery, the cross-session tools, `wait`, Portkey and Bifrost.
     assert!(!ids.contains(&"opencode.browser"));
     // The browser deny is gone with its plugin.
     let agents = s.h.get("/api/agent").await.json();

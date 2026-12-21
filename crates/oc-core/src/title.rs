@@ -168,9 +168,11 @@ impl Engine {
             provider_id: m.provider_id.clone(),
             variant: m.variant.clone(),
         });
+        // Never use persistent reasoning just to generate a session title (2.6.4, #70452).
         let session_model = session
             .model
             .clone()
+            .map(|m| if m.variant.as_deref() == Some("persistent") { oc_schema::types::ModelRef { variant: None, ..m } } else { m })
             .or_else(|| agents.select(session.agent.as_deref()).and_then(|a| crate::runner::agent_model(&catalog, a)));
         let primary = self
             .models

@@ -37,7 +37,7 @@ use crate::location::Location;
 
 /// Built-in (internal) plugin ids in activation order (`core/src/plugin/internal.ts` `pre`, the
 /// provider and web-search plugins, `post`), as `plugin.list` reports them.
-pub const BUILTIN_PLUGINS: [&str; 116] = [
+pub const BUILTIN_PLUGINS: [&str; 118] = [
     "opencode.tool.input.repair",
     "opencode.config.worktree",
     "opencode.config.mcp",
@@ -82,6 +82,8 @@ pub const BUILTIN_PLUGINS: [&str; 116] = [
     "opencode.provider.opencode",
     "opencode.provider.snowflake.cortex",
     "opencode.provider.openai",
+    // 2.6.4: Persistent mode's deadline and time reminders.
+    "opencode.provider.openai.persistent-reminders",
     "opencode.provider.openai-context-caps",
     "opencode.provider.openrouter",
     "opencode.provider.poe",
@@ -106,6 +108,8 @@ pub const BUILTIN_PLUGINS: [&str; 116] = [
     "opencode.prompt.anthropic",
     "opencode.prompt.arcee",
     "opencode.prompt.meta",
+    // 2.6.4: appends Kimi's prompt for Kimi models.
+    "opencode.prompt.kimi",
     "opencode.prompt.verbosity",
     "opencode.prompt.identity",
     "opencode.tool.edit",
@@ -180,7 +184,7 @@ pub const BUILTIN_PLUGINS: [&str; 116] = [
 ];
 
 /// Index of the first `post` internal plugin in [`BUILTIN_PLUGINS`].
-const POST_START: usize = 94;
+const POST_START: usize = 96;
 
 /// The ocd-native internal plugins in upstream order.
 pub fn internal_plugins() -> InternalPlugins {

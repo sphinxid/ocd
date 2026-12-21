@@ -375,8 +375,10 @@ Selection (matching on the **catalog id** `model.id`, lowercased, substring):
 | `opencode.prompt.anthropic` | id contains `claude` | `plugin/system-prompt/anthropic.txt` | append |
 | `opencode.prompt.arcee` | id contains `trinity` | `plugin/system-prompt/trinity.txt` | override |
 | `opencode.prompt.meta` | id contains `muse` | `plugin/system-prompt/meta.txt` | append (2.4.3; it overrode before) |
+| `opencode.prompt.kimi` | the catalog family starts with `kimi`; without a family, `"<id> <name>"` contains `kimi` | `plugin/system-prompt/kimi.txt` | append (2.6.4, #70123) |
 
-2.4.3 dropped the Kimi prompt and its `opencode.prompt.kimi` plugin. Because hooks are sequential, later overrides
+2.4.3 dropped the Kimi prompt and its `opencode.prompt.kimi` plugin; 2.6.4 brought it back as a short appended note
+on delegation, matched by family first. Because hooks are sequential, later overrides
 win (e.g. an id containing both `gpt` and `trinity` ends with trinity.txt; `claude` + `gpt` → gpt text + `\n\n` +
 anthropic text). Only `gpt.txt`, `gpt-astra.txt` and `gpt-6.2.txt` contain
 `${OPENCODE_TOOL_GUIDANCE}`. All other models use `system.txt` unchanged.

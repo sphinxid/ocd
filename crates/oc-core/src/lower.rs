@@ -434,9 +434,11 @@ fn assistant(m: &Assistant, model: &ModelRef, key: &str, credential: Option<&str
     out
 }
 
-fn variant_effort(v: &Option<String>) -> Option<Option<String>> {
+fn variant_effort(v: &Option<String>, provider: &str) -> Option<Option<String>> {
     match v.as_deref() {
         None | Some("default") => Some(None),
+        // OpenAI's Persistent mode runs with reasoning effort off (2.6.4, #70452).
+        Some("persistent") if provider == oc_ai::catalog::openai::PROVIDER_ID => Some(Some("disabled".into())),
         Some(v) if oc_ai::types::REASONING_EFFORTS.contains(&v) => Some(Some(v.to_string())),
         _ => None,
     }
@@ -469,7 +471,7 @@ fn to_llm_message_with(
             if !same(to) || !same(previous) {
                 return vec![];
             }
-            match (variant_effort(&to.variant), variant_effort(&previous.variant)) {
+            match (variant_effort(&to.variant, &model.provider_id), variant_effort(&previous.variant, &model.provider_id)) {
                 (Some(t), Some(f)) => vec![Message::effort(t, f)],
                 _ => vec![],
             }

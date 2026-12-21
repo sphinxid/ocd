@@ -110,6 +110,11 @@ pub async fn shape(
     let mut shaped = Shaped::default();
     let hook = kind.hook();
     omit_openai_output_limit(plugins, key, kind, model, req);
+    // The Persistent reminders plugin's `context` / `compaction` / `generate` hooks (2.6.4): its hidden reminders go
+    // out as system text, whichever model the session now runs.
+    if kind != Kind::Title && plugins.builtin_enabled(key, crate::openai_persistent::PLUGIN_ID) {
+        crate::openai_persistent::as_developer(&mut req.messages);
+    }
     // The Claude Agent plugin's `context` / `generate` / `compaction` hooks (a provider plugin).
     if claude_agent_applies(plugins, key, &model.provider_id) {
         let entries = plugins.entries(key).unwrap_or_default();
@@ -813,8 +818,9 @@ mod tests {
     /// replaces the default prompt or is appended to it, has the line replaced once.
     #[test]
     fn applies_after_every_model_family_prompt() {
-        for model in ["gpt-5", "gpt-6.2", "gpt-astra", "claude-sonnet", "muse-1"] {
-            let base = crate::prompt::optimize(crate::prompt::render(crate::prompt::SYSTEM, &["execute"]), model, &["execute"]);
+        for model in ["gpt-5", "gpt-6.2", "gpt-astra", "claude-sonnet", "muse-1", "kimi-k2"] {
+            let identity = crate::prompt::ModelIdentity { id: model, name: model, provider_id: "test", family: None };
+            let base = crate::prompt::optimize(crate::prompt::render(crate::prompt::SYSTEM, &["execute"]), &identity, &["execute"]);
             let mut system = vec![SystemPart::text(base.clone())];
             replace_codemode_parallel(&mut system);
             assert!(system[0].text.contains(CODEMODE_PARALLEL_LINE), "{model}");

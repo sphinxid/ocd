@@ -58,7 +58,12 @@ pub struct Sessions {
     pub version: String,
     /// Title generations in flight per session, each marked once a rename commits meanwhile (#68122).
     renames: std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<String, Vec<std::sync::Weak<std::sync::atomic::AtomicBool>>>>>,
+    /// The built-in `session.prompt` hook that needs the engine (set when it installs), run as a prompt is prepared.
+    prepare: std::sync::Arc<std::sync::OnceLock<PromptHook>>,
 }
+
+/// A built-in `session.prompt` hook: called with the session's ID before the prompt is admitted.
+pub type PromptHook = std::sync::Arc<dyn Fn(String) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
 
 /// A title generation's watch on its session's renames ([`Sessions::watch_renames`]).
 pub struct RenameWatch(std::sync::Arc<std::sync::atomic::AtomicBool>);
@@ -92,7 +97,12 @@ pub fn relative(base: &Path, target: &Path) -> String {
 
 impl Sessions {
     pub fn new(bus: Bus, version: impl Into<String>) -> Self {
-        Sessions { bus, locks: Locks::default(), version: version.into(), renames: Default::default() }
+        Sessions { bus, locks: Locks::default(), version: version.into(), renames: Default::default(), prepare: Default::default() }
+    }
+
+    /// Installs the built-in `session.prompt` hook that needs the engine (once).
+    pub fn set_prompt_hook(&self, hook: PromptHook) {
+        let _ = self.prepare.set(hook);
     }
 
     pub fn get(&self, id: &str) -> Result<SessionInfo, SessionError> {
@@ -224,6 +234,11 @@ impl Sessions {
         let id = input.id.clone().unwrap_or_else(oc_schema::id::message);
         if let Some(existing) = self.reconcile(session_id, &id, "user")? {
             return Ok(existing);
+        }
+        // `SessionPrompt.prepare`: a new prompt runs the `prompt` hooks before a staged revert commits and it is
+        // admitted (the OpenAI plugin syncs Persistent mode there, so the prompt's first step sees it).
+        if let Some(hook) = self.prepare.get() {
+            hook(session_id.to_string()).await;
         }
         self.commit_revert(&session)?;
         let mut payload = Map::new();

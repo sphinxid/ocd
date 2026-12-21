@@ -400,9 +400,11 @@ async fn moves_only_token_sharing_credentials_to_the_new_method_id_and_caches_th
 #[test]
 fn registers_the_context_caps_plugin_after_the_openai_plugin() {
     let ids = oc_core::plugins::BUILTIN_PLUGINS;
-    assert_eq!(ids.len(), 116);
+    assert_eq!(ids.len(), 118);
     let openai = ids.iter().position(|id| *id == "opencode.provider.openai").unwrap();
-    assert_eq!(ids[openai + 1], "opencode.provider.openai-context-caps");
+    // 2.6.4: Persistent mode's reminders come between them.
+    assert_eq!(ids[openai + 1], "opencode.provider.openai.persistent-reminders");
+    assert_eq!(ids[openai + 2], "opencode.provider.openai-context-caps");
     assert!(ids.iter().position(|id| *id == "opencode.provider.chatgpt").unwrap() < openai);
     // 2.6.4: the Claude caps run after every other provider plugin but the local agent CLI group's.
     let claude_caps = ids.iter().position(|id| *id == "opencode.provider.claude-context-caps").unwrap();

@@ -10,6 +10,7 @@ const GPT_6_2: &str = include_str!("../../../assets/prompt/system/gpt-6.2.txt");
 const META: &str = include_str!("../../../assets/prompt/system/meta.txt");
 const TRINITY: &str = include_str!("../../../assets/prompt/system/trinity.txt");
 const ANTHROPIC: &str = include_str!("../../../assets/prompt/system/anthropic.txt");
+const KIMI: &str = include_str!("../../../assets/prompt/system/kimi.txt");
 
 /// Model ids that take the GPT-6.2 prompt (`GPT_6_2` in `plugin/optimize.ts`), matched anywhere in the id.
 const GPT_6_2_IDS: &[&str] = &["gpt-6.2", "gpt-6-2", "gpt-62", "gpt-latest", "gpt-sol-latest", "gpt-astra-latest", "gpt-terra-latest"];
@@ -38,6 +39,8 @@ pub struct ModelIdentity<'a> {
     pub id: &'a str,
     pub name: &'a str,
     pub provider_id: &'a str,
+    /// The catalog's model family (`Model.Info.family`), when it has one.
+    pub family: Option<&'a str>,
 }
 
 impl<'a> ModelIdentity<'a> {
@@ -46,7 +49,8 @@ impl<'a> ModelIdentity<'a> {
     /// picked.
     pub fn of(model: &'a oc_ai::catalog::types::ModelInfo) -> Self {
         let name = if model.enabled { model.name.as_str() } else { model.id.as_str() };
-        ModelIdentity { id: &model.id, name, provider_id: &model.provider_id }
+        let family = if model.enabled { model.family.as_deref() } else { None };
+        ModelIdentity { id: &model.id, name, provider_id: &model.provider_id, family }
     }
 }
 
@@ -83,9 +87,20 @@ pub fn identity_text(name: &str, provider_id: &str, model_id: &str) -> String {
     format!("# Your Model\n- Name: {name}\n- Provider ID: {provider_id}\n- Model ID: {model_id}")
 }
 
-/// `OptimizePlugin.apply` (2.4.6, #68429): the model-family hooks applied to `base` for the model `model_id`.
-pub fn optimize(base: String, model_id: &str, tools: &[&str]) -> String {
-    family(base, tools, &ModelIdentity { id: model_id, name: model_id, provider_id: "" })
+/// `OptimizePlugin.apply` (2.4.6, #68429): the model-family hooks applied to `base` for `model` (its id, name and
+/// family).
+pub fn optimize(base: String, model: &ModelIdentity, tools: &[&str]) -> String {
+    family(base, tools, model)
+}
+
+/// `opencode.prompt.kimi` (2.6.4, #70123): models.dev families are kimi, kimi-code, kimi-pro and kimi-free. Some Kimi
+/// ids (k3, k3.1-pro, nw-large) carry no "kimi", while a model outside the family can (kimiko). A catalogued model is
+/// decided by its family alone; the id or name only covers models without one, such as custom providers.
+fn is_kimi(model: &ModelIdentity) -> bool {
+    match model.family.map(str::to_lowercase).filter(|family| !family.is_empty()) {
+        Some(family) => family.starts_with("kimi"),
+        None => format!("{} {}", model.id, model.name).to_lowercase().contains("kimi"),
+    }
 }
 
 /// The model-family hooks (`OptimizePlugin`): each matching family's template overrides or is appended to `base`.
@@ -100,11 +115,12 @@ fn family(mut base: String, tools: &[&str], model: &ModelIdentity) -> String {
     } else {
         GPT
     };
-    let hooks: [(bool, &str, bool); 4] = [
+    let hooks: [(bool, &str, bool); 5] = [
         (gpt_6_2 || id.contains("gpt"), gpt, false),
         (id.contains("claude"), ANTHROPIC, true),
         (id.contains("trinity"), TRINITY, false),
         (id.contains("muse"), META, true),
+        (is_kimi(model), KIMI, true),
     ];
     for (matched, template, append) in hooks {
         if !matched {
@@ -919,7 +935,7 @@ mod tests {
         // optimize.test.ts (2.6.4) "gates question guidance on question tool availability across override and append
         // prompts", for the family prompts ocd has.
         for id in ["gpt-5", "gpt-6.2-sol", "gpt-6-astra", "trinity", "claude-sonnet-4", "meta/muse-spark-1.1", "muse-ember-1.1"] {
-            let m = ModelIdentity { id, name: id, provider_id: "test" };
+            let m = ModelIdentity { id, name: id, provider_id: "test", family: None };
             let with = system_parts(None, &["execute", "question"], &m, "");
             assert!(with[0].contains("use the `question` tool instead of asking in plain text"), "{id}");
             assert!(!with[0].contains("${OPENCODE_TOOL_GUIDANCE}"), "{id}");
@@ -931,7 +947,7 @@ mod tests {
 
     #[test]
     fn family_prompts() {
-        let m = ModelIdentity { id: "claude-sonnet", name: "Claude", provider_id: "anthropic" };
+        let m = ModelIdentity { id: "claude-sonnet", name: "Claude", provider_id: "anthropic", family: None };
         let parts = system_parts(None, &["shell", "edit", "execute"], &m, "");
         assert_eq!(parts.len(), 3);
         assert!(parts[0].ends_with(&format!("\n\n{ANTHROPIC}")));
@@ -947,24 +963,63 @@ mod tests {
     /// family prompt rewrites the caller's system text only when the agent has none.
     #[test]
     fn stateless_system() {
-        let mock = ModelIdentity { id: "m1", name: "Mock One", provider_id: "mock" };
+        let mock = ModelIdentity { id: "m1", name: "Mock One", provider_id: "mock", family: None };
         let identity = "# Your Model\n- Name: Mock One\n- Provider ID: mock\n- Model ID: m1";
         assert_eq!(stateless_parts(Some("Be brief."), false, &["respond"], &mock), ["Be brief.", identity]);
         assert_eq!(stateless_parts(None, false, &[], &mock), [identity]);
-        let claude = ModelIdentity { id: "claude-sonnet", name: "Claude", provider_id: "anthropic" };
+        let claude = ModelIdentity { id: "claude-sonnet", name: "Claude", provider_id: "anthropic", family: None };
         let parts = stateless_parts(Some("Be brief."), false, &[], &claude);
         assert_eq!(parts[0], format!("Be brief.\n\n{}", render(ANTHROPIC, &[])));
         assert_eq!(stateless_parts(Some("Be brief."), true, &[], &claude)[0], "Be brief.");
         assert_eq!(stateless_parts(None, false, &[], &claude).len(), 1);
     }
 
+    /// optimize.test.ts "matches Kimi by models.dev family and falls back to the id only without one" (2.6.4, #70123).
+    #[test]
+    fn matches_kimi_by_family_then_by_id_or_name() {
+        let tools: &[&str] = &[];
+        let fallback = render(SYSTEM, tools);
+        // id, family, display name, and whether the model is Kimi
+        let cases: &[(&str, Option<&str>, Option<&str>, bool)] = &[
+            ("k3.1-pro", Some("kimi-pro"), None, true),
+            ("nw-large", Some("kimi-pro"), None, true),
+            ("kimi-latest", None, None, true),
+            ("kimi-k2", None, None, true),
+            ("custom-deployment", None, Some("Kimi Latest"), true),
+            ("qwen/qwen3.8-27b-kimiko", Some("qwen"), None, false),
+            ("orca/orcacyber-k3.1-pro", None, None, false),
+            ("krea/k3-edit", None, None, false),
+            ("gpt-5", Some("gpt"), None, false),
+        ];
+        for (id, family, name, kimi) in cases {
+            let m = ModelIdentity { id, name: name.unwrap_or(id), provider_id: "test", family: *family };
+            let text = system_parts(None, tools, &m, "").remove(0);
+            let appended = text.starts_with(&fallback) && text.len() > fallback.len();
+            if *id == "gpt-5" {
+                assert!(!text.contains(KIMI.trim_end()), "{id}");
+            } else {
+                assert!(text.starts_with(&fallback), "{id}");
+                assert_eq!(appended, *kimi, "{id}");
+            }
+        }
+        assert_eq!(
+            system_parts(None, tools, &ModelIdentity { id: "kimi-k2", name: "kimi-k2", provider_id: "test", family: None }, "")[0],
+            format!("{fallback}\n\n{}", render(KIMI, tools))
+        );
+    }
+
     /// optimize.test.ts "selects model-lab prompts through session context hooks" and "appends the Meta prompt for
-    /// Muse model IDs" (2.4.3: the GPT-6.2 prompt, no Kimi prompt, Meta's appended).
+    /// Muse model IDs" (2.4.3: the GPT-6.2 prompt, Meta's appended; 2.6.4: Kimi's appended).
     #[test]
     fn selects_model_lab_prompts() {
         let tools: &[&str] = &[];
         let base = |id: &str| {
-            let m = ModelIdentity { id, name: "Some Model", provider_id: "test" };
+            let family = match id {
+                "k3.1-pro" => Some("kimi-pro"),
+                "qwen/qwen3.8-27b-kimiko" => Some("qwen"),
+                _ => None,
+            };
+            let m = ModelIdentity { id, name: "Some Model", provider_id: "test", family };
             system_parts(None, tools, &m, "").remove(0)
         };
         let fallback = render(SYSTEM, tools);
@@ -988,7 +1043,11 @@ mod tests {
             ("gpt-7", render(GPT, tools)),
             ("gemini-2.5-pro", fallback.clone()),
             ("claude-sonnet-4", format!("{fallback}\n\n{}", render(ANTHROPIC, tools))),
-            ("kimi-k2", fallback.clone()),
+            // 2.6.4 (#70123): Kimi's prompt is appended, by family, else by id.
+            ("kimi-k2", format!("{fallback}\n\n{}", render(KIMI, tools))),
+            ("k3.1-pro", format!("{fallback}\n\n{}", render(KIMI, tools))),
+            ("qwen/qwen3.8-27b-kimiko", fallback.clone()),
+            ("orca/orcacyber-k3.1-pro", fallback.clone()),
             ("trinity", render(TRINITY, tools)),
             ("meta/muse-spark-1.1", format!("{fallback}\n\n{}", render(META, tools))),
             ("muse-ember-1.0", format!("{fallback}\n\n{}", render(META, tools))),

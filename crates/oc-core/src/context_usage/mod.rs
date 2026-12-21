@@ -264,6 +264,8 @@ pub struct Environment {
     pub live: Option<LiveSelection>,
     /// The model's catalog entry `(name, context, input)`, when the location is live and lists it.
     pub model: Option<(String, i64, Option<i64>)>,
+    /// The model's catalog family, when the location lists it and it has one.
+    pub family: Option<String>,
     pub buffer: Option<oc_config::schema::CompactionBuffer>,
 }
 
@@ -659,7 +661,12 @@ fn resolve_prompt(loaded: &Loaded, env: &Environment, keep: bool) -> ResolvedPro
     let raw_base = agent_system.clone().unwrap_or_else(|| crate::prompt::render(crate::prompt::SYSTEM, &names));
     let agent_prompt = agent_system.as_deref().is_some_and(|s| !s.is_empty());
     let base_text = match model {
-        Some(model) if !agent_prompt => crate::prompt::optimize(raw_base.clone(), &model.id, &names),
+        Some(model) if !agent_prompt => {
+            // `{id, name: modelName, family: info?.family}`.
+            let name = model_name.clone().unwrap_or_else(|| model.id.clone());
+            let identity = crate::prompt::ModelIdentity { id: &model.id, name: &name, provider_id: &model.provider_id, family: env.family.as_deref() };
+            crate::prompt::optimize(raw_base.clone(), &identity, &names)
+        }
         _ => raw_base.clone(),
     };
     let base_src = if agent_prompt {

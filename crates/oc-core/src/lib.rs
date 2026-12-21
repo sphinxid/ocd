@@ -66,6 +66,8 @@ pub mod media_limit;
 pub mod model_transport;
 pub mod models;
 pub mod openai;
+pub mod openai_persistent;
+pub mod instruction_entry;
 pub mod instruction_state;
 pub mod job;
 pub mod instructions;

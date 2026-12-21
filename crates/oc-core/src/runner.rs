@@ -210,6 +210,8 @@ impl Engine {
         let driver: Arc<dyn Driver> = Arc::new(ExecutionDriver { engine: self.clone(), report: self.app.subagent_report.clone() });
         if self.app.coordinator.set(crate::coordinator::Coordinator::new(driver)).is_ok() {
             self.goal_spawn();
+            // The OpenAI plugin keeps Persistent mode's instruction in step with the selected model.
+            self.persistent_spawn();
             // The warming plugin pings through this engine and learns of request ends and deletions from the bus.
             self.app.plugins.warming.set_generator(Arc::new(crate::warming::EngineGenerator(Arc::downgrade(self))));
             self.app.plugins.warming.listen(self.app.bus.subscribe());
@@ -1839,6 +1841,10 @@ impl Engine {
         if self.goal_enabled(&sel.session)
             && let Some((text, metadata)) = self.goal_step(sel).await
         {
+            messages.push(serde_json::json!({ "text": text, "metadata": metadata }));
+        }
+        // `opencode.provider.openai.persistent-reminders` (2.6.4): Persistent mode's deadline and time.
+        for (text, metadata) in self.persistent_step(sel, first) {
             messages.push(serde_json::json!({ "text": text, "metadata": metadata }));
         }
         if self.app.plugins.has_hook(&sel.location.key, "session.experimental.step", None) {

@@ -758,6 +758,7 @@ impl Engine {
             && let Some(info) = catalog.model(&model.provider_id, &model.id)
         {
             env.model = Some((info.name.clone(), info.limit.context, info.limit.input));
+            env.family = info.family.clone();
         }
         env.buffer = oc_core::compaction::Settings::from_entries(&location.entries).buffer;
         // `SessionContext.select` only answers for the location the session is in.
