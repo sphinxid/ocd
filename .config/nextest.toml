@@ -4,3 +4,9 @@
 fail-fast = false
 slow-timeout = { period = "60s", terminate-after = 4 }
 failure-output = "final"
+
+# The Code Mode join test drives an agent through 105 background notice rounds beside its other scenarios (2.6.4's
+# "more than 100 rounds" case); a debug build on Windows needs longer than the default.
+[[profile.ci.overrides]]
+filter = 'binary(codemode_agents_join)'
+slow-timeout = { period = "60s", terminate-after = 15 }
