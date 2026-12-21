@@ -542,6 +542,22 @@ message: a single bad `type` fails both members of the "one or several" union in
 (fixed for every such query, `model.list`'s `types` included). Outside the harness, the 2.1.4 database the storage
 fixture comes from, migrated by the 2.6.4 binary, dumps the same as a fresh one, and ocd matches both.
 
+**2.6.4 TUI experiments (batch S26 of the 2.6.4 catch-up; debug build, 2026-12-21):** TUI changes, so checked in a
+pty with `scripts/tui_capture.py` against the official 2.6.4 binary, 100x30, a seeded session (`hi`, answered with
+`Hello foobar from the mock.`) and `/compact`, the mock answering with a templated summary. `compaction_fold` on:
+the finished compaction folds to `+ Compaction · 1.2K in · 80 out`; Find `foobar` counts it (`Find · 1 of 2`,
+`+ Compaction · 1.2K in · 80 out · 1 match`), opens it for the second match and folds it again for the first;
+"Toggle compaction summary" from the palette opens it; clicks on the line open and close it at the bottom; after a
+Find jump left the transcript short of the viewport a click opens it at the bottom, and with a 40-step summary from
+its start. Every screen is the same in both but for the work directory, durations and one: after Find moves to a
+match at the very bottom, 2.6.4 shows "Jump to latest" (a jump keeps its message even with nothing below) where ocd,
+at the bottom, does not (Find's own behaviour, older than this batch). `terminal-results` on: a turn finishing while
+the terminal is unfocused (`ESC [ O`) and one failing with a 400, focus coming back after each: the OSC 7501 records
+are the same (`working`, `done` with the title, cleared on focus; then `error`), except that 2.6.4 always reports a
+moment of `idle` between `working` and the result where ocd does so only when a frame falls between the session's
+status and its idle time (one of two runs). The compaction line's rules now split an odd remainder with the extra
+column on the left, as Yoga rounds it (also for the unfolded line).
+
 **2.6.4 TUI startup and cache telemetry (batch S16 of the 2.6.4 catch-up; debug build, 2026-12-20):** TUI changes, so
 checked in a pty with `scripts/tui_capture.py` (now with `--arg`, one more TUI argument, repeatable; give it as
 `--arg=--continue`) against the official 2.6.4 binary, 140x34, the mock answering with 20,000 prompt tokens of which
