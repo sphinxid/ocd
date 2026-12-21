@@ -999,3 +999,30 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   execute-description, receipt and image wordings. Side by side: new group `wait264` (catalog, nothing running, a
   background script returned inline, a subagent waited on). Left for later: the `wait` tool's interaction with
   `subagent_join` inside Code Mode (S19), since `wait` is never offered with `subagent_join`.
+- **S21** (done): `session_asset` (#69730), off unless the flag is on in the server's base configuration (a project's
+  config doesn't turn it on), as in a release build. `util/media.ts` ported as `oc_core::asset_media` (the asset
+  extensions and document MIME types, `assetType` by MIME then by name in the host's flavor, `mentionedAssets` with
+  backticks, links, `file://` URLs read as WHATWG does, `~/` given a home, paths rooted at the project or repeating
+  its folder, a folder one part names applying to bare names in the next, never inside a fenced code block,
+  `networkPath`). `core/session/asset.ts` ported as `oc_core::session_asset`: `extract` finds a message's drafts (sent
+  files, path attachments, tool output files, `read` reads, `write` writes, also nested in Code Mode's `toolCalls`,
+  separate part rows too, files a finished reply names, generated media from a completed notice with its `Saved N of
+  M` forms), each placed at `part*1_000_000+item`; rows are keyed `file:<env>:<path>` where the file is there (checked
+  through the session's environment, 10 s per check, a refused candidate tried next) else `sha256:<hex>` of the bytes,
+  linked to the session's `blob_v2` row only when a ref still names it, IDs `<msgID>:<slot>`, times from their
+  message. The index follows only sessions a client has listed: per-session writer with a pending queue drained in
+  order, a gap or a move reindexes, settling events (execution succeeded/failed/interrupted) index the last reply,
+  `synthetic`/`inbox.delivered`/`message.content.updated`/tool and step events index their message, `revert.committed`
+  sweeps rows whose message is gone, rows a staged revert hides publish nothing; messages whose files couldn't be
+  checked keep what was found and are retried by the next list, and by events only after 30 s; a cold environment is
+  retried once ready, home paths after a failed home lookup. `experimental.session.asset` decodes `limit` (a positive
+  integer) and `cursor` (`^\d+\.\d+$`) as 2.6.4 does (the generated decoder read them as strings), then the 503 while
+  off, then 404 `SessionNotFoundError`, then the list (filters by source and message, distinct by key, type, order,
+  keyset cursor, limit 100 by default, counts over the distinct rows before the type filter, `"counts": null` when not
+  asked for, as 2.6.4 writes it). ocd has no remote workspaces, so a session in one lists its media by their bytes and
+  keeps paths found before. Tests: `crates/oc-core/tests/asset_media.rs` (media.test.ts plus `file:` URL cases),
+  `crates/oc-core/tests/session_asset.rs` (the 6 extract and 20 index cases of session-asset(-extract).test.ts on fake
+  sandboxes, plus a committed revert), `crates/oc-backend/tests/session_asset.rs` (the 5 cases of
+  server/test/session-asset.test.ts and the query checks). Side by side: the new `asset264` group is 3 of 3 identical
+  against the 2.6.4 binary (first run: `"counts": null`, fixed), and `foundation264` stays 5 of 5. Still left: S20's
+  `SessionBlob.stage` in `materializeAttachment` (the asset index doesn't need it).
