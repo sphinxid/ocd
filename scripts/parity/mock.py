@@ -74,14 +74,15 @@ def decompress(raw, encoding):
 
 
 MEDIA_PATHS = ("/images/generations", "/images/edits", "/image_generation", ":generateContent", "/systemone",
-               "/decisions", "/ai/run")
+               "/decisions", "/ai/run", "/audio/speech", "/audio/transcriptions", "/tts", "/listen", "/green/")
 
 # A 1x1 PNG, the default image every media endpoint answers with.
 PIXEL = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
 
 
 def is_media(path):
-    """Image and decision APIs (OpenAI Images, MiniMax, Gemini, System One, OpenAI Decisions, Cloudflare Run)."""
+    """Image, decision and audio APIs (OpenAI Images, MiniMax, Gemini, System One, OpenAI Decisions, Cloudflare Run,
+    OpenAI speech and transcriptions, xAI speech, Deepgram)."""
     return any(marker in path.split("?")[0] for marker in MEDIA_PATHS) or "/ai/run/" in path
 
 
