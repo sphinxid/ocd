@@ -529,6 +529,15 @@ struct MockState {
     /// Further integrations, and the location's models.
     extra: Vec<Value>,
     models: Vec<Value>,
+    /// Status checks answered with `IntegrationNotFoundError` before the statuses (2.6.4).
+    missing: usize,
+    /// The attempt's `notice` and when it expires (2.6.4).
+    notice: Option<String>,
+    expires: Option<i64>,
+    /// A status check fails with a server error.
+    broken: bool,
+    /// Accounts the next integration read adds to an integration.
+    added: Vec<(String, Value)>,
 }
 
 type Shared = Arc<Mutex<MockState>>;
@@ -558,6 +567,11 @@ fn route(state: &Shared, method: &str, path: &str, query: &str, body: Value) -> 
             *s.reads.entry("integration".into()).or_default() += 1;
             let mut list = openai(&s);
             list.as_array_mut().unwrap().extend(s.extra.clone());
+            for (id, account) in &s.added {
+                for i in list.as_array_mut().unwrap().iter_mut().filter(|i| i["id"] == id.as_str()) {
+                    i["connections"].as_array_mut().unwrap().push(account.clone());
+                }
+            }
             (200, envelope(list))
         }
         ("GET", ["api", "model"]) => {
@@ -574,8 +588,19 @@ fn route(state: &Shared, method: &str, path: &str, query: &str, body: Value) -> 
             if s.paste {
                 attempt["paste"] = json!(true);
             }
+            if let Some(n) = &s.notice {
+                attempt["notice"] = json!(n);
+            }
+            if let Some(e) = s.expires {
+                attempt["time"]["expires"] = json!(e);
+            }
             (200, envelope(attempt))
         }
+        ("GET", ["api", "integration", _, "connect", "oauth", _]) if s.missing > 0 => {
+            s.missing -= 1;
+            (404, json!({ "_tag": "IntegrationNotFoundError", "integrationID": "device", "message": "Integration not found: device" }))
+        }
+        ("GET", ["api", "integration", _, "connect", "oauth", _]) if s.broken => (500, json!({ "_tag": "InternalError", "message": "Status check failed" })),
         ("GET", ["api", "integration", _, "connect", "oauth", _]) => {
             let next = if s.oauth.len() > 1 { s.oauth.remove(0) } else { s.oauth.first().cloned().unwrap_or(json!({ "status": "pending" })) };
             (200, envelope(next))
@@ -1043,4 +1068,172 @@ async fn an_mcp_sign_in_returns_to_the_server_list() {
     let d = a.dialogs.last_mut().unwrap();
     assert_eq!(d.purpose, "mcp");
     assert_eq!(d.sel().unwrap().selected_value().as_deref(), Some("device"));
+}
+
+// ---- 2.6.4: the local agent CLI under Anthropic, sign-in notices, retry and cancel -------------------------------
+
+fn anthropic_rows(agent_connections: Value) -> Vec<Value> {
+    vec![
+        integration("anthropic", "Anthropic", json!({ "methods": [{ "type": "key", "label": "API key" }] })),
+        integration("claude-agent", "Claude Agent", json!({ "methods": [{ "type": "external", "id": "claude-login", "label": "Claude Agent" }], "connections": agent_connections })),
+    ]
+}
+
+// integration-options.test.ts: "offers Claude Agent's sign-in from Anthropic's row, ahead of the API key"
+#[test]
+fn offers_the_local_agent_cli_sign_in_from_anthropics_row_ahead_of_the_api_key() {
+    let list = anthropic_rows(json!([]));
+    let (anthropic, agent) = (list[0].clone(), list[1].clone());
+    let choices: Vec<(String, String)> = connect_choices(&integration_members(&anthropic, &[agent.clone(), anthropic.clone()]))
+        .iter()
+        .map(|c| (c.integration["id"].as_str().unwrap().to_string(), c.method["type"].as_str().unwrap().to_string()))
+        .collect();
+    assert_eq!(choices, [("claude-agent".to_string(), "external".to_string()), ("anthropic".to_string(), "key".to_string())]);
+    assert_eq!(ids(&integration_options(&list)), ["anthropic"]);
+    // Without Anthropic to list it under, it keeps its own row.
+    assert_eq!(ids(&integration_options(&[agent])), ["claude-agent"]);
+}
+
+// dialog-integration.test.tsx: "lists Claude Agent's account and sign-in under Anthropic"
+#[test]
+fn lists_the_local_agent_cli_account_and_sign_in_under_anthropic() {
+    let mut a = app();
+    let mut list = menu_catalog();
+    list.extend(anthropic_rows(json!([{ "type": "credential", "id": "cred_claude", "label": "Claude Agent", "method": "external" }])));
+    a.store.location_mut("/work/proj").integrations = Some(list);
+    a.open_integrations(false, None, false);
+    let frame = render(&mut a, 100, 30);
+    assert!(frame.iter().any(|l| l.contains("Anthropic")), "{}", frame.join("\n"));
+    assert!(!frame.iter().any(|l| l.contains("Claude Agent") && !l.contains("Anthropic")), "{}", frame.join("\n"));
+    // Searching for the plan finds the row it is listed under.
+    for c in "agent".chars() {
+        a.on_key(Stroke::key(&c.to_string()));
+    }
+    let frame = render(&mut a, 100, 30).join("\n");
+    assert!(!frame.contains("OpenAI"), "{frame}");
+    a.on_key(Stroke::key("return"));
+    let frame = render(&mut a, 100, 30);
+    assert!(frame.iter().any(|l| l.contains("Connected accounts")), "{}", frame.join("\n"));
+    let row = frame.iter().find(|l| l.contains("Claude Agent")).unwrap();
+    assert!(row.contains('\u{25cf}'), "{row}");
+    a.on_key(Stroke::key("return"));
+    let frame = render(&mut a, 100, 30).join("\n");
+    assert!(frame.contains("Connect Anthropic"), "{frame}");
+    let (agent, key) = (frame.find("Claude Agent").unwrap(), frame.find("API key").unwrap());
+    assert!(agent < key, "{frame}");
+}
+
+// Each member's own account is current: an Anthropic API key and the local agent CLI's login are both in use.
+#[test]
+fn marks_each_members_active_account() {
+    let mut a = app();
+    let mut list = anthropic_rows(json!([{ "type": "credential", "id": "cred_claude", "label": "Claude Agent", "method": "external" }]));
+    list[0]["connections"] = json!([{ "type": "credential", "id": "cred_key", "label": "Work key", "method": "key" }, { "type": "credential", "id": "cred_old", "label": "Old key", "method": "key" }]);
+    a.store.location_mut("/work/proj").integrations = Some(list);
+    a.open_integrations(true, Some("anthropic".into()), true);
+    let lines = render(&mut a, 100, 30);
+    let marked = |needle: &str| lines.iter().find(|l| l.contains(needle)).is_some_and(|l| l.contains('\u{25cf}'));
+    assert!(marked("Work key") && marked("Claude Agent") && !marked("Old key"), "{}", lines.join("\n"));
+}
+
+#[test]
+fn breaks_a_long_sign_in_link_into_two_rows() {
+    assert_eq!(link_rows("https://example.test/a", 40), ["https://example.test/a"]);
+    let url = "https://auth.example.test/oauth/authorize?client_id=abc&redirect_uri=http%3A%2F%2Flocalhost&scope=all";
+    let rows = link_rows(url, 50);
+    assert_eq!(rows[0], "https://auth.example.test/oauth/authorize?");
+    assert!(rows[1].starts_with("client_id=abc&redirect_uri") && rows[1].chars().count() <= 50, "{rows:?}");
+    // The break may come early, and without one the first row is cut at the width.
+    assert_eq!(link_rows(&format!("https://{}", "x".repeat(80)), 30)[0], "https://");
+    let rows = link_rows(&"x".repeat(80), 30);
+    assert_eq!(rows[0].chars().count(), 30);
+    assert_eq!(rows.len(), 2);
+}
+
+#[test]
+fn names_the_account_a_sign_in_added() {
+    let before = json!({ "id": "openai", "name": "OpenAI", "connections": [{ "type": "credential", "id": "cred_1", "label": "Personal" }] });
+    let after = |label: &str| vec![json!({ "id": "openai", "name": "OpenAI", "connections": [{ "type": "credential", "id": "cred_1", "label": "Personal" }, { "type": "credential", "id": "cred_2", "label": label }] })];
+    assert_eq!(connected_as(&before, &after("dev@example.test")).as_deref(), Some("dev@example.test"));
+    // A connection nothing named is labeled after the integration, which the message already says.
+    assert_eq!(connected_as(&before, &after("OpenAI 2")), None);
+    assert_eq!(connected_as(&before, &[before.clone()]), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shows_the_sign_in_notice_and_says_who_signed_in() {
+    let state: Shared = Arc::new(Mutex::new(MockState {
+        oauth_mode: "auto".into(),
+        notice: Some("Uses your Device plan's usage.".into()),
+        oauth: vec![json!({ "status": "pending" })],
+        ..Default::default()
+    }));
+    let (mut a, mut rx) = flow_app(&state).await;
+    a.open_integrations(true, Some("device".into()), true);
+    drive_until(&mut a, &mut rx, 2000, |a| a.integration_top_step() == Some("auto")).await;
+    let lines = render(&mut a, 100, 30);
+    let y = lines.iter().position(|l| l.contains("Device login")).unwrap();
+    assert_eq!(inner(&lines[y + 2]), "https://example.test/device");
+    assert_eq!(inner(&lines[y + 4]), "Enter code: ABCD-12345");
+    assert_eq!(inner(&lines[y + 6]), "Uses your Device plan's usage.");
+    assert_eq!(inner(&lines[y + 8]), "Waiting for authorization…");
+    // The sign-in completes and adds an account with its own name.
+    {
+        let mut s = state.lock().unwrap();
+        s.added = vec![("device".into(), json!({ "type": "credential", "id": "cred_dev", "label": "dev@example.test", "method": "oauth" }))];
+        s.oauth = vec![json!({ "status": "complete" })];
+    }
+    drive_until(&mut a, &mut rx, 4000, |a| a.toast.as_ref().is_some_and(|t| t.message.starts_with("Connected"))).await;
+    assert_eq!(a.toast.as_ref().map(|t| t.message.as_str()), Some("Connected Device as dev@example.test"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_status_check_before_the_integration_loads_asks_again() {
+    let state: Shared = Arc::new(Mutex::new(MockState {
+        oauth_mode: "auto".into(),
+        missing: 2,
+        expires: Some(i64::MAX / 2),
+        oauth: vec![json!({ "status": "complete" })],
+        ..Default::default()
+    }));
+    let (mut a, mut rx) = flow_app(&state).await;
+    a.open_integrations(true, Some("device".into()), true);
+    drive_until(&mut a, &mut rx, 6000, |a| a.toast.is_some()).await;
+    assert_eq!(a.toast.as_ref().map(|t| t.message.as_str()), Some("Connected Device"));
+    assert_eq!(state.lock().unwrap().missing, 0);
+
+    // Once the attempt has expired, a missing integration ends it with the error.
+    {
+        let mut s = state.lock().unwrap();
+        s.missing = 1;
+        s.expires = Some(2);
+    }
+    a.toast = None;
+    a.open_integrations(true, Some("device".into()), true);
+    drive_until(&mut a, &mut rx, 3000, |a| a.toast.is_some()).await;
+    assert_eq!(a.toast.as_ref().map(|t| t.message.as_str()), Some("Integration not found: device"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_status_check_still_cancels_the_attempt() {
+    let state: Shared = Arc::new(Mutex::new(MockState { oauth_mode: "auto".into(), broken: true, ..Default::default() }));
+    let (mut a, mut rx) = flow_app(&state).await;
+    a.open_integrations(true, Some("device".into()), true);
+    drive_until(&mut a, &mut rx, 3000, |a| a.toast.is_some()).await;
+    assert_eq!(a.toast.as_ref().map(|t| t.message.as_str()), Some("Status check failed"));
+    let _ = render(&mut a, 100, 30);
+    drive_until(&mut a, &mut rx, 2000, |_| requests(&state).iter().any(|r| r.0 == "DELETE")).await;
+    assert!(requests(&state).contains(&("DELETE".to_string(), "/api/integration/device/connect/oauth/att_1".to_string())));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_before_the_attempt_starts_cancels_it() {
+    let state: Shared = Arc::new(Mutex::new(MockState { oauth_mode: "auto".into(), ..Default::default() }));
+    let (mut a, mut rx) = flow_app(&state).await;
+    a.open_integrations(true, Some("device".into()), true);
+    a.on_key(Stroke::key("escape"));
+    let _ = render(&mut a, 100, 30);
+    drive_until(&mut a, &mut rx, 2000, |_| requests(&state).iter().any(|r| r.0 == "DELETE")).await;
+    assert!(requests(&state).contains(&("DELETE".to_string(), "/api/integration/device/connect/oauth/att_1".to_string())));
+    assert!(a.dialogs.is_empty());
 }

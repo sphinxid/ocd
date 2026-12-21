@@ -3,6 +3,7 @@
 pub mod flock;
 pub mod fs;
 pub mod global;
+pub mod go_refusal;
 pub mod hash;
 pub mod client_key;
 pub mod command;

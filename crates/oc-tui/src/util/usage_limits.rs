@@ -291,23 +291,43 @@ fn list(items: &[String]) -> String {
     }
 }
 
-/// `Date.parse` for the ISO forms an error envelope carries: date-only strings are UTC, date-times
-/// without an offset are local time.
-pub fn js_date_parse(s: &str) -> Option<f64> {
-    use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone};
-    let s = s.trim();
-    if let Ok(d) = DateTime::parse_from_rfc3339(s) {
-        return Some(d.timestamp_millis() as f64);
+/// `Date.parse` for the ISO forms an error envelope carries (shared with `GoRefusal`).
+pub use oc_util::go_refusal::js_date_parse;
+
+/// `formatDay`: a day as limits read it, such as "Dec 20".
+pub fn format_day(at: f64) -> String {
+    use chrono::{Local, TimeZone};
+    Local.timestamp_millis_opt(at as i64).single().map(|d| d.format("%b %-d").to_string()).unwrap_or_default()
+}
+
+/// `goWindowName`: a Go usage window as people say it: 5-hour, weekly or monthly.
+pub fn go_window_name(limit_name: Option<&str>) -> Option<String> {
+    limit_name.map(|n| if n == "5 hour" { "5-hour".to_string() } else { n.to_string() })
+}
+
+/// `goActionLabel`: the label for a next step OpenCode Console offers on a Go refusal, naming `plan` where it renews
+/// or resumes.
+pub fn go_action_label(kind: &str, plan: &str) -> String {
+    match kind {
+        "renew" => format!("Renew {plan}"),
+        "pay" => "Pay for next month".into(),
+        "update_payment" => "Update payment method".into(),
+        "resume" => format!("Resume {plan}"),
+        "extra_usage" => "Turn on Use balance".into(),
+        "upgrade" => "Upgrade to Go Plus".into(),
+        "add_balance" => "Add balance".into(),
+        other => other.to_string(),
     }
-    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"] {
-        if let Ok(n) = NaiveDateTime::parse_from_str(s, fmt) {
-            return Local.from_local_datetime(&n).earliest().map(|d| d.timestamp_millis() as f64);
-        }
-    }
-    if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        return Some(d.and_hms_opt(0, 0, 0)?.and_utc().timestamp_millis() as f64);
-    }
-    None
+}
+
+/// `GLOBAL_REGION_MODELS` (`util/go-models.ts`): Go models Console serves only to workspaces whose privacy settings
+/// allow Global regions, which a new workspace has off. Mirrors Console's `globalRegionDefaults`.
+const GLOBAL_REGION_MODELS: [&str; 3] = ["deepseek-v4-pro", "deepseek-v4-flash", "deepseek-flash"];
+
+/// `firstAllowedGoModel` (2.6.4, #70524): the first Go model a workspace with the default privacy regions can use, in
+/// catalog order: not deprecated, and not one Console serves only where Global regions are allowed.
+pub fn first_allowed_go_model(models: &[ModelInfo]) -> Option<&ModelInfo> {
+    models.iter().find(|m| m.provider_id == "opencode-go" && m.status != "deprecated" && !GLOBAL_REGION_MODELS.contains(&m.id.as_str()))
 }
 
 #[cfg(test)]

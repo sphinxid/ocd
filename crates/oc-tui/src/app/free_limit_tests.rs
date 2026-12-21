@@ -45,21 +45,19 @@ fn step_failed(sid: &str, assistant: &str) -> Event {
     }
 }
 
+/// 2.6.4 (#70967): the notice replaces the error without a reset time; Console jitters the free tier's retry-after
+/// on purpose.
 #[test]
-fn notice_replaces_the_error_and_names_the_reset_time() {
+fn notice_replaces_the_error_without_a_reset_time() {
     let mut a = app();
     free_limit_session(&mut a);
     let lines = render(&mut a, 100, 30);
     let joined = lines.join("\n");
-    let reset = crate::util::locale::time(NOW + 3_600_000);
-    assert!(lines.iter().any(|l| l == &format!("     You've used today's free messages. They reset at {reset}.")), "{joined}");
+    assert!(lines.iter().any(|l| l == "     You've used today's free messages."), "{joined}");
     assert!(lines.iter().any(|l| l == "     Upgrade to OpenCode Go → /connect · Switch model → /models"), "{joined}");
+    assert!(!joined.contains("reset"), "{joined}");
     // No "Error:" row: neither on the step nor for the idle marker.
     assert!(!joined.contains("Error:"), "{joined}");
-    // Over a day away (or beyond 7 days) the reset shows a date, or nothing.
-    assert_eq!(crate::util::locale::free_limit_reset(Some(3.0 * 86_400_000.0), NOW, NOW), Some(crate::util::locale::datetime(NOW + 3 * 86_400_000)));
-    assert_eq!(crate::util::locale::free_limit_reset(Some(8.0 * 86_400_000.0), NOW, NOW), None);
-    assert_eq!(crate::util::locale::free_limit_reset(None, NOW, NOW), None);
 }
 
 #[test]

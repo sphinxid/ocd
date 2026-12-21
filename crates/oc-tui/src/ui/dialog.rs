@@ -809,6 +809,9 @@ pub struct Dialog {
     pub body: Body,
     pub size: Size,
     pub centered: bool,
+    /// `fit`: raise the dialog when its content does not fit below the usual top gap, so none of it is cut (2.6.4,
+    /// #70034).
+    pub fit: bool,
     /// Identifies what the app should do with outcomes.
     pub purpose: String,
     /// Arbitrary purpose payload.
@@ -819,10 +822,10 @@ impl Dialog {
     pub fn select(purpose: &str, s: Select, size: Size) -> Dialog {
         let mut s = s;
         s.focus_current_option();
-        Dialog { body: Body::Select(Box::new(s)), size, centered: false, purpose: purpose.into(), data: serde_json::Value::Null }
+        Dialog { body: Body::Select(Box::new(s)), size, centered: false, fit: false, purpose: purpose.into(), data: serde_json::Value::Null }
     }
     pub fn new(purpose: &str, body: Body) -> Dialog {
-        Dialog { body, size: Size::Medium, centered: false, purpose: purpose.into(), data: serde_json::Value::Null }
+        Dialog { body, size: Size::Medium, centered: false, fit: false, purpose: purpose.into(), data: serde_json::Value::Null }
     }
     pub fn text(purpose: &str, t: TextDialog) -> Dialog {
         Dialog::new(purpose, Body::Text(Box::new(t)))
@@ -1385,8 +1388,15 @@ fn finish(
     x: u16,
 ) -> (Rect, Vec<(Rect, DialogHit)>, Option<(u16, u16)>) {
     let t = base.dialog();
-    let h = (lines.len() as u16 + 1).min(area.height);
-    let y = if d.centered { area.y + area.height.saturating_sub(h) / 2 } else { area.y + ((area.height as f64) / 4.0).round() as u16 };
+    let content = lines.len() as u16 + 1;
+    let h = content.min(area.height);
+    let y = if d.centered {
+        area.y + area.height.saturating_sub(h) / 2
+    } else {
+        let base = ((area.height as f64) / 4.0).round() as u16;
+        // Only the rows above the content's own bottom padding have to fit.
+        area.y + if d.fit { base.min(area.height.saturating_sub(content.saturating_sub(1))) } else { base }
+    };
     // A dialog taller than the room below its top (a quarter down) runs off the bottom, as upstream's
     // `paddingTop: height / 4` box does, rather than moving up.
     let y = y.min(area.bottom().saturating_sub(1));

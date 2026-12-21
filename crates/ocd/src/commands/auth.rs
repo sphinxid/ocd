@@ -361,6 +361,9 @@ async fn account(global: &Global, input: &Input, switch: bool) -> Result<(), Flo
         }
     } else {
         let sp = ui::Spinner::start("Removing credential...");
+        // Credentials are global, so removal runs in the global config location; its plugins must be loaded for a
+        // sign-in method to revoke the credential remotely first (2.6.4, #70935).
+        super::wait_for_plugins(&client, &global.config.display().to_string()).await;
         match client.call("credential.remove", Req::new().path("credentialID", &id)).await {
             Ok(_) => sp.stop(&format!("Removed account from {name}"), 0),
             Err(e) => {
@@ -868,6 +871,10 @@ pub async fn oauth_login(client: &Client, integration: &Value, method: &Value, a
     let cancel = CancelAttempt { client: client.clone(), integration: id.clone(), attempt: attempt.clone(), directory: dir.clone(), armed: true };
     sp.stop("Authorization started", 0);
     ui::log::info(s(&started, "instructions"));
+    // A note the provider wants shown while signing in, such as terms that apply (2.6.4, #69536).
+    if !s(&started, "notice").is_empty() {
+        ui::log::info(s(&started, "notice"));
+    }
     ui::log::info(s(&started, "url"));
     if ui::interactive() {
         ui::open_url(s(&started, "url"));

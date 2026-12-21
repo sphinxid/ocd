@@ -296,15 +296,35 @@ fn updates_a_config_draft_while_preserving_jsonc_comments() {
     assert!(tmp.read("cli.json").contains("// Keep this comment"));
 }
 
+/// A file with an invalid field fails to load (2.6.4, #70336): reads keep the last good config (here none yet, the
+/// defaults) and an update fails rather than writing over it. An update that makes the config invalid fails too.
 #[test]
 fn invalid_field_ignores_the_whole_file_and_invalid_update_fails() {
     let tmp = Tmp::new();
     tmp.write("cli.json", r#"{"animations":true,"mouse":"yes"}"#);
     let svc = service(&tmp, None);
     assert_eq!(rt(svc.get()), json!({}));
-    let err = rt(svc.update(|d| d["leader"] = json!({ "timeout": 0 }))).unwrap_err();
+    let err = rt(svc.update(|d| d["animations"] = json!(false))).unwrap_err();
     assert_eq!(err.to_string(), "Failed to update CLI config");
+    assert_eq!(err.cause, "Invalid CLI config");
+    assert_eq!(tmp.read("cli.json"), r#"{"animations":true,"mouse":"yes"}"#);
+    tmp.write("cli.json", r#"{"animations":true}"#);
+    let err = rt(svc.update(|d| d["leader"] = json!({ "timeout": 0 }))).unwrap_err();
     assert_eq!(err.cause, "Invalid CLI config update");
+}
+
+/// `config.test.ts` "keeps the last good config during a partial save and applies the next valid edit" (#70336).
+#[test]
+fn keeps_the_last_good_config_during_a_partial_save() {
+    let tmp = Tmp::new();
+    let svc = service(&tmp, None);
+    let config = json!({ "experimental": { "client-mcp": true }, "mouse": false });
+    tmp.write("cli.json", &config.to_string());
+    assert_eq!(rt(svc.get()), config);
+    tmp.write("cli.json", r#"{"experimental":"#);
+    assert_eq!(rt(svc.get()), config);
+    tmp.write("cli.json", "{}");
+    assert_eq!(rt(svc.get()), json!({}));
 }
 
 #[test]

@@ -429,6 +429,8 @@ pub struct App {
     pub free_limits_handled: HashSet<String>,
     /// In-memory copy of the `go-upsell` storage: last time the offer opened, and "don't show again".
     pub go_upsell_memory: (Option<i64>, bool),
+    /// The integration whose models the picker waits for right after a sign-in, and that wait's number (2.6.4).
+    pub model_discovering: Option<(String, u64)>,
     /// OSC 7501 records last sent to the terminal.
     pub program_status: program_status::ProgramStatus,
     /// The open tabs this terminal has shown (`programSessions`'s previous value).
@@ -608,6 +610,7 @@ impl App {
             busy: HashMap::new(),
             free_limits_handled: HashSet::new(),
             go_upsell_memory: (None, false),
+            model_discovering: None,
             program_status: Default::default(),
             program_visited: HashSet::new(),
             location: Default::default(),
@@ -1335,8 +1338,32 @@ impl App {
         }
         match cat {
             Catalog::Agents => fetch!(agents, agents),
-            Catalog::Models => fetch!(models, models),
-            Catalog::Providers => fetch!(providers, providers),
+            Catalog::Models | Catalog::Providers => {
+                // An open model picker lists what arrives, such as the models a sign-in's provider discovered (2.6.4).
+                let d2 = d.clone();
+                let models = matches!(cat, Catalog::Models);
+                self.spawn(
+                    async move { if models { c.models(Some(&d2)).await.map(|v| (Some(v), None)) } else { c.providers(Some(&d2)).await.map(|v| (None, Some(v))) } },
+                    move |app, r| {
+                        if let Ok((m, p)) = r {
+                            let loc = app.store.location_mut(&d);
+                            if let Some(m) = m {
+                                loc.models = Some(m);
+                            }
+                            if let Some(p) = p {
+                                loc.providers = Some(p);
+                            }
+                            if d == app.location_dir() {
+                                let provider = app.dialogs.last().filter(|x| x.purpose == "model" && !x.data["free"].as_bool().unwrap_or(false)).map(|x| x.data.get("provider").and_then(Value::as_str).map(str::to_string));
+                                if let Some(provider) = provider {
+                                    app.refresh_model_dialog(provider);
+                                }
+                            }
+                            app.dirty = true;
+                        }
+                    },
+                );
+            }
             Catalog::Commands => fetch!(commands, commands),
             Catalog::Skills => fetch!(skills, skills),
             Catalog::Mcp => fetch!(mcp, mcp),
@@ -1899,6 +1926,8 @@ mod catchup246_tests;
 mod catchup251_tests;
 #[cfg(test)]
 mod catchup264_tests;
+#[cfg(test)]
+mod catchup264_signin_tests;
 #[cfg(test)]
 mod opentui094_tests;
 #[cfg(test)]

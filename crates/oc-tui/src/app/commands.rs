@@ -3,7 +3,10 @@
 use super::{App, Route, Toast};
 use crate::api::types::*;
 use crate::state::cycle_variant;
-use crate::ui::dialog::{Action, Body, DIALOG_INSET, Dialog, Footer, FooterItem, Opt, PromptDialog, Select, Size, TextDialog};
+use crate::ui::dialog::{Action, Body, DIALOG_INSET, Dialog, Footer, FooterItem, Opt, Outcome, PromptDialog, Select, Size, TextDialog};
+
+/// How long the model picker says a sign-in's models are loading before it says the list is empty.
+pub const DISCOVERY_WAIT_MS: u64 = 10_000;
 use crate::util::locale::{self, titlecase};
 use serde_json::{Value, json};
 
@@ -1280,7 +1283,68 @@ impl App {
     /// such as OpenCode's workspace models and OpenCode Go, under the integration's name.
     pub fn open_model_dialog(&mut self, integration: Option<String>) {
         let priority: Vec<String> = self.models.favorite.iter().map(|f| format!("{}/{}", f.provider_id, f.model_id)).collect();
+        // Right after a sign-in, some providers are still discovering their models, such as a LiteLLM proxy's
+        // deployments, so an empty list says it is loading for a while before saying it is empty. A gateway gets its
+        // provider only once it has discovered them, so an integration still without one by then lists every model
+        // (2.6.4, #70165 #71258).
+        self.model_discovering = None;
+        if let Some(id) = integration.clone() {
+            static WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let wait = WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.model_discovering = Some((id.clone(), wait));
+            self.spawn(
+                async {
+                    tokio::time::sleep(std::time::Duration::from_millis(DISCOVERY_WAIT_MS)).await;
+                    Ok(())
+                },
+                move |app, _: anyhow::Result<()>| app.model_discovery_ended(&id, wait),
+            );
+        }
         self.model_dialog(integration, priority);
+    }
+
+    /// The wait for a sign-in's models is over: an empty list now says so, and an integration still without a
+    /// provider lists every model.
+    pub fn model_discovery_ended(&mut self, id: &str, wait: u64) {
+        if self.model_discovering.as_ref().is_none_or(|(i, n)| i != id || *n != wait) {
+            return;
+        }
+        self.model_discovering = None;
+        let served = self.providers().iter().any(|p| p.integration_id.as_deref() == Some(id) || p.id == id);
+        let shown = self.dialogs.last().is_some_and(|d| d.purpose == "model" && d.data.get("provider").and_then(Value::as_str) == Some(id));
+        if shown {
+            self.refresh_model_dialog(if served { Some(id.to_string()) } else { None });
+        }
+    }
+
+    /// Rebuild the open model picker, keeping its search and selection: when a favorite changes, the location's models
+    /// or providers arrive, or the wait for a sign-in's models ends. `provider` replaces the integration it lists.
+    pub fn refresh_model_dialog(&mut self, provider: Option<String>) {
+        let Some(d) = self.dialogs.last().filter(|d| d.purpose == "model") else { return };
+        let priority: Vec<String> = serde_json::from_value(d.data["priority"].clone()).unwrap_or_default();
+        let (filter, selected) = self.dialogs.last_mut().and_then(|d| d.sel()).map(|s| (s.filter.clone(), s.selected_value())).unwrap_or_default();
+        self.model_dialog(provider, priority);
+        if let Some(sel) = self.dialogs.last_mut().and_then(|d| d.sel()) {
+            if !filter.is_empty() {
+                sel.set_filter(filter.clone());
+            }
+            if let Some(v) = selected
+                && let Some(i) = sel.visible().iter().position(|i| sel.options[*i].value == v)
+            {
+                sel.selected = i;
+            }
+        }
+        if !filter.is_empty() {
+            self.dialog_outcome(Outcome::Filter(filter));
+        }
+        self.model_favorite_title();
+    }
+
+    /// "Loading models…" while the picker waits for a sign-in's models.
+    fn model_loading(&self, provider: Option<&str>, s: &mut Select) {
+        if provider.is_some() && self.model_discovering.as_ref().map(|(i, _)| i.as_str()) == provider {
+            s.empty = Some("Loading models…".into());
+        }
     }
 
     /// The picker's models: not deprecated and, with an integration, of one of its providers.
@@ -1382,6 +1446,7 @@ impl App {
         let title = self.picker_title(provider.as_deref());
         let mut s = Select::new(title, opts);
         s.flat = true;
+        self.model_loading(provider.as_deref(), &mut s);
         s.current = self.current_model().map(|m| format!("{}/{}", m.provider_id, m.id));
         s.actions = vec![
             Action::new("model.dialog.provider", if connected { "Connect an integration" } else { "View all integrations" }).dialog_level(),
@@ -1463,6 +1528,7 @@ impl App {
         s.flat = true;
         s.search_in_title = true;
         s.title_placeholder = Some("Search models".into());
+        self.model_loading(provider.as_deref(), &mut s);
         s.current = self.current_model().map(|m| format!("{}/{}", m.provider_id, m.id));
         s.actions = vec![
             Action::new("model.dialog.provider", if connected { "connect integration" } else { "view all integrations" }).dialog_level(),

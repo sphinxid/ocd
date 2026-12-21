@@ -300,6 +300,11 @@ impl AIError {
 
     /// `isRetryable(error)` (`provider-error.ts:81-112`).
     pub fn is_retryable(&self) -> bool {
+        // OpenCode Console's Go-active refusal is fixed by switching models, so a sampled retry hint must not retry it
+        // (2.6.4, #69823).
+        if matches!(self.kind, ErrorKind::QuotaExceeded { .. }) && self.body.as_deref().is_some_and(|b| b.contains("FreeLimitGoActiveError")) {
+            return false;
+        }
         if let Some(hint) = self.retry_hint() {
             return hint;
         }
@@ -477,6 +482,7 @@ const QUOTA_CODES: &[&str] = &[
     "gousagelimiterror",
     "budgetlimiterror",
     "freeusagelimiterror",
+    "freelimitgoactiveerror",
     "creditlimitexceeded",
 ];
 const AUTH_CODES: &[&str] = &["authentication_error", "permission_error", "permission_denied", "api_key_invalid"];

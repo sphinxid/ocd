@@ -24,6 +24,9 @@ pub struct CliConfig {
     pub state_dir: PathBuf,
     /// Decoded `OPENCODE_CLI_CONFIG_CONTENT` (read once at construction).
     pub content: Option<Value>,
+    /// The last config that loaded (2.6.4, #70336): a file that stops parsing, such as one caught mid-save, keeps it
+    /// instead of reading as the defaults.
+    last: std::sync::Arc<std::sync::Mutex<Value>>,
 }
 
 /// Path of `cli.json` for a global config directory.
@@ -111,22 +114,33 @@ impl CliConfig {
         content: Option<&str>,
     ) -> CliConfig {
         let config_dir = config_dir.into();
-        CliConfig {
-            file: path(&config_dir),
-            config_dir,
-            state_dir: state_dir.into(),
-            content: content.and_then(decode_content),
+        let content = content.and_then(decode_content);
+        let last = std::sync::Arc::new(std::sync::Mutex::new(merge(&[content.as_ref()])));
+        CliConfig { file: path(&config_dir), config_dir, state_dir: state_dir.into(), content, last }
+    }
+
+    /// `read`: the file's text; `None` when it doesn't exist. Any other read failure is an error.
+    fn read_text(&self) -> Result<Option<String>, String> {
+        match std::fs::read_to_string(&self.file) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
         }
     }
 
-    fn read_file(&self) -> Option<Value> {
-        let text = std::fs::read_to_string(&self.file).ok()?;
-        decode(&Value::Object(parse_record(&text)?))
+    /// `load(migration)`: a missing file is the inline content alone; one that doesn't parse or decode fails
+    /// ("Invalid CLI config").
+    fn load(&self, migration: Option<Value>) -> Result<Value, String> {
+        if let Some(migration) = migration {
+            return Ok(merge(&[Some(&migration), self.content.as_ref()]));
+        }
+        let Some(text) = self.read_text()? else { return Ok(merge(&[self.content.as_ref()])) };
+        let info = parse_record(&text).and_then(|r| decode(&Value::Object(r))).ok_or_else(|| "Invalid CLI config".to_string())?;
+        Ok(merge(&[Some(&info), self.content.as_ref()]))
     }
 
-    fn load(&self, migration: Option<Value>) -> Value {
-        let file = migration.or_else(|| self.read_file());
-        merge(&[file.as_ref(), self.content.as_ref()])
+    fn remember(&self, value: &Value) {
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = value.clone();
     }
 
     async fn lock(&self) -> Option<oc_util::flock::Lease> {
@@ -151,7 +165,14 @@ impl CliConfig {
         if let Some(cause) = migration.as_ref().and_then(|m| m.cause.as_ref()) {
             tracing::warn!(cause = %cause, "failed to persist migrated cli config");
         }
-        let out = self.load(migration.map(|m| m.info));
+        // A load that fails keeps the last good config.
+        let out = match self.load(migration.map(|m| m.info)) {
+            Ok(value) => {
+                self.remember(&value);
+                value
+            }
+            Err(_) => self.last.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        };
         if let Some(lease) = lease {
             let _ = lease.release();
         }
@@ -174,16 +195,18 @@ impl CliConfig {
         if let Some(cause) = migration.as_ref().and_then(|m| m.cause.clone()) {
             return Err(cause);
         }
-        let current = self.load(migration.map(|m| m.info));
+        let current = self.load(migration.map(|m| m.info))?;
+        self.remember(&current);
         let mut next = current.clone();
         f(&mut next);
         let edits = changes(Some(&current), Some(&next), &[]);
         if edits.is_empty() {
             return Ok(current);
         }
-        let mut text = std::fs::read_to_string(&self.file).unwrap_or_else(|_| {
-            serde_json::to_string_pretty(&serde_json::json!({ "$schema": SCHEMA_URL })).unwrap_or_default()
-        });
+        let mut text = match self.read_text()? {
+            Some(text) => text,
+            None => serde_json::to_string_pretty(&serde_json::json!({ "$schema": SCHEMA_URL })).unwrap_or_default(),
+        };
         for edit in &edits {
             let segments: Vec<Segment> = edit.path.iter().map(|s| Segment::from(s.as_str())).collect();
             text = jsonc_edit::apply_modify(&text, &segments, edit.value.as_ref(), &ModifyOptions::formatted())?;
@@ -196,6 +219,8 @@ impl CliConfig {
         }
         migrate::write_private(&temp, &text).map_err(|e| e.to_string())?;
         std::fs::rename(&temp, &self.file).map_err(|e| e.to_string())?;
-        Ok(merge(&[Some(&config), self.content.as_ref()]))
+        let written = merge(&[Some(&config), self.content.as_ref()]);
+        self.remember(&written);
+        Ok(written)
     }
 }

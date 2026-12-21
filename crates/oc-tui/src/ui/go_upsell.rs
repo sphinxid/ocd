@@ -1,5 +1,5 @@
 //! The OpenCode Go offer shown when the free limit is hit (`src/component/dialog-go-upsell.tsx`):
-//! "Free limit reached", the reset time, the animated GO art behind the text, and
+//! "Free limit reached" (without a reset time since 2.6.4), the animated GO art behind the text, and
 //! `don't show again` / `dismiss` / `subscribe`.
 
 use super::go_art;
@@ -19,15 +19,14 @@ const TEXT_ALPHA: f64 = 186.0 / 255.0;
 
 #[derive(Clone, Debug)]
 pub struct GoUpsell {
-    pub reset: Option<String>,
     pub selected: usize,
     pub started: Instant,
     pub animate: bool,
 }
 
 impl GoUpsell {
-    pub fn new(reset: Option<String>, animate: bool) -> GoUpsell {
-        GoUpsell { reset, selected: 2, started: Instant::now(), animate }
+    pub fn new(animate: bool) -> GoUpsell {
+        GoUpsell { selected: 2, started: Instant::now(), animate }
     }
     /// Milliseconds into the animation (the still frame when animations are off).
     fn elapsed(&self) -> f64 {
@@ -97,7 +96,7 @@ pub fn render(buf: &mut Buffer, area: Rect, g: &GoUpsell, base: &Theme) -> (Rect
     let inner = w.saturating_sub(inset * 2) as usize;
     let gap: u16 = if short { 0 } else { 1 };
     let primary = t.background.action.primary.focused;
-    let first = format!("You've used today's free messages.{}", g.reset.as_ref().map(|r| format!(" Resets at {r}.")).unwrap_or_default());
+    let first = "You've used today's free messages.";
     let second = "OpenCode Go gives you reliable access to the best open-source models for $10/month.";
     // A wrapped row keeps the space it broke at (it takes the text background too).
     let wrap_rows = |s: &str| -> Vec<String> {
@@ -105,7 +104,7 @@ pub fn render(buf: &mut Buffer, area: Rect, g: &GoUpsell, base: &Theme) -> (Rect
         let n = rows.len();
         rows.into_iter().enumerate().map(|(i, r)| if i + 1 < n && sw(&r) < inner { format!("{r} ") } else { r }).collect()
     };
-    let body: Vec<String> = wrap_rows(&first).into_iter().chain(wrap_rows(second)).collect();
+    let body: Vec<String> = wrap_rows(first).into_iter().chain(wrap_rows(second)).collect();
     // Rows relative to the panel top: padding 1, header, gap, body, gap, anchor (7) | link, gap, buttons, padding.
     let mut texts: Vec<Text> = Vec::new();
     let mut row: u16 = 1;

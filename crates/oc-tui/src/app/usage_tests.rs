@@ -177,10 +177,20 @@ fn go_limit_and_credit_notices() {
     m.touch();
     let lines = render(&mut a, 110, 36);
     let joined = lines.join("\n");
+    // 2.6.4: Console offered this member no step, so the notice names who can take it instead of linking one.
+    assert!(contains(&lines, "  ┃ OpenCode Go 5-hour limit reached"), "{joined}");
+    assert!(contains(&lines, "  ┃ An owner or admin can turn on Use balance. Switch to a free model with"), "{joined}");
+    assert!(!joined.contains("https://"), "{joined}");
+    // Without a workspace to name, the older notice links the Go page.
+    let body = json!({ "metadata": { "limitName": "5 hour" } }).to_string();
+    let m = a.store.messages.get_mut(&sid).unwrap().last_mut().unwrap();
+    m.error = Some(SessionError { kind: "provider.go-limit".into(), message: "Go limit".into(), response: Some(ErrorResponse { body }), ..Default::default() });
+    m.touch();
+    let lines = render(&mut a, 110, 36);
+    let joined = lines.join("\n");
     assert!(contains(&lines, "  ┃ OpenCode Go 5 hour usage limit reached"), "{joined}");
-    assert!(contains(&lines, "  ┃ Switch to a free model with"), "{joined}");
     assert!(contains(&lines, "  ┃ Or turn on Extra Usage on your Go page to keep going now:"), "{joined}");
-    assert!(contains(&lines, "  ┃ https://opencode.ai/console/wrk_01ABC/go"), "{joined}");
+    assert!(contains(&lines, "  ┃ https://opencode.ai/console"), "{joined}");
     // Out of credits on a Console-served model.
     let m = a.store.messages.get_mut(&sid).unwrap().last_mut().unwrap();
     m.error = Some(SessionError { kind: "provider.unknown".into(), message: "Payment required".into(), status: Some(402), ..Default::default() });

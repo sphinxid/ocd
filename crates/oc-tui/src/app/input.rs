@@ -1287,8 +1287,12 @@ impl App {
             }
             return;
         }
+        // A provider that uses an identity has no models while signed out; the server's answer asks for the sign-in
+        // (2.6.4, #69657).
+        let identity = model.as_ref().is_some_and(|m| self.providers().iter().any(|p| p.id == m.provider_id && p.identity().is_some()));
         if let Some(m) = &model
             && !shell
+            && !identity
             && !self.model_valid(m)
         {
             self.toast(Toast::new("warning", format!("{}/{} is not available in this session's location", m.provider_id, m.id)).title("Model unavailable"));
@@ -1933,23 +1937,7 @@ impl App {
                     let fav = self.models.is_favorite(p, m);
                     self.models.set_favorite(p, m, !fav);
                     let provider = self.dialogs.last().and_then(|d| d.data.get("provider").and_then(|p| p.as_str()).map(|p| p.to_string()));
-                    let priority: Vec<String> = self.dialogs.last().and_then(|d| serde_json::from_value(d.data["priority"].clone()).ok()).unwrap_or_default();
-                    let (filter, selected) = self.dialogs.last_mut().and_then(|d| d.sel()).map(|s| (s.filter.clone(), s.selected_value())).unwrap_or_default();
-                    self.model_dialog(provider, priority);
-                    if let Some(sel) = self.dialogs.last_mut().and_then(|d| d.sel()) {
-                        if !filter.is_empty() {
-                            sel.set_filter(filter.clone());
-                        }
-                        if let Some(v) = selected
-                            && let Some(i) = sel.visible().iter().position(|i| sel.options[*i].value == v)
-                        {
-                            sel.selected = i;
-                        }
-                    }
-                    if !filter.is_empty() {
-                        self.dialog_outcome(Outcome::Filter(filter));
-                    }
-                    self.model_favorite_title();
+                    self.refresh_model_dialog(provider);
                 }
             }
             ("model", "model.dialog.provider") => {

@@ -380,7 +380,7 @@ pub fn problem(state: &State) -> Option<ConnectionStatus> {
 pub fn register_integration(integrations: &Integrations) {
     integrations.update(PROVIDER_ID, |integration| integration.name = "Claude Agent".into());
     integrations
-        .register_method(PROVIDER_ID, Method::External { id: METHOD_ID.into(), label: "Claude Code login (claude auth login)".into(), form: None });
+        .register_method(PROVIDER_ID, Method::External { id: METHOD_ID.into(), label: "Claude Agent".into(), form: None });
 }
 
 /// The plugin's KV (`ctx.storage`, namespace of `opencode.provider.claude-agent`).

@@ -90,6 +90,12 @@ pub fn from_ai(e: &AIError) -> SessionError {
     if !matches!(e.kind, ErrorKind::QuotaExceeded { .. }) {
         return error;
     }
+    // Console says the workspace has Go when its free limit refuses a client still on a free model. The refusal is
+    // about which model is selected, not Go's standing, so it gets its own type and a step the client can offer (2.6.4,
+    // #69823).
+    if body.contains("FreeLimitGoActiveError") {
+        return SessionError { kind: "provider.go-active".into(), message: GO_ACTIVE_MESSAGE.into(), ..error };
+    }
     // The OpenCode free tier's quota error asks the user to connect a provider or subscribe.
     if body.contains("FreeUsageLimitError") {
         return SessionError { kind: "provider.free-limit".into(), message: FREE_USAGE_LIMIT_MESSAGE.into(), ..error };
@@ -123,37 +129,14 @@ pub fn from_ai(e: &AIError) -> SessionError {
 const CERTIFICATE_HINT: &str = "\n\nIf this certificate is trusted elsewhere, the ocd background service may have started before it changed. Set the CA with `ocd service set env NODE_EXTRA_CA_CERTS <pem>`, then run `ocd service restart`.";
 const FREE_USAGE_LIMIT_MESSAGE: &str =
     "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.";
+const GO_ACTIVE_MESSAGE: &str = "OpenCode Go is active. Switch to an OpenCode Go model to keep going.";
 const BUDGET_LIMIT_MESSAGE: &str = "Workspace usage limit reached. Model use is paused until the limit resets.";
 const MODEL_BUDGET_LIMIT_MESSAGE: &str = "You've reached the spend limit for this model. Switch models to keep going.";
 
-/// `GoRefusal.decode` (2.4.6): what OpenCode Console's Go refusal says in its envelope's top-level `metadata`, from a
-/// provider error body. A field of the wrong shape decodes as absent instead of discarding the rest; only a Console
-/// workspace ID counts as a workspace.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct GoRefusal {
-    pub workspace: Option<String>,
-    /// `none`, `upcoming`, `lapsed`, `paused` or `ended`.
-    pub reason: Option<String>,
-}
-
-impl GoRefusal {
-    pub fn decode(body: Option<&str>) -> Option<Self> {
-        static WORKSPACE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(?:org|wrk)_[A-Za-z0-9_-]+$").unwrap());
-        let value: serde_json::Value = serde_json::from_str(body?).ok()?;
-        let metadata = value.as_object()?.get("metadata")?.as_object()?;
-        let reason = metadata
-            .get("reason")
-            .and_then(serde_json::Value::as_str)
-            .filter(|r| ["none", "upcoming", "lapsed", "paused", "ended"].contains(r))
-            .map(String::from);
-        let workspace = metadata
-            .get("workspace")
-            .and_then(serde_json::Value::as_str)
-            .filter(|w| WORKSPACE.is_match(w))
-            .map(String::from);
-        Some(Self { workspace, reason })
-    }
-}
+/// `GoRefusal.decode`: what OpenCode Console's Go refusal says in its envelope's top-level `metadata`. 2.6.4 reads
+/// every field (when Go resumes, the window, plan and funding source, Console's offered steps), shared with the TUI's
+/// Go notices.
+pub use oc_util::go_refusal::GoRefusal;
 
 /// Generic fallback (`{type:"unknown", message}`).
 pub fn unknown(e: &anyhow::Error) -> SessionError {
@@ -343,6 +326,35 @@ mod tests {
         assert_eq!(e.message, "Workspace usage limit reached. Model use is paused until the limit resets.");
     }
 
+    // 2.6.4 (#69823): Console's free limit naming the workspace's Go is its own type, never retried.
+    #[test]
+    fn go_active_refusals() {
+        let body = json!({
+            "type": "error",
+            "error": {
+                "type": "FreeLimitGoActiveError",
+                "message": "Free usage limit reached. This workspace has OpenCode Go: switch to an OpenCode Go model to keep going.",
+            },
+            "metadata": {"workspace": "wrk_go_active", "reason": "go_active"},
+        });
+        let headers: IndexMap<String, String> = [("retry-after".to_string(), "3600".to_string()), ("x-should-retry".to_string(), "true".to_string())].into_iter().collect();
+        let go_active = oc_ai::error::http_failure(
+            "Free usage limit reached.".into(),
+            Some("https://opencode.ai/inference/openai/v1/chat/completions"),
+            Some(429),
+            &headers,
+            Some(body.to_string()),
+        );
+        // A sampled retry hint never makes a Go-active refusal retryable: switching models is the fix.
+        assert!(!go_active.is_retryable());
+        let e = serde_json::to_value(from_ai(&go_active)).unwrap();
+        assert_eq!(e["type"], "provider.go-active");
+        assert_eq!(e["message"], "OpenCode Go is active. Switch to an OpenCode Go model to keep going.");
+        assert_eq!(e["status"], 429);
+        assert_eq!(e["response"], json!({"body": body.to_string()}));
+        assert_eq!(e["retryAfterMs"], 3_600_000);
+    }
+
     // "types the ChatGPT usage limit whichever way the failure arrives"
     #[test]
     fn chatgpt_limit() {
@@ -410,7 +422,7 @@ mod tests {
         // A field of the wrong shape is absent; the others still count.
         assert_eq!(
             GoRefusal::decode(Some(&json!({"metadata": {"workspace": "org_1", "reason": 3}}).to_string())),
-            Some(GoRefusal { workspace: Some("org_1".into()), reason: None })
+            Some(GoRefusal { workspace: Some("org_1".into()), reason: None, ..Default::default() })
         );
         assert_eq!(GoRefusal::decode(Some(&json!({"metadata": {"workspace": "acct 1", "reason": "paused"}}).to_string())).unwrap().workspace, None);
         assert_eq!(GoRefusal::decode(Some("[]")), None);

@@ -37,8 +37,8 @@ impl App {
             return;
         }
         self.config_watch.mtime = mtime;
-        if !first {
-            let fresh = Config::load_from(self.config.path.clone());
+        // A file that fails to read keeps the last good config; the next valid save applies.
+        if !first && let Some(fresh) = Config::reload(self.config.path.clone()) {
             self.apply_config(fresh);
         }
     }
@@ -111,6 +111,33 @@ mod tests {
         assert_eq!(a.keybinds.shortcut("command.palette.show"), "ctrl+k");
         assert_eq!(a.config.theme_name(), Some("tokyonight"));
         assert_eq!(a.config.raw, json!({ "animations": true, "keybinds": { "command.palette.show": "ctrl+k" }, "theme": { "name": "tokyonight" } }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `config.test.ts` "keeps the last good config during a partial save and applies the next valid edit" (2.6.4,
+    /// #70336), through the live reload.
+    #[test]
+    fn a_partial_save_keeps_the_last_good_config() {
+        let dir = std::env::temp_dir().join(format!("oc-tui-config-partial-{}", crate::util::id_body(false)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cli.json");
+        std::fs::write(&path, r#"{ "animations": false, "mouse": false }"#).unwrap();
+        let mut a = app();
+        a.config = Config::load_from(path.clone());
+        a.watch_config();
+        let save = |text: &str, secs: u64| {
+            std::fs::write(&path, text).unwrap();
+            let later = SystemTime::now() + Duration::from_secs(secs);
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+        };
+        save(r#"{ "animations":"#, 5);
+        a.config_watch.checked = Some(Instant::now() - INTERVAL);
+        a.watch_config();
+        assert_eq!(a.config.raw, json!({ "animations": false, "mouse": false }));
+        save("{}", 10);
+        a.config_watch.checked = Some(Instant::now() - INTERVAL);
+        a.watch_config();
+        assert_eq!(a.config.raw, json!({}));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

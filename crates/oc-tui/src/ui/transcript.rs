@@ -1650,11 +1650,85 @@ pub fn retry_secs(at: i64, now: i64) -> i64 {
 }
 
 /// `useLimitNotice`: why a turn stopped at a usage limit or for lack of credits, and how to keep going.
+#[derive(Debug, Default)]
 pub struct LimitNotice {
     pub title: String,
     pub body: String,
     pub key: Option<String>,
     pub link: Option<(String, String)>,
+    /// The steps OpenCode Console offers on a Go refusal, as (label, URL).
+    pub links: Vec<(String, String)>,
+}
+
+/// `goNotice` (2.6.4, #68523 #69619 #69629 #69828): a Go refusal, usage limit or empty balance says what happened, when
+/// Go comes back, and links the steps OpenCode Console offers in its metadata. Without an offered step it is left to
+/// the notice or error line shown before, except that a limit or empty balance names who can take the step.
+pub fn go_notice(error: &SessionError, resets: &str, from_console: bool) -> Option<LimitNotice> {
+    use crate::util::usage_limits as ul;
+    use oc_util::go_refusal::{GoRefusal, plan_name};
+    // Console's free limit says the workspace has Go while this client is still on a free model: the fix is to pick a
+    // Go model, not a step in Console's metadata.
+    if error.kind == "provider.go-active" {
+        return Some(LimitNotice { title: "OpenCode Go is active".into(), body: "Switch to an OpenCode Go model with".into(), ..Default::default() });
+    }
+    // Any provider can answer 402 with a body, so only OpenCode Console's own gets Go's wording.
+    let funding = error.status == Some(402) && from_console;
+    if !funding && error.kind != "provider.go-limit" && error.kind != "provider.go-access" {
+        return None;
+    }
+    let refusal = GoRefusal::decode(error.response.as_ref().map(|r| r.body.as_str()))?;
+    let plan = plan_name(refusal.product.as_deref());
+    let links: Vec<(String, String)> =
+        [&refusal.action, &refusal.secondary].into_iter().flatten().map(|a| (format!("{}:", ul::go_action_label(&a.kind, plan)), a.url.clone())).collect();
+    // Console offers no step to a plain member or a service key, only who can take it, so the notice says the same.
+    let admin = |text: &str| if links.is_empty() { format!("{text} ") } else { String::new() };
+    if funding {
+        let source = refusal.source.as_deref()?;
+        if links.is_empty() && refusal.workspace.is_none() {
+            return None;
+        }
+        let title = if source == "go_balance" { "OpenCode Go limit used up" } else { "Your balance is empty" };
+        let empty = if source == "go_balance" { "Your balance has run out. " } else { "" };
+        return Some(LimitNotice {
+            title: title.into(),
+            body: format!("{empty}{}Switch to a free model with", admin("An owner or admin can add balance.")),
+            links,
+            ..Default::default()
+        });
+    }
+    if error.kind == "provider.go-limit" {
+        let window = ul::go_window_name(refusal.limit_name.as_deref());
+        let title = format!("OpenCode {plan} {}", [window.as_deref().unwrap_or(""), "limit reached"].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" "));
+        if links.is_empty() && refusal.workspace.is_none() {
+            return None;
+        }
+        return Some(LimitNotice {
+            title,
+            body: format!("{resets}{}Switch to a free model with", admin("An owner or admin can turn on Use balance.")),
+            links,
+            ..Default::default()
+        });
+    }
+    if links.is_empty() {
+        return None;
+    }
+    let notice = |title: String, text: &str| Some(LimitNotice { title, body: format!("{text} Switch to a free model with"), links: links.clone(), ..Default::default() });
+    match refusal.reason.as_deref() {
+        Some("ended") => notice(format!("OpenCode {plan} has ended"), "Your sessions and settings are unchanged."),
+        Some("paused") => match refusal.resumes_at {
+            None => notice(format!("OpenCode {plan} is paused"), "It resumes on its own at the end of the pause."),
+            Some(at) => notice(format!("OpenCode {plan} is paused until {}", ul::format_day(at)), "It resumes on its own then."),
+        },
+        Some("lapsed") => {
+            let text = if refusal.action.as_ref().is_some_and(|a| a.kind == "pay") {
+                format!("{plan} comes back as soon as next month is paid.")
+            } else {
+                format!("{plan} comes back once the payment method is updated.")
+            };
+            notice(format!("OpenCode {plan} is waiting for its renewal"), &text)
+        }
+        _ => None,
+    }
 }
 
 pub fn limit_notice(ctx: &RCtx, m: &Message, error: &SessionError) -> Option<LimitNotice> {
@@ -1664,6 +1738,11 @@ pub fn limit_notice(ctx: &RCtx, m: &Message, error: &SessionError) -> Option<Lim
     let model = m.model.clone().unwrap_or_default();
     let name = ctx.models.iter().find(|x| x.provider_id == model.provider_id && x.id == model.id).map(|x| x.name.clone()).unwrap_or_else(|| model.id.clone());
     let key = Some(ctx.models_key.clone());
+    // `fromConsole`: OpenCode Console serves the provider, Go included.
+    let from_console = ctx.providers.iter().find(|p| p.id == model.provider_id).is_some_and(|p| p.integration_id.as_deref() == Some("opencode"));
+    if let Some(go) = go_notice(error, &resets, from_console) {
+        return Some(LimitNotice { key, ..go });
+    }
     match error.kind.as_str() {
         "provider.go-limit" => {
             let title = ["OpenCode Go".to_string(), ul::go_limit_name(Some(error)).unwrap_or_default(), "usage limit reached".into()]
@@ -1676,20 +1755,20 @@ pub fn limit_notice(ctx: &RCtx, m: &Message, error: &SessionError) -> Option<Lim
                 body: format!("{resets}Switch to a free model with"),
                 key,
                 link: Some(("Or turn on Extra Usage on your Go page to keep going now:".into(), ul::go_limit_link(Some(error)))),
+                links: vec![],
             })
         }
-        "provider.model-budget-limit" => Some(LimitNotice { title: format!("{name} usage limit reached"), body: format!("{resets}Switch model with"), key, link: None }),
+        "provider.model-budget-limit" => Some(LimitNotice { title: format!("{name} usage limit reached"), body: format!("{resets}Switch model with"), key, ..Default::default() }),
         "provider.budget-limit" => Some(LimitNotice {
             title: "Usage limit reached".into(),
             body: format!("{resets}Paid models are paused. Switch to a free model with"),
             key,
-            link: None,
+            ..Default::default()
         }),
         _ if error.status == Some(402) && ul::served_by_console(ctx.providers.iter().find(|p| p.id == model.provider_id)) => Some(LimitNotice {
             title: format!("{} is out of credits", ctx.usage.and_then(|u| u.workspace.name.clone()).unwrap_or_else(|| "Your workspace".into())),
             body: "Paid models are paused until an admin adds credits in OpenCode Console.".into(),
-            key: None,
-            link: None,
+            ..Default::default()
         }),
         _ => None,
     }
@@ -1723,6 +1802,17 @@ pub fn limit_notice_lines(ctx: &RCtx, n: &LimitNotice) -> Vec<SLine> {
             out.push(SLine::new(vec![s(l, th.text.base)]).prefixed(&bar()).on_click(click.clone()));
         }
     }
+    // Console's steps, a row apart.
+    for (label, href) in &n.links {
+        out.push(SLine::new(bar()));
+        for l in wrap(&[s(label.clone(), th.text.muted)], w, Wrap::Word) {
+            out.push(SLine::new(l).prefixed(&bar()));
+        }
+        let click = Some(Click::Custom(format!("open-url:{href}")));
+        for l in crate::app::integration::wrap_opentui(href, w) {
+            out.push(SLine::new(vec![s(l, th.text.base)]).prefixed(&bar()).on_click(click.clone()));
+        }
+    }
     out.push(SLine::new(bar()));
     out
 }
@@ -1737,9 +1827,9 @@ fn render_footer(ctx: &RCtx, id: &str) -> Vec<SLine> {
         && m.retry.is_none()
     {
         if e.kind == "provider.free-limit" {
-            // `FreeLimitNotice`: two muted lines instead of the error.
-            let reset = locale::free_limit_reset(e.retry_after_ms, m.time.completed.unwrap_or(m.time.created), ctx.now);
-            let first = format!("You've used today's free messages.{}", reset.map(|r| format!(" They reset at {r}.")).unwrap_or_default());
+            // `FreeLimitNotice`: two muted lines instead of the error. OpenCode Console jitters a free-tier refusal's
+            // retry-after on purpose, so it is no reset time to show (2.6.4, #70967).
+            let first = "You've used today's free messages.";
             for l in wrap(&[s(first, th.text.muted)], ctx.width.saturating_sub(3), Wrap::Word) {
                 out.push(SLine::new(l).prefixed(&[pad(3)]));
             }

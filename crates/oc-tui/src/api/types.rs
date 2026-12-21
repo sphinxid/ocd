@@ -595,6 +595,16 @@ pub struct ProviderInfo {
     pub integration_id: Option<String>,
     #[serde(default)]
     pub activation: String,
+    /// `experimental.identity`: the identity whose token the provider sends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experimental: Option<serde_json::Value>,
+}
+
+impl ProviderInfo {
+    /// The identity the provider uses, if any.
+    pub fn identity(&self) -> Option<&str> {
+        self.experimental.as_ref()?.get("identity")?.as_str()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

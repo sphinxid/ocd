@@ -195,6 +195,10 @@ async fn run_service(
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            // Windows refuses a port inside one of its excluded ranges with WSAEACCES; the message names the range.
+            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                anyhow::bail!(crate::port_owner::in_use_message(port, &hostname));
+            }
             Err(e) => return Err(e.into()),
         }
     }

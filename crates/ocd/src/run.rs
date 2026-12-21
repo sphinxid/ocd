@@ -1344,13 +1344,12 @@ impl Shared {
         if busy {
             return Ok(Some(running));
         }
+        // Only tracked sessions wake this wait (2.6.4, #71402). An older child may itself be waiting for this run to
+        // exit.
         let active = client.call("session.active", Req::new()).await.map_err(|e| e.to_string())?;
-        for sid in active.get("data").and_then(Value::as_object).map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default() {
-            if self.owns(&sid).await {
-                return Ok(Some(running));
-            }
-        }
-        Ok(None)
+        let tracked = self.state.lock().job_sessions.clone();
+        let woken = active.get("data").and_then(Value::as_object).is_some_and(|o| o.keys().any(|sid| tracked.contains(sid)));
+        Ok(woken.then_some(running))
     }
 
     async fn projected(&self) -> Result<(bool, Vec<Value>), String> {

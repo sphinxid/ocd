@@ -28,7 +28,13 @@ pub const SPAWN_DELAY: Duration = Duration::from_millis(5_000);
 pub const MAX_SPAWN_DELAY: Duration = Duration::from_millis(30_000);
 pub const ENSURE_LIMIT: Duration = Duration::from_millis(120_000);
 pub const STOP_POLL: Duration = Duration::from_millis(50);
-pub const STOP_ATTEMPTS: usize = 100;
+/// After SIGTERM, a service has this long to tear down before it reports what is stuck and exits
+/// (`shutdownDeadline`, the same as [`crate::shutdown::DEADLINE`]).
+pub const SHUTDOWN_DEADLINE: Duration = Duration::from_millis(10_000);
+/// How long a service then takes to flush its logs before it exits (`shutdownLogFlush`).
+pub const SHUTDOWN_LOG_FLUSH: Duration = Duration::from_millis(1_500);
+/// Give a stopping service its whole shutdown deadline before SIGKILL cuts its teardown short (2.6.4, #69720).
+pub const STOP_ATTEMPTS: usize = ((SHUTDOWN_DEADLINE.as_millis() + SHUTDOWN_LOG_FLUSH.as_millis()).div_ceil(STOP_POLL.as_millis())) as usize;
 
 // ---------------------------------------------------------------------------------------------
 // service config
@@ -630,7 +636,8 @@ impl Contender {
         };
         if let Some(code) = status.code() {
             if code != 0 {
-                return Some(with(format!("Server process exited with code {code}")));
+                let hint = if code as u32 == WINDOWS_ILLEGAL_INSTRUCTION { UNSUPPORTED_CPU_HINT } else { "" };
+                return Some(with(format!("Server process exited with code {}{hint}", if hint.is_empty() { code as i64 } else { code as u32 as i64 })));
             }
             return None;
         }
@@ -638,12 +645,19 @@ impl Contender {
         {
             use std::os::unix::process::ExitStatusExt;
             if let Some(sig) = status.signal() {
-                return Some(with(format!("Server process terminated by {}", signal_name(sig))));
+                let name = signal_name(sig);
+                let hint = if name == "SIGILL" { UNSUPPORTED_CPU_HINT } else { "" };
+                return Some(with(format!("Server process terminated by {name}{hint}")));
             }
         }
         None
     }
 }
+
+/// STATUS_ILLEGAL_INSTRUCTION: how Windows reports what Unix reports as SIGILL.
+const WINDOWS_ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
+/// An illegal instruction at startup almost always means the CPU lacks instructions the build needs (2.6.4, #70027).
+const UNSUPPORTED_CPU_HINT: &str = ". If this happens on every start, this CPU may be too old for OpenCode: https://opencode.ai/docs/troubleshooting#illegal-instruction-at-startup";
 
 #[cfg(unix)]
 pub fn signal_name(sig: i32) -> String {
@@ -651,6 +665,7 @@ pub fn signal_name(sig: i32) -> String {
         1 => "SIGHUP",
         2 => "SIGINT",
         3 => "SIGQUIT",
+        4 => "SIGILL",
         6 => "SIGABRT",
         9 => "SIGKILL",
         11 => "SIGSEGV",
@@ -864,7 +879,8 @@ async fn wait_stopped(pid: u32) -> bool {
     !alive(pid)
 }
 
-/// `terminate(info)`: SIGTERM, wait ≤5 s, SIGKILL, then drop the registration if unchanged.
+/// `terminate(info)`: SIGTERM, wait out the service's shutdown deadline and log flush (11.5 s), SIGKILL, then drop the
+/// registration if unchanged.
 pub async fn terminate(info: &Registration, file: &Path) {
     match read_registration(file) {
         Some(current) if current.same_instance(info) => {}
@@ -1187,6 +1203,30 @@ mod tests {
         assert_eq!(saved["remote"]["route"], route.as_str());
         std::fs::write(config.config_file(), r#"{"remote":false,"disabled":true}"#).unwrap();
         assert_eq!(config.read().unwrap(), ServiceInfo { disabled: Some(true), ..Default::default() });
+    }
+
+    /// `service.test.ts` "points an illegal instruction at the CPU requirements" (2.6.4, #70027): a shell, since it
+    /// kills itself with SIGILL.
+    #[cfg(unix)]
+    #[test]
+    fn an_illegal_instruction_points_at_the_cpu_requirements() {
+        let mut contender = Contender::spawn(&["sh".into(), "-c".into(), "kill -ILL $$".into()], &IndexMap::new()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !contender.finished() {
+            assert!(Instant::now() < deadline, "the contender never exited");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let failure = contender.failure().unwrap();
+        assert!(failure.starts_with("Server process terminated by SIGILL. If this happens on every start"), "{failure}");
+        assert!(failure.contains("#illegal-instruction-at-startup"), "{failure}");
+    }
+
+    /// Stopping waits the service's 10 s shutdown deadline plus its 1.5 s log flush before SIGKILL (2.6.4, #69720).
+    #[test]
+    fn stop_waits_out_the_shutdown_deadline() {
+        assert_eq!(STOP_ATTEMPTS, 230);
+        assert_eq!(STOP_POLL * STOP_ATTEMPTS as u32, SHUTDOWN_DEADLINE + SHUTDOWN_LOG_FLUSH);
+        assert_eq!(SHUTDOWN_DEADLINE, crate::shutdown::DEADLINE);
     }
 
     #[test]

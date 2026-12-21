@@ -39,11 +39,25 @@ fn arr(v: &Value, k: &str) -> Vec<Value> {
     v.get(k).and_then(|x| x.as_array()).cloned().unwrap_or_default()
 }
 
+/// `LISTED_UNDER` (2.6.4, #70136): the local agent CLI's integration is its own integration and provider, but
+/// Anthropic's row offers its sign-in and lists its account, since that is where people look for a Claude
+/// subscription.
+const LISTED_UNDER: [(&str, &str); 1] = [("claude-agent", "anthropic")];
+
+fn listed_under(id: &str) -> Option<&'static str> {
+    LISTED_UNDER.iter().find(|(member, _)| *member == id).map(|(_, parent)| *parent)
+}
+
 /// `integrationOptions`: the popular integrations first, then by name and ID. OpenCode Go connects through OpenCode,
-/// so it is only listed for people who already saved a Go key (2.4.1, #65466).
+/// so it is only listed for people who already saved a Go key (2.4.1, #65466); an integration listed under another
+/// one that is present has no row of its own.
 pub fn integration_options(list: &[Value]) -> Vec<Value> {
-    let mut out: Vec<Value> =
-        list.iter().filter(|i| s(i, "id") != "opencode-go" || !credential_connections(i).is_empty()).cloned().collect();
+    let mut out: Vec<Value> = list
+        .iter()
+        .filter(|i| s(i, "id") != "opencode-go" || !credential_connections(i).is_empty())
+        .filter(|i| listed_under(s(i, "id")).is_none_or(|parent| !list.iter().any(|x| s(x, "id") == parent)))
+        .cloned()
+        .collect();
     out.sort_by(|a, b| {
         priority(s(a, "id"))
             .cmp(&priority(s(b, "id")))
@@ -65,6 +79,29 @@ pub fn listed_integrations(list: &[Value], only: Option<&str>) -> Vec<Value> {
         .collect()
 }
 
+/// `integrationMembers`: the integration and the ones listed under it, whose sign-ins and accounts its row offers.
+pub fn integration_members(integration: &Value, list: &[Value]) -> Vec<Value> {
+    let id = s(integration, "id");
+    let mut out = vec![integration.clone()];
+    out.extend(list.iter().filter(|x| listed_under(s(x, "id")) == Some(id)).cloned());
+    out
+}
+
+/// One way to connect a row: a member integration and one of its methods.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choice {
+    pub integration: Value,
+    pub method: Value,
+}
+
+/// `connectChoices`: every member's methods, API keys last.
+pub fn connect_choices(members: &[Value]) -> Vec<Choice> {
+    let mut out: Vec<Choice> =
+        members.iter().flat_map(|i| connect_methods(i).into_iter().map(move |m| Choice { integration: i.clone(), method: m })).collect();
+    out.sort_by_key(|c| s(&c.method, "type") == "key");
+    out
+}
+
 /// `connectMethods`: every method but environment discovery, API keys last.
 pub fn connect_methods(i: &Value) -> Vec<Value> {
     let mut out: Vec<Value> = arr(i, "methods").into_iter().filter(|m| s(m, "type") != "env").collect();
@@ -79,7 +116,11 @@ pub fn credential_connections(i: &Value) -> Vec<Value> {
 
 /// `connectionSummary`: a count keeps several long labels from squeezing the name off the row.
 pub fn connection_summary(i: &Value) -> String {
-    let connections = arr(i, "connections");
+    connections_summary(&arr(i, "connections"))
+}
+
+/// [`connection_summary`] of a row's connections, its members' included.
+pub fn connections_summary(connections: &[Value]) -> String {
     if connections.len() > 1 {
         return format!("{} connections", connections.len());
     }
@@ -202,9 +243,9 @@ struct FormRun {
 #[derive(Clone, Debug)]
 enum Step {
     List { only: Option<String>, auto: bool },
-    Manage { integration: Value, methods: Vec<Value>, deleting: Option<String>, selected: Option<String> },
-    Methods,
-    Rename { integration: Value, methods: Vec<Value>, credential: String },
+    Manage { members: Vec<Value>, choices: Vec<Choice>, deleting: Option<String>, selected: Option<String> },
+    Methods { choices: Vec<Choice> },
+    Rename { members: Vec<Value>, choices: Vec<Choice>, credential: String },
     Form(Box<FormRun>),
     Key { integration: Value, answer: Option<Value> },
     Waiting,
@@ -292,7 +333,7 @@ impl App {
         self.integration.live.iter().find(|l| l.token == token).map(|l| match l.step {
             Step::List { .. } => "list",
             Step::Manage { .. } => "manage",
-            Step::Methods => "methods",
+            Step::Methods { .. } => "methods",
             Step::Rename { .. } => "rename",
             Step::Form(_) => "form",
             Step::Key { .. } => "key",
@@ -352,8 +393,8 @@ impl App {
                 let fresh = self.integration_list_select(&live.ctx, only.as_deref());
                 self.integration_refresh_select(token, fresh);
             }
-            Step::Manage { integration, methods, deleting, selected } => {
-                let fresh = self.manage_select(&live.ctx, integration, methods, deleting.as_deref(), selected.as_deref());
+            Step::Manage { members, choices, deleting, selected } => {
+                let fresh = self.manage_select(&live.ctx, members, choices, deleting.as_deref(), selected.as_deref());
                 self.integration_refresh_select(token, fresh);
             }
             _ => {}
@@ -379,14 +420,10 @@ impl App {
     fn integration_auto_connect(&mut self) -> bool {
         let Some(token) = self.integration_top() else { return false };
         let Some(Live { ctx, step: Step::List { only, auto: true }, .. }) = self.integration.live.iter().find(|l| l.token == token).cloned() else { return false };
-        let list = listed_integrations(&self.integrations_at(&ctx.dir), only.as_deref());
+        let all = self.integrations_at(&ctx.dir);
+        let list = listed_integrations(&all, only.as_deref());
         let Some(integration) = list.into_iter().next() else { return false };
-        let methods = connect_methods(&integration);
-        if !credential_connections(&integration).is_empty() {
-            self.manage_connections(ctx, integration, methods);
-        } else {
-            self.select_method(ctx, integration, methods);
-        }
+        self.integration_open_row(ctx, integration, &all);
         true
     }
 
@@ -394,32 +431,44 @@ impl App {
 
     fn integration_list_select(&self, ctx: &Ctx, only: Option<&str>) -> Select {
         let t = self.theme().dialog().clone();
-        let options: Vec<Opt> = listed_integrations(&self.integrations_at(&ctx.dir), only)
+        let all = self.integrations_at(&ctx.dir);
+        let options: Vec<Opt> = listed_integrations(&all, only)
             .into_iter()
             .map(|i| {
-                let methods = connect_methods(&i);
-                let credentials = credential_connections(&i);
+                let members = integration_members(&i, &all);
+                let choices = connect_choices(&members);
+                let credentials: Vec<Value> = members.iter().flat_map(credential_connections).collect();
+                let connections: Vec<Value> = members.iter().flat_map(|m| arr(m, "connections")).collect();
                 let id = s(&i, "id").to_string();
                 let category = if PRIORITY.contains(&id.as_str()) {
                     "Popular"
                 } else {
                     "Services"
                 };
-                let connections = arr(&i, "connections");
-                let status = connections.first().and_then(status_of).is_some();
+                // The integration's own status covers a sign-in nobody has made yet, which has no connection to carry
+                // one.
+                let status = members.iter().any(|m| {
+                    arr(m, "connections").first().and_then(status_of).or_else(|| m.pointer("/experimental/status").filter(|x| !x.is_null())).is_some()
+                });
                 let mut o = Opt::new(s(&i, "name"), id.clone()).cat(category);
-                // Matches the ID too, so "google" finds the Google integration that shows as "Gemini API key" (2.4.5).
-                o.search_text = Some(id);
-                if methods.is_empty() {
+                // Matches the ID too, so "google" finds the Google integration that shows as "Gemini API key" (2.4.5),
+                // and what is listed under the row, so the local agent CLI's name finds the row it is listed under (2.6.4).
+                let mut search = vec![id];
+                for m in &members[1..] {
+                    search.push(s(m, "id").to_string());
+                    search.push(s(m, "name").to_string());
+                }
+                o.search_text = Some(search.join(" "));
+                if choices.is_empty() {
                     o.description = Some("Environment only".into());
                 }
                 if status {
                     o.footer = Some("Sign in required →".into());
                     o.footer_color = Some(t.text.feedback.warning.base);
                 } else {
-                    o.footer = Some(connection_summary(&i)).filter(|f| !f.is_empty());
+                    o.footer = Some(connections_summary(&connections)).filter(|f| !f.is_empty());
                 }
-                o.disabled = methods.is_empty() && credentials.is_empty();
+                o.disabled = choices.is_empty() && credentials.is_empty();
                 if !connections.is_empty() && !status {
                     o.gutter = Some(Seg::new("✓", fg(t.text.feedback.success.base)));
                 }
@@ -433,28 +482,41 @@ impl App {
     }
 
     fn integration_list_selected(&mut self, ctx: Ctx, id: &str) {
-        let Some(integration) = self.integrations_at(&ctx.dir).into_iter().find(|i| s(i, "id") == id) else { return };
-        let methods = connect_methods(&integration);
-        if !credential_connections(&integration).is_empty() {
-            self.manage_connections(ctx, integration, methods);
+        let all = self.integrations_at(&ctx.dir);
+        let Some(integration) = all.iter().find(|i| s(i, "id") == id).cloned() else { return };
+        self.integration_open_row(ctx, integration, &all);
+    }
+
+    /// A row's accounts when any member has one, else its sign-ins.
+    fn integration_open_row(&mut self, ctx: Ctx, integration: Value, all: &[Value]) {
+        let members = integration_members(&integration, all);
+        let choices = connect_choices(&members);
+        if members.iter().any(|m| !credential_connections(m).is_empty()) {
+            self.manage_connections(ctx, members, choices);
         } else {
-            self.select_method(ctx, integration, methods);
+            self.select_method(ctx, integration, choices);
         }
     }
 
     // ---- the account manager -------------------------------------------------------
 
-    fn manage_select(&self, ctx: &Ctx, integration: &Value, methods: &[Value], deleting: Option<&str>, selected: Option<&str>) -> Select {
+    /// The row's members as the location lists them now.
+    fn members_current(&self, ctx: &Ctx, members: &[Value]) -> Vec<Value> {
+        members.iter().map(|m| self.integration_current(ctx, m)).collect()
+    }
+
+    fn manage_select(&self, ctx: &Ctx, members: &[Value], choices: &[Choice], deleting: Option<&str>, selected: Option<&str>) -> Select {
         let t = self.theme().dialog().clone();
-        let current = self.integration_current(ctx, integration);
-        let mut credentials = credential_connections(&current);
-        let active = credentials.first().map(|c| s(c, "id").to_string());
-        credentials.sort_by(|a, b| locale::compare(s(a, "label"), s(b, "label")).then(locale::compare(s(a, "id"), s(b, "id"))));
+        let current = self.members_current(ctx, members);
+        let mut credentials = member_credentials(&current);
+        // Each member has its own active account: an API key and the local agent CLI's login are both in use.
+        let active = active_credentials(&current);
+        credentials.sort_by(|(_, a), (_, b)| locale::compare(s(a, "label"), s(b, "label")).then(locale::compare(s(a, "id"), s(b, "id"))));
         let mut options = Vec::new();
-        if adding(methods, &current) {
+        if adding(choices, &current) {
             options.push(Opt::new("Add account", "add"));
         }
-        for c in &credentials {
+        for (_, c) in &credentials {
             let id = s(c, "id");
             let confirming = deleting == Some(id);
             // A shared identity's sign-in belongs to every provider and MCP server that uses it.
@@ -469,14 +531,14 @@ impl App {
                 o.footer = Some("Sign in required →".into());
                 o.footer_color = Some(t.text.feedback.warning.base);
             }
+            o.current = active.iter().any(|a| a == id);
             if confirming {
                 o.bg = Some(t.background.action.destructive.focused);
                 o.fg = Some(t.text.action.destructive.focused);
             }
             options.push(o);
         }
-        let mut sel = Select::new(s(&current, "name"), options);
-        sel.current = active;
+        let mut sel = Select::new(s(&current[0], "name"), options);
         sel.focus_current = false;
         let account = selected.is_some_and(|v| v != "add");
         // An identity's sign-in keeps the name the identity gives it.
@@ -489,28 +551,32 @@ impl App {
         sel
     }
 
-    fn manage_connections(&mut self, ctx: Ctx, integration: Value, methods: Vec<Value>) {
-        let current = self.integration_current(&ctx, &integration);
-        let selected =
-            if adding(&methods, &current) { Some("add".to_string()) } else { credential_connections(&integration).first().map(|c| s(c, "id").to_string()) };
-        let sel = self.manage_select(&ctx, &integration, &methods, None, selected.as_deref());
-        self.integration_show(ctx, Step::Manage { integration, methods, deleting: None, selected }, Dialog::select(PURPOSE, sel, Size::Medium));
+    fn manage_connections(&mut self, ctx: Ctx, members: Vec<Value>, choices: Vec<Choice>) {
+        let current = self.members_current(&ctx, &members);
+        let selected = if adding(&choices, &current) {
+            Some("add".to_string())
+        } else {
+            member_credentials(&members).first().map(|(_, c)| s(c, "id").to_string())
+        };
+        let sel = self.manage_select(&ctx, &members, &choices, None, selected.as_deref());
+        self.integration_show(ctx, Step::Manage { members, choices, deleting: None, selected }, Dialog::select(PURPOSE, sel, Size::Medium));
     }
 
     fn manage_rebuild(&mut self, token: u64) {
-        let Some(Live { ctx, step: Step::Manage { integration, methods, deleting, selected }, .. }) = self.live(token).cloned() else { return };
-        let fresh = self.manage_select(&ctx, &integration, &methods, deleting.as_deref(), selected.as_deref());
+        let Some(Live { ctx, step: Step::Manage { members, choices, deleting, selected }, .. }) = self.live(token).cloned() else { return };
+        let fresh = self.manage_select(&ctx, &members, &choices, deleting.as_deref(), selected.as_deref());
         self.integration_refresh_select(token, fresh);
     }
 
-    fn manage_chosen(&mut self, ctx: Ctx, integration: Value, methods: Vec<Value>, value: &str) {
-        let current = self.integration_current(&ctx, &integration);
+    fn manage_chosen(&mut self, ctx: Ctx, members: Vec<Value>, choices: Vec<Choice>, value: &str) {
+        let current = self.members_current(&ctx, &members);
+        let integration = current[0].clone();
         if value == "add" {
-            self.select_method(ctx, current, methods);
+            self.select_method(ctx, integration, choices);
             return;
         }
-        let credentials = credential_connections(&current);
-        let Some(c) = credentials.iter().find(|c| s(c, "id") == value) else { return };
+        let credentials = member_credentials(&current);
+        let Some((member, c)) = credentials.iter().find(|(_, c)| s(c, "id") == value) else { return };
         if let Some(status) = status_of(c) {
             if let Some(url) = status.get("url").and_then(|u| u.as_str()) {
                 if let Err(e) = open_url(url) {
@@ -518,10 +584,12 @@ impl App {
                 }
                 return;
             }
-            self.select_method(ctx, current, methods);
+            // Signs in again with the member's own methods.
+            let own: Vec<Choice> = choices.into_iter().filter(|ch| s(&ch.integration, "id") == s(member, "id")).collect();
+            self.select_method(ctx, integration, own);
             return;
         }
-        if credentials.first().map(|c| s(c, "id")) == Some(value) {
+        if active_credentials(&current).iter().any(|a| a == value) {
             return;
         }
         let c = self.client.clone();
@@ -534,17 +602,17 @@ impl App {
     }
 
     fn manage_action(&mut self, token: u64, action: &str, value: Option<String>) {
-        let Some(Live { ctx, step: Step::Manage { integration, methods, deleting, .. }, .. }) = self.live(token).cloned() else { return };
+        let Some(Live { ctx, step: Step::Manage { members, choices, deleting, .. }, .. }) = self.live(token).cloned() else { return };
         let Some(value) = value.filter(|v| v != "add") else { return };
-        let current = self.integration_current(&ctx, &integration);
+        let current = self.members_current(&ctx, &members);
         match action {
             "dialog.integration.rename" => {
                 if identity_in(&current, &value).is_some() {
                     return;
                 }
-                let label = credential_connections(&current).iter().find(|c| s(c, "id") == value).map(|c| s(c, "label").to_string()).unwrap_or_default();
+                let label = member_credentials(&current).iter().find(|(_, c)| s(c, "id") == value).map(|(_, c)| s(c, "label").to_string()).unwrap_or_default();
                 let d = Dialog::new(PURPOSE, Body::Prompt(PromptDialog::new("Rename account", "Account name", &label)));
-                self.integration_show(ctx, Step::Rename { integration, methods, credential: value }, d);
+                self.integration_show(ctx, Step::Rename { members, choices, credential: value }, d);
             }
             "dialog.integration.delete" => {
                 if deleting.as_deref() != Some(value.as_str()) {
@@ -554,8 +622,8 @@ impl App {
                     self.manage_rebuild(token);
                     return;
                 }
-                let last = credential_connections(&current).len() == 1;
-                let name = s(&integration, "name").to_string();
+                let last = member_credentials(&current).len() == 1;
+                let name = s(&members[0], "name").to_string();
                 let signed_out = identity_in(&current, &value);
                 let c = self.client.clone();
                 self.spawn(async move { c.credential_remove(&value).await }, move |app, r| {
@@ -584,28 +652,30 @@ impl App {
     }
 
     fn rename_submit(&mut self, token: u64, text: &str) {
-        let Some(Live { ctx, step: Step::Rename { integration, methods, credential }, .. }) = self.live(token).cloned() else { return };
+        let Some(Live { ctx, step: Step::Rename { members, choices, credential }, .. }) = self.live(token).cloned() else { return };
         let label = text.trim().to_string();
         if label.is_empty() {
             return;
         }
         let c = self.client.clone();
         self.spawn(async move { c.credential_update(&credential, &label).await }, move |app, r| match r {
-            Ok(()) => app.manage_connections(ctx, integration, methods),
+            Ok(()) => app.manage_connections(ctx, members, choices),
             Err(e) => app.toast_error(&e),
         });
     }
 
     // ---- methods ---------------------------------------------------------------------
 
-    fn select_method(&mut self, ctx: Ctx, integration: Value, methods: Vec<Value>) {
-        if methods.len() == 1 {
-            self.open_method(ctx, integration, methods[0].clone());
+    fn select_method(&mut self, ctx: Ctx, integration: Value, choices: Vec<Choice>) {
+        if choices.len() == 1 {
+            let Choice { integration, method } = choices[0].clone();
+            self.open_method(ctx, integration, method);
             return;
         }
-        let options = methods
+        let options = choices
             .iter()
-            .map(|m| {
+            .map(|c| {
+                let m = &c.method;
                 if s(m, "type") == "key" {
                     Opt::new(m.get("label").and_then(|l| l.as_str()).unwrap_or("API key"), "key")
                 } else {
@@ -616,11 +686,7 @@ impl App {
         let mut sel = Select::new(format!("Connect {}", s(&integration, "name")), options);
         // The new designs leave out the search in this short list.
         sel.render_filter = !self.new_designs();
-        let token = self.integration_show(ctx, Step::Methods, Dialog::select(PURPOSE, sel, Size::Medium));
-        if let Some(d) = self.top_dialog(token) {
-            d.data["integration"] = integration;
-            d.data["methods"] = Value::Array(methods);
-        }
+        self.integration_show(ctx, Step::Methods { choices }, Dialog::select(PURPOSE, sel, Size::Medium));
     }
 
     fn open_method(&mut self, ctx: Ctx, integration: Value, method: Value) {
@@ -912,11 +978,14 @@ impl App {
         let inner = dialog_inner(self.size.0, Size::Medium);
         let mut lines: Vec<SLine> = Vec::new();
         if let Some(a) = attempt {
-            lines.extend(wrapped(s(a, "url"), inner, fg(t.markdown.link)));
-            let instructions = s(a, "instructions");
-            if !instructions.is_empty() {
-                lines.push(SLine::blank());
-                lines.extend(wrapped(instructions, inner, fg(t.text.muted)));
+            for row in link_rows(s(a, "url"), inner) {
+                lines.push(SLine::new(vec![Seg::new(row, fg(t.markdown.link))]));
+            }
+            for text in [s(a, "instructions"), s(a, "notice")] {
+                if !text.is_empty() {
+                    lines.push(SLine::blank());
+                    lines.extend(wrapped(text, inner, fg(t.text.muted)));
+                }
             }
             lines.push(SLine::blank());
         }
@@ -947,11 +1016,18 @@ impl App {
     fn oauth_start(&mut self, ctx: Ctx, integration: Value, method: Value, answer: Option<Value>) {
         let title = s(&method, "label").to_string();
         let d = Dialog::text(PURPOSE, self.oauth_view(&title, None, "Starting authorization…"));
-        self.integration_show(ctx.clone(), Step::Waiting, d);
+        let token = Some(self.integration_show(ctx.clone(), Step::Waiting, d));
         let c = self.client.clone();
         let (id, mid, dir) = (s(&integration, "id").to_string(), s(&method, "id").to_string(), ctx.dir.clone());
         self.spawn(async move { c.integration_oauth_connect(&id, &mid, answer, Some(&dir)).await }, move |app, r| match r {
             Ok(attempt) => {
+                // Closed while starting: the attempt it started is cancelled (2.6.4, #70997).
+                if token.is_some_and(|t| !app.integration_shown(t)) {
+                    let c = app.client.clone();
+                    let (id, aid, dir) = (s(&integration, "id").to_string(), s(&attempt, "attemptID").to_string(), ctx.dir.clone());
+                    app.spawn(async move { c.integration_oauth_cancel(&id, &aid, Some(&dir)).await }, |_, _| {});
+                    return;
+                }
                 if s(&attempt, "mode") == "code" {
                     app.oauth_code(ctx, integration, title, attempt);
                 } else {
@@ -959,6 +1035,9 @@ impl App {
                 }
             }
             Err(e) => {
+                if token.is_some_and(|t| !app.integration_shown(t)) {
+                    return;
+                }
                 app.toast(Toast::new("error", crate::api::error_message(&e)));
                 app.dialogs.clear();
             }
@@ -975,6 +1054,9 @@ impl App {
         } else {
             Dialog::text(PURPOSE, self.oauth_view(&title, Some(&attempt), "Waiting for authorization…"))
         };
+        // A long link and notice raise the dialog rather than lose rows off the bottom (2.6.4).
+        let mut d = d;
+        d.fit = true;
         let token = self.integration_show(ctx, Step::OAuthAuto { integration, attempt, settled: false }, d);
         self.oauth_poll(token, false);
     }
@@ -982,18 +1064,14 @@ impl App {
     /// The paste prompt's description: the instructions, the link, the waiting note and the error, a row apart.
     fn paste_description(&self, attempt: &Value, error: Option<&str>) -> Vec<(String, crate::theme::Rgba)> {
         let t = self.theme().dialog();
-        let mut out = vec![
-            (s(attempt, "instructions").to_string(), t.text.muted),
-            (String::new(), t.text.muted),
-            (s(attempt, "url").to_string(), t.markdown.link),
-            (String::new(), t.text.muted),
-            (PASTE_WAITING.to_string(), t.text.muted),
-        ];
+        let mut out = self.prewrap(vec![(s(attempt, "instructions").to_string(), t.text.muted), (String::new(), t.text.muted)]);
+        out.extend(self.notice_rows(attempt));
+        out.push((self.link_rows(s(attempt, "url")), t.markdown.link));
+        out.extend(self.prewrap(vec![(String::new(), t.text.muted), (PASTE_WAITING.to_string(), t.text.muted)]));
         if let Some(e) = error {
-            out.push((String::new(), t.text.muted));
-            out.push((e.to_string(), t.text.feedback.error.base));
+            out.extend(self.prewrap(vec![(String::new(), t.text.muted), (e.to_string(), t.text.feedback.error.base)]));
         }
-        self.prewrap(out)
+        out
     }
 
     /// Enter in the paste prompt: an empty value opens the link, anything else is sent as the redirect URL
@@ -1035,7 +1113,12 @@ impl App {
                 let status = match r {
                     Ok(v) => v,
                     Err(e) => {
-                        app.settle(token);
+                        // The server may not have the attempt's integration yet: keep asking until the attempt expires
+                        // (2.6.4, #70997). Any other failed check doesn't end the attempt, so closing still cancels it.
+                        if retry_status(&e, &attempt, app.now()) {
+                            app.oauth_poll(token, true);
+                            return;
+                        }
                         app.toast(Toast::new("error", crate::api::error_message(&e)));
                         app.dialogs.clear();
                         return;
@@ -1090,12 +1173,28 @@ impl App {
 
     fn code_description(&self, attempt: &Value, error: Option<&str>) -> Vec<(String, crate::theme::Rgba)> {
         let t = self.theme().dialog();
-        let mut out = vec![(s(attempt, "instructions").to_string(), t.text.muted), (String::new(), t.text.muted), (s(attempt, "url").to_string(), t.markdown.link)];
+        let mut out = self.prewrap(vec![(s(attempt, "instructions").to_string(), t.text.muted), (String::new(), t.text.muted)]);
+        out.extend(self.notice_rows(attempt));
+        out.push((self.link_rows(s(attempt, "url")), t.markdown.link));
         if let Some(e) = error {
-            out.push((String::new(), t.text.muted));
-            out.push((e.to_string(), t.text.feedback.error.base));
+            out.extend(self.prewrap(vec![(String::new(), t.text.muted), (e.to_string(), t.text.feedback.error.base)]));
         }
-        self.prewrap(out)
+        out
+    }
+
+    /// An attempt's `notice` (what the sign-in means, such as which plan it uses) and the row after it.
+    fn notice_rows(&self, attempt: &Value) -> Vec<(String, crate::theme::Rgba)> {
+        let t = self.theme().dialog();
+        let notice = s(attempt, "notice");
+        if notice.is_empty() {
+            return vec![];
+        }
+        self.prewrap(vec![(notice.to_string(), t.text.muted), (String::new(), t.text.muted)])
+    }
+
+    /// [`link_rows`] at the dialog's width, one per line.
+    fn link_rows(&self, url: &str) -> String {
+        link_rows(url, dialog_inner(self.size.0, Size::Medium)).join("\n")
     }
 
     /// Description rows wrap the way OpenTUI does (the prompt keeps the line breaks).
@@ -1107,7 +1206,9 @@ impl App {
     fn oauth_code(&mut self, ctx: Ctx, integration: Value, title: String, attempt: Value) {
         let mut p = PromptDialog::new(&title, "Authorization code", "");
         p.description = self.code_description(&attempt, None);
-        self.integration_show(ctx, Step::OAuthCode { integration, attempt, settled: false }, Dialog::new(PURPOSE, Body::Prompt(p)));
+        let mut d = Dialog::new(PURPOSE, Body::Prompt(p));
+        d.fit = true;
+        self.integration_show(ctx, Step::OAuthCode { integration, attempt, settled: false }, d);
     }
 
     fn code_submit(&mut self, token: u64, code: &str) {
@@ -1193,7 +1294,12 @@ impl App {
                 let status = match r {
                     Ok(v) => v,
                     Err(e) => {
-                        app.settle(token);
+                        // The server may not have the attempt's integration yet: keep asking until the attempt expires
+                        // (2.6.4, #70997). Any other failed check doesn't end the attempt, so closing still cancels it.
+                        if retry_status(&e, &attempt, app.now()) {
+                            app.command_poll(token, true);
+                            return;
+                        }
                         app.toast(Toast::new("error", crate::api::error_message(&e)));
                         app.dialogs.clear();
                         return;
@@ -1246,19 +1352,21 @@ impl App {
                         return;
                     }
                 };
+                // Says who signed in. A connection nothing named is labeled after the integration, which the message
+                // already says (2.6.4, #69657).
+                let who = connected_as(&integration, &i).map(|label| format!(" as {label}")).unwrap_or_default();
                 let loc = app.store.location_mut(&ctx.dir);
                 loc.integrations = Some(i);
                 loc.models = Some(m);
                 loc.providers = Some(p);
-                app.toast(Toast::new("success", format!("Connected {}", s(&integration, "name"))));
+                app.toast(Toast::new("success", format!("Connected {}{who}", s(&integration, "name"))));
                 if ctx.then_models {
-                    // One integration can serve several providers, so the picker lists all of them (2.4.3).
+                    // One integration can serve several providers, so the picker lists all of them (2.4.3). A gateway
+                    // has no provider until it discovers its models, so the picker decides once they have had time to
+                    // arrive (2.6.4, #70165).
                     let id = s(&integration, "id");
-                    let serves = app.store.locations.get(&ctx.dir).and_then(|l| l.providers.as_ref()).is_some_and(|list| {
-                        list.iter().any(|p| p.integration_id.as_deref() == Some(id) || p.id == id)
-                    });
                     if !app.select_sign_in_default(id) {
-                        app.open_model_dialog(serves.then(|| id.to_string()));
+                        app.open_model_dialog(Some(id.to_string()));
                     }
                 } else if let Some(server) = &ctx.mcp_server {
                     app.dialogs.clear();
@@ -1300,7 +1408,7 @@ impl App {
         let Some(live) = self.live(token).cloned() else { return false };
         match (o, &live.step) {
             (Outcome::Select(v), Step::List { .. }) => self.integration_list_selected(live.ctx, v),
-            (Outcome::Select(v), Step::Manage { integration, methods, .. }) => self.manage_chosen(live.ctx, integration.clone(), methods.clone(), v),
+            (Outcome::Select(v), Step::Manage { members, choices, .. }) => self.manage_chosen(live.ctx, members.clone(), choices.clone(), v),
             (Outcome::Moved(v), Step::Manage { .. }) => {
                 if let Some(Live { step: Step::Manage { deleting, selected, .. }, .. }) = self.live(token) {
                     *selected = Some(v.clone());
@@ -1309,12 +1417,10 @@ impl App {
                 self.manage_rebuild(token);
             }
             (Outcome::Action(a, v), Step::Manage { .. }) => self.manage_action(token, a, v.clone()),
-            (Outcome::Select(v), Step::Methods) => {
-                let data = self.top_dialog(token).map(|d| d.data.clone()).unwrap_or_default();
-                let integration = data.get("integration").cloned().unwrap_or_default();
-                let method = arr(&data, "methods").into_iter().find(|m| if v == "key" { s(m, "type") == "key" } else { s(m, "type") != "key" && s(m, "id") == v });
-                if let Some(m) = method {
-                    self.open_method(live.ctx, integration, m);
+            (Outcome::Select(v), Step::Methods { choices }) => {
+                let m = |c: &&Choice| if v == "key" { s(&c.method, "type") == "key" } else { s(&c.method, "type") != "key" && s(&c.method, "id") == v };
+                if let Some(Choice { integration, method }) = choices.iter().find(m).cloned() {
+                    self.open_method(live.ctx, integration, method);
                 }
             }
             (Outcome::Submit(text), Step::Rename { .. }) => self.rename_submit(token, text),
@@ -1502,13 +1608,58 @@ fn identity_of(connection: &Value) -> Option<String> {
     connection.get("experimental").and_then(|e| e.get("identity")).and_then(|i| i.as_str()).map(String::from)
 }
 
-/// The identity of the credential connection `id` of `integration`.
-fn identity_in(integration: &Value, id: &str) -> Option<String> {
-    credential_connections(integration).iter().find(|c| s(c, "id") == id).and_then(|c| identity_of(c))
+/// `connected`'s "as <label>": the account a sign-in added, unless its label starts with the integration's name.
+pub fn connected_as(before: &Value, after: &[Value]) -> Option<String> {
+    let known: Vec<String> = credential_connections(before).iter().map(|c| s(c, "id").to_string()).collect();
+    let updated = after.iter().find(|i| s(i, "id") == s(before, "id"))?;
+    let added = credential_connections(updated).into_iter().find(|c| !known.iter().any(|k| k == s(c, "id")))?;
+    let label = s(&added, "label");
+    (!label.starts_with(s(before, "name"))).then(|| label.to_string())
+}
+
+/// `LinkRows`: a sign-in link in at most two rows, the first broken after its last `/`, `?` or `&` that fits and the
+/// second cut to the width, so a long link never pushes the dialog off the screen (2.6.4, #69539).
+pub fn link_rows(url: &str, width: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthStr;
+    if url.width() <= width {
+        return vec![url.to_string()];
+    }
+    let chars: Vec<char> = url.chars().collect();
+    let head: String = chars.iter().take(width).collect();
+    let cut = head.char_indices().filter(|(_, c)| matches!(c, '/' | '?' | '&')).map(|(i, _)| head[..i].chars().count()).last();
+    let at = match cut {
+        Some(c) if c > 0 && c < width => c + 1,
+        _ => width,
+    };
+    let first: String = chars[..at.min(chars.len())].iter().collect();
+    let rest: String = chars[at.min(chars.len())..].iter().collect();
+    vec![first, locale::truncate_width(&rest, width)]
+}
+
+/// Whether a failed status check asks again: the server doesn't know the attempt's integration yet and the attempt
+/// hasn't expired.
+fn retry_status(e: &anyhow::Error, attempt: &Value, now: i64) -> bool {
+    let not_found = e.downcast_ref::<crate::api::ApiError>().is_some_and(|a| a.tag == "IntegrationNotFoundError");
+    not_found && attempt.pointer("/time/expires").and_then(|v| v.as_f64()).is_some_and(|expires| (now as f64) < expires)
+}
+
+/// The identity of the credential connection `id` of the row's members.
+fn identity_in(members: &[Value], id: &str) -> Option<String> {
+    member_credentials(members).iter().find(|(_, c)| s(c, "id") == id).and_then(|(_, c)| identity_of(c))
+}
+
+/// Every member's saved connections, with the member each belongs to.
+fn member_credentials(members: &[Value]) -> Vec<(Value, Value)> {
+    members.iter().flat_map(|m| credential_connections(m).into_iter().map(move |c| (m.clone(), c))).collect()
+}
+
+/// The active account of each member: its first saved connection.
+fn active_credentials(members: &[Value]) -> Vec<String> {
+    members.iter().filter_map(|m| credential_connections(m).first().map(|c| s(c, "id").to_string())).collect()
 }
 
 /// Whether the account manager offers "Add account": an identity has one sign-in, so once it is signed in another
 /// account would only sign in again, and its label belongs to everything that uses the identity.
-fn adding(methods: &[Value], integration: &Value) -> bool {
-    !methods.is_empty() && !credential_connections(integration).iter().any(|c| identity_of(c).is_some())
+fn adding(choices: &[Choice], members: &[Value]) -> bool {
+    !choices.is_empty() && !member_credentials(members).iter().any(|(_, c)| identity_of(c).is_some())
 }

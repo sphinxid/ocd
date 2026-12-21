@@ -108,6 +108,17 @@ impl Config {
         Config { raw, path, terminal_suspend: !cfg!(windows) }
     }
 
+    /// The config at `path` for a live reload, or `None` when the file exists but doesn't read as a config (such as
+    /// one caught mid-save): the reload then keeps the last good config instead of the defaults (2.6.4, #70336).
+    pub fn reload(path: PathBuf) -> Option<Config> {
+        match std::fs::read_to_string(&path) {
+            Ok(text) if !parse_jsonc(&text).is_some_and(|v| v.is_object()) => return None,
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return None,
+            _ => {}
+        }
+        Some(Self::load_from(path))
+    }
+
     pub fn from_value(raw: Value) -> Config {
         Config { raw, path: PathBuf::from("/nonexistent/cli.json"), terminal_suspend: !cfg!(windows) }
     }

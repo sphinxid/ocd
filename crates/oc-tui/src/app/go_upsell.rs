@@ -106,10 +106,8 @@ impl App {
                 }
             }
         }
-        let retry = ev.data.pointer("/error/retryAfterMs").and_then(|v| v.as_f64());
-        let created = ev.created;
         let Some(recalled) = recalled else {
-            self.free_limit_offer(&sid, go_limit, retry, created);
+            self.free_limit_offer(&sid, go_limit);
             return;
         };
         self.restore_prompt(&recalled, true, move |app, r| {
@@ -123,12 +121,12 @@ impl App {
             app.history.reset();
             app.set_editor(&restored);
             app.editor.buffer_end();
-            app.free_limit_offer(&sid, go_limit, retry, created);
+            app.free_limit_offer(&sid, go_limit);
         });
     }
 
     /// The rest of [`App::free_limit_hit`] once the prompt is back: the OpenCode Go offer, at most once a day.
-    fn free_limit_offer(&mut self, sid: &str, go_limit: bool, retry: Option<f64>, created: i64) {
+    fn free_limit_offer(&mut self, sid: &str, go_limit: bool) {
         if go_limit || !self.dialogs.is_empty() {
             return;
         }
@@ -153,8 +151,8 @@ impl App {
             }
             v["lastSeenAt"] = json!(now);
         });
-        let reset = crate::util::locale::free_limit_reset(retry, created, now);
-        let mut d = Dialog::new("go-upsell", Body::GoUpsell(Box::new(GoUpsell::new(reset, self.config.animations()))));
+        // No reset time: OpenCode Console jitters a free-tier refusal's retry-after on purpose (2.6.4, #70967).
+        let mut d = Dialog::new("go-upsell", Body::GoUpsell(Box::new(GoUpsell::new(self.config.animations()))));
         d.data = json!({ "session": sid, "prompt": prompt_shape(&self.editor.info()) });
         self.open_dialog(d);
     }
@@ -393,7 +391,9 @@ impl App {
             self.dialogs.clear();
             return;
         }
-        let model = self.model_list().into_iter().find(|m| m.provider_id == "opencode-go" && m.status != "deprecated");
+        // The first Go model the workspace's default regions allow (2.6.4, #70524).
+        let models = self.model_list();
+        let model = crate::util::usage_limits::first_allowed_go_model(&models).cloned();
         match model {
             Some(m) => {
                 self.set_model(ModelRef { provider_id: m.provider_id.clone(), id: m.id.clone(), variant: None }, true);

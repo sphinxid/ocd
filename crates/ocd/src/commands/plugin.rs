@@ -272,9 +272,15 @@ const entry = (subpaths) => {
     if (found) return found
   }
 }
-// The app evaluates the GUI bundle as CommonJS text, so a TypeScript source or an ES module is never a GUI entry.
-const gui = [name ? entry(["gui-experimental"]) : entry(["gui-experimental.cjs", "gui-experimental.js"])].find((file) => file && /\.c?js$/.test(file))
-console.log(JSON.stringify({ server: entry(["server", ""]), tui: entry(["tui"]), gui }))
+// `resolveGui` (2.6.4, #70591): a Psychoscript `plugin.toml` manifest, or a legacy prebuilt CommonJS bundle.
+const classify = (file) => {
+  if (!file) return undefined
+  try { if (!fs.statSync(file).isFile()) return undefined } catch { return undefined }
+  if (path.basename(file) === "plugin.toml") return { format: "psychoscript", manifest: file }
+  if (/\.c?js$/.test(file)) return { format: "legacy-cjs", file }
+}
+const gui = classify(name ? resolve(`${name}/gui-experimental`) : entry(["plugin.toml", "gui-experimental.cjs", "gui-experimental.js"]))
+console.log(JSON.stringify({ server: entry(["server", ""]), tui: entry(["tui"]), gui: gui?.manifest ?? gui?.file, guiFormat: gui?.format }))
 "#;
     let out = tokio::process::Command::new(bun)
         .args(["-e", SCRIPT, &installed.directory, &installed.name])
@@ -287,7 +293,7 @@ console.log(JSON.stringify({ server: entry(["server", ""]), tui: entry(["tui"]),
     }
     let value: Value = serde_json::from_slice(String::from_utf8_lossy(&out.stdout).trim().as_bytes())?;
     let get = |k: &str| value.get(k).and_then(Value::as_str).map(String::from);
-    Ok(Entrypoints { server: get("server"), tui: get("tui"), gui: get("gui") })
+    Ok(Entrypoints { server: get("server"), tui: get("tui"), gui: get("gui"), gui_format: get("guiFormat") })
 }
 
 /// `Host.Entrypoints` of an installed package.
@@ -295,6 +301,17 @@ struct Entrypoints {
     server: Option<String>,
     tui: Option<String>,
     gui: Option<String>,
+    /// `psychoscript` (a `plugin.toml` manifest) or `legacy-cjs`.
+    gui_format: Option<String>,
+}
+
+/// `legacyGuiWarning` (2.6.4, #70591): a legacy CommonJS GUI bundle still configures, with a warning.
+fn legacy_gui_warning(spec: &str, e: &Entrypoints) -> Option<String> {
+    (e.gui_format.as_deref() == Some("legacy-cjs")).then(|| {
+        format!(
+            "Warning: plugin \"{spec}\" exports a legacy CommonJS ./gui-experimental bundle that is no longer supported by OpenCode Desktop; export a Psychoscript plugin.toml manifest from ./gui-experimental instead."
+        )
+    })
 }
 
 /// `configurationTarget`: the server lists packages with a server or GUI part, and the TUI loads their TUI parts
@@ -309,7 +326,8 @@ fn configuration_target(e: &Entrypoints) -> Option<&'static str> {
     }
 }
 
-/// `writePluginConfig(configPath, spec)`: appends the package to the global config's `plugins`.
+/// `writePluginConfig(configPath, spec)`: adds the package to the global config's `plugins`, or (2.6.4, #70872)
+/// replaces a configured registry version of the same package in place, keeping its options and comments.
 fn write_plugin_config(path: &Path, spec: &str) -> anyhow::Result<bool> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
@@ -326,13 +344,26 @@ fn write_plugin_config(path: &Path, spec: &str) -> anyhow::Result<bool> {
         Some(Value::Array(a)) => a.clone(),
         Some(_) => anyhow::bail!("Invalid plugins configuration: {}", path.display()),
     };
-    if plugins.iter().any(|p| matches(p, spec)) {
+    let previous = configured(&plugins, spec);
+    if previous.as_deref() == Some(spec) {
         return Ok(false);
     }
-    let mut next = plugins;
-    next.push(Value::String(spec.to_string()));
-    let updated = jsonc_edit::apply_modify(&text, &[Segment::Key("plugins".into())], Some(&Value::Array(next)), &ModifyOptions::formatted())
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let index = previous.and_then(|p| plugins.iter().position(|e| target_of(e) == Some(p.as_str())));
+    let updated = match index {
+        None => {
+            let mut next = plugins;
+            next.push(Value::String(spec.to_string()));
+            jsonc_edit::apply_modify(&text, &[Segment::Key("plugins".into())], Some(&Value::Array(next)), &ModifyOptions::formatted())
+        }
+        Some(i) => {
+            let mut segments = vec![Segment::Key("plugins".into()), Segment::Index(i as isize)];
+            if !plugins[i].is_string() {
+                segments.push(Segment::Key("package".into()));
+            }
+            jsonc_edit::apply_modify(&text, &segments, Some(&Value::String(spec.to_string())), &ModifyOptions::default())
+        }
+    }
+    .map_err(|e| anyhow::anyhow!(e))?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -348,6 +379,34 @@ fn write_plugin_config(path: &Path, spec: &str) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+/// `targetOf(entry)`: a plugin entry's package spec, as a string or `{package}`.
+fn target_of(entry: &Value) -> Option<&str> {
+    entry.as_str().or_else(|| entry.get("package").and_then(Value::as_str))
+}
+
+/// `configured(plugins, spec)`: the configured entry `spec` stands for: itself, or another version of the same
+/// registry package. A named Git spec can also start with "name@", and is never replaced by a registry package.
+fn configured(plugins: &[Value], spec: &str) -> Option<String> {
+    if plugins.is_empty() {
+        return None;
+    }
+    let targets: Vec<Option<&str>> = plugins.iter().map(target_of).collect();
+    if targets.contains(&Some(spec)) {
+        return Some(spec.to_string());
+    }
+    let registry = |pkg: &str| matches!(oc_plugin::npm::parse(pkg), Some(oc_plugin::npm::Target::Registry { .. }));
+    if !registry(spec) {
+        return None;
+    }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let name = oc_config::npa::installs(spec, &cwd)?;
+    targets
+        .into_iter()
+        .flatten()
+        .find(|target| *target == name || (target.starts_with(&format!("{name}@")) && registry(target)))
+        .map(String::from)
+}
+
 pub async fn add(global: &Global, input: &Input) -> anyhow::Result<i32> {
     let package = input.str("package").unwrap_or_default();
     if !is_installable(&package) {
@@ -358,6 +417,11 @@ pub async fn add(global: &Global, input: &Input) -> anyhow::Result<i32> {
     let installed = npm.add(&bun, &package).await.map_err(|e| anyhow::anyhow!(e.to_string()))?;
     let entrypoints = resolve_entrypoints(&bun, &installed).await?;
     let target = configuration_target(&entrypoints);
+    if target.is_some()
+        && let Some(warning) = legacy_gui_warning(&package, &entrypoints)
+    {
+        write_stderr(&format!("{warning}{EOL}"));
+    }
     if target == Some("server") {
         let config_path = resolve_config_path(&global.config);
         let changed = write_plugin_config(&config_path, &package)?;
@@ -372,13 +436,18 @@ pub async fn add(global: &Global, input: &Input) -> anyhow::Result<i32> {
         anyhow::bail!("Plugin package has no server, GUI, or TUI entrypoint: {package}");
     }
     let cli = oc_config::cli::CliConfig::new(&global.config, &global.state);
+    let info = cli.get().await;
+    let previous = configured(info.get("plugins").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default(), &package);
     cli.update(|draft| {
-        let configured = draft.get("plugins").and_then(Value::as_array).is_some_and(|a| a.iter().any(|p| matches(p, &package)));
-        if configured {
+        let mut plugins = draft.get("plugins").and_then(Value::as_array).cloned().unwrap_or_default();
+        if plugins.iter().any(|e| target_of(e) == Some(package.as_str())) {
             return;
         }
-        let mut plugins = draft.get("plugins").and_then(Value::as_array).cloned().unwrap_or_default();
-        plugins.push(Value::String(package.clone()));
+        match previous.and_then(|p| plugins.iter().position(|e| target_of(e) == Some(p.as_str()))) {
+            None => plugins.push(Value::String(package.clone())),
+            Some(i) if plugins[i].is_string() => plugins[i] = Value::String(package.clone()),
+            Some(i) => plugins[i]["package"] = Value::String(package.clone()),
+        }
         if let Some(o) = draft.as_object_mut() {
             o.insert("plugins".into(), Value::Array(plugins));
         }
@@ -488,17 +557,23 @@ mod tests {
     async fn configures_packages_by_their_parts() {
         let Ok(bun) = std::env::var("OCD_BUN_PATH") else { return };
         let name = "@fixture/plugin";
-        let parts: &[(&str, &str, &str)] =
-            &[("server", ".", "./index.js"), ("tui", "./tui", "./tui.js"), ("gui", "./gui-experimental", "./gui-experimental.cjs")];
-        let cases: &[(&[&str], Option<&str>)] = &[
-            (&["gui"], Some("server")),
-            (&["tui", "gui"], Some("server")),
-            (&["server"], Some("server")),
-            (&["server", "tui", "gui"], Some("server")),
-            (&["tui"], Some("tui")),
-            (&[], None),
+        let parts: &[(&str, &str, &str)] = &[
+            ("server", ".", "./index.js"),
+            ("tui", "./tui", "./tui.js"),
+            ("gui", "./gui-experimental", "./gui/plugin.toml"),
+            ("legacyGui", "./gui-experimental", "./gui-experimental.cjs"),
         ];
-        for (i, (want, target)) in cases.iter().enumerate() {
+        let cases: &[(&[&str], Option<&str>, bool)] = &[
+            (&["gui"], Some("server"), false),
+            (&["tui", "gui"], Some("server"), false),
+            (&["server"], Some("server"), false),
+            (&["server", "tui", "gui"], Some("server"), false),
+            (&["legacyGui"], Some("server"), true),
+            (&["server", "legacyGui"], Some("server"), true),
+            (&["tui"], Some("tui"), false),
+            (&[], None, false),
+        ];
+        for (i, (want, target, warns)) in cases.iter().enumerate() {
             let root = std::env::temp_dir().join(format!("ocd-plugin-add-{}-{i}", std::process::id()));
             let directory = root.join("node_modules").join(name);
             std::fs::create_dir_all(&directory).unwrap();
@@ -506,14 +581,54 @@ mod tests {
             for (part, key, file) in parts {
                 if want.contains(part) {
                     exports.insert(key.to_string(), json!(file));
-                    std::fs::write(directory.join(file), "").unwrap();
+                    let path = directory.join(file);
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(path, "").unwrap();
                 }
             }
             std::fs::write(directory.join("package.json"), json!({ "name": name, "exports": exports }).to_string()).unwrap();
             let installed = oc_plugin::Installed { directory: directory.display().to_string(), name: name.into(), version: None, revision: None };
             let entrypoints = resolve_entrypoints(Path::new(&bun), &installed).await.unwrap();
             assert_eq!(configuration_target(&entrypoints), *target, "{want:?}");
+            let warning = legacy_gui_warning(name, &entrypoints);
+            if *warns {
+                let warning = warning.unwrap();
+                assert!(warning.contains("legacy CommonJS") && warning.contains("plugin.toml"), "{warning}");
+            } else {
+                assert_eq!(warning, None, "{want:?}");
+            }
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    /// `plugin-add.test.ts` "adding a new version replaces the configured package in place" (2.6.4, #70872).
+    #[test]
+    fn a_new_version_replaces_the_configured_package_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("opencode.json");
+        let name = "@fixture/plugin";
+        let other = ["@fixture/plugin-extra@1", "github:fixture/plugin#main"];
+        std::fs::write(&file, json!({"plugins": [format!("{name}@1.0.0"), other[0], other[1]]}).to_string()).unwrap();
+        assert!(write_plugin_config(&file, &format!("{name}@2.0.0")).unwrap());
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved, json!({"plugins": [format!("{name}@2.0.0"), other[0], other[1]]}));
+        assert!(!write_plugin_config(&file, &format!("{name}@2.0.0")).unwrap());
+        // A bare name stands for the same package; a Git spec is never replaced by a registry one.
+        std::fs::write(&file, json!({"plugins": ["github:fixture/plugin#main", "example"]}).to_string()).unwrap();
+        assert!(write_plugin_config(&file, "example@3").unwrap());
+        assert!(write_plugin_config(&file, "plugin@1").unwrap());
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved["plugins"], json!(["github:fixture/plugin#main", "example@3", "plugin@1"]));
+    }
+
+    /// "changing a plugin version preserves its options and JSONC comments".
+    #[test]
+    fn changing_a_version_keeps_options_and_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("opencode.jsonc");
+        let text = r#"{ "plugins": [ /* configured */ { "package": "example@1", "options": { "enabled": false } } ] }"#;
+        std::fs::write(&file, text).unwrap();
+        assert!(write_plugin_config(&file, "example@2").unwrap());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text.replace("example@1", "example@2") + "\n");
     }
 }
