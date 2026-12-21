@@ -725,3 +725,35 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   tests that pass alone (`local_providers`' announcement test, the TUI frame-cost perf test, `ocd` `e2e`
   `run_stopped_by_a_signal_cancels_and_exits_at_once`; oc-core `e2e` `prompt_runs_tool_then_answers` also timed out
   once in a rerun at load 57 and passes alone).
+- **S22** (done): full Code Mode's 2.6.4 follow-ups, all behind their opt-ins. With `full_codemode` a script's
+  receipt says "Script X started in the background." or "Script X is still running after 2 minutes and moved to   the
+  background." followed by "You'll be notified when it finishes. Don't poll, sleep, or run it again." (#69949,
+  #70518, the wording without `wait`), and the execute description's background line matches; files in a   background
+  script's result (a read image, say) are saved into the job's tool output and their paths added to the   output the
+  notice carries (#69949); the system prompt's "use parallel tool calls" line becomes Code Mode's batching   line
+  (`Promise.allSettled`) in the first system part, after plugin hooks, whenever `execute` is offered under its   real
+  name, for every model family (#69826); a saved run's fingerprint is the run-state format (`run-state/1`,   #71308)
+  instead of the version, so a newer release resumes it, and a lost run says "can't be resumed by this   OpenCode
+  build"; `BunFile.arrayBuffer()` returns an `ArrayBuffer` of only the bytes read, and Bun.write's and a   writer's
+  refusals name it (#70511). The opt-in `codemode_shell_timeout` (#69797) gives `tools.shell` a `timeout`   input
+  (default 600000 ms, max 7200000, 0 for the default) that stops the command and throws with the output so far
+  ("...pass a larger timeout (max 7200000)." / "..., the maximum."), says so in its description, and drops `shellID`
+  and `pid` from its output schema; with the flag off nothing changes. With `codemode_agents` an `agent()` whose child
+  is interrupted by something else fails only that call ("The agent was interrupted (session X)") and an aborted
+  turn is not retried (#71173). Upstream's tests ported: job receipts and file saving, the batching line across
+  model families and renames, the run-state fingerprint and resume across versions, Bun's ArrayBuffer program, the
+  shell timeout texts and a real timed-out command, the interrupted agent beside a fulfilled sibling. Corpora
+  re-recorded from 2.6.4: `search-2.6.4.json` (was 2.5.1; unchanged), `path/path-2.6.4.json` (was 2.4.5; unchanged),
+  `scan_tools.jsonl` and `scan_program.jsonl` (scan-cases.ts now parses TypeScript as 2.6.4 does; one parse error
+  changed to "Unexpected end of input" with its code frame), and the agent schemas (2.6.4 gives 2.4.5's results; new
+  `oc-core/tests/recorder/agents-schemas.ts`). New side-by-side group `fcm264` (6 of 6 identical against 2.6.4);
+  `codemode264_catalog_full` no longer differs in the background wording. The restart test's commands now sleep 600 s
+  so a loaded machine can't outlast them. Left: the `wait`-offered wording and   `Job.deliver` (S24), the REPL
+  description line, `globalThis` and `repl-0.16.0.json` (S23), explore's `execute`   rule (S3); the `upstream*/`
+  replay corpora stay on 2.2/2.3 (recorded from upstream's own test suite with a kit   patched into the 2.3 package
+  layout, which 2.6.4's psychoscript package no longer has), and the older-version   language corpora
+  (`psychoscript-0.15/0.16`) stay as the versions they name.   Commits: 51b7ded (code), 3c15721 (corpora), ac533ac
+  (side-by-side). Full fenced suite: 4,825 passed, 3 failed under load (automation_event
+  `stops_the_stream_without_a_wake`, subagent_report `subagent_reports`, oc-tui
+  `perf_frame_cost_independent_of_transcript_length`), each passing alone; the 7200 s fence ran out in oc-tui's lib
+  tests, so the binaries it hadn't reached were run directly from the same build (all pass).
