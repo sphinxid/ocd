@@ -623,3 +623,71 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   side, the new `gateway264` group is 3 of 3 identical.   Not ported: the TLS client-certificate discovery test, the
   "keeps Azure listed through the identity's sign-in"   cases, and `identity_status` (O1/O6); Bifrost and Portkey
   (S25) slot into the provider list beside Kong.
+- **S3** (done): the session and runner changes of 2.6.4.   - **`/goal` (#72057, #71584):**     - Every goal change
+  (command, idle review, reconcile) runs under a per-session lock, and a write checks the       revision it read (id,
+  status, `updatedAt`, which now always moves forward).     - A command admits its input before it writes the goal;
+  resume is delivered as a synthetic notice.     - The reviewer sees this round's user messages (since the last goal
+  message, each cut to share a 2,000-character       budget). It may pause only when one of them exists, and a pause
+  without one is an unusable verdict.       `judge.txt` is 2.6.4's.     - The idle review follows 2.6.4's order: boot,
+  background work, pending goal input, round, rounds limit, review,       queued input, revision.     - The
+  per-request goal reminder is gone. Instead, the `experimental.step` hook stores one hidden reminder       (`{source:
+  "goal", goalID, reminder: true}`) when a step follows a compaction and the replayed history no longer       shows
+  the objective.     - A committed revert or a cancelled inbox item that removes the goal's kickoff clears the goal.
+  - **`experimental.step` (#70824):**     - The runner runs the step hook before each model step (with `first` for a
+  fresh turn or an unsteered one) and       again after a compaction inside the turn.     - Each message it returns is
+  committed as a hidden synthetic message, and the context is reloaded.     - Plugins reach it as
+  `session.experimental.step`.   - **Cross-session tools (#71503):**     - New built-in plugin
+  `opencode.tool.cross-session`, between the machine tools and `opencode.session.interrupt`.     -
+  `opencode.session.create` is pinned in the Code Mode catalog. It takes a directory (relative, absolute or `~`),
+  agent, model, title and first prompt. It refuses a missing directory and a hidden or subagent agent, and keeps
+  the caller's permissions.     - `opencode.session.prompt` delivers a prompt at once or queued.     - Both are
+  refused at the subagent depth limit and hidden in workspace sessions.     - A prompt sent this way records
+  `metadata.sessionOrigin`, and the context, compaction and generate requests put       "[From session … — respond
+  normally here, do not reply back unless asked]" before it.   - **Depth and explore (#70264, #69570, #69846,
+  #69849):**     - `experimental.subagent_depth` defaults to 2, and general loses its `subagent` deny.     - A session
+  that can't delegate, by permission or depth, isn't offered `subagent`, and its Code Mode agent       instructions
+  say so.     - Explore has 2.6.4's description and prompt line, and gets `execute` only with full Code Mode (agents
+  reload       when the flag changes).     - A subagent doesn't inherit OpenAI's Persistent variant.   - **Permission
+  cancel on close (#71748):**     - Closing a location cancels its pending and new asks with
+  `Permission.CancelledError` ("Permission request       cancelled because the location shut down."). Allow and deny
+  rules still evaluate after the prompts close.     - In a step, a cancelled ask (or a question dismissed because the
+  location closed) is not the user's stop: the       step ends `needs_continuation` and continues after the reload. A
+  user decline next to it still wins.     - Code Mode programs see the cancel as an error. Plugins get it as a named
+  `Permission.CancelledError` failure,       because the sidecar only knows Permission and Question defects (a minor
+  difference).   - **Folder not found (#70244):**     - Creating a child of a local session whose folder was removed
+  gives `Session.FolderNotFoundError` ("Session       folder … no longer exists. Move this session to an existing
+  folder with session.move or recreate it, then       retry."), a 400 `InvalidRequestError` on the route.     - The
+  subagent tool keeps that message instead of "Parent session not found".   - **`wake_on_restart`:**     - A woken
+  synthetic notice (goal, Code Mode job, video, console watch, host and backend synthetic routes) marks       the
+  session `wake_on_restart`, unless the session is missing or reverted.     - A subagent's terminal report retries
+  once and then writes the child idle and settles it directly.   - **`latestSequence` (#70879):** a session's next
+  event sequence also counts its stored messages and inbox rows, so     a session whose event rows were lost doesn't
+  reuse a number. KV scans skip rows that aren't valid JSON, and the     push device check also reads the next cursor.
+  - **Snapshot guards (#69455, #72170):**     - No snapshots for the filesystem root, the home folder or a folder
+  holding the data folder.     - A `files: false` revert takes no snapshot and makes no diff.   - **Warming (#71285,
+  #70868):**     - A cache whose TTL is at least the warming window isn't warmed.     - Remote media counts toward the
+  image limits but not the inline bytes.   - **Already in place:** the compaction anchor's `providerID` check (S5's
+  note) is in background compaction.     S13's catalog leftovers for S3 are covered: the `opencode.session.create` pin
+  and the subagent tool's explore text.   - **Tests:**     - New:       - `tests/cross_session.rs`
+  (tool-cross-session.test.ts and session-create's folder case);       - the origin notice unit test;       -
+  `oc-backend/tests/session_2_6_4.rs` (the metadata-only revert and the folder route);       - cooperative_stop's "how
+  a step's interactions end it" (session-step.test.ts `failTools`, open and closed);       - permission's cancel and
+  after-close cases;       - goal's six 2.6.4 scenarios (pause rule, a user stop across a reviewer compaction retry,
+  no reminder for a         previous server's goal, the stored reminder and its place across steps, the revert clear);
+  - the subagent report fallback;       - the projector sequence, KV, snapshot, warming and prompt cases.     -
+  Updated:       - the subcommand scenario (a user "Stop for now" before the pause, as upstream);       - the
+  automation depth case (two generations, limit 2);       - stops case 3's message;       - the builtin plugin count
+  and order.     - `goal_plugin` passes (160 s, load about 11).     - ACP's goal test now matches the reviewer by
+  2.6.4's opening line.   - **Workspace suite:** 4,768 passed, 14 ignored and 1 failed (ACP's goal test, which was
+  matching the 2.4.6 judge     opening line). It is fixed and passes alone.   - **After rebasing onto S8, S14, S5 and
+  S12:**     - The plugin count is now 111; `credential_id` was added to two new test literals.     - Retested:
+  oc-core lib and the goal, cooperative_stop, stops, subagent_report, cross_session, automation,       cancel_tool,
+  openai_sign_in, todo and codemode_agents tests; oc-backend's session_2_6_4 and plugins tests; and       oc-storage.
+  All pass, `goal_plugin` included (161 s, load about 15).   - **Side by side:** the new `session264` group is 3 of 3
+  identical against the 2.6.4 binary.     - Rerun with this batch, `codemode264_catalog` and
+  `codemode264_catalog_full` no longer differ in what S13 left       to S3.     - What still differs there is the
+  harness prompt, `question` (S1), background wording (S22) and the user agent       (S28).   - **Left:**     -
+  Persistent-mode reminders (`OpenAIPersistentRemindersPlugin`) need the Persistent instruction sync
+  (`openai.persistent-mode`), which neither main nor S8 has. The step hook they need is now in place (S8 or a
+  follow-up).     - The `wait` tool's subagent wording (`waitOffered`) and `subagent_join`'s texts (S18).     - Idle
+  compaction's anchor and window (S20).
