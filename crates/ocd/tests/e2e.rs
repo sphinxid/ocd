@@ -495,12 +495,6 @@ fn run_sends_the_title_request_before_the_first_step() {
     assert_eq!(common::text(&out.stdout).matches("Mock title").count(), 3, "{}", common::text(&out.stdout));
 }
 
-/// A stop signal while the model request is pending, or while the run waits for the background shell its prompt
-/// started: the run cancels its Session (removing the shell), and exits 130 or 143 at once. Its event stream is
-/// closed when the run is over, so the private server does not wait out its grace for open connections, and the
-/// notice the removed shell queues is delivered before its execution is interrupted, so the cancel does not wait for
-/// the shutdown deadline.
-#[cfg(unix)]
 /// noninteractive.test.ts (2.6.4, #71445, #71528): with `subagent_join` on, a persistent shell the prompt started
 /// doesn't hold the run, which exits once the turn settles and cancels the shell quietly: no notice starts another
 /// turn.
@@ -530,6 +524,12 @@ fn run_does_not_wait_on_a_persistent_shell() {
     assert_eq!(requests.lock().unwrap().iter().filter(|kind| **kind == "step").count(), 2);
 }
 
+/// A stop signal while the model request is pending, or while the run waits for the background shell its prompt
+/// started: the run cancels its Session (removing the shell), and exits 130 or 143 at once. Its event stream is
+/// closed when the run is over, so the private server does not wait out its grace for open connections, and the
+/// notice the removed shell queues is delivered before its execution is interrupted, so the cancel does not wait for
+/// the shutdown deadline.
+#[cfg(unix)]
 #[test]
 fn run_stopped_by_a_signal_cancels_and_exits_at_once() {
     use std::time::{Duration, Instant};
