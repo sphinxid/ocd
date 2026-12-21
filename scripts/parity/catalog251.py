@@ -3,6 +3,10 @@
 `model_speeds` and `model_promotions` flags off, and a catalog fetched from a mock models.dev (`OPENCODE_MODELS_URL`
 on loopback) cached under `models-dev:v7`, both lists in one row, with the `v5` and `v6` rows freed at boot.
 
+The `v7` row is 2.5.1's: 2.6.4 and ocd request the catalog with `speech` among the types, which this group's mock
+doesn't serve, and cache `models-dev:v9`. Against 2.6.4 `catalog251_fetch_and_cache` still runs side by side but
+checks only a failed fetch and the old rows; `catalog264` checks the `v9` row.
+
 Every fetch goes to the harness's mock: `OPENCODE_MODELS_URL` names it, and the dead proxy stays in front of
 everything else. No scenario turns on `machines`."""
 import base64

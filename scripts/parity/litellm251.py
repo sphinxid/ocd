@@ -228,7 +228,15 @@ def litellm251_flag_off(ctx):
         ctx.settle(f"/api/provider?directory={_q(ctx)}")
         _integration(ctx, "integration")
         _catalog(ctx, "catalog")
-        ctx.call("connect.oauth", "POST", f"/api/integration/litellm/connect/oauth", {"methodID": "browser"})
+        # Since 2.6.4 (no flag) this starts a sign-in: its URL's state, challenge and callback port are random.
+        status, data = ctx.call("connect.oauth", "POST", f"/api/integration/litellm/connect/oauth",
+                                {"methodID": "browser"}, record=False)
+        body = json.loads(json.dumps(data))
+        attempt = body.get("data") if isinstance(body, dict) else None
+        if isinstance(attempt, dict) and isinstance(attempt.get("url"), str):
+            url = urllib.parse.urlparse(attempt["url"])
+            attempt["url"] = f"{url.scheme}://{url.hostname}:<proxy>{url.path}?{sorted(dict(urllib.parse.parse_qsl(url.query)))}"
+        ctx.rec("connect.oauth", {"status": status, "body": body})
         proxy.record(ctx, "proxy.requests")
     finally:
         proxy.close()

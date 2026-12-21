@@ -265,6 +265,8 @@ async fn plugin_aisdk_and_http_hooks() {
     assert_eq!(body["user"], "fixture-user");
     let hook = headers.get("x-fixture-seen").unwrap().to_str().unwrap().to_string();
     assert!(hook.starts_with("primary|build|fixture/undefined|POST|/v1/chat/completions|"), "{hook}");
+    // 2.6.4's SDK route hands the hooks its request without a `content-length`.
+    assert!(!hook.contains("content-length") && hook.ends_with("|false"), "{hook}");
     let text = s.content(&session).into_iter().filter(|c| c["type"] == "text").last().expect("text");
     assert!(text["text"].as_str().unwrap().starts_with("HOOKED 200"), "{text}");
     s.h.app.plugins.shutdown().await;

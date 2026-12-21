@@ -431,6 +431,14 @@ async fn boot_notifications(app: &Arc<App>, git: &Git, loc: &Arc<Loc>, at: &oc_s
     {
         app.plugins.note_projection(&loc.key, oc_core::artifact::DOMAIN, projection);
     }
+    // So did the skill State: an MCP server that connects later reloads it (`opencode.mcp.skill`), and only a change to
+    // what clients list announces itself (a server offering no skills changes nothing).
+    if oc_core::mcp_skills::get(&loc.key).is_some()
+        && let Some(projector) = &notify.projector
+        && let Some(projection) = projector(loc.clone(), "skill").await
+    {
+        app.plugins.note_projection(&loc.key, "skill", projection);
+    }
     // The local model discovery plugins started with the boot; what they find from now on announces itself.
     app.plugins.local.booted(&loc.key).await;
     // `LocationWatcher` starts once plugins have activated, in the background.

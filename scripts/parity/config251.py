@@ -219,7 +219,9 @@ def config251_pairing(ctx):
     cookie = browser.get("set-cookie") or ""
     name, _, rest = cookie.partition("=")
     value, _, attributes = rest.partition(";")
-    ctx.rec("connect.browser", {"status": browser["status"], "location": browser["location"], "cookie.name": name,
+    # Since 2.6 a browser's link redirects to `/#pair=<code>` with no cookie (see web264).
+    location = (browser.get("location") or "").replace(pair["code"], "<code>")
+    ctx.rec("connect.browser", {"status": browser["status"], "location": location, "cookie.name": name,
                                 "cookie.attributes": attributes.strip(), "cookie.token-parts": len(value.split("."))})
     old = f"1000000000.{_sign('1000000000')}"
     for label, credential in [

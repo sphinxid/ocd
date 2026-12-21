@@ -2739,10 +2739,11 @@ impl ToolRunner for LocalTools {
             }
             Err(e) => match e.kind {
                 ToolErrorKind::Failure => {
-                    let s = e.to_session_error();
                     // A failed tool's message reaches the model like its output does, so it gets the same limits
-                    // (2.6.0, #69535).
-                    let bounded = oc_tools::tool_output::truncate(oc_tools::ToolResult::text(s.message), max_lines, max_bytes, &data);
+                    // (2.6.0, #69535). The message is the failure's own (the tool's curated one, with any repair
+                    // note); only the type comes from its cause.
+                    let kind = e.to_session_error().kind;
+                    let bounded = oc_tools::tool_output::truncate(oc_tools::ToolResult::text(e.message.clone()), max_lines, max_bytes, &data);
                     let message = bounded
                         .content
                         .iter()
@@ -2752,7 +2753,7 @@ impl ToolRunner for LocalTools {
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
-                    ToolRun::Failed { error: SessionError::new(s.kind, message), metadata: e.metadata.clone() }
+                    ToolRun::Failed { error: SessionError::new(kind, message), metadata: e.metadata.clone() }
                 }
                 ToolErrorKind::Declined => ToolRun::Declined { question: None },
                 ToolErrorKind::LocationClosed => ToolRun::Cancelled(e.message.clone()),

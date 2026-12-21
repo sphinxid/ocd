@@ -253,8 +253,9 @@ async fn the_file_tools_work_on_a_machine_path() {
     // The machine has no rg: search says so.
     assert!(results[5].contains("Search is not available on gpu yet."), "{}", results[5]);
     assert!(results[6].contains("Search is not available on gpu yet."), "{}", results[6]);
-    // With the flag on, a prefix that names no machine says so.
-    assert!(results[7].contains("No machine named") && results[7].contains("nowhere"), "{}", results[7]);
+    // With the flag on, a prefix that names no machine fails the read. A session keeps the tool's own message (2.6.4's
+    // step stores `error.message`), so the machine's reason ("No machine named nowhere") stays with the cause.
+    assert!(results[7].contains("\"message\":\"Unable to read nowhere:/x\""), "{}", results[7]);
 
     // Reading inside a machine folder with an AGENTS.md loads it, named by its machine path.
     let agents = s.on("sub/AGENTS.md");
@@ -288,13 +289,12 @@ async fn a_relative_or_offline_machine_path_says_why() {
     s.run(&session, "go").await;
     let results = s.results();
     assert_eq!(results.len(), 2, "{results:#?}");
-    // A prefixed path must be absolute on its machine (or start with ~/), as the machine's own rules write one: the
-    // stand-in worker runs on this host. The results are JSON, so the message is compared as JSON text.
-    let example = if cfg!(windows) { "gpu:C:\\…" } else { "gpu:/…" };
-    let not_absolute = format!("Machine paths are absolute or start with ~/: write {example} or gpu:~/… (for a local folder with that name, start with ./)");
-    let not_absolute = serde_json::to_string(&not_absolute).unwrap();
-    assert!(results[0].contains(not_absolute.trim_matches('"')), "{}", results[0]);
-    assert!(results[1].contains("gpu is offline, command not sent"), "{}", results[1]);
+    // A relative machine path and an offline machine fail the read and the write. A session keeps each tool's own
+    // message (2.6.4's step stores `error.message`); why ("Machine paths are absolute or start with ~/…", "gpu is
+    // offline, command not sent") stays with the cause. The results are JSON, so the messages are compared as JSON.
+    let message = |text: String| format!("\"message\":{}", serde_json::to_string(&text).unwrap());
+    assert!(results[0].contains(&message("Unable to read gpu:relative.txt".into())), "{}", results[0]);
+    assert!(results[1].contains(&message(format!("Unable to write {}", s.on("x.txt")))), "{}", results[1]);
     assert!(!s.remote.join("x.txt").exists());
 }
 
@@ -315,8 +315,8 @@ async fn the_shell_runs_on_the_machine_its_workdir_names() {
     assert!(results[0].contains("from-the-machine"), "{}", results[0]);
     // The command sees the variables the tool sets, not this server's environment.
     assert!(results[0].contains("\n1"), "{}", results[0]);
-    let missing = s.remote.join("missing").display().to_string();
-    assert!(results[1].contains(&format!("Working directory does not exist on gpu: {missing}")), "{}", results[1]);
+    // A missing working directory fails the command: the session keeps the shell's own message (2.6.4).
+    assert!(results[1].contains("\"message\":\"Unable to execute command: true\""), "{}", results[1]);
     // The worker wrote the output under the machine's home cache.
     let cache = s.remote.join(".cache").join("opencode").join("shell");
     assert!(std::fs::read_dir(&cache).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".out")));
@@ -570,10 +570,12 @@ async fn reports_a_non_directory_remote_working_directory_when_the_start_fails()
     s.run(&session, "run there").await;
     let results = s.results();
     assert_eq!(results.len(), 2, "{results:#?}");
+    // Both fail the command: the session keeps the shell's own message (2.6.4's step stores `error.message`).
     let file = s.remote.join("not-a-dir").display().to_string();
-    assert!(results[0].contains(&format!("Working directory is not a directory: {file}")), "{}", results[0]);
     let missing = s.remote.join("no").join("such").join("dir").display().to_string();
-    assert!(results[1].contains(&format!("Working directory does not exist on gpu: {missing}")), "{}", results[1]);
+    for result in &results {
+        assert!(result.contains("\"message\":\"Unable to execute command: pwd\""), "{result}");
+    }
     // Each start went out first, then the stat that explains it; nothing ran.
     let order: Vec<String> = s.received.lock()[before..]
         .iter()

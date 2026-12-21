@@ -380,6 +380,24 @@ async fn continues_after_output_limits() {
     assert!(saved.contains("\"line 1200\""));
     assert_eq!(saved.lines().count().to_string(), found[3].to_string());
 
+    // The stored message is the failure's own (2.6.4's step bounds `error.message`), not its cause's: only the type
+    // comes from the cause. A file this user can't open fails as "Unable to read <path>", type `unknown`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = h.root.join("project").join("locked.txt");
+        std::fs::write(&locked, "secret").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&locked).is_err() {
+            let args = json!({ "path": "locked.txt" }).to_string();
+            h.push(vec![tool_args(&args, "tool_calls"), text("Recovered", "stop")]);
+            h.prompt("Read the locked file").await;
+            let error = tool_error(&h.messages()).expect("failed tool");
+            assert_eq!((error.kind.as_str(), error.message.as_str()), ("unknown", "Unable to read locked.txt"));
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
     // A session without a model uses its agent's configured model before the default (4d30794bc); a session
     // model still wins.
     for (model, expected) in [(None, "m2"), (Some("m1"), "m1")] {

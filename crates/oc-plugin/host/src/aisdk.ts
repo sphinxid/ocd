@@ -180,10 +180,11 @@ function wrapSSE(res: Response, ms: number, ctl: AbortController) {
 
 async function throughMiddleware(store: Middleware, send: Fetch, input: any, init: any): Promise<Response> {
   const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init)
-  // Hooks see a byte body like on the native route.
+  // Hooks see a byte body like on the native route, but without a `content-length`: from 2.6.4 the SDK's request
+  // reaches them through the call's own fetch (`HttpClientRequest.toWeb`), which sets none.
   const bytes = request.body ? new Uint8Array(await request.arrayBuffer()) : undefined
   const headers: Record<string, string> = Object.fromEntries(request.headers)
-  if (bytes) headers["content-length"] = String(bytes.byteLength)
+  delete headers["content-length"]
   const wire = {
     url: request.url,
     method: request.method,
