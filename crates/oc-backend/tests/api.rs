@@ -654,7 +654,7 @@ async fn experimental_job_list() {
     let r = h.post("/api/session", json!({"parentID": parent})).await;
     let child = r.json()["data"]["id"].as_str().unwrap().to_string();
     let jobs = h.engine.app.jobs.clone();
-    let shell = JobRecovery::Shell { session_id: parent.clone(), shell_id: "sh_1".into(), command: "sleep 9".into() };
+    let shell = JobRecovery::Shell { session_id: parent.clone(), shell_id: "sh_1".into(), command: "sleep 9".into(), persistent: None };
     jobs.start("sh_1".into(), "shell".into(), Some("sleep 9".into()), Some(shell), Box::pin(futures::future::pending()));
     jobs.background("sh_1").unwrap();
     let subagent = JobRecovery::Subagent {
@@ -663,6 +663,7 @@ async fn experimental_job_list() {
         agent: "explore".into(),
         description: "Look around".into(),
         outstanding: None,
+        after_seq: None,
     };
     jobs.start("job_2".into(), "subagent".into(), None, Some(subagent), Box::pin(async { Ok("done".to_string()) }));
     jobs.background("job_2").unwrap();

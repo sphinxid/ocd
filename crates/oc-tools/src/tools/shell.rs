@@ -34,6 +34,13 @@ pub const INTERRUPT_WAIT: std::time::Duration = std::time::Duration::from_millis
 /// How long a stopped command's job may take to settle from its exit before the call releases it.
 const JOB_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// `ShellPersistent.wording.marker` (2.6.4, #71445): the `persistent` input's description, with `subagent_join` on.
+pub const PERSISTENT_MARKER: &str = "Set persistent: true only when someone will use the process after you finish your task; a process started only to help you complete the task is not persistent.";
+/// `ShellPersistent.wording.cleanup`: the description's line about stopping what nobody needs.
+pub const PERSISTENT_CLEANUP: &str = "Before your final message, stop any background process you started that nobody needs after you finish.";
+/// What a persistent shell asked for by an automation's code fails with.
+pub const PERSISTENT_IN_AUTOMATION: &str = "Persistent shells cannot be started inside automations.";
+
 pub const BACKGROUND_INSTRUCTION: &str = "You will be notified automatically when the command finishes. The notification will include the command's output. Unless the user explicitly asks otherwise, DO NOT poll for completion, even if you need the final result to continue. Repeatedly sleeping and reading or searching the output file is polling, not useful work. You may read the current output if it lets you do useful work now, but do not repeatedly check it while waiting for the command to finish. Keep working on anything that does not depend on the result. If you have nothing else to do, end your response; you will be resumed automatically when the command finishes.";
 
 fn os_name() -> &'static str {
@@ -59,6 +66,11 @@ pub fn description_for(shell: Option<&str>, code_mode: bool) -> String {
 /// [`description_for`], where `code_mode_timeout` (`codemode_shell_timeout`) says a Code Mode command's timeout
 /// stops it (2.6.4, #69797).
 pub fn description_with(shell: Option<&str>, code_mode: bool, code_mode_timeout: bool) -> String {
+    description_full(shell, code_mode, code_mode_timeout, false)
+}
+
+/// [`description_with`], where `persistent` (`subagent_join`, 2.6.4 #71445) adds the cleanup line.
+pub fn description_full(shell: Option<&str>, code_mode: bool, code_mode_timeout: bool, persistent: bool) -> String {
     let mut parts = vec!["Execute a shell command and return its output.".to_string()];
     if let Some(shell) = shell {
         parts.push(format!("Commands run on {} using {shell}.", os_name()));
@@ -83,6 +95,9 @@ pub fn description_with(shell: Option<&str>, code_mode: bool, code_mode_timeout:
         parts.push("Commands still running after their timeout move to the background.".into());
         parts.push("Background commands return immediately, and you will be notified when they complete.".into());
     }
+    if persistent {
+        parts.push(PERSISTENT_CLEANUP.into());
+    }
     parts.push("The current session ID is available in the OPENCODE_SESSION_ID environment variable.".into());
     parts.join(" ")
 }
@@ -97,7 +112,14 @@ pub fn code_mode_definition(shell: Option<&str>) -> ToolDefinition {
 /// `timeout` stops the command, and `CodeModeOutput`, without `shellID` or `pid`: a Code Mode command is never moved
 /// to the background, so its result is always final.
 pub fn code_mode_definition_for(shell: Option<&str>, timeout: bool) -> ToolDefinition {
-    let mut definition = super::definition("shell", description_with(shell, true, timeout), include_str!("../../schemas/shell.json"));
+    code_mode_definition_join(shell, timeout, false)
+}
+
+/// [`code_mode_definition_for`] with `join` (`subagent_join`, 2.6.4 #71445): the input takes `persistent`, the
+/// description says to stop what nobody needs, and the output keeps `shellID` (a persistent command returns at once,
+/// still running).
+pub fn code_mode_definition_join(shell: Option<&str>, timeout: bool, join: bool) -> ToolDefinition {
+    let mut definition = super::definition("shell", description_full(shell, true, timeout, join), include_str!("../../schemas/shell.json"));
     if let Some(properties) = definition.input_schema.get_mut("properties").and_then(Value::as_object_mut) {
         properties.shift_remove("background");
         properties.shift_remove("timeout");
@@ -111,8 +133,11 @@ pub fn code_mode_definition_for(shell: Option<&str>, timeout: bool) -> ToolDefin
                 }),
             );
         }
+        if join {
+            properties.insert("persistent".into(), persistent_property());
+        }
     }
-    if timeout && let Some(output) = definition.output_schema.as_mut() {
+    if timeout && !join && let Some(output) = definition.output_schema.as_mut() {
         if let Some(properties) = output.get_mut("properties").and_then(Value::as_object_mut) {
             properties.shift_remove("shellID");
             properties.shift_remove("pid");
@@ -122,6 +147,21 @@ pub fn code_mode_definition_for(shell: Option<&str>, timeout: bool) -> ToolDefin
                 json!({ "type": "string", "description": "Combined stdout and stderr as one string; there are no separate stdout or stderr fields." }),
             );
         }
+    }
+    definition
+}
+
+/// `ShellPersistent.inputFields`: the marker as a model-facing input.
+fn persistent_property() -> Value {
+    json!({ "type": "boolean", "description": PERSISTENT_MARKER })
+}
+
+/// The direct tool's definition; with `join` (`subagent_join`) its input takes `persistent` and its description says
+/// to stop what nobody needs.
+pub fn direct_definition(shell: Option<&str>, join: bool) -> ToolDefinition {
+    let mut definition = super::definition("shell", description_full(shell, false, false, join), include_str!("../../schemas/shell.json"));
+    if join && let Some(properties) = definition.input_schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.insert("persistent".into(), persistent_property());
     }
     definition
 }
@@ -304,6 +344,8 @@ struct Input {
     workdir: Option<String>,
     timeout: Option<u64>,
     background: Option<bool>,
+    /// Read only with `subagent_join` on; otherwise the key is ignored, as an unknown one is.
+    persistent: Option<bool>,
 }
 
 /// Appends `dirname(rg)` to the `PATH` variable, whatever its case, with the platform's delimiter.
@@ -665,7 +707,7 @@ impl Tool for ShellTool {
 
     fn definition(&self, ctx: &DefinitionContext) -> ToolDefinition {
         let shell = ctx.shell.as_deref().map(select::name);
-        super::definition("shell", description(shell.as_deref()), include_str!("../../schemas/shell.json"))
+        direct_definition(shell.as_deref(), ctx.subagent_join)
     }
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
@@ -683,7 +725,14 @@ impl Tool for ShellTool {
             }
         };
         let leaf = format!("Unable to execute command: {}", input.command);
-        let background = input.background == Some(true);
+        // `subagent_join` (2.6.4, #71445): a persistent command outlives its call, so it always runs in the background
+        // and without a timeout; an automation's code has nobody to keep one for.
+        let join = ctx.config.subagent_join;
+        if join && input.persistent == Some(true) && ctx.host.automation() {
+            return Err(ToolError::new(PERSISTENT_IN_AUTOMATION));
+        }
+        let persistent = join && input.persistent == Some(true);
+        let background = input.background == Some(true) || persistent;
         // A background command's timeout stops it, and so does a Code Mode command's: only the script's own timeout
         // moves the script, with the command, to the background. Without `codemode_shell_timeout` a Code Mode command
         // runs until it exits, or until an automation's time limit stops the program (2.4.5, 2.6.4 #69797).
@@ -768,8 +817,10 @@ impl Tool for ShellTool {
                 }
             } => prepared?,
         };
-        // A direct foreground timeout moves the command to the background instead of stopping it.
-        if timeout_backgrounds {
+        // A persistent shell has no timeout, and a direct foreground timeout moves the command to the background
+        // instead of stopping it. Set after the hooks, so one that changed the timeout can't arm a timer.
+        let final_timeout = if persistent { 0 } else { final_timeout };
+        if timeout_backgrounds || persistent {
             invocation.timeout = 0;
         }
 
@@ -792,6 +843,9 @@ impl Tool for ShellTool {
         ];
         if background {
             fields.push(("background", json!(true)));
+        }
+        if persistent {
+            fields.push(("persistent", json!(true)));
         }
         let metadata = meta(fields);
         let working_local = placed.as_ref().is_none_or(|(_, _, working)| working.is_local());
@@ -827,7 +881,7 @@ impl Tool for ShellTool {
         // 2.4.6 (#68371): only `execute` saves durable data on its running part, so a direct call saves nothing here.
         // Settled or not, the call ends here unless it is dropped (interrupted) first.
         let mut interrupted = StopOnDrop { service: self.service.clone(), id: info.id.clone(), armed: true, job: None };
-        let mode = Mode { background, timeout_backgrounds, automation };
+        let mode = Mode { background, timeout_backgrounds, automation, persistent };
         let ended = self.started(info, mode, final_timeout, leaf, listener.as_ref(), &mut interrupted, ctx).await;
         interrupted.armed = false;
         ended
@@ -842,6 +896,8 @@ struct Mode {
     timeout_backgrounds: bool,
     /// Started by an automation's code: no job, and the call waits until the command exits.
     automation: bool,
+    /// Marked persistent (`subagent_join`): its job and recovery carry the marker.
+    persistent: bool,
 }
 
 impl ShellTool {
@@ -894,8 +950,19 @@ impl ShellTool {
                 id: info.id.clone(),
                 kind: "shell".into(),
                 title: Some(info.command.clone()),
-                metadata: meta(vec![("sessionID", json!(ctx.session_id)), ("shellID", json!(info.id))]),
-                recovery: Some(JobRecovery::Shell { session_id: ctx.session_id.clone(), shell_id: info.id.clone(), command: info.command.clone() }),
+                metadata: {
+                    let mut fields = vec![("sessionID", json!(ctx.session_id)), ("shellID", json!(info.id))];
+                    if mode.persistent {
+                        fields.push(("persistent", json!(true)));
+                    }
+                    meta(fields)
+                },
+                recovery: Some(JobRecovery::Shell {
+                    session_id: ctx.session_id.clone(),
+                    shell_id: info.id.clone(),
+                    command: info.command.clone(),
+                    persistent: mode.persistent.then_some(true),
+                }),
                 run,
             })
             .await
@@ -1019,6 +1086,32 @@ mod tests {
             "Execute a shell command and return its output. Quote file paths containing spaces or special characters. Prefer dedicated tools over shell commands when possible. When output is large, the full result is saved to a file and a truncated preview is returned. Rely on automatic truncation unless filtering the output is more useful. Commands still running after their timeout move to the background. Background commands return immediately, and you will be notified when they complete. The current session ID is available in the OPENCODE_SESSION_ID environment variable."
         );
         assert!(description(Some("bash")).contains(&format!("Commands run on {} using bash. Quote", os_name())));
+    }
+
+    /// tool-shell.test.ts (2.6.4, #71445): with `subagent_join` both shell surfaces take `persistent`, described by the
+    /// marker, and say to stop what nobody needs; without it neither changes.
+    #[test]
+    fn persistent_definitions() {
+        let direct = direct_definition(Some("bash"), true);
+        assert!(direct.description.contains(PERSISTENT_CLEANUP));
+        assert!(direct.description.ends_with(&format!("{PERSISTENT_CLEANUP} The current session ID is available in the OPENCODE_SESSION_ID environment variable.")));
+        assert_eq!(direct.input_schema["properties"]["persistent"], json!({ "type": "boolean", "description": PERSISTENT_MARKER }));
+        assert!(direct.input_schema["properties"].get("background").is_some());
+        let off = direct_definition(Some("bash"), false);
+        assert_eq!(off.description, description(Some("bash")));
+        assert!(off.input_schema["properties"].get("persistent").is_none());
+
+        let code_mode = code_mode_definition_join(None, false, true);
+        assert!(code_mode.description.contains(PERSISTENT_CLEANUP));
+        assert_eq!(code_mode.input_schema["properties"]["persistent"]["description"], json!(PERSISTENT_MARKER));
+        assert!(code_mode.input_schema["properties"].get("background").is_none());
+        let plain = code_mode_definition_for(None, false);
+        assert!(!plain.description.contains(PERSISTENT_CLEANUP));
+        assert!(plain.input_schema["properties"].get("persistent").is_none());
+        // With `codemode_shell_timeout` too, the output keeps `shellID`: a persistent command returns still running.
+        let timed = code_mode_definition_join(None, true, true);
+        assert!(timed.output_schema.as_ref().unwrap()["properties"].get("shellID").is_some());
+        assert!(code_mode_definition_for(None, true).output_schema.as_ref().unwrap()["properties"].get("shellID").is_none());
     }
 
     /// tool-shell.test.ts (2.6.4, #69797): the `timedOut` text, with the maximum named only where

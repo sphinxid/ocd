@@ -393,7 +393,7 @@ async fn scenarios() {
             })
             .await
             .unwrap();
-        let recovery = oc_tools::host::JobRecovery::Shell { session_id: child.id.clone(), shell_id: "sh_idle_busy".into(), command: "sleep 9".into() };
+        let recovery = oc_tools::host::JobRecovery::Shell { session_id: child.id.clone(), shell_id: "sh_idle_busy".into(), command: "sleep 9".into(), persistent: None };
         h.app.jobs.start("sh_idle_busy".into(), "shell".into(), None, Some(recovery), never());
         h.app.jobs.background("sh_idle_busy");
         h.advance(2 * MINUTE).await;
@@ -409,7 +409,7 @@ async fn scenarios() {
         h.prepare(&f, &f.context, None).await;
         h.advance(2 * MINUTE).await;
         h.wait_for_summaries(1, &id).await;
-        let recovery = oc_tools::host::JobRecovery::Shell { session_id: id.clone(), shell_id: "sh_resume_busy".into(), command: "sleep 9".into() };
+        let recovery = oc_tools::host::JobRecovery::Shell { session_id: id.clone(), shell_id: "sh_resume_busy".into(), command: "sleep 9".into(), persistent: None };
         h.app.jobs.start("sh_resume_busy".into(), "shell".into(), None, Some(recovery), never());
         h.app.jobs.background("sh_resume_busy");
         h.advance(5 * MINUTE).await;

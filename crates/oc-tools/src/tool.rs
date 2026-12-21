@@ -98,6 +98,9 @@ pub struct DefinitionContext {
     pub subagents: Option<Vec<SubagentSummary>>,
     /// Web search selection is `false`.
     pub websearch_disabled: bool,
+    /// `experimental.subagent_join` (2.6.4, #71445/#71464): the shell offers `persistent` and the subagent tool says
+    /// it reports once its work joins.
+    pub subagent_join: bool,
 }
 
 impl DefinitionContext {
@@ -145,6 +148,9 @@ pub struct ToolConfig {
     /// `experimental.codemode_shell_timeout` (2.6.4, #69797): a Code Mode shell call takes a `timeout` that stops its
     /// command (default 10 minutes, at most 2 hours).
     pub codemode_shell_timeout: bool,
+    /// `experimental.subagent_join` (2.6.4, #71445/#71464): a shell call may be marked `persistent`, and a subagent's
+    /// launch says it reports once its work joins.
+    pub subagent_join: bool,
 }
 
 impl Default for ToolConfig {
@@ -160,6 +166,7 @@ impl Default for ToolConfig {
             video_model: None,
             instructions_claude: true,
             codemode_shell_timeout: false,
+            subagent_join: false,
         }
     }
 }

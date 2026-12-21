@@ -11,12 +11,21 @@ use crate::util::js;
 
 pub const DESCRIPTION: &str = "Spawns an agent in a child session to work on the specified task.\nSubagents always run in the background: the call returns immediately with a sessionID, and you receive a `<background-result kind=\"subagent\">` message each time the child goes idle, including after later work.\nKeep working on non-overlapping tasks, or briefly tell the user what you launched and end your response. Do not sleep, poll, or proactively check on the child's progress.\nNew child sessions start with fresh context, so include all relevant context and instructions when you don't pass a sessionID.\nPass the returned sessionID to continue that specific child conversation. A follow-up to a running child joins its current run.";
 
+/// [`DESCRIPTION`] with `subagent_join` on (2.6.4, #71464): one report when the child goes idle.
+pub const JOIN_DESCRIPTION: &str = "Spawns an agent in a child session to work on the specified task.\nSubagents always run in the background: the call returns immediately with a sessionID, and you receive a `<background-result kind=\"subagent\">` message when the child goes idle.\nKeep working on non-overlapping tasks, or briefly tell the user what you launched and end your response. Do not sleep, poll, or proactively check on the child's progress.\nNew child sessions start with fresh context, so include all relevant context and instructions when you don't pass a sessionID.\nPass the returned sessionID to continue that specific child conversation. A follow-up to a running child joins its current run.";
+
 /// Description after the session hook (`Available subagents:` list, sorted by id).
 pub fn description(subagents: Option<&[crate::tool::SubagentSummary]>) -> String {
-    let Some(list) = subagents.filter(|l| !l.is_empty()) else { return DESCRIPTION.into() };
+    description_with(subagents, false)
+}
+
+/// [`description`], with `join` (`subagent_join`) saying the child reports when it goes idle.
+pub fn description_with(subagents: Option<&[crate::tool::SubagentSummary]>, join: bool) -> String {
+    let base = if join { JOIN_DESCRIPTION } else { DESCRIPTION };
+    let Some(list) = subagents.filter(|l| !l.is_empty()) else { return base.into() };
     let mut sorted = list.to_vec();
     sorted.sort_by(|a, b| js::locale_compare(&a.id, &b.id));
-    let mut lines = vec![DESCRIPTION.to_string(), String::new(), "Available subagents:".into()];
+    let mut lines = vec![base.to_string(), String::new(), "Available subagents:".into()];
     for agent in sorted {
         lines.push(format!(
             "- {}: {}",
@@ -28,8 +37,17 @@ pub fn description(subagents: Option<&[crate::tool::SubagentSummary]>) -> String
 }
 
 pub fn background_text(session_id: &str) -> String {
+    background_text_with(session_id, false)
+}
+
+/// `backgroundResult`'s text; with `join` (`subagent_join`, 2.6.4 #71464) the child reports once, when it goes idle.
+pub fn background_text_with(session_id: &str, join: bool) -> String {
     [
-        format!("The subagent is working in the background (sessionID: {session_id}). You will receive a <background-result kind=\"subagent\"> message when it goes idle, and again after each later round of work."),
+        if join {
+            format!("The subagent is working in the background (sessionID: {session_id}). You will receive a <background-result kind=\"subagent\"> message when it goes idle.")
+        } else {
+            format!("The subagent is working in the background (sessionID: {session_id}). You will receive a <background-result kind=\"subagent\"> message when it goes idle, and again after each later round of work.")
+        },
         "DO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.".into(),
         "Work on non-overlapping tasks, or briefly tell the user what you launched and end your response.".into(),
         "To send it follow-ups or change its instructions while it runs, call subagent again with this sessionID.".into(),
@@ -144,7 +162,7 @@ impl Tool for SubagentTool {
     }
 
     fn definition(&self, ctx: &DefinitionContext) -> ToolDefinition {
-        super::definition("subagent", description(ctx.subagents.as_deref()), include_str!("../../schemas/subagent.json"))
+        super::definition("subagent", description_with(ctx.subagents.as_deref(), ctx.subagent_join), include_str!("../../schemas/subagent.json"))
     }
 
     /// `tool.execute.before`: strip empty `model` / `sessionID`.
@@ -249,9 +267,10 @@ impl Tool for SubagentTool {
             agent: agent.name.clone(),
             description: input.description.clone(),
             outstanding: None,
+            after_seq: None,
         };
         host.subagent_job_start(recovery).await.map_err(|m| ToolError::with_cause(format!("Failed to prompt subagent: {}", child.id), ErrorCause::Error(m)))?;
-        let output = background_text(&child.id);
+        let output = background_text_with(&child.id, ctx.config.subagent_join);
         Ok(ToolResult::text(output.clone())
             .with_output(json!({"sessionID": child.id, "status": "running", "output": output}))
             .with_metadata(meta(vec![("sessionID", json!(child.id)), ("status", json!("running"))])))
@@ -262,6 +281,19 @@ impl Tool for SubagentTool {
 mod tests {
     use super::*;
     use crate::tool::SubagentSummary;
+
+    /// tool-subagent.test.ts (2.6.4, #71464): "subagent_join wording simplifies idle wording while leaving flag-off
+    /// unchanged".
+    #[test]
+    fn subagent_join_wording() {
+        let joined = background_text_with("ses_wording_child", true);
+        assert!(joined.contains("The subagent is working in the background (sessionID: ses_wording_child). You will receive a <background-result kind=\"subagent\"> message when it goes idle."));
+        assert!(!joined.contains("later round of work"));
+        assert!(description_with(None, true).contains("Subagents always run in the background: the call returns immediately with a sessionID, and you receive a `<background-result kind=\"subagent\">` message when the child goes idle."));
+        assert!(!description_with(None, true).contains("each time the child goes idle"));
+        assert!(background_text_with("ses_wording_child", false).contains("when it goes idle, and again after each later round of work."));
+        assert!(description_with(None, false).contains("each time the child goes idle, including after later work."));
+    }
 
     #[test]
     fn model_refs() {

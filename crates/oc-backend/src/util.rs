@@ -46,11 +46,11 @@ pub fn job_info(job: oc_core::job::ListedJob) -> oc_server::generated::JobInfo {
     };
     let time = JobTime { started: job.started as f64, completed: job.completed.map(|c| c as f64) };
     let (id, title) = (job.id, job.title);
-    // 2.6.4's `Job.Progress` and a shell's `persistent` come with S1 and the opt-in `subagent_join`.
+    // 2.6.4's `Job.Progress` comes with S1.
     let progress = None;
     match job.recovery {
-        JobRecovery::Shell { session_id, shell_id, command } => {
-            JobShell { kind: LitShell, id, session_id, status, title, time, progress, shell_id, command, persistent: None }.into()
+        JobRecovery::Shell { session_id, shell_id, command, persistent } => {
+            JobShell { kind: LitShell, id, session_id, status, title, time, progress, shell_id, command, persistent }.into()
         }
         JobRecovery::Subagent { parent_session_id, child_session_id, agent, description, .. } => JobSubagent {
             kind: LitSubagent,

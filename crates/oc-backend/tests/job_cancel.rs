@@ -38,7 +38,7 @@ async fn cancels_jobs_and_publishes_their_updates() {
     let h = harness();
     let session = h.session().await;
     let mut rx = h.app.bus.subscribe();
-    let shell = |id: &str| JobRecovery::Shell { session_id: session.clone(), shell_id: format!("sh_{id}"), command: "sleep 100".into() };
+    let shell = |id: &str| JobRecovery::Shell { session_id: session.clone(), shell_id: format!("sh_{id}"), command: "sleep 100".into(), persistent: None };
     let start = |id: &str, background: bool, run: futures::future::BoxFuture<'static, Result<String, String>>| {
         h.app.jobs.start_input(StartInput {
             id: id.into(),
@@ -116,7 +116,7 @@ async fn cancels_background_jobs_quietly_when_asked() {
             kind: "shell".into(),
             title: Some(id.into()),
             metadata_session: None,
-            recovery: Some(JobRecovery::Shell { session_id: session.clone(), shell_id: id.into(), command: id.into() }),
+            recovery: Some(JobRecovery::Shell { session_id: session.clone(), shell_id: id.into(), command: id.into(), persistent: None }),
             notification_id: None,
             background: false,
             run: Box::pin(async move {

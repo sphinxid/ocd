@@ -32,6 +32,11 @@ pub const PATCH_DESCRIPTION: &str = "Apply multi-file edits inside `*** Begin Pa
 /// shell's name, which both the direct and the Code Mode description of `shell` name; `shell_timeout` is
 /// `codemode_shell_timeout`, which gives `tools.shell` a `timeout` that stops its command (2.6.4, #69797).
 pub fn variant(tool: &Arc<dyn Tool>, shell: Option<&str>, shell_timeout: bool) -> Option<Arc<dyn Tool>> {
+    variant_with(tool, shell, shell_timeout, false)
+}
+
+/// [`variant`], where `join` (`subagent_join`, 2.6.4 #71445) lets `tools.shell` mark a command `persistent`.
+pub fn variant_with(tool: &Arc<dyn Tool>, shell: Option<&str>, shell_timeout: bool, join: bool) -> Option<Arc<dyn Tool>> {
     // Registered by another plugin under a built-in's name: left alone.
     if tool.options().namespace.is_some() {
         return None;
@@ -42,7 +47,7 @@ pub fn variant(tool: &Arc<dyn Tool>, shell: Option<&str>, shell_timeout: bool) -
         "read" | "websearch" => true,
         _ => return None,
     };
-    Some(Arc::new(CodeModeTool { inner: tool.clone(), idempotent, shell: shell.map(String::from), shell_timeout }))
+    Some(Arc::new(CodeModeTool { inner: tool.clone(), idempotent, shell: shell.map(String::from), shell_timeout, join }))
 }
 
 struct CodeModeTool {
@@ -50,6 +55,7 @@ struct CodeModeTool {
     idempotent: bool,
     shell: Option<String>,
     shell_timeout: bool,
+    join: bool,
 }
 
 #[async_trait]
@@ -72,7 +78,7 @@ impl Tool for CodeModeTool {
         let direct = || self.inner.definition(&DefinitionContext::default());
         let described = |description: &str| ToolDefinition { description: description.into(), ..direct() };
         match self.inner.name() {
-            "shell" => Some(super::shell::code_mode_definition_for(self.shell.as_deref(), self.shell_timeout)),
+            "shell" => Some(super::shell::code_mode_definition_join(self.shell.as_deref(), self.shell_timeout, self.join)),
             "read" => Some(described(READ_DESCRIPTION)),
             "edit" => Some(described(EDIT_DESCRIPTION)),
             "write" => Some(described(WRITE_DESCRIPTION)),

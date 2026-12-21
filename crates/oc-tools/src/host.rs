@@ -227,6 +227,10 @@ pub enum JobRecovery {
         #[serde(rename = "shellID")]
         shell_id: String,
         command: String,
+        /// `ShellPersistent`'s marker (2.6.4, #71445, behind `subagent_join`): the shell outlives its session's report,
+        /// is never waited on and is stopped only by a cancel. Absent on unmarked and older rows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        persistent: Option<bool>,
     },
     #[serde(rename = "subagent")]
     Subagent {
@@ -240,6 +244,10 @@ pub enum JobRecovery {
         /// state and its still-running list come from this snapshot. Absent before the report and on older rows.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outstanding: Option<Vec<serde_json::Value>>,
+        /// The report cursor of a held subagent (`afterSeq`, 2.6.4 #71464, `subagent_join`): only turns after this
+        /// sequence belong to its next report.
+        #[serde(rename = "afterSeq", default, skip_serializing_if = "Option::is_none")]
+        after_seq: Option<i64>,
     },
     /// A background `generate_image` job.
     #[serde(rename = "image")]
@@ -259,6 +267,18 @@ pub enum JobRecovery {
         #[serde(rename = "videoID")]
         video_id: String,
     },
+}
+
+impl JobRecovery {
+    /// A shell job's recovery without the persistent marker.
+    pub fn shell(session_id: impl Into<String>, shell_id: impl Into<String>, command: impl Into<String>) -> Self {
+        JobRecovery::Shell { session_id: session_id.into(), shell_id: shell_id.into(), command: command.into(), persistent: None }
+    }
+
+    /// `ShellPersistent.isMarked`: a shell job whose recovery carries `persistent: true`.
+    pub fn is_persistent(&self) -> bool {
+        matches!(self, JobRecovery::Shell { persistent: Some(true), .. })
+    }
 }
 
 /// `Job.Status`.

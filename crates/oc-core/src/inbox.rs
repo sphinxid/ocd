@@ -110,6 +110,36 @@ pub fn list(bus: &Bus, session: &str) -> anyhow::Result<Vec<InboxRow>> {
     rows(bus, session, "")
 }
 
+/// A pending promotable prompt (`SessionBackground.PendingInbox`, 2.6.4 #71464): a user or synthetic row waiting to
+/// be steered or queued in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Promotable {
+    pub session_id: String,
+    /// `user` or `synthetic`.
+    pub kind: String,
+    pub delivery: Delivery,
+}
+
+/// `SessionInbox.listPromotable`: the user and synthetic rows of the sessions, oldest first by admission order.
+pub fn list_promotable(c: &rusqlite::Connection, sessions: &[String]) -> rusqlite::Result<Vec<Promotable>> {
+    if sessions.is_empty() {
+        return Ok(vec![]);
+    }
+    let marks = vec!["?"; sessions.len()].join(", ");
+    let mut s = c.prepare(&format!(
+        "SELECT session_id, type, delivery FROM session_inbox WHERE session_id IN ({marks}) AND type IN ('user', 'synthetic') \
+         ORDER BY enqueued_seq ASC"
+    ))?;
+    let rows = s
+        .query_map(rusqlite::params_from_iter(sessions), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, _, delivery)| delivery == "steer" || delivery == "queue")
+        .map(|(session_id, kind, d)| Promotable { session_id, kind, delivery: delivery(&d) })
+        .collect())
+}
+
 /// Steers with a leading compaction pulled to the front (never across a move).
 pub fn pending_steers(bus: &Bus, session: &str) -> anyhow::Result<Vec<InboxRow>> {
     let mut r = rows(bus, session, "AND delivery = 'steer'")?;

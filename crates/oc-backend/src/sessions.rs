@@ -570,7 +570,7 @@ impl Engine {
 
     pub async fn inbox_cancel(&self, id: &str, inbox_id: &str) -> Result<(), ApiError> {
         self.session(id)?;
-        match inbox::cancel(&self.app.bus, &self.app.sessions.locks, id, inbox_id).await {
+        match self.app.cancel_inbox(id, inbox_id).await {
             Ok(()) => Ok(()),
             Err(e) if is_lifecycle_conflict(&e) => {
                 self.session(id)?;
@@ -1329,6 +1329,7 @@ impl Engine {
             agent: selected.id.clone(),
             description,
             outstanding: None,
+            after_seq: None,
         };
         oc_core::job::start_subagent(&self.app, recovery, None, false);
         Ok(())

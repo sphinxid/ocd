@@ -985,6 +985,11 @@ fn only_uncancellable(jobs: &[Value]) -> bool {
     !jobs.is_empty() && jobs.iter().all(|j| matches!(j.get("kind").and_then(Value::as_str), Some("image" | "video")))
 }
 
+/// A shell job marked `persistent` (2.6.4's `subagent_join`): one someone uses after the task ends.
+fn is_persistent_shell(job: &Value) -> bool {
+    job.get("kind").and_then(Value::as_str) == Some("shell") && job.get("persistent") == Some(&Value::Bool(true))
+}
+
 fn terminal_outcome(event: &Value) -> Option<Outcome> {
     let id = oc_schema::id::message_from_event(event.get("id").and_then(Value::as_str).unwrap_or(""));
     let data = event.get("data").unwrap_or(&Value::Null);
@@ -1180,6 +1185,30 @@ impl Shared {
     }
 
     /// `controller.abort()`: stop reading events, and drop whatever request a cancelled lifecycle still has open.
+    /// `stopPersistentShells` (2.6.4, #71445, #71528): persistent shells outlive the turn by design; this run's
+    /// remaining ones are stopped before the process exits, quietly, so no cancelled notice starts another turn.
+    async fn stop_persistent_shells(&self) {
+        let admission = self.admission.lock().clone();
+        let Some(admission) = admission else { return };
+        let Ok(admitted) = admission.await else { return };
+        let Some(since) = admitted.pointer("/time/created").and_then(Value::as_f64) else { return };
+        let client = &self.p.client;
+        let jobs = client
+            .call("experimental.job.list", Req::new().query("sessionID", json!(self.p.session_id)).query("descendants", json!(true)))
+            .await
+            .ok()
+            .and_then(|v| v.get("data").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let cancels = jobs
+            .iter()
+            .filter(|j| j.pointer("/time/started").and_then(Value::as_f64).is_some_and(|t| t >= since) && is_persistent_shell(j))
+            .filter_map(|j| j.get("id").and_then(Value::as_str))
+            .map(|id| async move {
+                let _ = client.call("experimental.job.cancel", Req::new().path("id", id).query("quiet", json!(true))).await;
+            });
+        futures::future::join_all(cancels).await;
+    }
+
     async fn stop_tasks(&self) {
         self.closed.store(true, Ordering::SeqCst);
         let tasks = std::mem::take(&mut *self.tasks.lock());
@@ -1313,8 +1342,11 @@ impl Shared {
             Err(ClientError::Client { reason: "UnexpectedStatus", status: Some(404), .. }) => vec![],
             Err(e) => return Err(e.to_string()),
         };
-        let running: Vec<Value> =
-            jobs.into_iter().filter(|j| j.pointer("/time/started").and_then(Value::as_f64).is_some_and(|t| t >= since)).collect();
+        // A persistent shell outlives the task on purpose; waiting on it would keep the run open forever (2.6.4).
+        let running: Vec<Value> = jobs
+            .into_iter()
+            .filter(|j| j.pointer("/time/started").and_then(Value::as_f64).is_some_and(|t| t >= since) && !is_persistent_shell(j))
+            .collect();
         let sessions = {
             let mut st = self.state.lock();
             for job in &running {
@@ -1894,6 +1926,7 @@ impl Prompt {
         let result = shared.clone().settle(stream).await;
         // `finally`: the consumer stops reading and its event stream is closed.
         shared.stop_tasks().await;
+        shared.stop_persistent_shells().await;
         result.map_err(|e| anyhow::anyhow!(e))
     }
 }
@@ -1944,6 +1977,16 @@ mod tests {
         assert!(!approves(true, &required));
         assert!(approves(true, &json!({"metadata": {"required": false}})));
         assert!(!approves(false, &normal));
+    }
+
+    // noninteractive.test.ts (2.6.4, #71445, #71528): a persistent shell is never waited on, and is what the exit
+    // cancels quietly; a shell without the marker, or with it false, is waited on as before.
+    #[test]
+    fn persistent_shells_are_not_waited_on() {
+        assert!(is_persistent_shell(&json!({"kind": "shell", "id": "sh_serve", "persistent": true})));
+        assert!(!is_persistent_shell(&json!({"kind": "shell", "id": "sh_train"})));
+        assert!(!is_persistent_shell(&json!({"kind": "shell", "id": "sh_x", "persistent": false})));
+        assert!(!is_persistent_shell(&json!({"kind": "subagent", "id": "ses_x", "persistent": true})));
     }
 
     #[test]

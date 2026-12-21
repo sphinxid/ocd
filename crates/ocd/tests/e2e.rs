@@ -65,6 +65,18 @@ fn start_mock() -> (u16, Arc<Mutex<Vec<&'static str>>>) {
                     json!({"id":"c","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
                 ]);
             }
+            if text.contains("PERSISTENT_SHELL") {
+                if has_tool_result {
+                    return sse(&[
+                        json!({"id":"c","choices":[{"index":0,"delta":{"role":"assistant","content":"Server started."}}]}),
+                        json!({"id":"c","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                    ]);
+                }
+                return sse(&[
+                    json!({"id":"c","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"shell","arguments":"{\"command\":\"sleep 60\",\"persistent\":true}"}}]}}]}),
+                    json!({"id":"c","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+                ]);
+            }
             if text.contains("ENV_TOKEN") && !has_tool_result {
                 return sse(&[
                     json!({"id":"c","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"shell","arguments":"{\"command\":\"echo token=${OSC7577_TOKEN-unset}\"}"}}]}}]}),
@@ -489,6 +501,35 @@ fn run_sends_the_title_request_before_the_first_step() {
 /// notice the removed shell queues is delivered before its execution is interrupted, so the cancel does not wait for
 /// the shutdown deadline.
 #[cfg(unix)]
+/// noninteractive.test.ts (2.6.4, #71445, #71528): with `subagent_join` on, a persistent shell the prompt started
+/// doesn't hold the run, which exits once the turn settles and cancels the shell quietly: no notice starts another
+/// turn.
+#[cfg(unix)]
+#[test]
+fn run_does_not_wait_on_a_persistent_shell() {
+    use std::time::{Duration, Instant};
+    let env = common::Env::new();
+    let (provider, requests) = start_mock();
+    write_config(&env, provider);
+    let path = env.path("work/opencode.json");
+    let mut config: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    config["experimental"] = json!({"subagent_join": true});
+    std::fs::write(&path, config.to_string()).unwrap();
+    let started = Instant::now();
+    let out = env.run(&["run", "--standalone", "PERSISTENT_SHELL"]);
+    assert_eq!(out.status.code(), Some(0), "{}", common::text(&out.stderr));
+    assert!(
+        started.elapsed() < Duration::from_secs(45),
+        "the run waited on the persistent shell:\n{}\n{}",
+        common::text(&out.stdout),
+        common::text(&out.stderr)
+    );
+    assert!(common::text(&out.stdout).contains("Server started."));
+    assert!(!common::text(&out.stderr).contains("background job"), "{}", common::text(&out.stderr));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(requests.lock().unwrap().iter().filter(|kind| **kind == "step").count(), 2);
+}
+
 #[test]
 fn run_stopped_by_a_signal_cancels_and_exits_at_once() {
     use std::time::{Duration, Instant};

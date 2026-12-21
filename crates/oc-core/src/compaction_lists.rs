@@ -116,7 +116,7 @@ pub fn background(app: &App, session_id: &str) -> Vec<Value> {
         .into_iter()
         .filter_map(|recovery| match recovery {
             JobRecovery::Subagent { .. } => None,
-            JobRecovery::Shell { session_id: s, shell_id, command } if s == session_id => Some(json!({
+            JobRecovery::Shell { session_id: s, shell_id, command, .. } if s == session_id => Some(json!({
                 "kind": "shell",
                 "sessionID": s,
                 "shellID": shell_id,

@@ -867,7 +867,7 @@ async fn holds_a_finished_turn_while_a_subagent_runs_and_counts_the_background_w
 
     // A grandchild reports to the child, and a shell may never end, so neither holds the push.
     *w.active.lock() = vec![w.parent.clone(), w.grandchild.clone()];
-    *w.background.lock() = vec![JobRecovery::Shell { session_id: w.parent.clone(), shell_id: "sh_1".into(), command: "bun dev".into() }];
+    *w.background.lock() = vec![JobRecovery::Shell { session_id: w.parent.clone(), shell_id: "sh_1".into(), command: "bun dev".into(), persistent: None }];
     w.step(&w.parent);
     w.publish("session.execution.succeeded", json!({"sessionID": w.parent}));
     let boxes = w.boxes(2).await;

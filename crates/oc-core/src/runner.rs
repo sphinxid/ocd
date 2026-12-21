@@ -196,7 +196,8 @@ impl Engine {
 
     /// Install this engine as the app's execution driver.
     pub fn install(self: &Arc<Self>) {
-        let driver: Arc<dyn Driver> = Arc::new(ExecutionDriver { engine: self.clone(), report: Default::default() });
+        self.app.subagent_report.bind_engine(self);
+        let driver: Arc<dyn Driver> = Arc::new(ExecutionDriver { engine: self.clone(), report: self.app.subagent_report.clone() });
         if self.app.coordinator.set(crate::coordinator::Coordinator::new(driver)).is_ok() {
             self.goal_spawn();
             // The warming plugin pings through this engine and learns of request ends and deletions from the bus.
@@ -264,6 +265,30 @@ impl Engine {
     fn sweep_codemode_snapshots(&self) {
         let (db, cache) = (self.app.db.clone(), self.app.global.cache.clone());
         tokio::task::spawn_blocking(move || crate::codemode_snapshots::sweep(&db, &cache));
+    }
+
+    /// `subagent_join` at a session's location (`subagentJoinEnabledFor`); `require_live` reads only a location already
+    /// loaded. A workspace session, or one whose folder is gone, reads it off.
+    pub async fn subagent_join_for(&self, session: &oc_schema::types::SessionInfo, require_live: bool) -> bool {
+        if require_live
+            && !self.locations.lock().contains_key(&crate::location::canonical_directory(&session.location.directory))
+        {
+            return false;
+        }
+        self.subagent_join_at(session).await.unwrap_or(false)
+    }
+
+    /// `subagent_join` at the session's location, or `None` when the location can't be loaded.
+    pub(crate) async fn subagent_join_at(&self, session: &oc_schema::types::SessionInfo) -> Option<bool> {
+        if session.location.workspace_id.is_some() {
+            return Some(false);
+        }
+        // A folder that is gone builds no location (and reading one would announce its project again).
+        if !std::path::Path::new(&session.location.directory).is_dir() {
+            return None;
+        }
+        let location = self.location(&session.location.directory).await.ok()?;
+        Some(oc_config::flag::enabled(&location.entries, crate::subagent_report::FLAG))
     }
 
     pub async fn location(&self, directory: &str) -> anyhow::Result<Arc<Location>> {
@@ -980,8 +1005,9 @@ impl Engine {
             );
             let shell = oc_tools::shell::select::name(&shell);
             let shell_timeout = oc_config::flag::enabled(&location.entries, "codemode_shell_timeout");
+            let join = oc_config::flag::enabled(&location.entries, crate::subagent_report::FLAG);
             for (_, tool) in registry.list() {
-                if let Some(variant) = oc_tools::tools::code_mode::variant(&tool, Some(&shell), shell_timeout) {
+                if let Some(variant) = oc_tools::tools::code_mode::variant_with(&tool, Some(&shell), shell_timeout, join) {
                     let _ = registry.add(variant);
                 }
             }
@@ -1352,6 +1378,7 @@ impl Engine {
             )),
             subagents: Some(subagents),
             websearch_disabled: loaded.websearch_disabled,
+            subagent_join: oc_config::flag::enabled(&loaded.sel.location.entries, crate::subagent_report::FLAG),
         }
     }
 
@@ -1374,7 +1401,11 @@ impl Engine {
             oc_config::fold::shell(&sel.location.entries),
             Some(&self.app.global.bin),
         );
-        let ctx = DefinitionContext { shell: Some(shell), ..DefinitionContext::default() };
+        let ctx = DefinitionContext {
+            shell: Some(shell),
+            subagent_join: oc_config::flag::enabled(&sel.location.entries, crate::subagent_report::FLAG),
+            ..DefinitionContext::default()
+        };
         sel.snapshot.definitions(&ctx, crate::codemode::execute_definition(&sel.snapshot))
     }
 
@@ -1521,6 +1552,7 @@ impl Engine {
             shell: oc_config::fold::shell(entries).map(str::to_string),
             instructions_claude: oc_config::discovery::instructions_claude(),
             codemode_shell_timeout: oc_config::flag::enabled(entries, "codemode_shell_timeout"),
+            subagent_join: oc_config::flag::enabled(entries, crate::subagent_report::FLAG),
             image_model: match oc_config::fold::image_generate(entries) {
                 Some(oc_config::schema::ImageGenerate::Settings { model: Some(m) }) => Some(oc_tools::tools::image_generate::ConfiguredModel {
                     provider_id: m.provider_id.clone(),
@@ -2238,6 +2270,7 @@ impl Engine {
             shell: oc_config::fold::shell(entries).map(str::to_string),
             instructions_claude: oc_config::discovery::instructions_claude(),
             codemode_shell_timeout: oc_config::flag::enabled(entries, "codemode_shell_timeout"),
+            subagent_join: oc_config::flag::enabled(entries, crate::subagent_report::FLAG),
             ..Default::default()
         };
         Ok(CheckEnv {
@@ -2553,7 +2586,8 @@ impl ToolRunner for LocalTools {
         // A Code Mode tool called by its path is repaired against that tool's schema (an alias is renamed, then
         // repaired, in the before hook).
         if let Some(note) = misplaced.as_ref().filter(|note| !note.aliased) {
-            self.snapshot.repair_input_for(&note.tool, &mut input, initial_codemode);
+            let definitions = DefinitionContext { subagent_join: ctx.config.subagent_join, ..Default::default() };
+            self.snapshot.repair_input_with(&note.tool, &mut input, initial_codemode, &definitions);
         }
         let outer = ctx.codemode;
         if initial_codemode {
@@ -2897,7 +2931,9 @@ impl oc_tools::registry::ExecuteHooks for CoreHooks {
                 *tool = target.to_string();
             }
             // Against the Code Mode input schema for a call inside Code Mode (`definition(tool, event.codemode)`).
-            self.snapshot.repair_input_for(tool, input, ctx.codemode);
+            // The flags that shape a registered input (`subagent_join`'s `persistent`), as the location has them.
+            let definitions = DefinitionContext { subagent_join: ctx.config.subagent_join, ..Default::default() };
+            self.snapshot.repair_input_with(tool, input, ctx.codemode, &definitions);
         }
         if let Some(found) = self.snapshot.direct_tool(tool) {
             *input = found.prepare_input(std::mem::take(input));
@@ -3067,7 +3103,7 @@ impl oc_tools::registry::ExecuteHooks for PlanHooks {
 
 struct ExecutionDriver {
     engine: Arc<Engine>,
-    report: crate::subagent_report::SubagentReport,
+    report: Arc<crate::subagent_report::SubagentReport>,
 }
 
 #[async_trait]
@@ -3089,6 +3125,7 @@ impl Driver for ExecutionDriver {
                     crate::subagent_report::Period {
                         started_seq: seq,
                         bound_generation: bound.filter(|b| b.1).map(|b| b.0),
+                        subagent_join: None,
                     },
                 );
             }
@@ -3097,6 +3134,12 @@ impl Driver for ExecutionDriver {
     }
 
     async fn drain(&self, key: &str, force: bool, scope: Scope, continued: bool, cancel: CancellationToken) -> Result<(), DrainError> {
+        // `setJoin`: the settlement reads `subagent_join` as the drain saw it at the session's location.
+        if let Some(session) = self.engine.app.db.session_get(key).ok().flatten()
+            && let Some(join) = self.engine.subagent_join_at(&session).await
+        {
+            self.report.set_join(key, join);
+        }
         let r = self.engine.drain(key, force, scope, continued, cancel).await;
         if let Err(DrainError::Failed(e)) = &r {
             tracing::error!(sessionID = key, error = %e, "Failed to drain Session");
@@ -3139,7 +3182,7 @@ impl Driver for ExecutionDriver {
         };
         let interrupted = outcome == Outcome::Interrupted;
         // Claim the job generation before cancelling it so the settlement commit owns its outbox row.
-        let settlement = self.report.prepare(app, key, outcome);
+        let settlement = self.report.prepare(app, key, outcome).await;
         if interrupted {
             // `jobs.cancel(sessionID)`: the job named after the session, i.e. a subagent run of this child. Upstream's
             // `settled` hook runs outside any Location, so its `experimental.job.updated` has none.

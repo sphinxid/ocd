@@ -515,7 +515,7 @@ async fn outstanding_cases(h: &Harness) {
         kind: "subagent".into(),
         title: None,
         metadata_session: None,
-        recovery: Some(JobRecovery::Subagent { parent_session_id: root.clone(), child_session_id: child.clone(), agent: "explore".into(), description: "Already running".into(), outstanding: None }),
+        recovery: Some(JobRecovery::Subagent { parent_session_id: root.clone(), child_session_id: child.clone(), agent: "explore".into(), description: "Already running".into(), outstanding: None, after_seq: None }),
         notification_id: None,
         background: true,
         run: Box::pin(futures::future::pending()),
@@ -529,7 +529,7 @@ async fn outstanding_cases(h: &Harness) {
 }
 
 fn recovery(parent: &str, child: &str, description: &str) -> JobRecovery {
-    JobRecovery::Subagent { parent_session_id: parent.into(), child_session_id: child.into(), agent: "general".into(), description: description.into(), outstanding: None }
+    JobRecovery::Subagent { parent_session_id: parent.into(), child_session_id: child.into(), agent: "general".into(), description: description.into(), outstanding: None, after_seq: None }
 }
 
 fn insert_row(app: &App, nid: &str, recovery: &JobRecovery, status: &str, output: Option<&str>, error: Option<&str>) {
@@ -555,7 +555,7 @@ async fn settle(h: &Harness, report: &SubagentReport, child: &str, outcome: Outc
         Outcome::Failed(m) => SessionEvent::ExecutionFailed { session_id: child.into(), error: oc_schema::types::SessionError::new("unknown", m) },
         Outcome::Interrupted => SessionEvent::ExecutionInterrupted { session_id: child.into(), reason: oc_schema::event::InterruptReason::User },
     };
-    let settlement = report.prepare(&h.app, child, outcome);
+    let settlement = report.prepare(&h.app, child, outcome).await;
     h.app.bus.commit_with(vec![event.into()], |c, _, _| settlement.commit(c))?;
     settlement.deliver(&h.app).await
 }
@@ -731,7 +731,7 @@ async fn settlement_cases(h: &Harness) {
     );
     h.app.db.with(|c| c.execute(&trigger, [])).unwrap();
     let event = SessionEvent::ExecutionFailed { session_id: child.clone(), error: oc_schema::types::SessionError::new("unknown", "Child failed") };
-    let settlement = report.prepare(&h.app, &child, Outcome::Failed("Child failed".into()));
+    let settlement = report.prepare(&h.app, &child, Outcome::Failed("Child failed".into())).await;
     oc_core::subagent_report::publish_terminal(&h.app, &child, event, &settlement).await.unwrap();
     settlement.deliver(&h.app).await.unwrap();
     h.app.db.with(|c| c.execute("DROP TRIGGER fail_settlement", [])).unwrap();
@@ -779,6 +779,7 @@ async fn restart_cases(h: &Harness) {
     let JobRecovery::Subagent { parent_session_id, child_session_id, agent, description, .. } = recovery(&p, &child, "Finished child") else { unreachable!() };
     let snapshot = JobRecovery::Subagent {
         outstanding: Some(vec![serde_json::json!({"kind": "shell", "sessionID": child.clone(), "shellID": "sh_1", "command": "sleep 9"})]),
+        after_seq: None,
         parent_session_id,
         child_session_id,
         agent,

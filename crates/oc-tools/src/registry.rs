@@ -315,11 +315,17 @@ impl Snapshot {
     /// [`Snapshot::repair_input`] for a call inside Code Mode when `codemode` is set: against the tool's Code Mode
     /// input schema where it has one (`definition(tool, event.codemode)`, 2.5.1 #69414).
     pub fn repair_input_for(&self, name: &str, input: &mut Value, codemode: bool) {
+        self.repair_input_with(name, input, codemode, &DefinitionContext::default())
+    }
+
+    /// [`Snapshot::repair_input_for`] against the direct definition as `definitions` shapes it: with 2.6.4's
+    /// `subagent_join` on, the shell's registered input takes `persistent`, which repair must keep.
+    pub fn repair_input_with(&self, name: &str, input: &mut Value, codemode: bool, definitions: &DefinitionContext) {
         if name == "execute" {
             return;
         }
         let Some((_, tool)) = self.registered.iter().find(|(n, _)| n == name) else { return };
-        let direct = || tool.definition(&DefinitionContext::default());
+        let direct = || tool.definition(definitions);
         let schema = if codemode { tool.codemode_definition().unwrap_or_else(direct) } else { direct() }.input_schema;
         if name == "shell" {
             crate::repair::rename_cwd(input);

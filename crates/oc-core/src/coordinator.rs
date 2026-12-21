@@ -92,6 +92,11 @@ impl Coordinator {
             .collect()
     }
 
+    /// `activeNonStopping`: keys not being stopped, settlement windows included until their settled hook is done.
+    pub fn active_non_stopping(&self) -> Vec<String> {
+        self.inner.executions.lock().iter().filter(|(_, e)| !e.lock().stopping).map(|(k, _)| k.clone()).collect()
+    }
+
     pub fn is_active(&self, key: &str) -> bool {
         self.inner.executions.lock().contains_key(key)
     }

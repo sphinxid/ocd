@@ -61,7 +61,7 @@ fn reported(app: &App, caller: &str, child: &str) -> bool {
 /// A subagent is a child session of the caller. Its job entry goes once it reports while its own work still runs, so
 /// it's found by session too. Stopping it stops its jobs and subagents, waits until they're idle, and keeps every
 /// report in the tree from reaching the caller.
-async fn stop_subagent(app: &App, caller: &str, id: &str) -> Outcome {
+async fn stop_subagent(app: &App, caller: &str, id: &str, join: bool) -> Outcome {
     let Ok(child) = app.sessions.get(id) else { return Outcome::Missing };
     if child.parent_id.as_deref() != Some(caller) {
         return Outcome::Missing;
@@ -73,7 +73,11 @@ async fn stop_subagent(app: &App, caller: &str, id: &str) -> Outcome {
         return Outcome::Missing;
     }
     let active: Vec<String> = app.coordinator.get().map(|c| c.active()).unwrap_or_default();
-    let busy = active.contains(&child.id) || !crate::job::outstanding(app, &child.id, &active).is_empty();
+    // With `subagent_join` a held child is busy while its job runs or prompts wait in its subtree (2.6.4).
+    let busy = active.contains(&child.id)
+        || (join && app.jobs.get(&child.id).is_some_and(|job| job.status == JobStatus::Running))
+        || (join && !crate::subagent_report::pending_inbox(app, &child.id).is_empty())
+        || !crate::job::outstanding(app, &child.id, &active).is_empty();
     // Idle: either its report is still on the way, or nothing is coming, as when it was already cancelled.
     if !busy {
         return if reported(app, caller, &child.id) { Outcome::Finished } else { Outcome::Missing };
@@ -128,7 +132,7 @@ impl Tool for CancelTool {
                 .find(|job| job.id == id && job.session_id() == ctx.session_id && job.status == JobStatus::Running);
             let outcome = match job {
                 Some(job) if job.kind() != "subagent" => cancel_job(&app, &id),
-                _ => stop_subagent(&app, &ctx.session_id, &id).await,
+                _ => stop_subagent(&app, &ctx.session_id, &id, ctx.config.subagent_join).await,
             };
             lines.push(line(outcome, &id));
         }

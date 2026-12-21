@@ -15,6 +15,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use oc_storage::Database;
+use rusqlite::OptionalExtension;
 use oc_tools::host::{JobBlockResult, JobInfo, JobRecovery, JobStatus};
 
 const COMPLETED_LIMIT: usize = 25;
@@ -43,6 +44,37 @@ struct Active {
     metadata_session: Option<String>,
     /// `info.progress` (2.6.0, #69772): the latest live progress of a running job, kept once it ends.
     progress: Option<Progress>,
+    /// `acknowledged` (2.6.4, #71464): fires when the completion notice is acknowledged, the job is cancelled, or its
+    /// entry goes.
+    acknowledged: CancellationToken,
+    /// `held`: while set, a run that succeeded keeps the job running across idle turns (a held subagent report) until
+    /// its notice is acknowledged, it is released or cancelled.
+    held: Option<CancellationToken>,
+    /// `StartInput.cancel`: runs when the job is cancelled, before its listeners hear of it.
+    cancel_hook: Option<CancelHook>,
+}
+
+/// How a job was cancelled (`cancelInternal`'s mode): `Caller` saves a cancelled row for its notice, `Quiet` leaves
+/// no row and no entry, `Teardown` (`cancelSession`) only stops the work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelMode {
+    Caller,
+    Quiet,
+    Teardown,
+}
+
+/// `StartInput.cancel`: what a cancel runs before its settled listeners (a held subagent stops its idle tree).
+pub type CancelHook = Arc<dyn Fn(CancelMode) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// `Job.onSettled`'s listener: told of quiet and teardown cancels, which send no notice of their own.
+pub type SettledListener = Arc<dyn Fn(JobInfo) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// What `Job.start` takes beyond [`StartInput`] (2.6.4, #71464).
+#[derive(Default)]
+pub struct StartOptions {
+    /// Start already held across idle turns, as a deferred subagent report.
+    pub held: bool,
+    pub cancel: Option<CancelHook>,
 }
 
 /// `Job.Progress` (2.6.0, #69772): generic live progress of a running job, in the schema's key order.
@@ -193,6 +225,8 @@ pub struct Jobs {
     updated: parking_lot::RwLock<Option<UpdatedFn>>,
     /// Generations cancelled `quiet` (2.4.5): their caller reported the cancel, so no notice follows.
     quiet: Mutex<std::collections::HashSet<(String, u64)>>,
+    /// `onSettled` listeners (2.6.4, #71464).
+    settled_listeners: parking_lot::RwLock<Vec<SettledListener>>,
 }
 
 /// Called with the listed job and whether the change happened at the job's location (its session's): a change a
@@ -216,7 +250,14 @@ async fn await_some(mut rx: watch::Receiver<Option<JobInfo>>) -> JobInfo {
 
 impl Jobs {
     pub fn new(db: Database) -> Self {
-        Jobs { db, jobs: Mutex::new(IndexMap::new()), generation: Mutex::new(0), updated: Default::default(), quiet: Default::default() }
+        Jobs {
+            db,
+            jobs: Mutex::new(IndexMap::new()),
+            generation: Mutex::new(0),
+            updated: Default::default(),
+            quiet: Default::default(),
+            settled_listeners: Default::default(),
+        }
     }
 
     /// `persistBackground`: upsert on `notification_id`; a conflict only updates the status, output, error,
@@ -346,6 +387,16 @@ impl Jobs {
     /// `Job.start`: a running job with this ID is joined (unless its generation is settling a report); otherwise a
     /// new generation starts. Background work with a recovery is written to the `job` table before its run starts.
     pub fn start_input(self: &Arc<Self>, input: StartInput) -> JobInfo {
+        self.start_full(input, StartOptions::default())
+    }
+
+    /// [`Jobs::start_input`] with the 2.6.4 options: a held start and a cancel hook.
+    pub fn start_full(self: &Arc<Self>, input: StartInput, options: StartOptions) -> JobInfo {
+        self.create(input, options, None)
+    }
+
+    /// `create`: `started_at` given restores a durable row (`rehydrate`), which is not written again.
+    fn create(self: &Arc<Self>, input: StartInput, options: StartOptions, restored: Option<u64>) -> JobInfo {
         let StartInput { id, kind, title, metadata_session, recovery, notification_id, background, run } = input;
         let mut jobs = self.jobs.lock();
         if let Some(existing) = jobs.get(&id).filter(|j| j.info.status == JobStatus::Running && !j.settling) {
@@ -362,7 +413,7 @@ impl Jobs {
             kind,
             title,
             status: JobStatus::Running,
-            started_at: now(),
+            started_at: restored.unwrap_or_else(now),
             completed_at: None,
             output: None,
             error: None,
@@ -385,9 +436,12 @@ impl Jobs {
             recovery,
             metadata_session,
             progress: None,
+            acknowledged: CancellationToken::new(),
+            held: options.held.then(CancellationToken::new),
+            cancel_hook: options.cancel,
         };
         // Background work becomes durable before its run starts, so no drain can observe an unmarked period.
-        if job.is_bg {
+        if job.is_bg && restored.is_none() {
             self.persist(&job);
         }
         let started = job.is_bg.then(|| listed(&job.info, &job.recovery, &job.progress)).flatten();
@@ -402,6 +456,16 @@ impl Jobs {
                 r = run => Some(r),
                 _ = cancel.cancelled() => None,
             };
+            // A held job's successful run stays open across idle turns: it settles once its hold clears (its report
+            // acknowledged, released or cancelled).
+            if matches!(exit, Some(Ok(_)))
+                && let Some(held) = this.held_of(&id, generation)
+            {
+                tokio::select! {
+                    _ = held.cancelled() => {}
+                    _ = cancel.cancelled() => {}
+                }
+            }
             this.settle(&id, generation, &done, base, exit);
         }));
         info
@@ -598,13 +662,40 @@ impl Jobs {
             self.persist(job);
         }
         let (done, cancel) = (job.done.clone(), job.cancel.clone());
+        let released = (job.acknowledged.clone(), job.held.clone(), job.cancel_hook.clone());
         let ended = listed(&info, &job.recovery, &job.progress);
         drop(jobs);
         let _ = done.send_replace(Some(info.clone()));
         self.publish_updated_at(ended, located);
         cancel.cancel();
         self.consume(id, generation);
+        self.cancelled(&info, if persist { CancelMode::Caller } else { CancelMode::Teardown }, released);
         Some(info)
+    }
+
+    /// The end of a cancel (2.6.4, #71464): the job's acknowledgement and hold resolve once its work is interrupted,
+    /// then its cancel hook runs and, for a quiet or teardown cancel, which sends no notice of its own, the settled
+    /// listeners hear of it (held ancestors recheck whether it was their last blocking work).
+    fn cancelled(&self, info: &JobInfo, mode: CancelMode, released: (CancellationToken, Option<CancellationToken>, Option<CancelHook>)) {
+        let (acknowledged, held, hook) = released;
+        acknowledged.cancel();
+        if let Some(held) = held {
+            held.cancel();
+        }
+        let listeners = if mode == CancelMode::Caller { vec![] } else { self.settled_listeners.read().clone() };
+        if hook.is_none() && listeners.is_empty() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        let info = info.clone();
+        runtime.spawn(async move {
+            if let Some(hook) = hook {
+                hook(mode).await;
+            }
+            for listener in listeners {
+                listener(info.clone()).await;
+            }
+        });
     }
 
     /// `cancel(id, {quiet: true})` (2.4.5, #68207): cancels a running job whose caller reports the cancel itself, so
@@ -643,6 +734,7 @@ impl Jobs {
         job.info.completed_at = Some(now());
         let info = job.info.clone();
         let (done, cancel, generation) = (job.done.clone(), job.cancel.clone(), job.generation);
+        let released = (job.acknowledged.clone(), job.held.clone(), job.cancel_hook.clone());
         let ended = listed(&info, &job.recovery, &job.progress);
         self.quiet.lock().insert((id.to_string(), generation));
         jobs.shift_remove(id);
@@ -652,9 +744,10 @@ impl Jobs {
         {
             tracing::error!(error = %e, notificationID = %notification_id, "failed to delete a cancelled job's row");
         }
-        let _ = done.send_replace(Some(info));
+        let _ = done.send_replace(Some(info.clone()));
         self.publish_updated_at(ended, located);
         cancel.cancel();
+        self.cancelled(&info, CancelMode::Quiet, released);
         true
     }
 
@@ -822,12 +915,102 @@ impl Jobs {
         let mut jobs = self.jobs.lock();
         let key = jobs.iter().find(|(_, j)| j.info.notification_id.as_deref() == Some(notification_id)).map(|(k, _)| k.clone());
         if let Some(k) = key {
+            jobs[&k].acknowledged.cancel();
+            // A running report's acknowledgement releases its hold now; a cancel releases it after interrupting.
+            if jobs[&k].info.status == JobStatus::Running
+                && let Some(held) = &jobs[&k].held
+            {
+                held.cancel();
+            }
             if jobs[&k].info.status == JobStatus::Running {
                 jobs[&k].consumed = true;
             } else {
                 jobs.shift_remove(&k);
             }
         }
+    }
+
+    /// `unacknowledgedBackground` (2.6.4, #71464): backgrounded jobs whose completion notice is not acknowledged yet,
+    /// as `(id, recovery)`.
+    pub fn unacknowledged_background(&self) -> Vec<(String, JobRecovery)> {
+        self.jobs
+            .lock()
+            .values()
+            .filter(|j| j.is_bg && !j.consumed)
+            .filter_map(|j| Some((j.info.id.clone(), j.recovery.clone()?)))
+            .collect()
+    }
+
+    /// `acknowledged`: fires when this job's notice is acknowledged, or the job is cancelled or removed.
+    pub fn acknowledged(&self, id: &str) -> Option<CancellationToken> {
+        self.jobs.lock().get(id).map(|j| j.acknowledged.clone())
+    }
+
+    /// `hold`: keeps a live running job running across an idle period until it is acknowledged, released or
+    /// cancelled. A subagent's report cursor is saved (and its row rewritten) the first time one is given.
+    pub fn hold(&self, id: &str, after_seq: Option<i64>) {
+        let mut jobs = self.jobs.lock();
+        let Some(job) = jobs.get_mut(id).filter(|j| j.info.status == JobStatus::Running) else { return };
+        let mut changed = false;
+        if let (Some(seq), Some(JobRecovery::Subagent { after_seq: saved @ None, .. })) = (after_seq, job.recovery.as_mut()) {
+            *saved = Some(seq);
+            changed = true;
+        }
+        if !changed && job.held.is_some() {
+            return;
+        }
+        if job.held.is_none() {
+            job.held = Some(CancellationToken::new());
+        }
+        if changed && job.is_bg {
+            self.persist(job);
+        }
+    }
+
+    /// `subagentAfterSeq`: the saved report cursor of a live subagent job.
+    pub fn subagent_after_seq(&self, id: &str) -> Option<i64> {
+        match self.jobs.lock().get(id)?.recovery.as_ref()? {
+            JobRecovery::Subagent { after_seq, .. } => *after_seq,
+            _ => None,
+        }
+    }
+
+    /// The hold of a job's generation, while one is set.
+    fn held_of(&self, id: &str, generation: u64) -> Option<CancellationToken> {
+        self.jobs.lock().get(id).filter(|j| j.generation == generation).and_then(|j| j.held.clone())
+    }
+
+    /// `awaitHeld`: waits while a live job is held; returns at once when it is not.
+    pub async fn await_held(&self, id: &str) {
+        let held = self.jobs.lock().get(id).and_then(|j| j.held.clone());
+        if let Some(held) = held {
+            held.cancelled().await;
+        }
+    }
+
+    /// `unhold`: releases a held job without acknowledging its notice.
+    pub fn unhold(&self, id: &str) {
+        if let Some(held) = self.jobs.lock().get(id).and_then(|j| j.held.as_ref()) {
+            held.cancel();
+        }
+    }
+
+    /// `onSettled`: a listener told of quiet and teardown cancels.
+    pub fn on_settled(&self, listener: SettledListener) {
+        self.settled_listeners.write().push(listener);
+    }
+
+    /// `rehydrate`: restores a durable background row into the live registry, keeping its notification ID and start
+    /// time, without writing the row again.
+    pub fn rehydrate(self: &Arc<Self>, input: StartInput, options: StartOptions) -> JobInfo {
+        let created: Option<i64> = input.notification_id.as_deref().and_then(|nid| {
+            self.db
+                .with(|c| c.query_row("SELECT time_created FROM job WHERE notification_id = ?", [nid], |r| r.get(0)).optional())
+                .ok()
+                .flatten()
+        });
+        let input = StartInput { background: true, ..input };
+        self.create(input, options, Some(created.map(|t| t as u64).unwrap_or_else(now)))
     }
 
     /// `currentGeneration`: the job's generation, and whether it is running and not settling a report.
@@ -983,9 +1166,13 @@ impl ListedJob {
             out.insert("progress".into(), progress.to_value());
         }
         match &self.recovery {
-            JobRecovery::Shell { shell_id, command, .. } => {
+            JobRecovery::Shell { shell_id, command, persistent, .. } => {
                 out.insert("shellID".into(), Value::from(shell_id.clone()));
                 out.insert("command".into(), Value::from(command.clone()));
+                // `ShellPersistent.present` (2.6.4, #71445): only a row that carries the marker lists it.
+                if let Some(persistent) = persistent {
+                    out.insert("persistent".into(), Value::from(*persistent));
+                }
             }
             JobRecovery::Subagent { child_session_id, agent, description, .. } => {
                 out.insert("childSessionID".into(), Value::from(child_session_id.clone()));
@@ -1095,7 +1282,20 @@ pub fn subagent_notice(
     notification_id: Option<String>,
     recovery: &JobRecovery,
 ) -> Option<SubagentNotice> {
-    let JobRecovery::Subagent { parent_session_id, child_session_id, agent, description, outstanding } = recovery else { return None };
+    subagent_notice_with(status, output, error, notification_id, recovery, false)
+}
+
+/// [`subagent_notice`]; with `join` (`subagent_join`, 2.6.4 #71464) a report lists nothing, ever: no still-running
+/// list and no `state="running"`, whatever snapshot the row recorded.
+pub fn subagent_notice_with(
+    status: JobStatus,
+    output: Option<String>,
+    error: Option<String>,
+    notification_id: Option<String>,
+    recovery: &JobRecovery,
+    join: bool,
+) -> Option<SubagentNotice> {
+    let JobRecovery::Subagent { parent_session_id, child_session_id, agent, description, outstanding, .. } = recovery else { return None };
     if status == JobStatus::Running {
         return None;
     }
@@ -1104,7 +1304,7 @@ pub fn subagent_notice(
         JobStatus::Error => error.unwrap_or_else(|| "Subagent failed".into()),
         _ => output.or(error).unwrap_or_else(|| "Subagent cancelled".into()),
     };
-    let outstanding = outstanding.as_deref().unwrap_or_default();
+    let outstanding = if join { &[][..] } else { outstanding.as_deref().unwrap_or_default() };
     let state = if status == JobStatus::Completed && !outstanding.is_empty() { "running" } else { status.as_str() };
     let body = format_body(&body, child_session_id, outstanding);
     let mut metadata = serde_json::Map::new();
@@ -1134,7 +1334,20 @@ pub async fn deliver_subagent(
     notification_id: Option<String>,
     recovery: &JobRecovery,
 ) -> Result<(), crate::session::SessionError> {
-    let Some(notice) = subagent_notice(status, output, error, notification_id.clone(), recovery) else { return Ok(()) };
+    deliver_subagent_with(app, status, output, error, notification_id, recovery, false).await
+}
+
+/// [`deliver_subagent`], with `join` as [`subagent_notice_with`] takes it.
+pub async fn deliver_subagent_with(
+    app: &crate::app::App,
+    status: JobStatus,
+    output: Option<String>,
+    error: Option<String>,
+    notification_id: Option<String>,
+    recovery: &JobRecovery,
+    join: bool,
+) -> Result<(), crate::session::SessionError> {
+    let Some(notice) = subagent_notice_with(status, output, error, notification_id.clone(), recovery, join) else { return Ok(()) };
     app.sessions.synthetic(&notice.session_id, notice.id, notice.text, Some(notice.description), Some(notice.metadata), None).await?;
     if let Some(n) = &notification_id {
         app.jobs.complete_background_waking(n, Some(&notice.session_id));
@@ -1177,7 +1390,7 @@ pub fn outstanding_from(app: &crate::app::App, running: Vec<JobRecovery>, sessio
             JobRecovery::Codemode { session_id, job_id } => {
                 json!({ "kind": "codemode", "sessionID": session_id, "jobID": job_id })
             }
-            JobRecovery::Shell { session_id, shell_id, command } => {
+            JobRecovery::Shell { session_id, shell_id, command, .. } => {
                 json!({ "kind": "shell", "sessionID": session_id, "shellID": shell_id, "command": command })
             }
             JobRecovery::Image { session_id, path, model } => {
@@ -1228,38 +1441,16 @@ pub fn outstanding_from(app: &crate::app::App, running: Vec<JobRecovery>, sessio
 /// `SubagentJob.start`: a background job named after the child whose run is the child's execution
 /// (`execution.resume`). The busy period's settled hook owns the report. Only an explicit caller cancel interrupts
 /// the child; anything else leaves it resumable. `continued`: restart recovery continues the child's interrupted
-/// turn, so prompts queued in it wait for that turn to end (#67880).
+/// turn, so prompts queued in it wait for that turn to end (#67880). With `subagent_join` a held report keeps the job
+/// running across idle turns until it is acknowledged or cancelled, and cancelling it idle stops its tree.
 pub fn start_subagent(app: &Arc<crate::app::App>, recovery: JobRecovery, notification_id: Option<String>, continued: bool) -> JobInfo {
     let JobRecovery::Subagent { child_session_id, description, .. } = &recovery else {
         unreachable!("start_subagent needs a subagent recovery")
     };
     let id = child_session_id.clone();
     let title = description.clone();
-    let generation_of = std::sync::Arc::new(std::sync::OnceLock::<u64>::new());
-    struct Interrupt {
-        app: Arc<crate::app::App>,
-        id: String,
-        generation: std::sync::Arc<std::sync::OnceLock<u64>>,
-        finished: bool,
-    }
-    impl Drop for Interrupt {
-        fn drop(&mut self) {
-            if self.finished {
-                return;
-            }
-            let Some(generation) = self.generation.get() else { return };
-            if !self.app.jobs.is_cancelled_generation(&self.id, *generation) {
-                return;
-            }
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let (app, id) = (self.app.clone(), self.id.clone());
-                handle.spawn(async move {
-                    app.stop_execution(&id, crate::coordinator::Reason::User).await;
-                });
-            }
-        }
-    }
-    let guard = Interrupt { app: app.clone(), id: id.clone(), generation: generation_of.clone(), finished: false };
+    let generation = Arc::new(std::sync::OnceLock::<u64>::new());
+    let guard = InterruptOnCancel { app: app.clone(), id: id.clone(), generation: generation.clone(), finished: false };
     let run_app = app.clone();
     let child = id.clone();
     let run = Box::pin(async move {
@@ -1271,6 +1462,8 @@ pub fn start_subagent(app: &Arc<crate::app::App>, recovery: JobRecovery, notific
         let exit = if continued { c.run_continued(&child).await } else { c.run(&child).await };
         match exit {
             crate::coordinator::Exit::Success => {
+                // Held work keeps the job running across idle turns until its report is acknowledged or cancelled.
+                run_app.jobs.await_held(&child).await;
                 guard.finished = true;
                 Ok(String::new())
             }
@@ -1285,20 +1478,115 @@ pub fn start_subagent(app: &Arc<crate::app::App>, recovery: JobRecovery, notific
             }
         }
     });
-    let info = app.jobs.start_input(StartInput {
-        id: id.clone(),
-        kind: "subagent".into(),
-        title: Some(title),
-        metadata_session: None,
-        recovery: Some(recovery),
-        notification_id,
-        background: true,
-        run,
-    });
-    if let Some((generation, _)) = app.jobs.current_generation(&id) {
-        let _ = generation_of.set(generation);
+    let info = app.jobs.start_full(
+        StartInput { id: id.clone(), kind: "subagent".into(), title: Some(title), metadata_session: None, recovery: Some(recovery), notification_id, background: true, run },
+        StartOptions { held: false, cancel: Some(cancel_hook(app, &id)) },
+    );
+    if let Some((current, _)) = app.jobs.current_generation(&id) {
+        let _ = generation.set(current);
     }
     info
+}
+
+/// `SubagentJob.rehydrate` (2.6.4, #71464): an unclaimed running subagent row after a restart is a held job again,
+/// with its notification ID, until its report is acknowledged or it is cancelled.
+pub fn rehydrate_subagent(app: &Arc<crate::app::App>, recovery: JobRecovery, notification_id: String) -> JobInfo {
+    let JobRecovery::Subagent { child_session_id, description, .. } = &recovery else {
+        unreachable!("rehydrate_subagent needs a subagent recovery")
+    };
+    let id = child_session_id.clone();
+    let title = description.clone();
+    let generation = Arc::new(std::sync::OnceLock::<u64>::new());
+    let guard = InterruptOnCancel { app: app.clone(), id: id.clone(), generation: generation.clone(), finished: false };
+    let run_app = app.clone();
+    let child = id.clone();
+    let run = Box::pin(async move {
+        let mut guard = guard;
+        run_app.jobs.await_held(&child).await;
+        guard.finished = true;
+        Ok(String::new())
+    });
+    let info = app.jobs.rehydrate(
+        StartInput {
+            id: id.clone(),
+            kind: "subagent".into(),
+            title: Some(title),
+            metadata_session: None,
+            recovery: Some(recovery),
+            notification_id: Some(notification_id),
+            background: true,
+            run,
+        },
+        StartOptions { held: true, cancel: Some(cancel_hook(app, &id)) },
+    );
+    if let Some((current, _)) = app.jobs.current_generation(&id) {
+        let _ = generation.set(current);
+    }
+    info
+}
+
+/// The held job a mode-none hold provisions for a child that reports without one (`prepare`'s `jobs.start`): it
+/// only waits for its hold.
+pub fn start_held(app: &Arc<crate::app::App>, recovery: JobRecovery) -> JobInfo {
+    let JobRecovery::Subagent { child_session_id, description, .. } = &recovery else {
+        unreachable!("start_held needs a subagent recovery")
+    };
+    let (id, title) = (child_session_id.clone(), description.clone());
+    let jobs = app.jobs.clone();
+    let child = id.clone();
+    let run = Box::pin(async move {
+        jobs.await_held(&child).await;
+        Ok(String::new())
+    });
+    app.jobs.start_full(
+        StartInput { id, kind: "subagent".into(), title: Some(title), metadata_session: None, recovery: Some(recovery), notification_id: None, background: true, run },
+        StartOptions { held: true, cancel: None },
+    )
+}
+
+/// `interruptOnCancel`: a run dropped before it finished, because its generation was cancelled by a caller,
+/// interrupts the child's execution.
+struct InterruptOnCancel {
+    app: Arc<crate::app::App>,
+    id: String,
+    generation: Arc<std::sync::OnceLock<u64>>,
+    finished: bool,
+}
+
+impl Drop for InterruptOnCancel {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let Some(generation) = self.generation.get() else { return };
+        if !self.app.jobs.is_cancelled_generation(&self.id, *generation) {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let (app, id) = (self.app.clone(), self.id.clone());
+            handle.spawn(async move {
+                app.stop_execution(&id, crate::coordinator::Reason::User).await;
+            });
+        }
+    }
+}
+
+/// `cancelHook`: cancelling an idle held subagent stops its tree and, for a caller's cancel, settles its cancelled
+/// report; quiet and teardown cancels leave no report. An active run is cancelled through its interruption.
+fn cancel_hook(app: &Arc<crate::app::App>, id: &str) -> CancelHook {
+    let (app, id) = (Arc::downgrade(app), id.to_string());
+    Arc::new(move |mode: CancelMode| {
+        let (app, id) = (app.clone(), id.clone());
+        Box::pin(async move {
+            let Some(app) = app.upgrade() else { return };
+            if app.coordinator.get().is_some_and(|c| c.is_active(&id)) {
+                return;
+            }
+            let caller = mode == CancelMode::Caller;
+            let stop = !crate::codemode_agents::is_stopping(&id);
+            app.subagent_report.cancel_idle(&id, stop, caller).await;
+        })
+    })
 }
 
 pub fn parse_status(s: &str) -> JobStatus {
@@ -1308,6 +1596,25 @@ pub fn parse_status(s: &str) -> JobStatus {
         "error" => JobStatus::Error,
         _ => JobStatus::Cancelled,
     }
+}
+
+/// `SubagentCompletion.texts` (2.6.4, #71464): the text of several assistant messages, in order, a blank line
+/// apart, or [`NO_TEXT`] when none has any.
+pub fn subagent_texts(messages: &[oc_schema::Message]) -> String {
+    let t = messages
+        .iter()
+        .filter_map(|m| match m {
+            oc_schema::Message::Assistant(a) => Some(a),
+            _ => None,
+        })
+        .flat_map(|a| a.content.iter())
+        .filter_map(|c| match c {
+            oc_schema::message::AssistantContent::Text { text, .. } if !text.is_empty() => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if t.is_empty() { NO_TEXT.into() } else { t }
 }
 
 /// `SubagentCompletion.text`
@@ -1336,6 +1643,7 @@ mod completion_tests {
             agent: "explore".into(),
             description: "Deliver report".into(),
             outstanding: None,
+            after_seq: None,
         }
     }
 
@@ -1383,6 +1691,7 @@ mod completion_tests {
         let JobRecovery::Subagent { parent_session_id, child_session_id, agent, description, .. } = r.clone() else { unreachable!() };
         let snapshot = JobRecovery::Subagent {
             outstanding: Some(vec![json!({"kind": "shell", "sessionID": child_session_id, "shellID": "shell_1", "command": "bun test"})]),
+            after_seq: None,
             parent_session_id,
             child_session_id,
             agent,

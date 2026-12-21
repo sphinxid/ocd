@@ -132,7 +132,7 @@ impl Harness {
             shell.clone(),
             "shell".into(),
             None,
-            Some(JobRecovery::Shell { session_id: session.into(), shell_id: shell.clone(), command: "bun test".into() }),
+            Some(JobRecovery::Shell { session_id: session.into(), shell_id: shell.clone(), command: "bun test".into(), persistent: None }),
             Box::pin(futures::future::pending()),
         );
         self.app.jobs.background(&shell);
@@ -393,7 +393,7 @@ async fn goal_plugin() {
         child.clone(),
         "subagent".into(),
         None,
-        Some(JobRecovery::Subagent { parent_session_id: s.clone(), child_session_id: child.clone(), agent: "explore".into(), description: "Explore".into(), outstanding: None }),
+        Some(JobRecovery::Subagent { parent_session_id: s.clone(), child_session_id: child.clone(), agent: "explore".into(), description: "Explore".into(), outstanding: None, after_seq: None }),
         Box::pin(async move {
             let _ = finished.await;
             Ok("Found everything".to_string())
@@ -427,7 +427,7 @@ async fn goal_plugin() {
         grandchild.clone(),
         "subagent".into(),
         None,
-        Some(JobRecovery::Subagent { parent_session_id: child.clone(), child_session_id: grandchild.clone(), agent: "explore".into(), description: "Dig".into(), outstanding: None }),
+        Some(JobRecovery::Subagent { parent_session_id: child.clone(), child_session_id: grandchild.clone(), agent: "explore".into(), description: "Dig".into(), outstanding: None, after_seq: None }),
         never(),
     );
     h.app.jobs.background(&grandchild);
@@ -435,7 +435,7 @@ async fn goal_plugin() {
         "child-shell".into(),
         "shell".into(),
         None,
-        Some(JobRecovery::Shell { session_id: child.clone(), shell_id: "child-shell".into(), command: "bun run build".into() }),
+        Some(JobRecovery::Shell { session_id: child.clone(), shell_id: "child-shell".into(), command: "bun run build".into(), persistent: None }),
         never(),
     );
     h.app.jobs.background("child-shell");

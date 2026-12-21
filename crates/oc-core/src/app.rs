@@ -50,6 +50,8 @@ pub struct App {
     pub search_build: Arc<crate::session_search::build::SearchBuild>,
     /// The `home_memory` maintenance tick.
     pub home_memory: crate::home_memory::HomeMemory,
+    /// Subagent reports per busy period, held across idle turns with `subagent_join` (2.6.4, #71464).
+    pub subagent_report: Arc<crate::subagent_report::SubagentReport>,
     /// The machines this server works on (2.4.5 `Machines.Service`, behind the `machines` flag), made on first use.
     machines: OnceLock<Arc<oc_machine::Machines>>,
 }
@@ -249,8 +251,20 @@ impl App {
             project_activity: Default::default(),
             mcp_pool: oc_mcp::McpPool::new(),
             server_handoff: Arc::default(),
+            subagent_report: Arc::default(),
             machines: OnceLock::new(),
         });
+        app.subagent_report.bind(&app);
+        // Quiet and teardown cancels send no notice: held reports recheck whether that was their last blocking work.
+        let report = Arc::downgrade(&app.subagent_report);
+        app.jobs.on_settled(Arc::new(move |_| {
+            let report = report.clone();
+            Box::pin(async move {
+                if let Some(report) = report.upgrade() {
+                    report.recheck_all().await;
+                }
+            })
+        }));
         app.reclaim_blobs_every(RECLAIM_INTERVAL);
         app
     }
@@ -277,6 +291,14 @@ impl App {
         if let Some(files) = self.db.blob_files() {
             files.reclaim(&self.db);
         }
+    }
+
+    /// `Session.cancelInbox`: cancels a pending inbox row; held subagent reports then recheck their blocking work
+    /// (2.6.4, #71864).
+    pub async fn cancel_inbox(&self, session: &str, inbox_id: &str) -> anyhow::Result<()> {
+        crate::inbox::cancel(&self.bus, &self.sessions.locks, session, inbox_id).await?;
+        self.subagent_report.recheck_all().await;
+        Ok(())
     }
 
     pub fn coordinator(&self) -> &Coordinator {

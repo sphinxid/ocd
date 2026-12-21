@@ -8,7 +8,7 @@ use oc_tools::host::{JobRecovery, JobStatus};
 use serde_json::{Value, json};
 
 fn shell(session: &str, id: &str, command: &str) -> JobRecovery {
-    JobRecovery::Shell { session_id: session.into(), shell_id: id.into(), command: command.into() }
+    JobRecovery::Shell { session_id: session.into(), shell_id: id.into(), command: command.into(), persistent: None }
 }
 
 fn rows(db: &Database) -> Vec<(String, String, String, Option<String>, String, Option<String>, String)> {
@@ -84,6 +84,7 @@ async fn persists_subagent_ownership_by_parent_and_cancellation() {
         agent: "explore".into(),
         description: "Explore background recovery".into(),
         outstanding: None,
+        after_seq: None,
     };
     let job = jobs.start(
         "ses_background_child".into(),
@@ -215,6 +216,7 @@ async fn cancel_session_matches_a_subagent_by_its_child_and_deletes_child_rows()
             agent: "general".into(),
             description: "d".into(),
             outstanding: None,
+            after_seq: None,
         }),
         Box::pin(futures::future::pending()),
     );
@@ -226,7 +228,7 @@ async fn cancel_session_matches_a_subagent_by_its_child_and_deletes_child_rows()
 }
 
 fn subagent(parent: &str, child: &str, description: &str) -> JobRecovery {
-    JobRecovery::Subagent { parent_session_id: parent.into(), child_session_id: child.into(), agent: "explore".into(), description: description.into(), outstanding: None }
+    JobRecovery::Subagent { parent_session_id: parent.into(), child_session_id: child.into(), agent: "explore".into(), description: description.into(), outstanding: None, after_seq: None }
 }
 
 fn background(id: &str, recovery: JobRecovery, notification_id: Option<&str>, run: futures::future::BoxFuture<'static, Result<String, String>>) -> oc_core::job::StartInput {
@@ -599,4 +601,134 @@ async fn publishes_generic_job_progress_on_updates_and_listings_with_dedup() {
     // A job that ended keeps its last progress, and takes no more.
     assert!(jobs.progress(&job.id, oc_core::job::Progress { progress: Some(1.0), ..Default::default() }).is_none());
     assert_eq!(jobs.progress_of(&job.id).unwrap().progress, Some(2.0));
+}
+
+/// job.test.ts "round-trips persistent through recovery, Job.Shell, listing and markBackground, and decodes legacy
+/// rows" (2.6.4, #71445).
+#[tokio::test]
+async fn round_trips_the_persistent_shell_marker() {
+    let marked = JobRecovery::Shell { session_id: "ses_persistent_shell".into(), shell_id: "sh_serve".into(), command: "bun dev".into(), persistent: Some(true) };
+    let value = serde_json::to_value(&marked).unwrap();
+    assert_eq!(value, json!({"kind": "shell", "sessionID": "ses_persistent_shell", "shellID": "sh_serve", "command": "bun dev", "persistent": true}));
+    assert!(serde_json::from_value::<JobRecovery>(value).unwrap().is_persistent());
+    // A legacy row has no marker and reads as not persistent.
+    let legacy = serde_json::from_value::<JobRecovery>(json!({"kind": "shell", "sessionID": "s", "shellID": "sh_old", "command": "ls"})).unwrap();
+    assert!(!legacy.is_persistent());
+    assert!(serde_json::to_value(&legacy).unwrap().get("persistent").is_none());
+
+    let db = Database::memory().unwrap();
+    let jobs = Arc::new(Jobs::new(db.clone()));
+    for (id, recovery) in [("sh_serve", marked.clone()), ("sh_old", shell("ses_persistent_shell", "sh_old", "ls"))] {
+        jobs.start(id.into(), "shell".into(), None, Some(recovery), Box::pin(futures::future::pending()));
+        jobs.background(id).unwrap();
+    }
+    let listed: Vec<Value> = jobs.background_jobs().iter().map(|job| job.to_value()).collect();
+    let serve = listed.iter().find(|job| job["id"] == "sh_serve").unwrap();
+    assert_eq!(serve["persistent"], json!(true));
+    let keys: Vec<&String> = serve.as_object().unwrap().keys().collect();
+    let command = keys.iter().position(|k| *k == "command").unwrap();
+    assert_eq!(keys[command + 1], "persistent");
+    assert!(listed.iter().find(|job| job["id"] == "sh_old").unwrap().get("persistent").is_none());
+    // The durable row keeps the marker for recovery.
+    let pending = jobs.pending_background();
+    assert_eq!(find(&pending, "sh_serve").unwrap()["recovery"]["persistent"], json!(true));
+    assert!(find(&pending, "sh_old").unwrap()["recovery"].get("persistent").is_none());
+}
+
+/// job.test.ts "tracks unacknowledged background jobs and resolves acknowledged on completeBackground and cancel"
+/// (2.6.4, #71464).
+#[tokio::test]
+async fn tracks_unacknowledged_background_jobs_and_resolves_acknowledged() {
+    let db = Database::memory().unwrap();
+    let jobs = Arc::new(Jobs::new(db.clone()));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    jobs.start("sh_a".into(), "shell".into(), None, Some(shell("ses_a", "sh_a", "a")), Box::pin(async move {
+        let _ = rx.await;
+        Ok("a".to_string())
+    }));
+    jobs.start("sh_b".into(), "shell".into(), None, Some(shell("ses_a", "sh_b", "b")), Box::pin(futures::future::pending()));
+    // A foreground job is nobody's unacknowledged work.
+    assert!(jobs.unacknowledged_background().is_empty());
+    let a = jobs.background("sh_a").unwrap();
+    jobs.background("sh_b").unwrap();
+    let mut ids: Vec<String> = jobs.unacknowledged_background().into_iter().map(|(id, _)| id).collect();
+    ids.sort();
+    assert_eq!(ids, ["sh_a", "sh_b"]);
+    let acknowledged = jobs.acknowledged("sh_a").unwrap();
+    tx.send(()).unwrap();
+    jobs.wait("sh_a").await;
+    // Settled but not acknowledged: still owned work.
+    assert!(!acknowledged.is_cancelled());
+    assert!(jobs.unacknowledged_background().iter().any(|(id, _)| id == "sh_a"));
+    jobs.complete_background(a.notification_id.as_deref().unwrap());
+    assert!(acknowledged.is_cancelled());
+    let cancelled = jobs.acknowledged("sh_b").unwrap();
+    jobs.cancel("sh_b");
+    assert!(cancelled.is_cancelled());
+}
+
+/// job.test.ts "keeps a held job running when its run completes until its notification is acknowledged" (2.6.4).
+#[tokio::test]
+async fn keeps_a_held_job_running_until_its_notification_is_acknowledged() {
+    let db = Database::memory().unwrap();
+    let jobs = Arc::new(Jobs::new(db.clone()));
+    let info = jobs.start_full(
+        background("ses_child", subagent("ses_parent", "ses_child", "Held"), None, Box::pin(async { Ok(String::new()) })),
+        oc_core::job::StartOptions { held: true, cancel: None },
+    );
+    let nid = info.notification_id.clone().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(jobs.get("ses_child").unwrap().status, JobStatus::Running);
+    // A cursor is saved once, and kept in the row.
+    jobs.hold("ses_child", Some(7));
+    jobs.hold("ses_child", Some(9));
+    assert_eq!(jobs.subagent_after_seq("ses_child"), Some(7));
+    assert_eq!(find(&jobs.pending_background(), "ses_child").unwrap()["recovery"]["afterSeq"], json!(7));
+    jobs.complete_background(&nid);
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(30), jobs.wait("ses_child")).await.unwrap().unwrap();
+    assert_eq!(ended.status, JobStatus::Completed);
+}
+
+/// job.test.ts "runs a job's cancel hook when it is cancelled" with 2.6.4's modes: a caller's cancel runs the hook as
+/// the caller's; a quiet cancel runs it quietly and then tells the settled listeners.
+#[tokio::test]
+async fn runs_the_cancel_hook_before_the_settled_listeners() {
+    use oc_core::job::CancelMode;
+    let db = Database::memory().unwrap();
+    let jobs = Arc::new(Jobs::new(db.clone()));
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    {
+        let seen = seen.clone();
+        jobs.on_settled(Arc::new(move |info| {
+            let seen = seen.clone();
+            Box::pin(async move { seen.lock().push(format!("settled {}", info.id)) })
+        }));
+    }
+    let hook = |id: &'static str| -> oc_core::job::CancelHook {
+        let seen = seen.clone();
+        Arc::new(move |mode: CancelMode| {
+            let seen = seen.clone();
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                seen.lock().push(format!("hook {id} {mode:?}"));
+            })
+        })
+    };
+    for id in ["ses_caller", "ses_quiet"] {
+        jobs.start_full(
+            background(id, subagent("ses_parent", id, id), None, Box::pin(futures::future::pending())),
+            oc_core::job::StartOptions { held: false, cancel: Some(hook(if id == "ses_caller" { "ses_caller" } else { "ses_quiet" })) },
+        );
+    }
+    jobs.cancel("ses_caller");
+    assert!(jobs.cancel_quiet("ses_quiet"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while seen.lock().len() < 3 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let mut seen = seen.lock().clone();
+    let quiet: Vec<String> = seen.iter().filter(|s| s.contains("ses_quiet")).cloned().collect();
+    assert_eq!(quiet, ["hook ses_quiet Quiet", "settled ses_quiet"]);
+    seen.retain(|s| s.contains("ses_caller"));
+    assert_eq!(seen, ["hook ses_caller Caller"]);
 }

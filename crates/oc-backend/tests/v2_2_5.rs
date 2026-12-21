@@ -180,10 +180,10 @@ async fn artifact_routes_validate_resolve_the_location_then_answer_disabled() {
 async fn deleting_a_session_cancels_its_jobs_and_deletes_their_rows() {
     let h = harness();
     let sid = h.session().await;
-    let recovery = oc_tools::host::JobRecovery::Shell { session_id: sid.clone(), shell_id: "sh_1".into(), command: "sleep 100".into() };
+    let recovery = oc_tools::host::JobRecovery::Shell { session_id: sid.clone(), shell_id: "sh_1".into(), command: "sleep 100".into(), persistent: None };
     let job = h.app.jobs.start("sh_1".into(), "shell".into(), None, Some(recovery), Box::pin(futures::future::pending()));
     h.app.jobs.background(&job.id);
-    let other = oc_tools::host::JobRecovery::Shell { session_id: "ses_other".into(), shell_id: "sh_2".into(), command: "true".into() };
+    let other = oc_tools::host::JobRecovery::Shell { session_id: "ses_other".into(), shell_id: "sh_2".into(), command: "true".into(), persistent: None };
     let kept = h.app.jobs.start("sh_2".into(), "shell".into(), None, Some(other), Box::pin(futures::future::pending()));
     h.app.jobs.background(&kept.id);
     let count = |session: &str| -> i64 {

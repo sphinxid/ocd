@@ -561,7 +561,7 @@ fn children(app: &App, session: &str) -> Vec<String> {
 
 pub(crate) async fn cancel_pending_inbox(app: &App, session: &str) {
     for item in crate::inbox::list(&app.bus, session).unwrap_or_default() {
-        let _ = crate::inbox::cancel(&app.bus, &app.sessions.locks, session, &item.id).await;
+        let _ = app.cancel_inbox(session, &item.id).await;
     }
 }
 

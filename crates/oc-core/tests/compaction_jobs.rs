@@ -114,7 +114,7 @@ impl H {
     }
 
     fn shell(&self, session: &str, shell: &str, command: &str) {
-        self.running(shell, JobRecovery::Shell { session_id: session.into(), shell_id: shell.into(), command: command.into() });
+        self.running(shell, JobRecovery::Shell { session_id: session.into(), shell_id: shell.into(), command: command.into(), persistent: None });
     }
 
     fn subagent(&self, parent: &str, child: &str) {
@@ -126,6 +126,7 @@ impl H {
                 agent: "explore".into(),
                 description: "Run".into(),
                 outstanding: None,
+                after_seq: None,
             },
         );
     }
