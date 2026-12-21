@@ -1128,3 +1128,32 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   with 2.6.4's; the TUI gains one. Side by side, the new `gatewayopt264` group is 3 of 3 identical, and
   `plugin_inventory` now lists both plugins where 2.6.4 does. Not ported: nothing of the   three; upstream's Portkey
   Cloud default is never contacted by the tests (a 127.0.0.1 stand-in throughout).
+- **S26** (done): the two 2.6.4 TUI experiments, each off unless `true` under `experimental` in the TUI config, and
+  listed in `oc_tui::config::EXPERIMENTS` ("Fold compactions", "Terminal result badges"). `compaction_fold` (#70462):
+  a finished compaction with a summary (`canFold`; a running or failed one never folds) shows as `+ Compaction · …`,
+  `− Compaction` when open; a click on the line toggles it and the line takes `text.base` under the mouse (hover
+  tracked from mouse motion, `Click::ToggleCompaction`). "Toggle compaction summary" (`session.compaction.toggle`, in
+  the palette only while one is on screen) acts on the lowest one on screen. High verbosity opens them; the reader's
+  choice is kept per session (`compaction:<id>` in the view's toggles). Find opens the summary holding its current
+  match (`foundMessage`, cleared by a toggle of it or a match elsewhere), counts a folded summary's matches from a
+  hidden render (`· N match(es)` on `find.background.match`), and one that only Find held open stays open when Find
+  closes. The scroll keeps the viewport's top line on its row through a fold or unfold (`app/compaction_fold.rs`: the
+  top row and offset before the sync, put back after it with every row rendered; recorded after each draw for a
+  session the cache no longer holds): a toggle keeps the reader's place, the compaction that ends the transcript
+  opens from its start while the reader follows the bottom (a toggle there ends a Find jump that only left a short
+  transcript's blank rows), and a summary that folds around its reader (completion, verbosity, Find moving on,
+  coming back to the session) leaves them on its line; following the bottom or a Find reveal in flight is left
+  alone. The compaction rule now gives an odd remainder's column to the left rule, as Yoga rounds it.
+  `terminal-results` (#71422): OSC 7501 `Pending` gains `Done`/`Error`; an unread root (idle after any view) whose
+  outcome is succeeded or failed and that has no running job reports `done`/`error`, the viewed session only while
+  the terminal is unfocused; the root summary goes blocked, working, error, done (`N sessions failed`,   `N sessions
+  done`). Tests: `app/experiments264_tests.rs` (session-compaction-fold.test.tsx's two tests, the   experiment off,
+  what folds and the hover; session-tabs.test.tsx's three result tests), program-status.test.ts's   result ordering,
+  the config experiments test, and session-find.test.tsx's 2.6.4 change (`**foo**bar` in a folded   summary: `1 of 2`,
+  `· 1 match`, open for its match, folded again). Side by side in a pty (`tui_capture.py`) against   the 2.6.4 binary:
+  folding, Find counting and opening, the palette toggle, clicks at the bottom and after a Find   jump with a short
+  and a 40-step summary, all the same but for paths and durations, and one Find difference older   than this batch
+  (2.6.4 shows "Jump to latest" after a jump to a match at the very bottom, ocd does not); OSC 7501   records for an
+  unfocused success and failure the same, but for 2.6.4's moment of `idle` before the result, which   ocd shows only
+  when a frame falls between the events (docs/PARITY.md). Left: Find's navigation-message "away"   state at the very
+  bottom (an older Find gap, no batch).
