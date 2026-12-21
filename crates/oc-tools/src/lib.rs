@@ -26,6 +26,7 @@ pub mod tool_output;
 pub mod tools;
 pub mod util;
 pub mod validate;
+pub mod wait_guidance;
 pub mod websearch;
 
 pub use host::ToolHost;

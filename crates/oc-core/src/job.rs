@@ -52,6 +52,22 @@ struct Active {
     held: Option<CancellationToken>,
     /// `StartInput.cancel`: runs when the job is cancelled, before its listeners hear of it.
     cancel_hook: Option<CancelHook>,
+    /// `delivered` (2.6.4, `codemode_wait`): a `wait` already took this job's result, so its own notice is skipped.
+    delivered: bool,
+    /// `collectors`: the waits holding this job back from delivering (`Job.collect`), so a notice does not race a
+    /// result returned inline.
+    collectors: u32,
+    /// `released`: fires when the last collector lets go.
+    released: Option<Arc<CancellationToken>>,
+    /// The job's metadata beyond its session, set while it runs (a shell job's `outputLength`, 2.6.4 #70665).
+    metadata: oc_schema::Metadata,
+}
+
+/// A finished job whose result `Job.collect` claimed, with its metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Collected {
+    pub info: JobInfo,
+    pub metadata: oc_schema::Metadata,
 }
 
 /// How a job was cancelled (`cancelInternal`'s mode): `Caller` saves a cancelled row for its notice, `Quiet` leaves
@@ -340,6 +356,72 @@ impl Jobs {
         self.jobs.lock().get(id).map(|j| j.info.clone())
     }
 
+    /// Adds to a job's metadata (`Object.assign(metadata, ...)`): a shell job's run records where the command's own
+    /// text ends in its result (`outputLength`, 2.6.4 #70665), which a `wait` reads when it claims the result.
+    pub fn annotate(&self, id: &str, metadata: oc_schema::Metadata) {
+        if let Some(job) = self.jobs.lock().get_mut(id) {
+            job.metadata.extend(metadata);
+        }
+    }
+
+    /// A job's metadata beyond its session (see [`Jobs::annotate`]).
+    pub fn metadata_of(&self, id: &str) -> Option<oc_schema::Metadata> {
+        self.jobs.lock().get(id).map(|j| j.metadata.clone())
+    }
+
+    /// `Job.collect` (2.6.4, `codemode_wait`): holds back the notices of `ids` while `until` runs, then claims the
+    /// results of those that finished, so their notices are skipped. A collect dropped before `until` ends claims
+    /// nothing, and the notices it held go out.
+    pub async fn collect<F: std::future::Future<Output = ()>>(&self, ids: &[String], until: F) -> Vec<Collected> {
+        let held = {
+            let mut jobs = self.jobs.lock();
+            let mut seen = std::collections::HashSet::new();
+            let mut held = Vec::new();
+            for id in ids {
+                if !seen.insert(id.as_str()) {
+                    continue;
+                }
+                let Some(job) = jobs.get_mut(id) else { continue };
+                let released = match &job.released {
+                    Some(released) if job.collectors > 0 => released.clone(),
+                    _ => Arc::new(CancellationToken::new()),
+                };
+                job.collectors += 1;
+                job.released = Some(released.clone());
+                held.push((id.clone(), released));
+            }
+            held
+        };
+        let mut hold = Hold { jobs: self, held };
+        until.await;
+        hold.release(true)
+    }
+
+    /// `Job.deliver`: claims a finished job's notice once any `collect` holding it lets go; false when a `collect`
+    /// already took its result. A job that is gone delivers.
+    pub async fn deliver(&self, id: &str) -> bool {
+        loop {
+            let claim = {
+                let mut jobs = self.jobs.lock();
+                match jobs.get_mut(id) {
+                    None => Ok(true),
+                    Some(job) => match &job.released {
+                        Some(released) if job.collectors > 0 => Err(released.clone()),
+                        _ if job.delivered => Ok(false),
+                        _ => {
+                            job.delivered = true;
+                            Ok(true)
+                        }
+                    },
+                }
+            };
+            match claim {
+                Ok(claimed) => return claimed,
+                Err(released) => released.cancelled().await,
+            }
+        }
+    }
+
     /// The live progress of a job (`info.progress`).
     pub fn progress_of(&self, id: &str) -> Option<Progress> {
         self.jobs.lock().get(id).and_then(|j| j.progress.clone())
@@ -439,6 +521,10 @@ impl Jobs {
             acknowledged: CancellationToken::new(),
             held: options.held.then(CancellationToken::new),
             cancel_hook: options.cancel,
+            delivered: false,
+            collectors: 0,
+            released: None,
+            metadata: oc_schema::Metadata::new(),
         };
         // Background work becomes durable before its run starts, so no drain can observe an unmarked period.
         if job.is_bg && restored.is_none() {
@@ -1094,6 +1180,52 @@ impl Jobs {
     pub fn delete_background_row(c: &rusqlite::Connection, notification_id: &str) -> rusqlite::Result<()> {
         c.execute("DELETE FROM job WHERE notification_id = ?", [notification_id])?;
         Ok(())
+    }
+}
+
+/// What a `Job.collect` holds: each job's release, let go once (claiming finished results only when `until` ended).
+struct Hold<'a> {
+    jobs: &'a Jobs,
+    held: Vec<(String, Arc<CancellationToken>)>,
+}
+
+impl Hold<'_> {
+    fn release(&mut self, ended: bool) -> Vec<Collected> {
+        let held = std::mem::take(&mut self.held);
+        if held.is_empty() {
+            return Vec::new();
+        }
+        let mut released = Vec::new();
+        let mut claimed = Vec::new();
+        {
+            let mut jobs = self.jobs.jobs.lock();
+            for (id, token) in held {
+                // A newer generation replaced the job this collect held: let its notice go.
+                let Some(job) = jobs.get_mut(&id).filter(|job| job.released.as_ref().is_some_and(|r| Arc::ptr_eq(r, &token))) else {
+                    released.push(token);
+                    continue;
+                };
+                if job.collectors == 1 {
+                    released.push(token);
+                }
+                let take = ended && job.info.status != JobStatus::Running && !job.delivered;
+                if take {
+                    claimed.push(Collected { info: job.info.clone(), metadata: job.metadata.clone() });
+                }
+                job.collectors -= 1;
+                job.delivered |= take;
+            }
+        }
+        for token in released {
+            token.cancel();
+        }
+        claimed
+    }
+}
+
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        self.release(false);
     }
 }
 

@@ -433,6 +433,14 @@ impl ToolHost for CoreHost {
         Ok(())
     }
 
+    async fn job_deliver(&self, id: &str) -> bool {
+        self.app.jobs.deliver(id).await
+    }
+
+    async fn job_annotate(&self, id: &str, metadata: oc_schema::Metadata) {
+        self.app.jobs.annotate(id, metadata);
+    }
+
     async fn subagent_job_start(&self, recovery: JobRecovery) -> Result<(), String> {
         if !matches!(recovery, JobRecovery::Subagent { .. }) {
             return Err("not a subagent".into());

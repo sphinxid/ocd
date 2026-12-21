@@ -154,6 +154,16 @@ pub fn full_codemode(entries: &[oc_config::schema::Entry]) -> bool {
     oc_config::flag::enabled(entries, "full_codemode")
 }
 
+/// `waitOffered` (2.6.4, `codemode_wait`, opt-in only): `full_codemode` and `codemode_wait` on and `subagent_join` off.
+/// The `wait` tool is registered, and the background texts point at it, only then.
+pub fn wait_offered(entries: &[oc_config::schema::Entry]) -> bool {
+    oc_tools::wait_guidance::offered(
+        full_codemode(entries),
+        oc_config::flag::enabled(entries, "codemode_wait"),
+        oc_config::flag::enabled(entries, crate::subagent_report::FLAG),
+    )
+}
+
 fn agent_not_found(id: &str) -> anyhow::Error {
     crate::errors::StepFailed(SessionError::new("unknown", format!("Agent not found: \"{id}\""))).into()
 }
@@ -855,6 +865,8 @@ impl Engine {
         snapshot.agents = crate::codemode_agents::enabled(&self.app, &location.entries, &location.key);
         // `mode.repl` (2.4.6): the opt-in `codemode_repl` flag, with full Code Mode; a subagent's REPL idles out sooner.
         snapshot.repl = snapshot.full && oc_config::flag::enabled(&location.entries, "codemode_repl");
+        // `waitOffered` (2.6.4): the flags alone, as the `wait` tool's registration reads them.
+        snapshot.wait = wait_offered(&location.entries);
         snapshot.subagent = snapshot.repl && session.parent_id.is_some();
         crate::codemode_agents::shape(&self.app, &mut snapshot, &session);
         // `modelTools` (`tool/model-policy.ts`): the tools the session's model doesn't get leave the snapshot before
@@ -1030,6 +1042,13 @@ impl Engine {
             && self.app.plugins.enabled(key).is_none_or(|enabled| enabled.iter().any(|e| e == crate::cancel_tool::PLUGIN_ID))
         {
             crate::plugins::insert_tools(&mut registry, crate::cancel_tool::PLUGIN_ID, vec![crate::cancel_tool::CancelTool::new(&self.app)]);
+        }
+        // `opencode.tool.wait` adds `wait` only while it is offered (2.6.4: `codemode_wait`, opt-in only, with
+        // `full_codemode` and without `subagent_join`).
+        if wait_offered(&location.entries)
+            && self.app.plugins.enabled(key).is_none_or(|enabled| enabled.iter().any(|e| e == crate::wait_tool::PLUGIN_ID))
+        {
+            crate::plugins::insert_tools(&mut registry, crate::wait_tool::PLUGIN_ID, vec![crate::wait_tool::WaitTool::new(&self.app)]);
         }
         // `opencode.tool.cd` adds `cd`, and `opencode.tool.machine` the `machine` tools, while `machines` is on (2.4.5).
         // The machine tools are registered even with no machines, so adding the first one mid-session leaves the tool
@@ -1379,6 +1398,7 @@ impl Engine {
             subagents: Some(subagents),
             websearch_disabled: loaded.websearch_disabled,
             subagent_join: oc_config::flag::enabled(&loaded.sel.location.entries, crate::subagent_report::FLAG),
+            wait_offered: wait_offered(&loaded.sel.location.entries),
         }
     }
 
@@ -1404,6 +1424,7 @@ impl Engine {
         let ctx = DefinitionContext {
             shell: Some(shell),
             subagent_join: oc_config::flag::enabled(&sel.location.entries, crate::subagent_report::FLAG),
+            wait_offered: wait_offered(&sel.location.entries),
             ..DefinitionContext::default()
         };
         sel.snapshot.definitions(&ctx, crate::codemode::execute_definition(&sel.snapshot))
@@ -1553,6 +1574,7 @@ impl Engine {
             instructions_claude: oc_config::discovery::instructions_claude(),
             codemode_shell_timeout: oc_config::flag::enabled(entries, "codemode_shell_timeout"),
             subagent_join: oc_config::flag::enabled(entries, crate::subagent_report::FLAG),
+            wait_offered: wait_offered(entries),
             image_model: match oc_config::fold::image_generate(entries) {
                 Some(oc_config::schema::ImageGenerate::Settings { model: Some(m) }) => Some(oc_tools::tools::image_generate::ConfiguredModel {
                     provider_id: m.provider_id.clone(),
@@ -2271,6 +2293,7 @@ impl Engine {
             instructions_claude: oc_config::discovery::instructions_claude(),
             codemode_shell_timeout: oc_config::flag::enabled(entries, "codemode_shell_timeout"),
             subagent_join: oc_config::flag::enabled(entries, crate::subagent_report::FLAG),
+            wait_offered: wait_offered(entries),
             ..Default::default()
         };
         Ok(CheckEnv {
@@ -2337,6 +2360,8 @@ impl Engine {
             agents: false,
             // Nor the REPL: each check is a program of its own.
             repl: false,
+            // Nor `wait`: a check has no background work of its own to wait on.
+            wait: false,
             subagent: false,
             // `CodeModeTool.check` offers no direct tool.
             offered: Some(Arc::default()),

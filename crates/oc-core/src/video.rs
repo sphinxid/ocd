@@ -842,6 +842,13 @@ impl Engine {
             {
                 let _ = engine.videos.cancel(&video_id).await;
             }
+            // `wait` already returned this result inline, so its notice is skipped rather than sent again (2.6.4).
+            if !app.jobs.deliver(&video_id).await {
+                if let Some(n) = &info.notification_id {
+                    app.jobs.complete_background(n);
+                }
+                return;
+            }
             let body = match info.status {
                 JobStatus::Completed => info.output.clone().unwrap_or_default(),
                 JobStatus::Error => info.error.clone().unwrap_or_else(|| format!("Video request failed for {path}.")),

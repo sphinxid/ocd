@@ -37,7 +37,7 @@ use crate::location::Location;
 
 /// Built-in (internal) plugin ids in activation order (`core/src/plugin/internal.ts` `pre`, the
 /// provider and web-search plugins, `post`), as `plugin.list` reports them.
-pub const BUILTIN_PLUGINS: [&str; 113] = [
+pub const BUILTIN_PLUGINS: [&str; 114] = [
     "opencode.tool.input.repair",
     "opencode.config.worktree",
     "opencode.config.mcp",
@@ -125,6 +125,9 @@ pub const BUILTIN_PLUGINS: [&str; 113] = [
     "opencode.tool.automation",
     // 2.4.5: the `cancel` tool for background work, added only with `full_codemode`.
     "opencode.tool.cancel",
+    // 2.6.4: the `wait` tool, added only with `codemode_wait` (opt-in only) and `full_codemode`, without
+    // `subagent_join`.
+    "opencode.tool.wait",
     // 2.4.3: the `cd` tool (`machines`). 2.4.1: machine paths (`machines`), `opencode.session.interrupt` (a Code
     // Mode tool, `full_codemode` until 2.4.6) and session search (`sqlite_fts`).
     "opencode.tool.cd",
@@ -173,7 +176,7 @@ pub const BUILTIN_PLUGINS: [&str; 113] = [
 ];
 
 /// Index of the first `post` internal plugin in [`BUILTIN_PLUGINS`].
-const POST_START: usize = 91;
+const POST_START: usize = 92;
 
 /// The ocd-native internal plugins in upstream order.
 pub fn internal_plugins() -> InternalPlugins {
@@ -302,6 +305,7 @@ pub fn tool_plugin(tool: &dyn Tool) -> Option<&'static str> {
         "cd" if tool.options().namespace.is_none() => oc_tools::tools::machine::CD_PLUGIN_ID,
         _ if oc_tools::tools::machine::is_machine_tool(tool) => oc_tools::tools::machine::MACHINE_PLUGIN_ID,
         crate::cancel_tool::NAME if tool.options().namespace.is_none() && !tool.options().codemode => crate::cancel_tool::PLUGIN_ID,
+        crate::wait_tool::NAME if tool.options().namespace.is_none() && !tool.options().codemode => crate::wait_tool::PLUGIN_ID,
         _ if crate::session_search::tools::is_search_tool(tool) => crate::session_search::tools::PLUGIN_ID,
         _ if matches!(tool.options().namespace.as_deref(), Some("opencode" | "opencode.session")) => "opencode.tools",
         _ => return None,
@@ -3298,7 +3302,9 @@ mod tests {
         assert_eq!(ids.pre.last().unwrap(), "opencode.warming");
         assert_eq!(ids.post.first().unwrap(), "opencode.config.instruction");
         assert_eq!(after(&ids.pre, "opencode.tool.automation"), "opencode.tool.cancel");
-        assert_eq!(after(&ids.pre, "opencode.tool.cancel"), "opencode.tool.cd");
+        // 2.6.4: `wait` between `cancel` and `cd`.
+        assert_eq!(after(&ids.pre, "opencode.tool.cancel"), "opencode.tool.wait");
+        assert_eq!(after(&ids.pre, "opencode.tool.wait"), "opencode.tool.cd");
         assert_eq!(after(&ids.pre, "opencode.provider.gitlab"), "opencode.provider.google-ai-plan");
         assert_eq!(after(&ids.pre, "opencode.provider.google-ai-plan"), "opencode.provider.google.vertex");
         assert_eq!(after(&ids.pre, "opencode.tool.cd"), "opencode.tool.machine");

@@ -41,6 +41,18 @@ pub const PERSISTENT_CLEANUP: &str = "Before your final message, stop any backgr
 /// What a persistent shell asked for by an automation's code fails with.
 pub const PERSISTENT_IN_AUTOMATION: &str = "Persistent shells cannot be started inside automations.";
 
+/// `backgroundInstruction(true)` (2.6.4, `codemode_wait`): what a backgrounded command's result says once `wait` is
+/// offered.
+pub const WAIT_BACKGROUND_INSTRUCTION: &str = "You will be notified when the command finishes, with its output. Keep working on anything that doesn't depend on it, and call `wait` when you have nothing else to do. Don't poll, sleep, or re-read its output while waiting.";
+
+/// `backgroundParameter(true)`: the `background` input's description once `wait` is offered.
+pub const WAIT_BACKGROUND_PARAMETER: &str = "Run the command in the background and return immediately (useful for dev servers and long-running builds). You do not need to use '&' at the end of the command when using this parameter. You will be notified when it completes; call `wait` if you need the result before continuing. Don't poll for completion.";
+
+/// `backgroundInstruction(wait)`: what a backgrounded command's result tells the model.
+pub fn background_instruction(wait: bool) -> &'static str {
+    if wait { WAIT_BACKGROUND_INSTRUCTION } else { BACKGROUND_INSTRUCTION }
+}
+
 pub const BACKGROUND_INSTRUCTION: &str = "You will be notified automatically when the command finishes. The notification will include the command's output. Unless the user explicitly asks otherwise, DO NOT poll for completion, even if you need the final result to continue. Repeatedly sleeping and reading or searching the output file is polling, not useful work. You may read the current output if it lets you do useful work now, but do not repeatedly check it while waiting for the command to finish. Keep working on anything that does not depend on the result. If you have nothing else to do, end your response; you will be resumed automatically when the command finishes.";
 
 fn os_name() -> &'static str {
@@ -159,9 +171,20 @@ fn persistent_property() -> Value {
 /// The direct tool's definition; with `join` (`subagent_join`) its input takes `persistent` and its description says
 /// to stop what nobody needs.
 pub fn direct_definition(shell: Option<&str>, join: bool) -> ToolDefinition {
+    direct_definition_for(shell, join, false)
+}
+
+/// [`direct_definition`], where `wait` (`waitOffered`, 2.6.4 `codemode_wait`) points the `background` input at the
+/// `wait` tool (`backgroundParameter`).
+pub fn direct_definition_for(shell: Option<&str>, join: bool, wait: bool) -> ToolDefinition {
     let mut definition = super::definition("shell", description_full(shell, false, false, join), include_str!("../../schemas/shell.json"));
-    if join && let Some(properties) = definition.input_schema.get_mut("properties").and_then(Value::as_object_mut) {
-        properties.insert("persistent".into(), persistent_property());
+    if let Some(properties) = definition.input_schema.get_mut("properties").and_then(Value::as_object_mut) {
+        if join {
+            properties.insert("persistent".into(), persistent_property());
+        }
+        if wait && let Some(background) = properties.get_mut("background").and_then(Value::as_object_mut) {
+            background.insert("description".into(), json!(WAIT_BACKGROUND_PARAMETER));
+        }
     }
     definition
 }
@@ -180,7 +203,13 @@ pub struct ShellOutput {
 }
 
 fn result_messages(output: &ShellOutput, timeout: Option<u64>) -> Vec<String> {
-    let notice = if output.running { Some(BACKGROUND_INSTRUCTION.to_string()) } else { shell_result::notice(&output.base, timeout) };
+    result_messages_with(output, timeout, false)
+}
+
+/// `resultMessages(output, wait, timeout)`: a command still running says how it will be reported, `wait` pointing at
+/// the `wait` tool.
+fn result_messages_with(output: &ShellOutput, timeout: Option<u64>, wait: bool) -> Vec<String> {
+    let notice = if output.running { Some(background_instruction(wait).to_string()) } else { shell_result::notice(&output.base, timeout) };
     // A command that printed nothing reads as `noOutput` (2.4.5, #68162).
     let mut out = vec![if output.base.output.is_empty() { shell_result::no_output(output.base.exit).to_string() } else { output.base.output.clone() }];
     if let Some(n) = notice {
@@ -262,6 +291,11 @@ fn timed_out_error(command: &str, timeout: u64, output: &ShellOutput, capped: bo
 }
 
 fn tool_result(output: ShellOutput, timeout: Option<u64>) -> ToolResult {
+    tool_result_with(output, timeout, false)
+}
+
+/// `toolResult(output, wait, timeout)`.
+fn tool_result_with(output: ShellOutput, timeout: Option<u64>, wait: bool) -> ToolResult {
     let mut metadata = meta(vec![("status", json!(if output.running { "running" } else { "completed" }))]);
     for (k, v) in shell_result::metadata(&output.base) {
         metadata.insert(k, v);
@@ -273,7 +307,7 @@ fn tool_result(output: ShellOutput, timeout: Option<u64>) -> ToolResult {
         metadata.insert("pid".into(), json!(pid));
     }
     ToolResult {
-        content: result_messages(&output, timeout).into_iter().map(|text| ToolContent::Text { text }).collect(),
+        content: result_messages_with(&output, timeout, wait).into_iter().map(|text| ToolContent::Text { text }).collect(),
         output: Some(structured(&output)),
         metadata: Some(metadata),
     }
@@ -627,14 +661,37 @@ pub fn job(
     ShellJob { run: Box::pin(run), settled }
 }
 
+/// `Object.assign(metadata, ShellResult.backgroundMetadata(output))` (2.6.4, #70665): once the command settles, its
+/// job records where the command's own text ends in its result (`outputLength`), before the job ends, so a `wait`
+/// that claims the result keeps the exit notice after its preview.
+pub fn annotate_on_settle(
+    run: futures::future::BoxFuture<'static, Result<String, String>>,
+    settled: tokio::sync::watch::Receiver<Option<ShellOutput>>,
+    annotate: impl FnOnce(oc_schema::Metadata) -> futures::future::BoxFuture<'static, ()> + Send + 'static,
+) -> futures::future::BoxFuture<'static, Result<String, String>> {
+    Box::pin(async move {
+        let ran = run.await;
+        let output = settled.borrow().clone();
+        if let Some(output) = output {
+            annotate(shell_result::background_metadata(&output.base)).await;
+        }
+        ran
+    })
+}
+
 /// `backgroundToolResult`: the tool result of a call whose command moved to the background, narrowed to what a
 /// backgrounded command reports so it can be published as is: its content and metadata.
 pub fn background_tool_result(info: &oc_schema::message::ShellInfo) -> (Vec<ToolContent>, oc_schema::Metadata) {
+    background_tool_result_with(info, false)
+}
+
+/// [`background_tool_result`], where `wait` (`waitOffered`) points the instruction at the `wait` tool.
+pub fn background_tool_result_with(info: &oc_schema::message::ShellInfo, wait: bool) -> (Vec<ToolContent>, oc_schema::Metadata) {
     let mut metadata = meta(vec![("shellID", json!(info.id)), ("status", json!("running")), ("truncated", json!(false))]);
     if let Some(pid) = info.pid {
         metadata.insert("pid".into(), json!(pid));
     }
-    let content = [background_text(info, None), BACKGROUND_INSTRUCTION.to_string()].into_iter().map(|text| ToolContent::Text { text }).collect();
+    let content = [background_text(info, None), background_instruction(wait).to_string()].into_iter().map(|text| ToolContent::Text { text }).collect();
     (content, metadata)
 }
 
@@ -658,8 +715,9 @@ fn spawn_notifier(ctx: &ToolContext, job_id: String, shell_id: String, command: 
         if info.status == JobStatus::Running {
             return;
         }
-        // A Code Mode worker being torn down or closed gets no notice; its row is acknowledged (2.4.5).
-        if host.notices_dropped(&session_id, worker).await {
+        // A Code Mode worker being torn down or closed gets no notice; its row is acknowledged (2.4.5). Nor does a
+        // command whose result a `wait` already returned inline (2.6.4).
+        if host.notices_dropped(&session_id, worker).await || !host.job_deliver(&job_id).await {
             if let Some(id) = &info.notification_id {
                 let _ = host.job_complete_background(id).await;
             }
@@ -707,7 +765,7 @@ impl Tool for ShellTool {
 
     fn definition(&self, ctx: &DefinitionContext) -> ToolDefinition {
         let shell = ctx.shell.as_deref().map(select::name);
-        direct_definition(shell.as_deref(), ctx.subagent_join)
+        direct_definition_for(shell.as_deref(), ctx.subagent_join, ctx.wait_offered)
     }
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
@@ -963,7 +1021,10 @@ impl ShellTool {
                     command: info.command.clone(),
                     persistent: mode.persistent.then_some(true),
                 }),
-                run,
+                run: annotate_on_settle(run, settled_rx.clone(), {
+                    let (host, id) = (ctx.host.clone(), info.id.clone());
+                    move |metadata| Box::pin(async move { host.job_annotate(&id, metadata).await })
+                }),
             })
             .await
             .map_err(|m| ToolError::with_cause(leaf.clone(), ErrorCause::Error(m)))?;
@@ -976,7 +1037,7 @@ impl ShellTool {
         if mode.background {
             let _ = ctx.host.job_background(&job.id).await;
             spawn_notifier(&ctx, job.id.clone(), info.id.clone(), info.command.clone(), settled_rx);
-            return Ok(tool_result(background_result(&info, crate::util::now_ms(), None), None));
+            return Ok(tool_result_with(background_result(&info, crate::util::now_ms(), None), None, ctx.config.wait_offered));
         }
 
         // Past its timeout, a direct foreground command moves to the background (#63699). Any other timeout stops the
@@ -1005,7 +1066,7 @@ impl ShellTool {
                 let _ = self.service.timeout(&info.id, 0);
                 final_timeout.store(0, Ordering::SeqCst);
                 spawn_notifier(&ctx, job.id.clone(), info.id.clone(), info.command.clone(), settled_rx);
-                return Ok(tool_result(background_result(&info, crate::util::now_ms(), None), None));
+                return Ok(tool_result_with(background_result(&info, crate::util::now_ms(), None), None, ctx.config.wait_offered));
             }
             Ok(Some(JobBlockResult::Finished(job_info))) if job_info.status == JobStatus::Error => {
                 return Err(ToolError::with_cause(leaf, ErrorCause::Error(job_info.error.unwrap_or_else(|| "Command failed".into()))));
@@ -1069,7 +1130,7 @@ impl ShellTool {
         let _ = self.service.timeout(&info.id, 0);
         final_timeout.store(0, Ordering::SeqCst);
         spawn_notifier(ctx, job_id.to_string(), info.id.clone(), info.command.clone(), settled);
-        tool_result(background_result(info, crate::util::now_ms(), Some(limit)), None)
+        tool_result_with(background_result(info, crate::util::now_ms(), Some(limit)), None, ctx.config.wait_offered)
     }
 }
 
@@ -1112,6 +1173,27 @@ mod tests {
         let timed = code_mode_definition_join(None, true, true);
         assert!(timed.output_schema.as_ref().unwrap()["properties"].get("shellID").is_some());
         assert!(code_mode_definition_for(None, true).output_schema.as_ref().unwrap()["properties"].get("shellID").is_none());
+    }
+
+    /// shell.ts (2.6.4, `codemode_wait`): with `wait` offered, the `background` input and a backgrounded command's
+    /// result point at it; without it neither changes (`backgroundInstruction(false)`).
+    #[test]
+    fn wait_wording() {
+        let waited = direct_definition_for(Some("bash"), false, true);
+        assert_eq!(waited.input_schema["properties"]["background"]["description"], json!(WAIT_BACKGROUND_PARAMETER));
+        assert_eq!(waited.description, direct_definition(Some("bash"), false).description);
+        let plain = direct_definition_for(Some("bash"), false, false);
+        assert_eq!(
+            plain.input_schema["properties"]["background"]["description"],
+            json!("Run the command in the background and return immediately (useful for dev servers and long-running builds). You do not need to use '&' at the end of the command when using this parameter. You will be notified when it completes. DO NOT poll for completion.")
+        );
+        assert_eq!(background_instruction(false), BACKGROUND_INSTRUCTION);
+        let result = tool_result_with(background_result(&info(Some(4242)), 3_500, None), None, true);
+        assert_eq!(result.content[1], ToolContent::Text { text: WAIT_BACKGROUND_INSTRUCTION.into() });
+        let (content, _) = background_tool_result_with(&info(None), true);
+        assert_eq!(content[1], ToolContent::Text { text: WAIT_BACKGROUND_INSTRUCTION.into() });
+        let (content, _) = background_tool_result(&info(None));
+        assert_eq!(content[1], ToolContent::Text { text: BACKGROUND_INSTRUCTION.into() });
     }
 
     /// tool-shell.test.ts (2.6.4, #69797): the `timedOut` text, with the maximum named only where

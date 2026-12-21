@@ -363,6 +363,13 @@ fn notify_when_done(host: Arc<dyn ToolHost>, session_id: String, id: String, fil
         if info.status == JobStatus::Running {
             return;
         }
+        // `wait` already returned this result inline, so its notice is skipped rather than sent again (2.6.4).
+        if !host.job_deliver(&id).await {
+            if let Some(n) = &info.notification_id {
+                let _ = host.job_complete_background(n).await;
+            }
+            return;
+        }
         let body = match info.status {
             JobStatus::Completed => info.output.clone().unwrap_or_default(),
             JobStatus::Error => info.error.clone().unwrap_or_else(|| format!("Image request failed for {file}.")),
@@ -510,7 +517,7 @@ impl Tool for ImageGenerateTool {
             ),
             "You will be notified automatically when it finishes or fails.".to_string(),
             "DO NOT sleep, poll, check whether the file exists, or request the same image again while it runs.".to_string(),
-            "Work on other tasks, or briefly tell the user what you started and end your response.".to_string(),
+            crate::wait_guidance::started_hint(ctx.config.wait_offered).to_string(),
         ]
         .join("\n");
         // The output is the start notice (2.4.3, #66465); the job's ID, path and model are in the metadata.
@@ -583,6 +590,9 @@ mod tests {
         jobs: Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<JobInfo>>>>,
         notices: Mutex<Vec<SyntheticMessage>>,
         notified: tokio::sync::Notify,
+        /// `Job.deliver` says a `wait` already took every result.
+        claimed: Mutex<bool>,
+        completed: Mutex<Vec<String>>,
     }
 
     #[async_trait]
@@ -645,6 +655,14 @@ mod tests {
         }
         async fn session_synthetic(&self, message: SyntheticMessage) -> Result<(), String> {
             self.notices.lock().push(message);
+            self.notified.notify_one();
+            Ok(())
+        }
+        async fn job_deliver(&self, _id: &str) -> bool {
+            !*self.claimed.lock()
+        }
+        async fn job_complete_background(&self, notification_id: &str) -> Result<(), String> {
+            self.completed.lock().push(notification_id.to_string());
             self.notified.notify_one();
             Ok(())
         }
@@ -889,6 +907,27 @@ mod tests {
             format!("<background-result kind=\"image\" id=\"{id}\" state=\"error\">\nImage request failed for {}: The prompt was rejected\n</background-result>", dir.path().join("out").display())
         );
         assert!(!dir.path().join("out.png").exists());
+    }
+
+    /// image-generate.ts (2.6.4, `codemode_wait`): with `wait` offered, the start text's last line points at it; a
+    /// result a `wait` already returned inline sends no notice, and its row is acknowledged.
+    #[tokio::test]
+    async fn points_at_wait_and_skips_a_claimed_notice() {
+        let fake = Arc::new(Fake::default());
+        *fake.models.lock() = vec![image_model("test", "painter", &["text"], &[])];
+        *fake.claimed.lock() = true;
+        let (_dir, mut ctx) = setup(fake.clone(), None);
+        ctx.config = Arc::new(crate::tool::ToolConfig { wait_offered: true, ..Default::default() });
+        let result = run(&ctx, json!({ "prompt": "x", "path": "out.png" })).await.unwrap();
+        assert!(result.text_content().ends_with("\nKeep working on other tasks, or call `wait` when you have nothing else to do."), "{}", result.text_content());
+        let id = result.metadata.as_ref().unwrap()["jobID"].as_str().unwrap().to_string();
+        loop {
+            if fake.completed.lock().contains(&format!("msg_{id}")) {
+                break;
+            }
+            fake.notified.notified().await;
+        }
+        assert!(fake.notices.lock().is_empty());
     }
 
     #[tokio::test]

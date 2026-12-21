@@ -642,6 +642,15 @@ pub trait ToolHost: Send + Sync {
         Ok(())
     }
 
+    /// `Job.deliver` (2.6.4, `codemode_wait`): whether a finished job's notice still goes out, false when a `wait`
+    /// already returned its result inline. Without a job registry every notice goes out.
+    async fn job_deliver(&self, _id: &str) -> bool {
+        true
+    }
+
+    /// Adds to a running job's metadata (a shell job's `outputLength`, which a `wait` reads when it claims the result).
+    async fn job_annotate(&self, _id: &str, _metadata: Metadata) {}
+
     /// Whether the session is an open Code Mode worker (`CodeModeAgents.isOpenWorker`, 2.4.5).
     fn open_worker(&self, _session_id: &str) -> bool {
         false

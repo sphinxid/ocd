@@ -355,7 +355,7 @@ impl Tool for VideoGenerateTool {
             ),
             "You will be notified automatically when it finishes or fails. Videos usually take a few minutes.".to_string(),
             "DO NOT sleep, poll, check whether the file exists, or request the same video again while it runs.".to_string(),
-            "Work on other tasks, or briefly tell the user what you started and end your response.".to_string(),
+            crate::wait_guidance::started_hint(ctx.config.wait_offered).to_string(),
         ]
         .join("\n");
         // The output is the start notice (2.4.3, #66465); the job's ID, path and model are in the metadata.

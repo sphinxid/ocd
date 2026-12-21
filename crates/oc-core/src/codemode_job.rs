@@ -6,8 +6,9 @@
 //! session (`Job.BlockingParent`), and the script's progress stops once it detaches.
 //!
 //! 2.6.4 (#69949, #70518): the receipt says the model will be notified, and the script's file results are saved when
-//! the job finishes, so its output names their paths and the notice passes it on as is. `codemode_wait` (opt-in only,
-//! S24) words the receipt for its `wait` tool; until then the receipt is always the one without it.
+//! the job finishes, so its output names their paths and the notice passes it on as is. With `wait` offered
+//! (`codemode_wait`, opt-in only) the receipt points at it, and a result a `wait` already returned inline sends no
+//! notice (`Job.deliver`).
 
 use std::sync::Arc;
 
@@ -91,14 +92,19 @@ pub fn backgrounded(id: &str) -> String {
 }
 
 /// The receipt a backgrounded script's call returns: started in the background, or moved there after its wait
-/// (2.6.4, #70518: without `wait`, the model is told it will be notified).
-pub fn receipt(id: &str, options: Options) -> ToolResult {
+/// (2.6.4, #70518: without `wait`, the model is told it will be notified; with `wait` offered, to call it when it has
+/// nothing else to do).
+pub fn receipt(id: &str, options: Options, wait: bool) -> ToolResult {
     let status = if options.background {
         format!("Script {id} started in the background.")
     } else {
         format!("Script {id} is still running after {} and moved to the background.", waited(options.timeout))
     };
-    let text = format!("{status} You'll be notified when it finishes. Don't poll, sleep, or run it again.");
+    let text = if wait {
+        format!("{status} Do other work meanwhile, or call `wait` when you have nothing else to do; don't poll, sleep, or run it again.")
+    } else {
+        format!("{status} You'll be notified when it finishes. Don't poll, sleep, or run it again.")
+    };
     let mut metadata = Metadata::new();
     metadata.insert("jobID".into(), json!(id));
     ToolResult {
@@ -288,6 +294,7 @@ impl Drop for CancelOnDrop {
 /// tools use, whose waits name `id` as their blocking parent.
 pub async fn run(app: Arc<App>, id: String, ctx: ToolContext, output: Output, options: Options, execute: Execute) -> Exit {
     let session_id = ctx.session_id.clone();
+    let wait_offered = ctx.config.wait_offered;
     // A Code Mode worker's script reports nothing once the worker closes (2.4.5).
     let worker = crate::codemode_agents::is_open_worker(&session_id);
     let (result_tx, mut result_rx) = tokio::sync::watch::channel::<Option<Exit>>(None);
@@ -378,7 +385,7 @@ pub async fn run(app: Arc<App>, id: String, ctx: ToolContext, output: Output, op
         let _unmark = Unmark(job.clone());
         report(app, job, session_id, notification_id, Reporter::Call { worker }).await;
     });
-    Ok(receipt(&id, options))
+    Ok(receipt(&id, options, wait_offered))
 }
 
 /// The deliveries a session's settled scripts are writing, so a wait sees a notice without polling the job table
@@ -457,7 +464,8 @@ async fn report(
             worker && app.sessions.get(&session_id).is_ok_and(|session| crate::codemode_agents::is_closed_worker(&session.id, session.metadata.as_ref()))
         }
     };
-    if crate::codemode_agents::is_stopping(&session_id) || closed {
+    // Teardown or `wait` already returning this result inline skips the notice (2.6.4).
+    if crate::codemode_agents::is_stopping(&session_id) || closed || !app.jobs.deliver(&id).await {
         app.jobs.complete_background(&notification_id);
         return;
     }
@@ -529,7 +537,7 @@ mod tests {
         );
         assert_eq!(notice("cm_4", JobStatus::Cancelled, None, None).1, "<background-result kind=\"codemode\" id=\"cm_4\" state=\"cancelled\">\ncancelled\n</background-result>");
         let moved = "Script cm_5 is still running after 2 minutes and moved to the background. You'll be notified when it finishes. Don't poll, sleep, or run it again.";
-        let receipt = receipt("cm_5", Options::default());
+        let receipt = receipt("cm_5", Options::default(), false);
         assert_eq!(receipt.output, Some(json!({ "output": moved, "toolCalls": [], "files": [] })));
         assert_eq!(receipt.content, vec![ToolContent::Text { text: moved.into() }]);
         assert_eq!(serde_json::to_value(receipt.metadata).unwrap(), json!({ "jobID": "cm_5" }));
@@ -541,7 +549,7 @@ mod tests {
     /// its wait, which names the wait as given.
     #[test]
     fn receipts_name_the_wait() {
-        let text = |options| match receipt("cm_1", options).content.remove(0) {
+        let text = |options| match receipt("cm_1", options, false).content.remove(0) {
             ToolContent::Text { text } => text,
             other => panic!("{other:?}"),
         };
@@ -556,6 +564,23 @@ mod tests {
         assert!(after(1_500).contains("still running after 1.5 seconds and moved"));
         assert_eq!(Options::of(&json!({ "code": "1", "timeout": 50, "background": false })), Options { timeout: Some(50), background: false });
         assert_eq!(Options::of(&json!({ "code": "1", "background": true })), Options { timeout: None, background: true });
+    }
+
+    /// job.ts (2.6.4, `codemode_wait`): with `wait` offered, the receipt says to call it when nothing else is left.
+    #[test]
+    fn receipts_point_at_wait() {
+        let text = |options| match receipt("cm_1", options, true).content.remove(0) {
+            ToolContent::Text { text } => text,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            text(Options { timeout: None, background: true }),
+            "Script cm_1 started in the background. Do other work meanwhile, or call `wait` when you have nothing else to do; don't poll, sleep, or run it again."
+        );
+        assert_eq!(
+            text(Options::default()),
+            "Script cm_1 is still running after 2 minutes and moved to the background. Do other work meanwhile, or call `wait` when you have nothing else to do; don't poll, sleep, or run it again."
+        );
     }
 
     /// 2.6.4 (#69949): a finished script's job output names its saved file results after its text, and a failed
