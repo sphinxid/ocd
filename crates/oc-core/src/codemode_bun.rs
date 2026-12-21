@@ -309,9 +309,9 @@ fn file_value(host: &Arc<BunHost>, handle: Handle, size: u64, last_modified: f64
             Box::pin(async move { read(&host, &handle).and_then(|b| parse_json(&decode(&b))) })
         })))),
         ("bytes".into(), HostValue::Function(bytes)),
-        // The runtime has no ArrayBuffer: one crosses to a program as a Uint8Array.
+        // An ArrayBuffer of only the bytes read, which crosses as one (2.6.4, #70511; a Uint8Array before).
         ("arrayBuffer".into(), HostValue::Function(later("arrayBuffer", 0, with(&handle, |host, handle, _| {
-            Box::pin(async move { read(&host, &handle).map(HostValue::Bytes) })
+            Box::pin(async move { read(&host, &handle).map(HostValue::ArrayBuffer) })
         })))),
         // As in Bun, only a file exists: a directory doesn't.
         ("exists".into(), HostValue::Function(later("exists", 0, with(&handle, |_, handle, _| {
@@ -542,7 +542,7 @@ fn to_bytes(value: &HostValue) -> Option<Vec<u8>> {
 }
 
 fn unwritable() -> HostValue {
-    type_error("Bun.write expects a string, a Uint8Array, a BunFile, or a Response as the data to write.")
+    type_error("Bun.write expects a string, a Uint8Array, an ArrayBuffer, a BunFile, or a Response as the data to write.")
 }
 
 // Only a host function crosses back from a program, so a `bytes`, `arrayBuffer` or `text` function here is one a host
@@ -627,7 +627,7 @@ fn writer_value(host: Arc<BunHost>, handle: Handle, mark: f64) -> HostValue {
                 Some(chunk @ (HostValue::String(_) | HostValue::Bytes(_) | HostValue::Buffer(_) | HostValue::ArrayBuffer(_))) => {
                     to_bytes(chunk).unwrap_or_default()
                 }
-                _ => return HostCall::Ready(Err(type_error("A file writer takes a string or a Uint8Array."))),
+                _ => return HostCall::Ready(Err(type_error("A file writer takes a string, a Uint8Array, or an ArrayBuffer."))),
             };
             let length = bytes.len();
             let buffered = {

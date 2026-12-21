@@ -482,6 +482,26 @@ async fn resume(app: &Arc<App>, session_id: &str) -> Result<(), CallError> {
     }
 }
 
+/// `resume` inside `agent.wait` (2.6.4, #71173): resuming joins the child's active run. When something else
+/// interrupts the child (`opencode.session.interrupt`, the user), that run ends interrupted, which fails only this call
+/// rather than the whole Code Mode run and every sibling `agent()` with it.
+async fn resume_child(app: &Arc<App>, session_id: &str) -> Result<(), CallError> {
+    if app.sessions.get(session_id).is_ok_and(|s| closed(&s)) {
+        return Ok(());
+    }
+    match app.coordinator().run(session_id).await {
+        crate::coordinator::Exit::Failure(error) => Err(fail(error.to_string())),
+        crate::coordinator::Exit::Interrupted => Err(fail(format!("The agent was interrupted (session {session_id})"))),
+        crate::coordinator::Exit::Success => Ok(()),
+    }
+}
+
+/// Whether a turn's error says it was stopped on purpose (an `aborted` turn): retrying it would start the child
+/// again right after it was told to stop (2.6.4, #71173).
+fn aborted(a: &oc_schema::message::Assistant) -> bool {
+    a.error.as_ref().is_some_and(|error| error.kind == "aborted")
+}
+
 /// Rounds an `agent()` wait allows its child to take its own script notices before giving up (`BACKGROUND_ROUNDS`).
 const BACKGROUND_ROUNDS: usize = 100;
 
@@ -508,7 +528,7 @@ async fn await_scripts(app: &Arc<App>, child: &str) -> Option<CallError> {
             return None;
         }
         turn += 1;
-        if let Err(error) = resume(app, child).await {
+        if let Err(error) = resume_child(app, child).await {
             return Some(error);
         }
     }
@@ -893,14 +913,15 @@ impl Run {
         let retries = input.retries as usize;
         let task_prompts = || user_texts(app, child).iter().filter(|t| **t == task).count();
         loop {
-            let resumed = resume(app, child).await;
+            let resumed = resume_child(app, child).await;
             let background = if self.setup.full_codemode { await_scripts(app, child).await } else { None };
             let last = last_assistant(app, child);
-            let retry = |error: CallError| -> Result<(), CallError> {
-                if error.limit || task_prompts() > retries { Err(error) } else { Ok(()) }
+            // An aborted turn rejects this call rather than retrying (`failedTurn`, 2.6.4 #71173).
+            let retry = |error: CallError, aborted: bool| -> Result<(), CallError> {
+                if aborted || error.limit || task_prompts() > retries { Err(error) } else { Ok(()) }
             };
             if let Some(error) = last.as_ref().and_then(|l| assistant_error(child, l)) {
-                retry(error)?;
+                retry(error, last.as_ref().is_some_and(aborted))?;
                 admit(app, child, &task, true).await?;
                 continue;
             }
@@ -917,13 +938,14 @@ impl Run {
             // One reminder per attempt: a model that answered in text usually calls the tool when told.
             if last_user_text(app, child).as_deref() != Some(REMINDER) {
                 admit(app, child, REMINDER, true).await?;
-                let reminder = resume(app, child).await;
+                let reminder = resume_child(app, child).await;
                 if let Some(value) = recorded_output(app, child, output, None) {
                     return Ok(value);
                 }
                 if let Err(failure) = reminder {
-                    if let Some(error) = last_assistant(app, child).as_ref().and_then(|l| assistant_error(child, l)) {
-                        retry(error)?;
+                    let last = last_assistant(app, child);
+                    if let Some(error) = last.as_ref().and_then(|l| assistant_error(child, l)) {
+                        retry(error, last.as_ref().is_some_and(aborted))?;
                         admit(app, child, &task, true).await?;
                         continue;
                     }

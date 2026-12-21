@@ -1255,7 +1255,7 @@ async fn code_mode_shell_has_no_timeout_or_background() {
     ctx.config = Arc::new(ToolConfig { shell: Some("/bin/sh".into()), ..ToolConfig::default() });
     let service = crate::shell::service::ShellService::new(dir.path().join(".data"), None);
     let shell: Arc<dyn Tool> = Arc::new(tools::shell::ShellTool::new(service.clone()));
-    let tool = tools::code_mode::variant(&shell, Some("sh")).unwrap();
+    let tool = tools::code_mode::variant(&shell, Some("sh"), false).unwrap();
     let options = tool.options();
     assert!(options.codemode && options.pinned && !options.idempotent);
     // The direct definition stays the registered one; Code Mode lists its own.
@@ -1285,6 +1285,49 @@ async fn code_mode_shell_has_no_timeout_or_background() {
     assert_eq!(host.shell_timeouts.lock().last(), Some(&120_000));
     // Only `execute` saves durable data on its running part (2.4.6, #68371): a direct shell call saves nothing.
     assert!(host.durable.lock().is_empty());
+}
+
+/// tool-shell.test.ts (2.6.4, #69797) "stops a Code Mode shell at its timeout and fails the call with the output so
+/// far" and "moves only the script to the background at the script's timeout" (its timeouts): with
+/// `codemode_shell_timeout`, `tools.shell` keeps its `timeout`, which stops the command (default 10 minutes, at most
+/// 2 hours; 0 is the default), and the call throws with the capped wording. Without the flag the timeout is dropped.
+#[cfg(unix)]
+#[tokio::test]
+async fn code_mode_shell_timeout_stops_the_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(MockHost::default());
+    let mut ctx = context(dir.path(), host.clone());
+    ctx.config = Arc::new(ToolConfig { shell: Some("/bin/sh".into()), codemode_shell_timeout: true, ..ToolConfig::default() });
+    ctx.codemode = true;
+    let service = crate::shell::service::ShellService::new(dir.path().join(".data"), None);
+    let shell: Arc<dyn Tool> = Arc::new(tools::shell::ShellTool::new(service.clone()));
+    let tool = tools::code_mode::variant(&shell, Some("sh"), true).unwrap();
+    let listed = tool.codemode_definition().unwrap();
+    assert!(listed.description.contains("A command still running after its timeout is stopped and the call throws."), "{}", listed.description);
+    assert!(listed.input_schema["properties"].get("timeout").is_some());
+    let command = "echo $$ > pid; printf partial; sleep 60";
+    let error = run(tool.as_ref(), json!({"command": command, "timeout": 200}), ctx.clone()).await.unwrap_err();
+    assert_eq!(
+        error.message,
+        format!("`{command}` was stopped at its 0.2-second timeout. If it needs longer, pass a larger timeout (max 7200000).\n\nOutput so far:\npartial")
+    );
+    // The call settles once the command's whole process group has exited.
+    let pid: i32 = std::fs::read_to_string(dir.path().join("pid")).unwrap().trim().parse().unwrap();
+    assert!(pid > 0);
+    assert!(service.list().iter().all(|info| info.status != oc_schema::message::ShellStatus::Running));
+    // 0 means the default, and a timeout above the maximum is capped.
+    run(tool.as_ref(), json!({"command": "printf quick", "timeout": 0}), ctx.clone()).await.unwrap();
+    let ok = run(tool.as_ref(), json!({"command": "printf long", "timeout": 9_000_000}), ctx.clone()).await.unwrap();
+    let output = ok.output.unwrap();
+    assert_eq!(output.as_object().unwrap().keys().collect::<Vec<_>>(), ["exitCode", "truncated", "wallTimeSeconds", "output"]);
+    run(tool.as_ref(), json!({"command": "printf default"}), ctx.clone()).await.unwrap();
+    assert_eq!(*host.shell_timeouts.lock(), [200, 600_000, 7_200_000, 600_000]);
+    // Without the flag the same call drops its timeout and runs until the command exits.
+    let mut off = ctx.clone();
+    off.config = Arc::new(ToolConfig { shell: Some("/bin/sh".into()), ..ToolConfig::default() });
+    let ok = run(tool.as_ref(), json!({"command": "sleep 0.3; printf done", "timeout": 10}), off).await.unwrap();
+    assert_eq!(ok.output.unwrap()["output"], json!("done"));
+    assert_eq!(host.shell_timeouts.lock().last(), Some(&0));
 }
 
 /// tool-shell.test.ts (2.4.3, #65626): "stops an automation's command at its timeout and fails the call" and "keeps

@@ -133,6 +133,41 @@ async fn bun_file_reads_a_file_a_slice_and_fails_on_a_missing_one() {
     );
 }
 
+/// tool-execute.test.ts (2.6.4, #70511): "BunFile.arrayBuffer copies only the visible bytes and both write APIs accept
+/// it", and the texts that now name an ArrayBuffer among what can be written.
+#[tokio::test]
+async fn bun_file_array_buffer_copies_only_the_visible_bytes_and_both_write_apis_accept_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("data.bin"), [1, 0, 255, 2]).unwrap();
+    let code = r#"const file = Bun.file("data.bin")
+         const full = await file.arrayBuffer()
+         const part = await file.slice(1, 3).arrayBuffer()
+         const empty = await file.slice(1, 1).arrayBuffer()
+         const writer = Bun.file("part.bin").writer()
+         const count = writer.write(part)
+         await writer.end()
+         return [full instanceof ArrayBuffer, [...new Uint8Array(full)], part instanceof ArrayBuffer,
+           part.byteLength, new DataView(part).getUint16(0), empty instanceof ArrayBuffer, empty.byteLength,
+           count, await Bun.write("copy.bin", part), [...await Bun.file("part.bin").bytes()],
+           [...await Bun.file("copy.bin").bytes()]]"#;
+    assert_eq!(
+        run(tmp.path(), code, Default::default()).await,
+        json!([true, [1, 0, 255, 2], true, 2, 255, true, 0, 2, 2, [0, 255], [0, 255]])
+    );
+    let code = r#"const failure = async (run) => { try { await run() } catch (e) { return e.name + ": " + e.message } }
+        return [
+          await failure(() => Bun.write("x.txt", { a: 1 })),
+          await failure(() => Bun.file("y.txt").writer().write(5)),
+        ]"#;
+    assert_eq!(
+        run(tmp.path(), code, Default::default()).await,
+        json!([
+            "TypeError: Bun.write expects a string, a Uint8Array, an ArrayBuffer, a BunFile, or a Response as the data to write.",
+            "TypeError: A file writer takes a string, a Uint8Array, or an ArrayBuffer."
+        ])
+    );
+}
+
 #[tokio::test]
 async fn bun_write_writes_text_bytes_and_copies_and_a_writer_replaces_then_appends() {
     let tmp = tempfile::tempdir().unwrap();

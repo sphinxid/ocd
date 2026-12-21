@@ -206,8 +206,9 @@ async fn code_mode_runs_are_reported_after_a_restart() {
     let commands = {
         let mut ids = Vec::new();
         for (sid, call) in [(&foreground, "call_fg"), (&script, "call_job"), (&plain, "call_plain"), (&foreground, "call_unrelated")] {
+            // Long enough to outlast the test on a loaded machine: each is stopped at the end.
             let invocation = oc_tools::host::ShellInvocation {
-                command: "sleep 60".into(),
+                command: "sleep 600".into(),
                 cwd: on.display().to_string(),
                 timeout: 0,
                 shell: "/bin/sh".into(),

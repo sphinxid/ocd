@@ -126,6 +126,19 @@ fn tool_errors(app: &App, session: &str) -> Vec<String> {
         .collect()
 }
 
+/// The texts of a session's user messages.
+fn user_texts(app: &App, session: &str) -> Vec<String> {
+    app.db
+        .session_messages(session)
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, m)| match m {
+            Message::User { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
 async fn idle(app: &App, session: &str) {
     tokio::time::sleep(Duration::from_millis(50)).await;
     tokio::time::timeout(Duration::from_secs(120), app.coordinator().await_idle(session)).await.unwrap();
@@ -194,6 +207,14 @@ async fn codemode_agents_end_to_end() {
                     if user.contains("HANG") {
                         tokio::time::sleep(Duration::from_secs(600)).await;
                         return sse(&text("late"));
+                    }
+                    // Hangs until the test interrupts the child from outside.
+                    if user.contains("INTERRUPT task") {
+                        tokio::time::sleep(Duration::from_secs(600)).await;
+                        return sse(&text("late"));
+                    }
+                    if user.contains("SIBLING task") {
+                        return sse(&text("sibling done"));
                     }
                     if user.contains("TASK one") {
                         if !after_tool {
@@ -406,6 +427,39 @@ return JSON.stringify({ id: w.id, keys, a, b, err })"#,
     let exploded: Vec<String> = children(&app, &s_on.id).into_iter().filter(|k| !before.contains(k)).collect();
     assert_eq!(exploded.len(), 1);
     assert!(out.contains(&format!("provider exploded (session {})", exploded[0])), "{out}");
+
+    // ---- codemode-agents-e2e.test.ts (2.6.4, #71173) "fails only this call when something else interrupts its child":
+    // an outside interrupt of a child (as `opencode.session.interrupt` does) rejects that `agent()` call, not the run
+    // or its sibling, and the interrupt is not a failed attempt that retries the task.
+    let before = children(&app, &s_on.id);
+    let pending = tokio::spawn(run(
+        s_on.id.clone(),
+        "interrupt",
+        r#"const [a, b] = await Promise.allSettled([agent("INTERRUPT task", { retries: 1 }), agent("SIBLING task")])
+return JSON.stringify([a.status, a.reason?.message ?? null, b.status, b.value ?? null])"#,
+    ));
+    let child = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let found = children(&app, &s_on.id)
+                .into_iter()
+                .filter(|k| !before.contains(k))
+                .find(|k| recorded.of(k).iter().any(|b| last_user(b).contains("INTERRUPT task")));
+            if let Some(child) = found {
+                break child;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the hanging child's request");
+    assert!(app.stop_execution(&child, oc_core::coordinator::Reason::User).await);
+    let out = tokio::time::timeout(Duration::from_secs(120), pending).await.unwrap().unwrap();
+    let result: Value = serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"));
+    assert_eq!(result[0], json!("rejected"), "{out}");
+    assert!(result[1].as_str().is_some_and(|m| m.ends_with(&format!("(session {child})"))), "{out}");
+    assert_eq!((&result[2], &result[3]), (&json!("fulfilled"), &json!("sibling done")), "{out}");
+    let prompts = user_texts(&app, &child).into_iter().filter(|t| t.contains("INTERRUPT task")).count();
+    assert_eq!(prompts, 1, "the interrupt is not retried");
 
     // ---- llm(): no tools but `respond`, no history, and asked again with what was wrong.
     let out = run(

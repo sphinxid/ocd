@@ -212,11 +212,47 @@ pub async fn shape(
     } else if kind == Kind::Title {
         shaped.result = preset;
     }
+    // With full Code Mode and `execute` offered (after the hooks, under its real name), the system prompt's parallel
+    // tool line becomes the Code Mode batching line (2.6.4, #69826).
+    if plugins.entries(key).is_some_and(|entries| crate::runner::full_codemode(&entries)) && offers_execute(&req.tools, shaped.tools.as_ref()) {
+        replace_codemode_parallel(&mut req.system);
+    }
     // Strip the stored metadata hooks could read, so it never reaches the provider (#63590).
     crate::lower::strip_metadata(&mut req.messages);
     model_request(plugins, key, kind, session_id, agent, model, req).await?;
     shaped.http = http_hooks(plugins, key, kind, session_id, agent, model);
     Ok(shaped)
+}
+
+/// `SessionSystemPrompt.PARALLEL_TOOLS_LINE`: the system prompt's line on parallel tool calls.
+pub const PARALLEL_TOOLS_LINE: &str = "- Run independent tool calls in parallel. They run at the same time, so they can't depend on each other.";
+
+/// `SessionSystemPrompt.CODEMODE_PARALLEL_LINE`, which replaces [`PARALLEL_TOOLS_LINE`] in full Code Mode (#69826).
+pub const CODEMODE_PARALLEL_LINE: &str = concat!(
+    "- In Code Mode, every call is a full model turn, so don't spend one on a single read, search, or shell command. Batch everything a decision needs into one script: run independent calls concurrently with `Promise.allSettled` (one failure won't cancel the rest), and run dependent steps sequentially in the same script. Start a new call only when the next step depends on inspecting the result first:\n",
+    "  ```js\n",
+    "  const [first, second] = await Promise.allSettled([readOneThing(), searchAnother()])\n",
+    "  ```"
+);
+
+/// Whether the request offers `execute`: a tool whose real name (before a hook's rename) is `execute`.
+fn offers_execute(tools: &[ToolEntry], renames: Option<&HashMap<String, String>>) -> bool {
+    tools.iter().any(|tool| match tool {
+        ToolEntry::Tool(definition) => {
+            renames.and_then(|renames| renames.get(&definition.name)).unwrap_or(&definition.name) == oc_codemode::execute_tool::NAME
+        }
+        _ => false,
+    })
+}
+
+/// `replaceCodeModeParallel`: the first occurrence of [`PARALLEL_TOOLS_LINE`] in the first system part only (the
+/// provider prompt, as any hook left it), not in later parts such as instructions.
+pub fn replace_codemode_parallel(system: &mut [SystemPart]) {
+    if let Some(first) = system.first_mut()
+        && first.text.contains(PARALLEL_TOOLS_LINE)
+    {
+        first.text = first.text.replacen(PARALLEL_TOOLS_LINE, CODEMODE_PARALLEL_LINE, 1);
+    }
 }
 
 /// `WarmingPlugin`'s hook: subagent sessions are never warmed; otherwise the request (re)schedules, stops or leaves
@@ -720,5 +756,55 @@ pub async fn retry(
             tracing::error!(%error, "session.retry hook failed");
             decision
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn definition(name: &str) -> ToolEntry {
+        ToolEntry::Tool(ToolDefinition::new(name, name, json!({ "type": "object" })))
+    }
+
+    /// session-model-request-hooks.test.ts "replaces only the parallel line when full_codemode is on and execute is
+    /// offered": later system parts (instructions) are untouched.
+    #[test]
+    fn replaces_only_the_first_parts_parallel_line() {
+        let base = crate::prompt::render(crate::prompt::SYSTEM, &["execute", "subagent"]);
+        assert!(base.contains(PARALLEL_TOOLS_LINE));
+        let note = format!("Instructions note: {PARALLEL_TOOLS_LINE}");
+        let mut system = vec![SystemPart::text(base.clone()), SystemPart::text(note.clone())];
+        replace_codemode_parallel(&mut system);
+        assert!(system[0].text.contains(CODEMODE_PARALLEL_LINE));
+        assert!(!system[0].text.contains(PARALLEL_TOOLS_LINE));
+        assert_eq!(system[0].text.replace(CODEMODE_PARALLEL_LINE, PARALLEL_TOOLS_LINE), base);
+        assert_eq!(system[1].text, note);
+    }
+
+    /// "applies the replacement after <family> prompt hook rewrites system[0]": every model family's prompt, whether it
+    /// replaces the default prompt or is appended to it, has the line replaced once.
+    #[test]
+    fn applies_after_every_model_family_prompt() {
+        for model in ["gpt-5", "gpt-6.2", "gpt-astra", "claude-sonnet", "muse-1"] {
+            let base = crate::prompt::optimize(crate::prompt::render(crate::prompt::SYSTEM, &["execute"]), model, &["execute"]);
+            let mut system = vec![SystemPart::text(base.clone())];
+            replace_codemode_parallel(&mut system);
+            assert!(system[0].text.contains(CODEMODE_PARALLEL_LINE), "{model}");
+            assert_eq!(system[0].text.replacen(CODEMODE_PARALLEL_LINE, PARALLEL_TOOLS_LINE, 1), base, "{model}");
+        }
+    }
+
+    /// "keeps the original line when execute is not offered or removed by a hook": the tool counts under its real
+    /// name, so a hook's rename keeps it and a removal drops it.
+    #[test]
+    fn execute_counts_under_its_real_name() {
+        assert!(!offers_execute(&[definition("read"), definition("shell")], None));
+        assert!(offers_execute(&[definition("read"), definition("execute")], None));
+        let renames: HashMap<String, String> =
+            [("run_code".to_string(), "execute".to_string()), ("subagent".to_string(), "subagent".to_string())].into();
+        assert!(offers_execute(&[definition("run_code"), definition("subagent")], Some(&renames)));
+        let removed: HashMap<String, String> = [("subagent".to_string(), "subagent".to_string())].into();
+        assert!(!offers_execute(&[definition("subagent")], Some(&removed)));
     }
 }

@@ -4,6 +4,10 @@
 //! `timeout` (2 minutes by default, 2.4.5), or moved by a session-wide background request, it leaves the step with a
 //! receipt, and its result arrives later in the session as a `<background-result>` synthetic message. Nested waits inside the script (a shell command's job) don't hold the
 //! session (`Job.BlockingParent`), and the script's progress stops once it detaches.
+//!
+//! 2.6.4 (#69949, #70518): the receipt says the model will be notified, and the script's file results are saved when
+//! the job finishes, so its output names their paths and the notice passes it on as is. `codemode_wait` (opt-in only,
+//! S24) words the receipt for its `wait` tool; until then the receipt is always the one without it.
 
 use std::sync::Arc;
 
@@ -86,16 +90,15 @@ pub fn backgrounded(id: &str) -> String {
     format!("Script {id} is still running; its result will arrive in this session.")
 }
 
-/// The receipt a backgrounded script's call returns: started in the background, or moved there after its wait.
+/// The receipt a backgrounded script's call returns: started in the background, or moved there after its wait
+/// (2.6.4, #70518: without `wait`, the model is told it will be notified).
 pub fn receipt(id: &str, options: Options) -> ToolResult {
-    let text = if options.background {
-        format!("Script {id} started in the background. Its result will arrive as a <background-result> message, even after you end your turn.")
+    let status = if options.background {
+        format!("Script {id} started in the background.")
     } else {
-        format!(
-            "Script {id} is still running after {} and moved to the background. Its result will arrive as a <background-result> message, even after you end your turn. Do other work or end your turn; don't poll or run it again.",
-            waited(options.timeout)
-        )
+        format!("Script {id} is still running after {} and moved to the background.", waited(options.timeout))
     };
+    let text = format!("{status} You'll be notified when it finishes. Don't poll, sleep, or run it again.");
     let mut metadata = Metadata::new();
     metadata.insert("jobID".into(), json!(id));
     ToolResult {
@@ -171,10 +174,26 @@ async fn finish(exit: Exit, run_id: &str, output: &Output, result_tx: &tokio::sy
         Err(error) => Err(output.truncate(error.model_message())),
         Ok(result) => {
             let body = if single { text_of(&result) } else { output.truncate(text_of(&result)) };
+            // A result's files can't reach the model as text: each is saved and named in the output, which every
+            // later reader of it (the notice) passes on as is (2.6.4, #69949).
+            let paths = save_files(output, &result);
+            let reported = if paths.is_empty() { body } else { format!("{body}\n{}", paths.join("\n")) };
             let failed = result.metadata.as_ref().and_then(|m| m.get("error")) == Some(&Value::Bool(true));
-            if failed { Err(body) } else { Ok(body) }
+            if failed { Err(reported) } else { Ok(reported) }
         }
     }
+}
+
+/// `saveFiles`: the paths a result's file parts are saved to, in order.
+fn save_files(output: &Output, result: &ToolResult) -> Vec<String> {
+    result
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            ToolContent::File { uri, mime, .. } => Some(save(output, uri, mime)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// `CodeModeJob.resume` (2.4.6): a script a handoff saved runs again in this process as a background job under its
@@ -193,12 +212,12 @@ pub fn resume(
     worker: bool,
     started: impl FnOnce(),
 ) {
-    let (result_tx, result_rx) = tokio::sync::watch::channel::<Option<Exit>>(None);
+    // Nobody waits on a resumed script's result but its job: the notice reads the job's output.
+    let (result_tx, _) = tokio::sync::watch::channel::<Option<Exit>>(None);
     // A resumed REPL script is a background one: a revert cancels it (`markBackground`).
     crate::codemode_repl::global().mark_background(&session_id, &id);
-    let run_output = output.clone();
     let run_id = id.clone();
-    let run = Box::pin(async move { finish(execute.await, &run_id, &run_output, &result_tx).await });
+    let run = Box::pin(async move { finish(execute.await, &run_id, &output, &result_tx).await });
     let info = app.jobs.start_input(crate::job::StartInput {
         id: id.clone(),
         kind: KIND.into(),
@@ -222,7 +241,7 @@ pub fn resume(
         }
         let _unmark = Unmark(id.clone());
         // Reported outside any location, as upstream's boot resumes the script outside one.
-        let report = report(app, id, session_id, notification_id, result_rx, output, Reporter::Resumed { worker });
+        let report = report(app, id, session_id, notification_id, Reporter::Resumed { worker });
         crate::bus::without_location_async(report).await;
     });
 }
@@ -290,7 +309,6 @@ pub async fn run(app: Arc<App>, id: String, ctx: ToolContext, output: Output, op
         job_ctx.stop = oc_tools::Stop::none();
         job_ctx
     };
-    let run_output = output.clone();
     let run_id = id.clone();
     // Cancelling the job drops this future, and with it `result_tx`: a blocked call never waits on a result the
     // interrupted run can no longer report (`finish` is uninterruptible upstream, 2.4.6).
@@ -298,7 +316,7 @@ pub async fn run(app: Arc<App>, id: String, ctx: ToolContext, output: Output, op
         let cancel = job_ctx.cancel.clone();
         let _interrupt = cancel.clone().drop_guard();
         let exit = execute(job_ctx).await;
-        finish(exit, &run_id, &run_output, &result_tx).await
+        finish(exit, &run_id, &output, &result_tx).await
     });
     let mut started = Metadata::new();
     started.insert("background".into(), Value::Bool(true));
@@ -358,7 +376,7 @@ pub async fn run(app: Arc<App>, id: String, ctx: ToolContext, output: Output, op
             }
         }
         let _unmark = Unmark(job.clone());
-        report(app, job, session_id, notification_id, result_rx, output, Reporter::Call { worker }).await;
+        report(app, job, session_id, notification_id, Reporter::Call { worker }).await;
     });
     Ok(receipt(&id, options))
 }
@@ -422,8 +440,6 @@ async fn report(
     id: String,
     session_id: String,
     notification_id: String,
-    mut result: tokio::sync::watch::Receiver<Option<Exit>>,
-    output: Output,
     reporter: Reporter,
 ) {
     let worker = reporter.worker();
@@ -445,28 +461,8 @@ async fn report(
         app.jobs.complete_background(&notification_id);
         return;
     }
-    // Synthetic messages carry text: the script's file results are saved instead of put in its inbox as base64.
-    let exit = result.wait_for(Option::is_some).await.ok().and_then(|exit| exit.clone());
-    let files: Vec<(String, String)> = match &exit {
-        Some(Ok(result)) => result
-            .content
-            .iter()
-            .filter_map(|part| match part {
-                ToolContent::File { uri, mime, .. } => Some((uri.clone(), mime.clone())),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    let paths: Vec<String> = files.iter().map(|(uri, mime)| save(&output, uri, mime)).collect();
-    let message = if paths.is_empty() {
-        notice(&id, info.status, info.output.as_deref(), info.error.as_deref())
-    } else {
-        let mut lines: Vec<String> = info.output.clone().or(info.error.clone()).into_iter().collect();
-        lines.extend(paths);
-        let body = output.truncate(lines.join("\n"));
-        notice(&id, info.status, Some(&body), None)
-    };
+    // The job's output already names the script's saved file results (2.6.4, #69949).
+    let message = notice(&id, info.status, info.output.as_deref(), info.error.as_deref());
     // A worker's notice is admitted for its own turn to take; it doesn't wake the worker.
     deliver(&app, &session_id, &notification_id, message, !worker).await;
 }
@@ -532,7 +528,7 @@ mod tests {
             "<background-result kind=\"codemode\" id=\"cm_3\" state=\"cancelled\">\nInterrupted by server restart.\n</background-result>"
         );
         assert_eq!(notice("cm_4", JobStatus::Cancelled, None, None).1, "<background-result kind=\"codemode\" id=\"cm_4\" state=\"cancelled\">\ncancelled\n</background-result>");
-        let moved = "Script cm_5 is still running after 2 minutes and moved to the background. Its result will arrive as a <background-result> message, even after you end your turn. Do other work or end your turn; don't poll or run it again.";
+        let moved = "Script cm_5 is still running after 2 minutes and moved to the background. You'll be notified when it finishes. Don't poll, sleep, or run it again.";
         let receipt = receipt("cm_5", Options::default());
         assert_eq!(receipt.output, Some(json!({ "output": moved, "toolCalls": [], "files": [] })));
         assert_eq!(receipt.content, vec![ToolContent::Text { text: moved.into() }]);
@@ -551,7 +547,7 @@ mod tests {
         };
         assert_eq!(
             text(Options { timeout: None, background: true }),
-            "Script cm_1 started in the background. Its result will arrive as a <background-result> message, even after you end your turn."
+            "Script cm_1 started in the background. You'll be notified when it finishes. Don't poll, sleep, or run it again."
         );
         let after = |timeout| text(Options { timeout: Some(timeout), background: false });
         assert!(after(60_000).contains("still running after 1 minute and moved"));
@@ -560,6 +556,44 @@ mod tests {
         assert!(after(1_500).contains("still running after 1.5 seconds and moved"));
         assert_eq!(Options::of(&json!({ "code": "1", "timeout": 50, "background": false })), Options { timeout: Some(50), background: false });
         assert_eq!(Options::of(&json!({ "code": "1", "background": true })), Options { timeout: None, background: true });
+    }
+
+    /// 2.6.4 (#69949): a finished script's job output names its saved file results after its text, and a failed
+    /// result's too; a file that isn't a data URI is named by its URI.
+    #[tokio::test]
+    async fn finish_saves_file_results_into_the_output() {
+        let data = tempfile::tempdir().unwrap();
+        let output = Output { max_lines: 2000, max_bytes: 51_200, data: data.path().to_path_buf() };
+        let result = |error: bool| ToolResult {
+            content: vec![
+                ToolContent::Text { text: "made a chart".into() },
+                ToolContent::File { uri: "data:image/png;base64,iVBORw0K".into(), mime: "image/png".into(), name: None },
+                ToolContent::File { uri: "https://example.test/a.pdf".into(), mime: "application/pdf".into(), name: None },
+            ],
+            output: None,
+            metadata: error.then(meta_error),
+        };
+        let (tx, _rx) = tokio::sync::watch::channel::<Option<Exit>>(None);
+        let finished = finish(Ok(result(false)), "cm_files", &output, &tx).await.unwrap();
+        let lines: Vec<&str> = finished.lines().collect();
+        assert_eq!(lines.len(), 3, "{finished}");
+        assert_eq!(lines[0], "made a chart");
+        assert!(lines[1].ends_with(".png") && std::path::Path::new(lines[1]).starts_with(data.path()), "{finished}");
+        assert_eq!(std::fs::read(lines[1]).unwrap(), [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]);
+        assert_eq!(lines[2], "https://example.test/a.pdf");
+        // The notice passes the output on as is.
+        let text = notice("cm_files", JobStatus::Completed, Some(&finished), None).1;
+        assert_eq!(text, format!("<background-result kind=\"codemode\" id=\"cm_files\" state=\"completed\">\n{finished}\n</background-result>"));
+        let failed = finish(Ok(result(true)), "cm_files", &output, &tx).await.unwrap_err();
+        assert!(failed.starts_with("made a chart\n") && failed.ends_with("\nhttps://example.test/a.pdf"), "{failed}");
+        // Without files the output is the text alone.
+        assert_eq!(finish(Ok(ToolResult::text("plain")), "cm_files", &output, &tx).await.unwrap(), "plain");
+    }
+
+    fn meta_error() -> Metadata {
+        let mut metadata = Metadata::new();
+        metadata.insert("error".into(), Value::Bool(true));
+        metadata
     }
 
     #[test]

@@ -25,7 +25,8 @@ pub const DESCRIPTION: &str = concat!(
 );
 
 /// The description with `full_codemode`: the runtime also has Bun's file APIs, a script runs as a job that moves to
-/// the background after its timeout, and input blocks are described (`description(true, false)`).
+/// the background after its timeout, and input blocks are described (`description(true, false, false)`: 2.6.4 says
+/// the model will be notified, #69949, #70518; the `wait` wording is `codemode_wait`'s, opt-in only).
 pub const FULL_DESCRIPTION: &str = concat!(
     "Run JavaScript in a confined Code Mode runtime to work with files and data, script tool calls and HTTP requests, and compose results.\n",
     "Send plain JavaScript exactly as written: no code fence, JSON or other wrapper.\n",
@@ -35,7 +36,7 @@ pub const FULL_DESCRIPTION: &str = concat!(
     "Inside `execute`, call only tools listed in the Code Mode catalog instructions or returned by `search`, via `tools` with their exact paths and signatures; ignore tools shown outside that catalog, which this runtime lacks. Don't infer or normalize names; keep bracket notation like `tools.<namespace>[\"tool-name\"](input)`.\n",
     "Prefer an explicit `return`; if omitted, the final top-level expression becomes the result.\n",
     "Await every call whose completion matters; pending calls are interrupted when the script ends. Do as much as you can in one script: independent calls together with `Promise.allSettled`, dependent steps in order.\n",
-    "If a script is still running after its timeout (2 minutes by default), it moves to the background and keeps going; `background: true` starts it there. Its result arrives later as a <background-result> message that wakes this session, even after your turn ends. Until then, do other work or end your turn. Don't poll, sleep, or run it again.\n",
+    "If a script is still running after its timeout (2 minutes by default), it moves to the background and keeps going; `background: true` starts it there. You will be notified when it finishes. Don't poll, sleep, or run it again.\n",
     "Put multi-line text in an input block and read it as `inputs.<name>`; nothing in it needs escaping. Pick a tag absent from the text and close with a line of just that tag, not a comment; for a trailing newline, leave an empty line before it.\n",
     "// @input: readme <<'END'\n",
     "Run `npm run ${task}` from C:\\work\\app\n",

@@ -7,7 +7,8 @@
 //! to reach the same state: its input, the journal of its host calls and the interpreter's recording of its draws and
 //! settlement order ([`crate::codemode_journal`]), and for a REPL cell the saved REPL state it started from. The file
 //! goes in 2.4.5's snapshot store under the run's ID, with a fingerprint of its own ([`fingerprint`]), so 2.4.6's
-//! snapshots and ocd's are never taken for each other. A saved run is stopped here; its job waits ([`park_saved`])
+//! snapshots and ocd's are never taken for each other. Since 2.6.4 the fingerprint names the run state's format
+//! rather than the version that saved it, so a run saved before an update resumes after it (#71308). A saved run is stopped here; its job waits ([`park_saved`])
 //! until this process exits or a failed handoff releases it ([`discard_saved`]). The next server re-runs it from the
 //! start (`restart.rs`), answering each journaled call from the journal, and it goes on live from the first call the
 //! journal doesn't hold.
@@ -69,15 +70,22 @@ pub struct State {
     pub repl: Option<String>,
 }
 
-/// The fingerprint of the runs this build saves: only the same build re-runs one, as 2.4.6 resumes a snapshot only on
-/// the build that saved it.
+/// The format of what a saved run holds (`RUN_STATE_FORMAT`, 2.6.4 #71308, in spirit): [`State`], the journal's
+/// entries and draws ([`crate::codemode_journal::Saved`]) and the host values they carry. Bump it on any change to
+/// them. The ocd version is not part of the fingerprint, so a run saved before an update resumes after it; the replay
+/// itself refuses a build that behaves differently (the journal's divergence check), and a REPL cell's interpreter
+/// state is pinned by the snapshot build ([`oc_codemode::snapshot::build_id`]).
+pub const RUN_STATE_FORMAT: &str = "run-state/1";
+
+/// The fingerprint of the runs this build saves: ocd's replay format, the run state format and the snapshot build,
+/// so 2.6.4's snapshots (whose fingerprint is the bare format) and ocd's are never taken for each other.
 pub fn fingerprint() -> String {
-    format!("ocd-replay/{}/{}", env!("CARGO_PKG_VERSION"), oc_codemode::snapshot::build_id())
+    format!("ocd-replay/{RUN_STATE_FORMAT}/{}", oc_codemode::snapshot::build_id())
 }
 
 /// `lost`: what a run that can't be resumed fails with.
 pub fn lost(run_id: &str) -> String {
-    format!("Script {run_id} was lost: its saved state is gone or from another OpenCode build.")
+    format!("Script {run_id} was lost: its saved state is gone or can't be resumed by this OpenCode build.")
 }
 
 /// The run ID of an execute call: its job's ID inside a Code Mode job, else a fresh `cmr_<ascending>`.
@@ -325,6 +333,32 @@ mod tests {
         let later = register("cmr_test_live", "ses_a", CancellationToken::new());
         drop(later);
         assert!(!is_live("cmr_test_live"));
+    }
+
+    /// execute-durable.test.ts (2.6.4): the fingerprint names the run state's format, not the version, so a run saved
+    /// by one version resumes in the next; a file in another format (a build before 2.6.4's catch-up saved its version
+    /// there) is lost and removed.
+    #[test]
+    fn the_fingerprint_is_the_run_state_format() {
+        assert_eq!(fingerprint(), format!("ocd-replay/run-state/1/{}", oc_codemode::snapshot::build_id()));
+        assert!(!fingerprint().contains(env!("CARGO_PKG_VERSION")));
+        assert_eq!(lost("cm_1"), "Script cm_1 was lost: its saved state is gone or can't be resumed by this OpenCode build.");
+        let cache = tempfile::tempdir().unwrap();
+        let store = crate::codemode_snapshots::Store::new(cache.path());
+        let state = State { input: serde_json::json!({ "code": "1" }), journal: Default::default(), repl: None };
+        let header = |fingerprint: String| crate::codemode_snapshots::Header {
+            fingerprint,
+            run_id: "cm_format".into(),
+            session_id: "ses_a".into(),
+            state: serde_json::to_value(&state).unwrap(),
+        };
+        store.write("cm_format", &header(fingerprint()), &[]).unwrap();
+        assert_eq!(read_saved(cache.path(), "cm_format", "ses_a"), Some(state.clone()));
+        for older in [format!("ocd-replay/0.5.8/{}", oc_codemode::snapshot::build_id()), "run-state/1".to_string()] {
+            store.write("cm_format", &header(older), &[]).unwrap();
+            assert_eq!(read_saved(cache.path(), "cm_format", "ses_a"), None);
+            assert!(store.read("cm_format").is_none());
+        }
     }
 
     #[tokio::test]

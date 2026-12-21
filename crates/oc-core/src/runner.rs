@@ -974,8 +974,9 @@ impl Engine {
                 Some(&self.app.global.bin),
             );
             let shell = oc_tools::shell::select::name(&shell);
+            let shell_timeout = oc_config::flag::enabled(&location.entries, "codemode_shell_timeout");
             for (_, tool) in registry.list() {
-                if let Some(variant) = oc_tools::tools::code_mode::variant(&tool, Some(&shell)) {
+                if let Some(variant) = oc_tools::tools::code_mode::variant(&tool, Some(&shell), shell_timeout) {
                     let _ = registry.add(variant);
                 }
             }
@@ -1481,6 +1482,7 @@ impl Engine {
             subagent_depth: Some(oc_config::fold::subagent_depth(entries)),
             shell: oc_config::fold::shell(entries).map(str::to_string),
             instructions_claude: oc_config::discovery::instructions_claude(),
+            codemode_shell_timeout: oc_config::flag::enabled(entries, "codemode_shell_timeout"),
             image_model: match oc_config::fold::image_generate(entries) {
                 Some(oc_config::schema::ImageGenerate::Settings { model: Some(m) }) => Some(oc_tools::tools::image_generate::ConfiguredModel {
                     provider_id: m.provider_id.clone(),
@@ -2186,6 +2188,7 @@ impl Engine {
             subagent_depth: Some(oc_config::fold::subagent_depth(entries)),
             shell: oc_config::fold::shell(entries).map(str::to_string),
             instructions_claude: oc_config::discovery::instructions_claude(),
+            codemode_shell_timeout: oc_config::flag::enabled(entries, "codemode_shell_timeout"),
             ..Default::default()
         };
         Ok(CheckEnv {

@@ -103,6 +103,22 @@ fn completed_text(part: Option<AssistantContent>) -> String {
     }
 }
 
+/// The system messages' text of a chat request.
+fn system_text(body: &Value) -> String {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "system")
+        .map(|m| match &m["content"] {
+            Value::String(text) => text.clone(),
+            Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
+            _ => String::new(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 async fn wait_until(what: &str, mut check: impl FnMut() -> bool) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while !check() {
@@ -163,10 +179,12 @@ async fn full_codemode_end_to_end() {
                 "models": {"m1": {"name": "Mock One", "limit": {"context": 100000, "output": 4096}}}
             }}
         });
-        // `all_flags` turns the Code Mode REPL on too since 2.5.1; these programs are about tools and background
-        // scripts, so the REPL stays off.
+        // `all_flags` turns the Code Mode REPL on too since 2.5.1, and 2.6.4's `codemode_shell_timeout`; these
+        // programs are about tools and background scripts as upstream's flag-off tests have them, so both stay off
+        // (oc-tools' tests cover the shell timeout).
         if let Some(flag) = flag {
-            config["experimental"] = json!({ "full_codemode": flag, "all_flags": true, "codemode_repl": false });
+            config["experimental"] =
+                json!({ "full_codemode": flag, "all_flags": true, "codemode_repl": false, "codemode_shell_timeout": false });
         }
         std::fs::write(dir.join("opencode.json"), config.to_string()).unwrap();
         dir
@@ -377,15 +395,25 @@ async fn full_codemode_end_to_end() {
         assert!(!tools.contains(&name.to_string()), "{name} offered: {tools:?}");
     }
     assert!(tools.contains(&"execute".to_string()));
+    // session-model-request-hooks.test.ts (2.6.4, #69826): with full Code Mode and `execute` offered, the system
+    // prompt's parallel tool line is the Code Mode batching line.
+    let system = system_text(&mock.requests.lock()[0]);
+    assert!(system.contains(oc_core::plugin_request::CODEMODE_PARALLEL_LINE), "{system}");
+    assert!(!system.contains(oc_core::plugin_request::PARALLEL_TOOLS_LINE), "{system}");
 
     // tool-registry.test.ts "Code Mode path": a session's `execute` gets `path` only with the flag.
     for (dir, expected) in [(&on, "[\"object\"]"), (&off, "[\"undefined\"]")] {
         mock.turns.lock().extend([tool_call("call_path", "execute", json!({ "code": "return [typeof path]" })), text("Done.")]);
+        let before = mock.requests.lock().len();
         let s = session(dir).await;
         app.sessions.prompt(&s.id, PromptInput { text: "path".into(), ..Default::default() }).await.unwrap();
         app.coordinator().wake(&s.id, Scope::Input);
         idle(&app, &s.id).await;
         assert_eq!(completed_text(tool_part(&app, &s.id, "call_path")), expected);
+        // "keeps the original line when full_codemode is off", where `execute` is still offered.
+        let system = system_text(&mock.requests.lock()[before]);
+        assert_eq!(system.contains(oc_core::plugin_request::CODEMODE_PARALLEL_LINE), dir == &on, "{system}");
+        assert_eq!(system.contains(oc_core::plugin_request::PARALLEL_TOOLS_LINE), dir == &off, "{system}");
     }
 
     let script = json!({ "code": "const prefix = \"result: \"; return prefix + await tools.hold({})" });
@@ -466,11 +494,9 @@ async fn full_codemode_end_to_end() {
         assert!(oc_core::codemode_runs::is_live(&job));
         assert_eq!(pending[0]["recovery"], json!({ "kind": "codemode", "sessionID": id, "jobID": job }));
         let receipt = match case {
-            "background" => format!(
-                "Script {job} started in the background. Its result will arrive as a <background-result> message, even after you end your turn."
-            ),
+            "background" => format!("Script {job} started in the background. You'll be notified when it finishes. Don't poll, sleep, or run it again."),
             _ => format!(
-                "Script {job} is still running after {} and moved to the background. Its result will arrive as a <background-result> message, even after you end your turn. Do other work or end your turn; don't poll or run it again.",
+                "Script {job} is still running after {} and moved to the background. You'll be notified when it finishes. Don't poll, sleep, or run it again.",
                 if case == "timeout" { "0.15 seconds" } else { "2 minutes" }
             ),
         };

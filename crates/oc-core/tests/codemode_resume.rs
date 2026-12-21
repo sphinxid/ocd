@@ -3,7 +3,8 @@
 //! re-runs it from the start with its journaled calls answered from the journal (no repeated side effects), its
 //! draws pinned, and an idempotent call that was in flight run again. The call is settled as still running, and the
 //! result arrives as a `<background-result kind="codemode">` notice. A script that can't be saved (a call not safe to
-//! repeat still running) keeps going and is reported interrupted, and a re-run that goes another way is lost.
+//! repeat still running) keeps going and is reported interrupted, and a re-run that goes another way is lost. The
+//! next server is a newer version, which still resumes the saved runs (2.6.4, #71308).
 //!
 //! The restart is played in one process: a second `App` on the same database stands for the next server, while the
 //! first keeps its parked job, as a process that has not exited yet would.
@@ -219,7 +220,9 @@ async fn a_saved_script_resumes_by_replay_after_a_restart() {
 
     let global = oc_util::Global::acquire().unwrap();
     let db = oc_storage::Database::open(&global.database("latest"), &global.data).unwrap();
-    let app = App::new(global, db, "2.4.6");
+    // The next server is a newer version: a saved run's fingerprint names its format, not the version that saved
+    // it, so a run suspended by one version resumes in the next (2.6.4, #71308).
+    let app = App::new(global, db, "1.0.0");
     let engine = Engine::new(app.clone(), &oc_core::services::default_services(&app));
     engine.install();
     engine.extra_tools.lock().extend(tools());
@@ -306,7 +309,7 @@ async fn a_saved_script_resumes_by_replay_after_a_restart() {
     oc_core::codemode_runs::forget_saved();
     let global = oc_util::Global::acquire().unwrap();
     let db = oc_storage::Database::open(&global.database("latest"), &global.data).unwrap();
-    let next = App::new(global, db, "2.4.6");
+    let next = App::new(global, db, "2.0.0");
     let engine2 = Engine::new(next.clone(), &oc_core::services::default_services(&next));
     engine2.install();
     engine2.extra_tools.lock().extend(tools());

@@ -142,6 +142,9 @@ pub struct ToolConfig {
     pub video_model: Option<crate::tools::video_generate::ConfiguredModel>,
     /// `instructions.claude`: a read also discovers CLAUDE.md where a directory has no AGENTS.md.
     pub instructions_claude: bool,
+    /// `experimental.codemode_shell_timeout` (2.6.4, #69797): a Code Mode shell call takes a `timeout` that stops its
+    /// command (default 10 minutes, at most 2 hours).
+    pub codemode_shell_timeout: bool,
 }
 
 impl Default for ToolConfig {
@@ -156,6 +159,7 @@ impl Default for ToolConfig {
             image_model: None,
             video_model: None,
             instructions_claude: true,
+            codemode_shell_timeout: false,
         }
     }
 }

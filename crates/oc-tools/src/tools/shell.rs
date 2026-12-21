@@ -23,6 +23,11 @@ use crate::tool::{DefinitionContext, ErrorCause, Tool, ToolContext, ToolDefiniti
 pub const DEFAULT_TIMEOUT_MS: u64 = 2 * 60 * 1_000;
 /// The longest a direct call waits in the foreground before its command moves to the background (2.6.4, #70287).
 pub const MAX_TIMEOUT_MS: u64 = 10 * 60 * 1_000;
+/// A Code Mode command's default timeout with `codemode_shell_timeout`, which stops it: there it never moves to the
+/// background (`CODEMODE_TIMEOUT_MS`, 2.6.4 #69797).
+pub const CODEMODE_TIMEOUT_MS: u64 = 10 * 60 * 1_000;
+/// The longest timeout a Code Mode command takes with `codemode_shell_timeout` (`CODEMODE_MAX_TIMEOUT_MS`).
+pub const CODEMODE_MAX_TIMEOUT_MS: u64 = 2 * 60 * 60 * 1_000;
 /// How long a call the user interrupted waits for its stopped command to exit before settling with the output so
 /// far (`INTERRUPT_WAIT`).
 pub const INTERRUPT_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
@@ -48,6 +53,12 @@ pub fn description(shell: Option<&str>) -> String {
 /// [`description`] for the direct tool or, with `code_mode`, for `tools.shell` (`full_codemode`), which has no
 /// timeout or background parameter (2.4.5).
 pub fn description_for(shell: Option<&str>, code_mode: bool) -> String {
+    description_with(shell, code_mode, false)
+}
+
+/// [`description_for`], where `code_mode_timeout` (`codemode_shell_timeout`) says a Code Mode command's timeout
+/// stops it (2.6.4, #69797).
+pub fn description_with(shell: Option<&str>, code_mode: bool, code_mode_timeout: bool) -> String {
     let mut parts = vec!["Execute a shell command and return its output.".to_string()];
     if let Some(shell) = shell {
         parts.push(format!("Commands run on {} using {shell}.", os_name()));
@@ -61,9 +72,13 @@ pub fn description_for(shell: Option<&str>, code_mode: bool) -> String {
         ]
         .map(String::from),
     );
-    // Code Mode has no timeout or background parameter.
+    // Code Mode has no background parameter, and no timeout without `codemode_shell_timeout`.
     if code_mode {
-        parts.push("Commands run until they exit.".into());
+        parts.push(if code_mode_timeout {
+            "A command still running after its timeout is stopped and the call throws.".into()
+        } else {
+            "Commands run until they exit.".into()
+        });
     } else {
         parts.push("Commands still running after their timeout move to the background.".into());
         parts.push("Background commands return immediately, and you will be notified when they complete.".into());
@@ -75,10 +90,38 @@ pub fn description_for(shell: Option<&str>, code_mode: bool) -> String {
 /// The input and output schemas of `tools.shell` (`CodeModeInput`, 2.4.5): no `timeout` or `background`. `shell` is
 /// the compatible shell's name.
 pub fn code_mode_definition(shell: Option<&str>) -> ToolDefinition {
-    let mut definition = super::definition("shell", description_for(shell, true), include_str!("../../schemas/shell.json"));
+    code_mode_definition_for(shell, false)
+}
+
+/// [`code_mode_definition`], or with `timeout` (`codemode_shell_timeout`, 2.6.4 #69797) `CodeModeTimeoutInput`, whose
+/// `timeout` stops the command, and `CodeModeOutput`, without `shellID` or `pid`: a Code Mode command is never moved
+/// to the background, so its result is always final.
+pub fn code_mode_definition_for(shell: Option<&str>, timeout: bool) -> ToolDefinition {
+    let mut definition = super::definition("shell", description_with(shell, true, timeout), include_str!("../../schemas/shell.json"));
     if let Some(properties) = definition.input_schema.get_mut("properties").and_then(Value::as_object_mut) {
         properties.shift_remove("background");
         properties.shift_remove("timeout");
+        if timeout {
+            properties.insert(
+                "timeout".into(),
+                json!({
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": format!("Stops the command and throws after this many milliseconds (default {CODEMODE_TIMEOUT_MS}, max {CODEMODE_MAX_TIMEOUT_MS}).")
+                }),
+            );
+        }
+    }
+    if timeout && let Some(output) = definition.output_schema.as_mut() {
+        if let Some(properties) = output.get_mut("properties").and_then(Value::as_object_mut) {
+            properties.shift_remove("shellID");
+            properties.shift_remove("pid");
+            properties.insert("fullOutputPath".into(), json!({ "type": "string", "description": "File with the full output, when output was truncated" }));
+            properties.insert(
+                "output".into(),
+                json!({ "type": "string", "description": "Combined stdout and stderr as one string; there are no separate stdout or stderr fields." }),
+            );
+        }
     }
     definition
 }
@@ -142,8 +185,8 @@ fn structured(output: &ShellOutput) -> Value {
 }
 
 /// `timedOut`: the error a Code Mode or automation call fails with once its timeout stopped the command (2.6.4,
-/// #69797). The capped wording belongs to `codemode_shell_timeout`.
-fn timed_out_error(command: &str, timeout: u64, output: &ShellOutput) -> ToolError {
+/// #69797). Only `codemode_shell_timeout` caps the timeout (`capped`), so only then does the message name the maximum.
+fn timed_out_error(command: &str, timeout: u64, output: &ShellOutput, capped: bool) -> ToolError {
     let line = command.trim().split('\n').next().unwrap_or_default();
     // `line.slice(0, 80)` counts UTF-16 units; a cut never splits a character here.
     let units: usize = line.chars().map(char::len_utf16).sum();
@@ -159,7 +202,13 @@ fn timed_out_error(command: &str, timeout: u64, output: &ShellOutput) -> ToolErr
     };
     let seconds = timeout as f64 / 1_000.0;
     let seconds = if seconds.fract() == 0.0 { format!("{}", seconds as u64) } else { format!("{seconds}") };
-    let mut parts = vec![format!("`{shown}` was stopped at its {seconds}-second timeout. If it needs longer, pass a larger timeout.")];
+    let mut parts = vec![if !capped {
+        format!("`{shown}` was stopped at its {seconds}-second timeout. If it needs longer, pass a larger timeout.")
+    } else if timeout >= CODEMODE_MAX_TIMEOUT_MS {
+        format!("`{shown}` was stopped at its {seconds}-second timeout, the maximum.")
+    } else {
+        format!("`{shown}` was stopped at its {seconds}-second timeout. If it needs longer, pass a larger timeout (max {CODEMODE_MAX_TIMEOUT_MS}).")
+    }];
     let printed = &output.base.output;
     parts.push(if printed.is_empty() {
         "It printed nothing.".to_string()
@@ -635,12 +684,16 @@ impl Tool for ShellTool {
         };
         let leaf = format!("Unable to execute command: {}", input.command);
         let background = input.background == Some(true);
-        // A background command's timeout stops it. A Code Mode command has no timeout and runs until it exits: only
-        // the script's own timeout moves the script, with the command, to the background (2.4.5).
+        // A background command's timeout stops it, and so does a Code Mode command's: only the script's own timeout
+        // moves the script, with the command, to the background. Without `codemode_shell_timeout` a Code Mode command
+        // runs until it exits, or until an automation's time limit stops the program (2.4.5, 2.6.4 #69797).
         let stops = background || ctx.codemode;
-        // A direct call's foreground timeout of 0 falls back to the default, so it can't block until the command exits.
-        // It is capped at ten minutes (2.6.4, #70287).
-        let timeout = if stops {
+        let code_mode_timeout = ctx.codemode && ctx.config.codemode_shell_timeout;
+        // A foreground or Code Mode timeout of 0 falls back to the default, so it can't block until the command exits.
+        // A direct one is capped at ten minutes (2.6.4, #70287), a Code Mode one at two hours.
+        let timeout = if code_mode_timeout {
+            input.timeout.filter(|t| *t > 0).unwrap_or(CODEMODE_TIMEOUT_MS).min(CODEMODE_MAX_TIMEOUT_MS)
+        } else if stops {
             input.timeout.unwrap_or(0)
         } else {
             input.timeout.filter(|t| *t > 0).unwrap_or(DEFAULT_TIMEOUT_MS).min(MAX_TIMEOUT_MS)
@@ -824,9 +877,12 @@ impl ShellTool {
             let output = settled_rx.borrow().clone();
             let timeout = Some(final_timeout.load(Ordering::SeqCst));
             return match (ran, output) {
-                (Ok(_), Some(output)) if output.base.timeout == Some(true) => {
-                    Err(timed_out_error(&info.command, timeout.unwrap_or_default(), &output))
-                }
+                (Ok(_), Some(output)) if output.base.timeout == Some(true) => Err(timed_out_error(
+                    &info.command,
+                    timeout.unwrap_or_default(),
+                    &output,
+                    ctx.codemode && ctx.config.codemode_shell_timeout,
+                )),
                 (Ok(_), Some(output)) => Ok(tool_result(output, timeout)),
                 (Err(m), _) => Err(ToolError::with_cause(leaf, ErrorCause::Error(m))),
                 (Ok(_), None) => Err(ToolError::with_cause(leaf, ErrorCause::Error("Command failed".into()))),
@@ -917,7 +973,7 @@ impl ShellTool {
         let timeout = final_timeout.load(Ordering::SeqCst);
         // A Code Mode command its timeout stopped fails the call; the script may catch it.
         if ctx.codemode && output.base.timeout == Some(true) {
-            return Err(timed_out_error(&info.command, timeout, &output));
+            return Err(timed_out_error(&info.command, timeout, &output, ctx.config.codemode_shell_timeout));
         }
         Ok(tool_result(output, Some(timeout)))
     }
@@ -963,6 +1019,32 @@ mod tests {
             "Execute a shell command and return its output. Quote file paths containing spaces or special characters. Prefer dedicated tools over shell commands when possible. When output is large, the full result is saved to a file and a truncated preview is returned. Rely on automatic truncation unless filtering the output is more useful. Commands still running after their timeout move to the background. Background commands return immediately, and you will be notified when they complete. The current session ID is available in the OPENCODE_SESSION_ID environment variable."
         );
         assert!(description(Some("bash")).contains(&format!("Commands run on {} using bash. Quote", os_name())));
+    }
+
+    /// tool-shell.test.ts (2.6.4, #69797): the `timedOut` text, with the maximum named only where
+    /// `codemode_shell_timeout` caps the timeout, and the first line of a long command cut at 80 characters.
+    #[test]
+    fn timed_out_texts() {
+        let output = |text: &str, path: Option<&str>| ShellOutput {
+            base: Output { output: text.into(), ..Default::default() },
+            full_output_path: path.map(String::from),
+            ..Default::default()
+        };
+        let message = |command: &str, timeout: u64, out: &ShellOutput, capped: bool| timed_out_error(command, timeout, out, capped).message;
+        assert_eq!(
+            message("sleep 5", 50, &output("", None), false),
+            "`sleep 5` was stopped at its 0.05-second timeout. If it needs longer, pass a larger timeout.\n\nIt printed nothing."
+        );
+        assert_eq!(
+            message("sleep 5", 200, &output("partial\n", None), true),
+            "`sleep 5` was stopped at its 0.2-second timeout. If it needs longer, pass a larger timeout (max 7200000).\n\nOutput so far:\npartial"
+        );
+        assert_eq!(
+            message("  sleep 9000\necho never", CODEMODE_MAX_TIMEOUT_MS, &output("x", Some("/out/sh_1.log")), true),
+            "`sleep 9000` was stopped at its 7200-second timeout, the maximum.\n\nOutput so far:\nx\n\nFull output: /out/sh_1.log"
+        );
+        let long = "x".repeat(100);
+        assert!(message(&long, 1_000, &output("", None), true).starts_with(&format!("`{}…` was stopped at its 1-second timeout.", "x".repeat(80))));
     }
 
     fn info(pid: Option<u32>) -> oc_schema::message::ShellInfo {
