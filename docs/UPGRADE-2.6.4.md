@@ -1026,3 +1026,58 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   server/test/session-asset.test.ts and the query checks). Side by side: the new `asset264` group is 3 of 3 identical
   against the 2.6.4 binary (first run: `"counts": null`, fixed), and `foundation264` stays 5 of 5. Still left: S20's
   `SessionBlob.stage` in `materializeAttachment` (the asset index doesn't need it).
+- **S10** (done): MCP fixes, the local agent CLI and the provider corpus.   - **MCP:** a tool's `inputSchema` reaches
+  the model in schema order: `type`, `properties`, `required` (all strings),     then the rest as sent (#69692;
+  `tool_check::ordered_schema`), and a saved listing reads back in the same order,     the tool's own keys too (name,
+  title, description, inputSchema, outputSchema, annotations, execution, `_meta`).     `read_mcp_resource` gives the
+  model each text part as `[Resource <uri>]` and its text and each media part as a     `[Resource <uri> (<mime>)]`
+  line beside the file, keeps no content for a text-only resource (so the structured     result is what the model
+  reads), and a `skill://` URI of a server-hosted skill's file is refused with a pointer     to `read` at that path
+  (#69561). Resource reads are retried after transient failures like listings (#71473). A     remote server that
+  answers 404 or 410 after it was connected (a deploy) is restarted, not treated as gone; only a     first start's 404
+  still means gone (#70207). The OAuth issuer check accepts Entra's `{tenantid}` template on a     multi-tenant
+  authority (`<origin>/{tenantid}/...` for a `<origin>/<tenant>/...` authority, nothing else), at     discovery, at a
+  rediscovery after a 401 and when refreshing through a saved discovery. A response to a request     the client gave
+  up on is only logged at debug level and never becomes the next disconnect's cause, and closing a     connection on
+  purpose forgets an earlier transport error (#72293). A request whose caller stops waiting (an     interrupted tool
+  call) now sends `notifications/cancelled` and forgets the request, as the SDK's abort does; it     used to leave the
+  request pending and tell the server nothing. MCP App permission cancels already answered     2.6.4's text;
+  structured `isError` results (S13), SSE (S8), identity re-registration (S9) and the skills flag     (S0) were done
+  by their batches.   - **The local agent CLI:** a spent plan's quota error carries the rejected window as its
+  response body (the     session error's `response.body`, `{status, rateLimitType, resetsAt}`; none for the CLI's own
+  limit text without     a window). Tool descriptions go to the CLI whole: ocd's 2,048-character cut and its "subagent
+  list first"     reordering are gone (#71009). Models are named the way other providers name them ("Claude Opus 5.5"
+  from "Opus     5.5", #70093), carry a family (`claude-opus`, `claude-haiku`, ...; #70842), fall back to a
+  1,000,000-token window     when the CLI reports none (#71151), and only an API-key account is priced. Anthropic's
+  context-cap plugin now caps     the subscription's aliases and resolved IDs. A chat measures its model's window with
+  `get_context_usage` when its     process starts and when it switches models (#71135; logged in, CLI 2.1.257 or
+  later, sent before the prompt and     never holding it for more than a second); a changed window is saved to the
+  catalog and announced, in order, per     config folder. `max_tokens` goes to the CLI for chats and compactions only
+  when the model's config sets     `limit.output` (#71162). `CLAUDE_CODE_AUTO_COMPACT_WINDOW` is kept out of the CLI's
+  environment (S4's leftover).     A turn that ends in an error (a spent plan, a failed request) now settles instead
+  of ending interrupted: in     2.6.4 the turn completes on the failed result before the error part cancels the stream
+  (2.5.1's was cancelled     first, which ocd copied). So the next prompt, with no reply between its two inputs, no
+  longer matches the saved     history: the CLI is stopped and the chat so far is replayed into a fresh CLI session as
+  one message, where ocd     used to continue the same session with only the new input. The account rotation's hold
+  flag, which only existed     for that cancel, is gone.   - **Provider corpus:** the four recordings 2.6.4
+  re-recorded that ocd copies are replaced (Alibaba and Moonshot     image bytes and the GPT-5.5 image tool result
+  with `detail: "auto"`; Anthropic's cache lookback with plain string     tool results, #69902, which only the
+  library's untyped results change: core always types its tool results). The     new Interactions image recordings (4)
+  and Meta's video recording are copied with their media cut to 48 bytes and     replayed request by request
+  (`video_recorded.rs`, which gains `image::start`, 2.6.4's `ai.image.start`). The     async-tools and video-read
+  recordings are library-only and not copied. All other copied recordings still match     2.6.4.   - **Tests (24 new,
+  1 extended):** oc-mcp `oauth.rs` (4, Entra), `client.rs` (3, from upstream's new `client.test.ts`),
+  `resilience.rs` (2: the 404 restart and the resource read retry), the saved order (1); oc-tools     `mcp_resource`
+  (2); oc-core: whole descriptions (1), the output limit hook (2), names, caps and measured windows     (3), a chat
+  measuring its windows (`claude_agent.rs`, 1); oc-ai `video_recorded.rs` (5). Updated: the tool check     and
+  discovery unit tests, the resource read parts test, the quota test (its body), the text turn and rotation     tests
+  (their window reports) and the isolation test (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`); `failures_become_stream_errors`
+  now also checks the settled record and the next prompt's fresh CLI session with both inputs.   - **Workspace
+  suite:** 5,142 passed, 14 ignored and 1 failed: `goal_plugin` timed out under a load of about 11     and passes
+  alone (before the failed-turn fix; after it the oc-core tests were rerun: 1,143 passed and 1 failed,
+  `lmstudio_shares_discovery_requests_across_locations`, which timed out under load and passes alone).   - **Side by
+  side:** the new `mcp264` group is 2 of 2 identical against the 2.6.4 binary. The new `agentcli264`     group
+  (`agentcli264_windows`, `agentcli264_quota_body`) and `claude251_quota` differ only in `session.created`'s
+  version; before the failed-turn fix the quota scenarios differed in the CLI's wire after the failed turn.   - **Left
+  for later:** Persistent-mode reminders and their instruction sync     (`OpenAIPersistentRemindersPlugin`,
+  `openai.persistent-mode`, S3's leftover) did not fit and stay open.
