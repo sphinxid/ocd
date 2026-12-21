@@ -1029,6 +1029,9 @@ pub struct SessionAssets {
     followed: parking_lot::Mutex<HashMap<String, Arc<Follow>>>,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     check_timeout: Duration,
+    /// A second subscription, read only by a list: the bus sends as it commits, so the events committed before a list
+    /// are here even when the listener task hasn't taken them yet.
+    pending: parking_lot::Mutex<tokio::sync::broadcast::Receiver<Event>>,
 }
 
 impl SessionAssets {
@@ -1051,6 +1054,7 @@ impl SessionAssets {
             followed: Default::default(),
             clock,
             check_timeout,
+            pending: parking_lot::Mutex::new(bus.subscribe()),
         });
         let mut events = bus.subscribe();
         let weak: Weak<SessionAssets> = Arc::downgrade(&this);
@@ -1257,6 +1261,7 @@ impl SessionAssets {
     /// catches up.
     async fn sync(&self, session: &str, follow: &Arc<Follow>, state: &mut State) -> anyhow::Result<()> {
         let latest = self.latest(session)?;
+        self.pull(session, follow, latest);
         loop {
             let front = follow.queue.lock().events.front().cloned();
             let Some(event) = front else { break };
@@ -1276,6 +1281,32 @@ impl SessionAssets {
             }
         }
         self.catch_up(session, state, latest).await
+    }
+
+    /// Queues this session's events up to `latest` that the listener task hasn't delivered yet, so a list right after
+    /// a commit handles them one by one instead of indexing the whole session again. An event queued twice is skipped
+    /// by its sequence; one this subscription lagged past is a gap, as before.
+    fn pull(&self, session: &str, follow: &Arc<Follow>, latest: i64) {
+        let mut pending = self.pending.lock();
+        loop {
+            let event = match pending.try_recv() {
+                Ok(event) => event,
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => return,
+            };
+            let Some(durable) = &event.durable else { continue };
+            if durable.aggregate_id != session || !event.kind.starts_with("session.") || durable.seq > latest {
+                continue;
+            }
+            let mut queue = follow.queue.lock();
+            if !queue.events.iter().any(|queued| queued.durable.as_ref().is_some_and(|d| d.seq == durable.seq)) {
+                let at = queue.events.iter().position(|queued| queued.durable.as_ref().is_some_and(|d| d.seq > durable.seq));
+                match at {
+                    Some(at) => queue.events.insert(at, event),
+                    None => queue.events.push_back(event),
+                }
+            }
+        }
     }
 
     /// The rows a session shows now, oldest first: a staged revert hides its message and everything after it.
