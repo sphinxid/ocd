@@ -933,3 +933,45 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   `serves_the_bundled_catalog_and_repairs_a_malformed_row_despite_fresh_metadata`)   pass alone (load-sensitive,
   untouched by this batch). Left: nothing of the REPL; `codemode_wait` (S24) and   `subagent_join` in Code Mode (S19)
   come later.
+- **S18** (done): `subagent_join` core, off unless the flag is on, as in a release build (read per location: the
+  drain's reading is kept for the busy period's settlement, a workspace session or a gone folder reads it off).
+  Persistent shells (#71445): with the flag the shell tool (direct and Code Mode) takes `persistent` (described by
+  `ShellPersistent.wording.marker`) and both descriptions gain the cleanup line before the session-ID line; Code
+  Mode's output keeps `shellID` even with `codemode_shell_timeout`; `persistent: true` implies background and no
+  timeout (also after the before hooks), is refused in automations ("Persistent shells cannot be started inside
+  automations."), and marks the shell metadata, the job metadata and the job's recovery
+  (`JobRecovery::Shell.persistent`, kept by restart reattach); the job list shows `persistent` after `command`; the
+  input repair checks a call against the shell's definition as the location's flags shape it, so `persistent` is no
+  longer dropped as an unknown key; the restart cleanup of a finished Code Mode call leaves persistent shells running
+  unless their worker is dead. Held reports (#71464, #71864): `SubagentReport` moved onto the app; `prepare` is async
+  and, with the flag, a succeeded turn of a reporting child whose subtree still owns work (`blocking`: unacknowledged
+  background jobs other than persistent shells, pending user/synthetic steer or queue prompts in its subtree by
+  `enqueued_seq` via `inbox::list_promotable`, then active non-stopping descendants, read after the inbox) is held: a
+  live job is held (`Jobs::hold`, saving the report cursor as `afterSeq` in its row once), otherwise a held subagent
+  job is started for the child; a held job's run stays open until its notice is acknowledged, it is released or
+  cancelled. Held reports are rechecked when a quiet or teardown cancel settles (`Jobs::on_settled`, after the job's
+  cancel hook), when an inbox row is cancelled (`App::cancel_inbox`, used by the inbox API and `stop_tree`), and when
+  a held session goes idle; a settled held report (and any report under the flag) carries the final completed text of
+  each turn since the cursor (`turn_final_assistants_after`, `subagent_texts`, `NO_TEXT` for a job with none) and
+  never a still-running list. Subagent jobs get a cancel hook (`CancelMode` caller/quiet/teardown): cancelling an idle
+  held child stops its tree and, for a caller's cancel, reports "Subagent cancelled". The `cancel` tool counts a
+  running held job and prompts pending in the child's subtree as busy; the `subagent` tool's description and launch
+  text say a report comes when the child goes idle. Restart: an unclaimed running subagent row whose child has the
+  flag is held (not resumed, not suspended): its report state and job are restored (`Jobs::rehydrate`, keeping the
+  row's notification ID and creation time) and then it is woken (deferred like other restart wakes) if prompts of its
+  own wait, reported if nothing blocks it, or left held; a replayed row with a still-running snapshot drops the list
+  when the child has the flag. `run` (#71445, #71528): this prompt's persistent shells are never waited on, and on
+  exit (settled, failed or cancelled) they are cancelled with `quiet=true`. Without the flag nothing changes: the
+  shell and subagent definitions, reports, the cancel tool and restart recovery are as before. Tests: oc-core
+  `subagent_join` (new: wording, a held multi-turn report released by a quiet cancel, persistent-only work reporting
+  at once, an idle held child cancelled, a grandchild's teardown and a grandchild's cancelled inbox row releasing the
+  hold, narration left out, a direct child's held row with `afterSeq`, the cancel tool on a held child and on a
+  pending grandchild prompt with and without the flag, restart rehydration reporting once with the row's ID and a held
+  child with pending input woken, and a child's real persistent shell: listed and recovered as persistent, the report
+  not waiting for it), `job_table` (persistent marker round trip and listing, unacknowledged and acknowledged, a held
+  job open until acknowledged with its cursor, cancel hook before the settled listeners), `subagent_report` (async
+  prepare); oc-tools shell (definitions with and without the flag) and subagent (wording) units; ocd `run` unit
+  (persistent filter) and e2e (`run` not waiting on a persistent shell and cancelling it quietly). Side by side: new
+  `join264` group, 3 of 3 IDENTICAL against 2.6.4. Left: Code Mode's side of the join (`agent()` children and workers
+  joining owned work, join scripts after a restart, #71470's Code Mode parts) for S19; the `wait` tool's subagent
+  wording (`waitOffered`) for S24.
