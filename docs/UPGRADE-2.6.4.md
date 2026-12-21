@@ -595,3 +595,31 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   groups differ only in other batches' texts). Left: the `wait`   tool's automation steer (S24, opt-in),
   `wake_on_restart` on synthetic notices and subagent depth 2 (S3), refusing   a child in a missing folder (#70244,
   S3); the opencode skill's API pages, which ocd doesn't ship.
+- **S9** (done): gateways and identities, on in every build. Gateway discovery (#70061): a provider config writes
+  with `discovery: {format: "openai" | "openrouter" | "litellm", path?}` lists its gateway's models through the
+  built-in `opencode.provider.discovery` plugin (after `opencode.config.provider`): OpenAI lists paged by `after`,
+  OpenRouter's (names, limits, modalities, tools, reasoning efforts, prices), LiteLLM's model info with a plain-list
+  fallback; `baseURL` plus `/models` or a same-host `path` (the schema refuses one that leaves the host); auth from
+  the   configured key, the active connection or the identity the provider names, with chat's identity headers
+  (#71244), the   configured headers and `tls`. Known IDs are filled from the makers' models.dev entries
+  (`CATALOG_ALIASES`), configured   models win, the list refreshes every 10 minutes and is kept while the gateway is
+  down; a refused key marks its   connection `needs_auth` and drops the list; late lists from a superseded key are
+  ignored. LiteLLM now runs on the   same refresher (`provider_refresh.rs`): a key that can't read model info keeps a
+  hand-written model's capabilities,   a refused key reads "LiteLLM rejected the credential (HTTP n): ..." and drops
+  the models, an identity's sign-out   drops the discovered ones. Kong AI Gateway (#69097, #70099):
+  `opencode.provider.kong` between kilo and litellm, key   (route URL form unless config or `KONG_BASE_URL` names it)
+  and `KONG_API_KEY`; discovery with the key in `apikey`   (bearer for a provider written with its own package),
+  models.dev fill without PDF input or freeform tools, the   request hook moving a saved or configured key from
+  `Authorization` to `apikey`, and Kong's 401/403/400 refusals   rewritten. #71024: a provider whose name is its ID
+  takes the name of the integration with its ID in   `available_providers`. Identities: a provider naming any identity
+  offers only shared sign-ins (none for a command   identity) and keeps old connections (#71246); a missing session
+  model whose provider's identity is signed out asks   to sign in (#69657); ID-token due renewal and "returned no ID
+  token" status, a refresh without one after expiry   rejected; command output capped at 1 MiB, unreadable or past
+  `expires_at` refused; `credential.updated` announced   when a renewal leaves no tokens; MCP servers re-register when
+  their identity's definition changes; Google Vertex,   like Azure, takes the identity's token in place of its default
+  credentials (#70208). #69891's `withKey` needs no   port: ocd has no per-request `apiKey` on the library's request,
+  and core never sets one. Tests: `tests/kong.rs`   (15) and `tests/gateway_discovery.rs` (17) are new;
+  `tests/litellm.rs` gains 6 cases, `tests/identity.rs` 7 (and   two follow 2.6.4), `tests/mcp_identity.rs` 2. Side by
+  side, the new `gateway264` group is 3 of 3 identical.   Not ported: the TLS client-certificate discovery test, the
+  "keeps Azure listed through the identity's sign-in"   cases, and `identity_status` (O1/O6); Bifrost and Portkey
+  (S25) slot into the provider list beside Kong.
