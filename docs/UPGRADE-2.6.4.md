@@ -567,3 +567,31 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   chunked upstream and `content-length: 0` in ocd (from before 2.6.4); `Session.FolderNotFoundError` and its 400 are
   S3's, `blob.remove` 409 S20's, the automation PATCH route S2's, nested worktree plugin shadowing (#71382) S4's,
   `plugin add` replace, service stop wait and the Windows port owner S17's, speech and transcription S7's.
+- **S2** (done): automations follow 2.6.4's `AutomationLifecycle`. A new `automation::lifecycle` module decodes each
+  row into a record (a timer or a watch, active, paused or done) and every change (claim, settle, pause, resume,
+  expire, defer, note, edit) is a pure function written back in one transaction, replacing the run-count compare and
+  swap; a row that doesn't decode is skipped by lists and the scheduler. `Automation.update` is ported: the   `PATCH
+  /api/experimental/automation/{id}` route (no longer a 500; unattended asks, 400 `kind: "automation"`, 404,   403 for
+  automations off or a blocked ask) and the `update` tool (`tools.automation.update`, forbidden inside   automations)
+  keep the id, owning session, run count and omitted fields; `false` removes `expires` or `timeout`,   `state` (`null`
+  resets) replaces the saved state, a changed action or trigger is authorized again and only from the   owning
+  session, an unchanged one keeps its approval (a kept subagent target is validated without an ask), a new   trigger
+  or expiry restarts a finished automation, a paused one stays paused, and a run in progress finishes against   the
+  edited automation. Code and shell actions take `timeout` (migration 77's column; "Timed out after <timeout>";   a
+  code action's covers the program only, a shell action's counts from the run's start and stops the command); the   30
+  s code cap is gone and a prompt action refuses a timeout. Each automation runs in a task of its own (four at a
+  time): a stuck run holds only its automation, Run now refuses "The automation is already running", delete stops
+  the run, the lease heartbeat runs while leading, and a process whose active directories all have automations off
+  never takes the lease. Runs admit their prompt as a synthetic steer in the target session's location (`Automation
+  "<name>"` description, for events   `· server/event: summary`; metadata `source: "automation"` and `trigger`), with
+  no `session.prompt` hook or titling,   and wake the session unless a revert is staged (coalesce and restart rewake
+  too); a closed Code Mode worker takes   none. An automatic pause sends the owning session `Automation "<name>"
+  (<id>) paused: <reason>`. Event prompts   quote the event as a fenced `json` block; an update moves an open watch's
+  expiry without reopening it, a trigger   update reopens it with no cursor and records an interrupted action
+  (`skipped`, "Interrupted by trigger update").   The tool view gains `sessionID` and `timeout` (text `timeout …`,
+  `created by …`), the list tool's description and   `/automation` mention `update`, compaction keeps automation tasks
+  with the user messages, and automations follow   their folder into the project a resolved worktree joins. New
+  side-by-side group `automation264` (3 of 3 identical against 2.6.4; the older `automation` and   `automation246`
+  groups differ only in other batches' texts). Left: the `wait`   tool's automation steer (S24, opt-in),
+  `wake_on_restart` on synthetic notices and subagent depth 2 (S3), refusing   a child in a missing folder (#70244,
+  S3); the opencode skill's API pages, which ocd doesn't ship.
