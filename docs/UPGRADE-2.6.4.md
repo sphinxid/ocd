@@ -1157,3 +1157,41 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   unfocused success and failure the same, but for 2.6.4's moment of `idle` before the result, which   ocd shows only
   when a frame falls between the events (docs/PARITY.md). Left: Find's navigation-message "away"   state at the very
   bottom (an older Find gap, no batch).
+- **S29** (done): OpenAI Persistent mode's session side (#70452, #70814, #70824), the follow-up for what S3 and S8
+  left   (no row in the plan table), and the Kimi prompt (#70123). Persistent mode is on, as in 2.6.4, whenever a
+  session   runs provider `openai` on variant `persistent` (S8's variant of `gpt-6.3-astra`, effort off).   -
+  **Instruction (#70814):**     - The OpenAI plugin's sync keeps the session's `openai.persistent-mode` instruction
+  entry in step: the       `<persistent_mode>` text while the session's model (else its agent's, the default agent
+  when it names none) is       Persistent, removed otherwise. Turning it off reaches the model as the "no longer
+  applies" update.     - It runs as a prompt is prepared (a new `Sessions` prompt hook the engine installs, after the
+  duplicate-ID       reconcile and before a staged revert commits, so every prompt path syncs and the first step sees
+  it) and on each       `session.model.selected` / `session.agent.selected` (a bus subscription, so a switch mid-turn
+  applies from the       next step).     - The entry reads and writes moved from the backend's store to
+  `oc_core::instruction_entry`.   - **Reminders (#70824):**     - New built-in plugin
+  `opencode.provider.openai.persistent-reminders` between `opencode.provider.openai` and
+  `opencode.provider.openai-context-caps`.     - Its step hook runs after the goal plugin's. Before each step of a
+  root session with the entry, it records a       24-hour deadline (renewed after 12 hours) and the time (at most once
+  a second) as hidden synthetic messages with       `openai.persistent-reminder` state `{clock, budget: {deadline,
+  renewed}}`.     - The state is read back from history, so a compacted window gets the whole budget and time again
+  and the       deadline carries on. Turned off, the model is told once "The previous reasoning budget and deadline no
+  longer       apply."     - Its `context`, `compaction` and `generate` hooks send those messages as system
+  (developer) text.   - **#70452's session parts:** a title never uses the `persistent` variant, and an OpenAI switch
+  to or from it is a     `disabled` effort update.   - **Kimi prompt (#70123, added to this batch by the lead):**
+  `opencode.prompt.kimi` is back after     `opencode.prompt.meta` (with the reminders plugin, two more built-ins and
+  `POST_START` two higher). It appends 2.6.4's short delegation note (`kimi.txt`) when the catalog family starts with
+  `kimi`, or, with no family, when "<id> <name>" contains `kimi`. The prompt plugins now see the model's family and
+  name (`ModelIdentity.family`; the context usage breakdown passes them too).   - **Tests:**     - New oc-core
+  `openai_persistent`: provider-openai.test.ts's four Persistent tests (a fixed clock instead of       `TestClock`), a
+  subagent getting no reminders, and session-runner-message.test.ts's effort update; unit tests       for the time
+  format and the state's decoding.     - New oc-backend `openai_persistent`: on and off end to end against a Responses
+  mock.     - optimize.test.ts's Kimi cases (by family, by id or name, kimiko and k3 ids left out) in oc-core's prompt
+  unit       tests, and Kimi in the Code Mode parallel-line test.     - Built-in counts updated in oc-backend
+  `plugins` and oc-core `openai_sign_in`.     - Not ported: the randomized prompt-cache tear harness's reminder checks
+  (`instructions/cache/`).   - **Side by side:** the new `persistent264` group is 1 of 1 IDENTICAL against the 2.6.4
+  binary (clock and deadline     times masked). It covers the requests with the variant on and then off, the
+  instruction entries, the session's     messages and the events (the reminders' `session.synthetic` left out, as
+  their state carries the clock). The new     `kimi264` group is 1 of 1 IDENTICAL: which of six configured models get
+  Kimi's note, and where it sits.   - **Suite:** full fenced workspace suite on the rebased branch: 5222 passed, 0
+  failed, 14 ignored (336 binaries).   - **Counts:** S29 adds two pre plugins: 116 built-ins and `POST_START` 94 on
+  main without S25 (oc-backend `plugins`     115, oc-core `openai_sign_in` 116). S25 adds two as well, so with both:
+  118 built-ins, `POST_START` 96, and 117 and     118 in those tests; whichever lands second recounts.
