@@ -5,7 +5,7 @@ It has the same CLI, TUI, HTTP API, config files and data folders, and it starts
 
 - **Drop-in:** it reads your `opencode.json`, `.opencode/`, `~/.config/opencode`, sessions, credentials, plugins
   and `OPENCODE_*` variables. Only the program is renamed: the binary is `ocd` and the logo reads `opencode-d`.
-- **Up to date:** it tracks opencode **2.5.1** (tag `v2.5.1`, commit `d98c6c1`) and is compared against it side by
+- **Up to date:** it tracks opencode **2.6.4** (tag `v2.6.4`, commit `a448ad5`) and is compared against it side by
   side ([how](docs/COMPATIBILITY.md#how-it-is-compared)).
 - **One self-contained binary:** TUI, server and web UI. It upgrades itself from its own releases with `ocd upgrade`.
 
@@ -65,12 +65,12 @@ isolated folders; medians of 9 runs (5 server starts), measured 2026-12-20:
 
 | Status | Areas |
 |---|---|
-| ✅ **Same as upstream** | Sessions and history, the agent loop, permissions, built-in tools, Code Mode, agents/commands/skills, config and policies, all chat providers and sign-in methods (API keys, OAuth, ChatGPT, GitHub Copilot (Auto tiers included), the Google AI Ultra plan, Azure, AWS and Google cloud credentials, the Claude Agent provider), MCP servers, server plugins and AI SDK packages, the editor integration (ACP), the full TUI (Markdown math and Mermaid diagrams included) and `ocd mini`, web UI, HTTP API (212 endpoints, context usage and video jobs included), `/goal`, session warming, background compaction, background service, push notifications for the mobile apps, git and worktrees, Mercurial, the desktop browser attachment, `--wizard`, v1 history import, and the opt-in features of 2.4.3, 2.4.5, 2.4.6 and 2.5.1 (full Code Mode with resume after a restart, the Code Mode REPL, Code Mode agents, artifacts, home memory, MCP skills, MCP Apps, environment secrets, identities, LiteLLM and others) |
+| ✅ **Same as upstream** | Sessions and history, the agent loop, permissions, built-in tools, Code Mode, agents/commands/skills, config and policies, all chat providers and sign-in methods (API keys, OAuth, ChatGPT, GitHub Copilot (Auto tiers included), the Google AI Ultra plan, Azure, AWS and Google cloud credentials, the Claude Agent provider, identities), gateways (LiteLLM, Kong and model discovery), speech and transcription, MCP servers (MCP skills included), server plugins and AI SDK packages, the editor integration (ACP), the full TUI (Markdown math and Mermaid diagrams included) and `ocd mini`, web UI (2.6's Rune Web), HTTP API (217 endpoints, context usage and video jobs included), `/goal`, session warming, background compaction, background service, push notifications for the mobile apps, git and worktrees, Mercurial, the desktop browser attachment, `--wizard`, v1 history import, and the opt-in features of 2.4.3 to 2.6.4 (full Code Mode with resume after a restart, the Code Mode REPL, Code Mode agents and `wait`, subagent join, artifacts, home memory, MCP Apps, environment secrets, idle compaction, Portkey, Bifrost and others) |
 | 🟡 **Small differences** | Plugins run in a Bun helper that is downloaded on first use; a few error texts; code-block colours in `ocd mini`; Code Mode scripts resume after a restart by replay rather than from a snapshot, so a few more are reported interrupted |
-| ⛔ **Not yet** | TUI plugins, speech models, machines beyond HTTP and WebSocket (iroh, peer links), the TUI's inline images and video (`rich_media`), a few other experimental features |
+| ⛔ **Not yet** | TUI plugins, the voice endpoints, machines beyond HTTP and WebSocket (iroh, peer links), the TUI's inline images and video (`rich_media`), a few other experimental features |
 | ✨ **Different on purpose** | A working status line in the TUI, `ocd upgrade` from ocd's own releases, `ocd --version` shows ocd's own version |
 
-476 of 502 side-by-side scenarios produce identical output against opencode 2.5.1; the others differ by the renames,
+569 of 596 side-by-side scenarios produce identical output against opencode 2.6.4; the others differ by the renames,
 timing, event order, event numbering after a planned restart, a Code Mode `llm()` call that is never awaited, the
 order of equal fuzzy search matches and the random push notification key. Details: **[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)**.
 
@@ -82,7 +82,7 @@ upstream runs on Linux x86_64.
 ```sh
 git clone https://github.com/sphinxid/ocd.git && cd ocd
 cargo build --release -p ocd          # needs Rust 1.88+ and a C compiler
-./target/release/ocd --version        # ocd v0.5.8+1a2b3c4 (opencode 2.5.1)
+./target/release/ocd --version        # ocd v0.5.8+1a2b3c4 (opencode 2.6.4)
 ```
 
 Web UI, version stamping, tests and releases: **[docs/BUILDING.md](docs/BUILDING.md)**.

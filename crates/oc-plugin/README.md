@@ -570,9 +570,7 @@ BUN=/path/to/bun-1.4.4 scripts/build-plugin-host.sh /path/to/opencode-checkout
 
 The checkout must be at the pinned upstream commit (`UPSTREAM_COMMIT` in `.github/workflows/release.yml`), with
 `bun install` run at its root (the committed bundle was built that way with Bun 1.4.4, the version the sidecar runs
-on). The committed bundle is built from the `v2.6.4` tag (`a448ad5`), ahead of the release workflows' pin, which
-moves to it with the 2.6.4 release batch; until then the script's pin check refuses that checkout, and
-`bun host/build.ts <checkout> host/dist` builds the same bytes. `host/build.ts` bundles `host/src/main.ts` with
+on). The committed bundle is built from the `v2.6.4` tag (`a448ad5`), the release workflows' pin. `host/build.ts` bundles `host/src/main.ts` with
 `Bun.build` into `host/dist/host.js` (about 2.7 MiB):
 
 - target bun, ESM, minified;

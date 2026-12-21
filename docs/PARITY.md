@@ -1,13 +1,12 @@
 # Differential parity: upstream opencode v2 vs ocd
 
-Upstream reference for the groups of the 2.6.4 catch-up (since 2026-12-20; `foundation264`, `tools264`, `language264`, `codemode264`, `catalog264`, `web264`, `ai264`, `server264`, `automation264`, `gateway264`, `session264`, `project264`, `fcm264`, `media264`, `optin264`, `cli264`, `speech264`, `repl264`, `join264`, `wait264`, `asset264`, `mcp264`, `agentcli264`, `cmjoin264`, `gatewayopt264`, `persistent264` and `kimi264` so far): the official
-opencode 2.6.4 release binary for Linux x64 (tag `v2.6.4`, commit `a448ad5`), against the same port. Every other group
-keeps the 2.5.1 reference below until that catch-up's release batch.
-
-Upstream reference: since the 2.5.1 catch-up (2026-12-16), the official opencode 2.5.1 release binary for Linux x64
-(tag `v2.5.1`, commit `d98c6c1`, checksum-verified; reports `2.5.1`, channel `latest`, and serves its web UI). Port:
-`target/debug/ocd`, or for the release batch's run `target/release/ocd` (workspace version 2.5.1 since that batch,
-channel `latest`, with the 2.5.1 release's web UI embedded). From 2026-12-10
+Upstream reference: since the 2.6.4 catch-up's release batch (2026-12-21), for every group, the official opencode
+2.6.4 release binary for Linux x64 (tag `v2.6.4`, commit `a448ad5`, checksum-verified; reports `2.6.4`, channel
+`latest`, and serves its web UI, Rune Web). Port: `target/debug/ocd`, or for the release batch's run
+`target/release/ocd` (workspace version 2.6.4 since that batch, channel `latest`, with the 2.6.4 release's web UI
+embedded). The 2.6.4 catch-up's own groups (`foundation264` to `kimi264`) used that binary from their first run
+(2026-12-20). From 2026-12-16 to 2026-12-21 every other group ran against the official 2.5.1 release binary (tag
+`v2.5.1`, commit `d98c6c1`), with ocd reporting 2.5.1. From 2026-12-10
 to 2026-12-15 the reference was the official 2.4.6 release binary (tag `v2.4.6`, commit `9f37636`). From 2026-12-06
 to 2026-12-09 the reference was the official 2.4.5 release binary (tag `v2.4.5`, commit `891bb1b`); from 2026-12-01
 to 2026-12-05 the official 2.4.3 release binary (tag `v2.4.3`, commit `4e517ca`).
@@ -90,7 +89,7 @@ upgrade while this is the first unused turn). The mock records every upgrade (he
 - epoch-millisecond numbers (any key), ISO timestamps, `duration`/`elapsed`-style keys, `pid` (and the number of a
   backgrounded shell result's `PID:` line);
 - session `slug`s;
-- the build version (`0.0.0-v2-…` or `0.0.0-detached-…` upstream, and every version the port has reported, `2.0.26` to `2.5.1`) wherever it appears,
+- the build version (`0.0.0-v2-…` or `0.0.0-detached-…` upstream, and every version the port has reported, `2.0.26` to `2.6.4`) wherever it appears,
   the channel in the User-Agent and in the report skill's diagnostics (`v2`/`detached` vs `latest`);
 - the per-run project/state/server paths and URL (identical between runs; masked for readability);
 - pagination cursors are base64url-decoded and normalized instead of masked;
@@ -134,7 +133,7 @@ are also 2.4.5's. The replay corpora above stay as recorded (2.2.2, 2.3.0, 2.3.1
 to theirs, and the records whose result a later version changed are in the skip lists, most of them naming the
 2.4.5 recording that holds the new result.
 
-## Scenarios (502)
+## Scenarios (596)
 
 | group | scenarios |
 |---|---|
@@ -266,6 +265,59 @@ to theirs, and the records whose result a later version changed are in the skip 
 | kimi264 | 2.6.4's Kimi prompt (`opencode.prompt.kimi`, #70123), against the 2.6.4 binary (`scripts/parity/kimi264.py`): `kimi264_prompt`, one prompt on each of six configured models: Kimi's note appended (once, after the base prompt and before the identity) for a `kimi` id without a family, a `kimi-pro` family whatever the id, and a model named "Kimi Latest"; not for a `qwen` family whose id says kimi, nor an id and name without it. Only the note and what surrounds it are recorded |
 
 ## Results
+
+**Run after the 2.6.4 catch-up (batch S28, 2026-12-21):** all 596 scenarios against the official 2.6.4 binary
+(`a448ad5`), the reference for every group from now on: **569 of 596 identical**. The run was two parallel shards
+next to the workspace test suite, with ocd built by `cargo build --release` and the 2.6.4 release's web UI embedded
+(`experimental.all_flags` and `OPENCODE_FLAGS=all` with `machines` forced off; no scenario registers a phone with a
+real relay): 543 identical. The differences it found that ocd had to follow are fixed; with the fixes every
+difference was rerun alone, first with a debug build (and again on a quiet machine), then with a new release build,
+whose results are the total. The 190 identical scenarios that record a failed tool call or `skill.updated` were rerun
+with the debug build too, and all stayed identical except `video_tool_generate` (a nested call's extra progress
+event, timing: identical with the release build). Fixed:
+- a failed tool call is stored with the failure's own message, the tool's (with any `<tool-repair>` note), and only
+  its type comes from the cause: 2.6.4's step bounds `error.message` (#69535), so a session shows "Unable to fetch
+  <url>" rather than "URL must not include credentials" and "Unable to load skill <id>" for an MCP skill that fails
+  to load (`tools22_webfetch_redirects`, `tools227_webfetch`, `optmcp245_skills`, `optmcp245_skills_tampered`), and a
+  refused or failed top-level call to a Code Mode tool keeps its note (`a246_tools_directory`,
+  `a246_publish_permission_rules`). On a machine, too, the session shows "Unable to execute command: …" or "Unable to
+  read …", with the machine's reason only in the cause;
+- no `skill.updated` when an MCP server connects after boot without changing the listed skills: the skill State's
+  baseline is recorded after the boot burst like the other domains' (`wire22_mcp_malformed_tools`,
+  `tools22_repair_direct_mcp`, `tools22_repair_codemode_mcp`, `session225_mcp_framing`,
+  `session225_codemode_fetch_allowed`, `session225_codemode_fetch_denied`, `automation_checks`,
+  `mcp227_slow_server_misses_the_first_step`, `codemode230_search`, `codemode231_crossing`,
+  `mcpopt231_automation_event_fires`, `mcp241_list_mcp_events`);
+- the plugin helper's AI SDK route hands an `http` hook its request without `content-length`, as 2.6.4's
+  `HttpClientRequest.toWeb` does (`plugin_aisdk_hooks`);
+- the harness: `config251_pairing` masks the code in 2.6's `/#pair=<code>` redirect, and `litellm251_flag_off` the
+  random state, challenge and callback port of the sign-in 2.6.4 starts with no flag to turn LiteLLM off.
+
+`cli_run`, `cli_inventory`, `stop_shell_keeps_output`, `hg_nested` and `wait264_subagent` differed only in a loaded
+run.
+`catalog251_fetch_and_cache` is identical but checks less than against 2.5.1: 2.6.4 and ocd request the catalog with
+`speech` among the types, which that group's mock doesn't serve, and cache `models-dev:v9` (`catalog264` checks
+that row). Left, 27:
+- a foreground job's `experimental.job.updated` arriving before the step's `session.usage.updated` (2.6.4, like 2.5.1,
+  publishes it after resuming the call): the shell scenarios `loop_shell_tool`, `tools227_shell`,
+  `tools22_repair_builtin`, `session225_tool_misses`, `session241_tool_repair`, `stop_long_run_compaction`, and with
+  full Code Mode `fcm231_tools`, `fcm231_env_flag`, `fcm231_all_flags`, `fcm245_bun`, `session241_structured_order`,
+  `fcm246_handoff_refuses_scripts` and `fcm246_cancel_foreground_script`;
+- a planned restart: `seq` numbers one lower in ocd from the restart on (2.6.4 writes one more durable event while the
+  old service shuts down) in `fcm246_restart_foreground_script`, `resume246_foreground_script`, `resume246_repl_cell`
+  and `resume246_refused_live_body`;
+- the completion order of parallel tool results (`media246_read_audio_video_openai_compatible`,
+  `media246_read_media_generate_content`: every read gives the same result; `loop_tool_error`: 2.6.4 settles the call
+  to a tool that doesn't exist before the read beside it, ocd after it, with the same results);
+- `cma245_script_end` (an `llm()` call the script returns before awaiting: 2.6.4 sends it and aborts it, ocd never
+  sends it);
+- timing: `stop_retry_exhausted` (upstream's extra ephemeral `project.updated`), `run227_archived` (2.6.4 leaves out
+  the first run's `> build · m1` line in some runs; identical in the quiet debug-build rerun), and
+  `fcm246_restart_background_script` (the release build of the next service posts the interrupted script's notice
+  and starts the turn before the harness's event stream connects, as in the 2.5.1 run; identical with a debug build);
+- `readonly_fs` (two directories with the same fuzzy score);
+- `cli_help` (the renames, `upgrade`'s own help and `--version`);
+- `push243_devices` (each server's push key is random).
 
 **Run after the 2.5.1 catch-up (batch S19; release build, 2026-12-19):** all 502 scenarios against the official 2.5.1
 binary, ocd built with `cargo build --release` and the 2.5.1 release's web UI embedded (`experimental.all_flags` and

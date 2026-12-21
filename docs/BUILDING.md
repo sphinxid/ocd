@@ -47,9 +47,9 @@ The build works out its version from the git tags, the same way the release work
 
 | Checkout | `ocd --version` |
 |---|---|
-| Exactly at tag `v0.5.8` | `ocd v0.5.8+<commit> (opencode 2.5.1)`, the same as that release's binary |
-| Three commits after `v0.5.8` | `ocd v0.5.8+3.<commit> (opencode 2.5.1)` |
-| No `v*` tag | `ocd v20261121.124153+<commit> (opencode 2.5.1)`: the build time in UTC |
+| Exactly at tag `v0.5.8` | `ocd v0.5.8+<commit> (opencode 2.6.4)`, the same as that release's binary |
+| Three commits after `v0.5.8` | `ocd v0.5.8+3.<commit> (opencode 2.6.4)` |
+| No `v*` tag | `ocd v20261121.124153+<commit> (opencode 2.6.4)`: the build time in UTC |
 | Not a git checkout | The build time and a random hash |
 
 - **Fetch tags first:** run `git fetch --tags` so the latest tag is there.
@@ -60,7 +60,7 @@ The build works out its version from the git tags, the same way the release work
 
 ## Include the web UI
 
-The web UI is upstream's web app, about 24 MB, so it isn't committed. Without it, `ocd serve` answers 404 for web
+The web UI is upstream's web app, about 20 MB, so it isn't committed. Without it, `ocd serve` answers 404 for web
 pages, the same as an upstream build made with `--skip-web-ui`. The TUI and CLI don't need it.
 
 To include it, build it from the pinned upstream checkout (see [Upstream pin](#upstream-pin)), then rebuild ocd. The archive is
@@ -114,7 +114,7 @@ Some tests need the upstream checkout, the upstream binary or Bun 1.4.4. They fi
 by `OCD_SCRATCH`, and are skipped when it isn't set:
 
 ```
-$OCD_SCRATCH/src/opencode-2.5.1                   upstream checkout at the pin (`bun install` done)
+$OCD_SCRATCH/src/opencode-2.6.4                   upstream checkout at the pin (`bun install` done)
 $OCD_SCRATCH/up-dist/cli-linux-x64/bin/opencode   upstream binary built from that checkout
 $OCD_SCRATCH/bun144/bun-linux-x64/bun             Bun 1.4.4
 ```
