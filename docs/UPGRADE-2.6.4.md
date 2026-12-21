@@ -862,3 +862,32 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   for its tracked sessions (#71402); `stats` was already done by S4. Side by side: new `cli264` group (Go-active,
   extended Go-access and empty-balance errors). Not ported: the dialog's tight mode when even a raised dialog
   doesn't fit, and the spinner beside "Loading models…" (static text).
+- **S7** (done): speech and transcription. **Routes:** `POST /api/experimental/generate/speech` (was 500) streams the
+  audio as the provider makes it with the format's media type (`audio/mpeg` for mp3 or unset, `audio/wav`,
+  `audio/pcm`, `audio/ogg` for opus, `audio/aac`, `audio/flac`, else `application/octet-stream`) and   `cache-control:
+  no-store`; core reads the first chunk before answering, so a refusal is a 502 before any audio, and   sends the
+  app's `User-Agent`. `POST /api/experimental/generate/transcription` (was 500) answers `{data: result}`   (`text`,
+  `language`, `duration`, `segments`/`words` only when `timestamps` asked, `cost`, `tokens`, `native`), after
+  2.6.4's checks (empty audio, a non-audio type, empty images); a listed transcription model with a non-transcription
+  package and an audio-capable chat model transcribe through the language model (the verbatim prompt, language,
+  `<transcription-context>`, images between context and audio only on image models, the audio between
+  `<audio-starts>`/`<audio-ends>` with the reminder, a dedicated ASR model getting only the audio, Gemini and
+  Interactions safety filters off, `x-opencode-session`, a content-filtered finish failing with its raw reason);
+  timestamps on chat models, images on dedicated ones and a chat model without audio are refused before any request.
+  The resolver maps `@opencode/ai/protocols/openai-transcription` to the OpenAI-compatible transcriptions entrypoint
+  and refuses any other protocol package (UnsupportedModel). The one-shot retry resubmits only an attempt that made
+  one request. The plugin context's `experimental.generate.transcription` runs in process with `Generate.*` tags.
+  **Library (`oc-ai`):** `speech` (stream/generate) with the OpenAI (OpenAI-compatible, OpenCode), Google (Vertex),
+  xAI, ElevenLabs, Cartesia and Deepgram protocols; `transcription` (generate, stream, and a queued route's start,
+  status, result and cancel) with OpenAI (OpenAI-compatible, OpenCode), Google (Vertex), Deepgram, AssemblyAI and
+  ElevenLabs; streamed media execution and framing in `route::media`; `media_type_extension`. Left by S6 and done
+  here: Gemini media usage (#70200: tool-use prompt tokens, thoughts in the output, modality meters), AssemblyAI's
+  unknown start status read as a running job (#70194), and a prepared upload's body query and `http.query` (#70187).
+  ElevenLabs, Cartesia, Deepgram speech and AssemblyAI are library factories only (no package entrypoint), as
+  upstream. **Tests:** upstream's ten recorded speech and transcription suites replayed (`oc-ai` `audio_recorded`,
+  fixtures with audio cut to 48 bytes), `speech.test.ts`, `transcription.test.ts` and `xai-speech.test.ts`
+  (`audio_protocols`, 35 tests), core's speech and transcription cases from `generate.test.ts` (`oc-core`
+  `audio_generation_2_6_4`, 16 tests, with inline retry; the queued transcription retry tests need a resolver no
+  catalog package reaches and are covered by the request counter), and the routes and plugin call   (`oc-backend`
+  `audio_routes`). Side by side: the new `speech264` group is 3 of 3 identical against 2.6.4. Voice   (live/realtime)
+  stays 500 by decision. Full fenced suite on the branch: 5075 passed, 0 failed, 14 ignored.
