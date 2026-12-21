@@ -380,6 +380,18 @@ fn job_of<'a>(model: &'a ImageModel, operation: &str) -> Result<&'a dyn ImageJob
     })
 }
 
+/// `Image.start`: submit a queued generation and return the provider's job ID at once. Never retried; an inline
+/// route has no job to start.
+pub async fn start(client: &reqwest::Client, request: ImageRequest) -> Result<String, AIError> {
+    let job = job_of(&request.model, "image.start")?;
+    let route = request.model.route.clone();
+    media::reject_unsupported(&route.protocol.identity().id, &route.provider, &present(&request, route.protocol.unsupported()))?;
+    let resolved = resolve(&request);
+    let body = route.protocol.body(&resolved)?;
+    let response = media::submit(client, &route.endpoint, route.auth.as_ref(), resolved.http.as_ref(), &resolved, &body).await?;
+    job.decode_start(&response).map(|(token, _)| token)
+}
+
 /// `Image.status`: one status read for a job ID.
 pub async fn status(client: &reqwest::Client, model: &ImageModel, id: &str) -> Result<VideoStatus, AIError> {
     let job = job_of(model, "image.status")?;

@@ -178,21 +178,6 @@ pub fn original(name: &str, tools: &[Value]) -> Option<String> {
     tools.iter().find(|t| format!("{PREFIX}{}", short(tool_name(t))) == name).map(|t| tool_name(t).to_string())
 }
 
-/// Claude Code cuts each MCP tool description at this many characters.
-const DESCRIPTION_LIMIT: usize = 2048;
-
-/// `ToolNames.description(tool)`.
-pub fn description(tool: &Value) -> String {
-    let text = tool.get("description").and_then(Value::as_str).unwrap_or_default();
-    if tool_name(tool) != "subagent" || js::utf16_len(text) <= DESCRIPTION_LIMIT {
-        return js::utf16_prefix(text, DESCRIPTION_LIMIT);
-    }
-    // The subagent list comes last in a long description, so move it first to keep it after the cut.
-    let Some(agents) = js::utf16_index_of(text, "Available subagents:") else { return js::utf16_prefix(text, DESCRIPTION_LIMIT) };
-    let moved = format!("{}\n\n{}", js::utf16_suffix(text, agents), js::utf16_prefix(text, agents));
-    js::utf16_prefix(&moved, DESCRIPTION_LIMIT)
-}
-
 /// The MCP `tools/list` entries for the offered tools (`ToolServer.make`).
 pub fn definitions(tools: &[Value]) -> Vec<Value> {
     tools
@@ -200,7 +185,10 @@ pub fn definitions(tools: &[Value]) -> Vec<Value> {
         .map(|tool| {
             let mut o = Map::new();
             o.insert("name".into(), json!(short(tool_name(tool))));
-            o.insert("description".into(), json!(description(tool)));
+            // Sent whole: 2.6.4 no longer cuts it at 2,048 characters or moves the subagent list first (#71009).
+            if let Some(description) = tool.get("description").and_then(Value::as_str) {
+                o.insert("description".into(), json!(description));
+            }
             if let Some(schema) = tool.get("inputSchema") {
                 o.insert("inputSchema".into(), schema.clone());
             }
@@ -356,17 +344,14 @@ mod tests {
         assert_eq!(short("mcp.example/search"), format!("mcp_example_search_{}", &hex::encode(Sha256::digest(b"mcp.example/search"))[..10]));
     }
 
+    /// 2.6.4 (#71009): a long description is sent whole, the subagent list where it was.
     #[test]
-    fn long_subagent_descriptions_keep_the_agent_list() {
-        let description = description(&json!({
-            "type": "function",
-            "name": "subagent",
-            "inputSchema": {},
-            "description": "Long instructions. ".repeat(200) + "\n\nAvailable subagents:\n- explore: Explore the repository.\n- general: General tasks.",
-        }));
-        assert!(description.len() <= 2048);
-        assert!(description.starts_with("Available subagents:"));
-        assert!(description.contains("- general:"));
+    fn long_descriptions_are_sent_whole() {
+        let text = "Long instructions. ".repeat(200) + "\n\nAvailable subagents:\n- explore: Explore the repository.\n- general: General tasks.";
+        let listed = definitions(&[json!({ "type": "function", "name": "subagent", "inputSchema": {}, "description": text })]);
+        assert_eq!(listed[0]["description"], json!(text));
+        let bare = definitions(&[json!({ "type": "function", "name": "subagent", "inputSchema": {} })]);
+        assert!(bare[0].get("description").is_none());
     }
 
     #[test]

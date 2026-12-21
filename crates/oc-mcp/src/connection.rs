@@ -324,6 +324,13 @@ async fn handshake(
         if matches!(error, McpError::Aborted(_)) {
             return;
         }
+        // A late reply to a request that was already cancelled or timed out isn't a transport failure (#72293).
+        if let McpError::Other(message) = error
+            && message.starts_with("Received a response for an unknown message ID:")
+        {
+            tracing::debug!(server = %name, "unmatched MCP response");
+            return;
+        }
         let described = error.describe();
         *last_error.lock() = Some(described.clone());
         tracing::warn!(server = %name, error = %described, "mcp transport error");
@@ -705,7 +712,7 @@ impl Connection {
         self.list_value(what, run).await
     }
 
-    /// Listing is read-only, so a transient failure is safe to retry.
+    /// Catalog listings and resource reads are safe to retry after transient failures.
     pub(crate) async fn list_value<T, F, Fut>(&self, what: &str, run: F) -> Result<T, McpError>
     where
         F: Fn() -> Fut,
@@ -793,7 +800,17 @@ impl Connection {
         if !self.client.has_resources() {
             return Ok(None);
         }
-        self.request("read MCP resource", "resources/read", json!({"uri": uri}), false, elicitation).await.map(Some)
+        // Resource reads are read-only, so a transient failure is retried as a listing is (2.6.4 #71473).
+        let what = "read MCP resource";
+        let options = RequestOptions { timeout: Some(self.execution), elicitation, ..Default::default() };
+        let params = json!({"uri": uri});
+        let result = retrying(&self.server, what, None, || self.client.request("resources/read", Some(params.clone()), &options))
+            .await
+            .map_err(|e| self.failure(e));
+        if let Err(error) = &result {
+            tracing::warn!(server = %self.server, error = %error, "failed to {what}");
+        }
+        result.map(Some)
     }
 
     /// `prompts/get` with `arguments: args ?? {}`.
@@ -945,6 +962,11 @@ impl Connection {
             *closed = true;
         }
         self.client.clear_on_error();
+        // On disconnect the client detaches the transport, then calls on_close before failing pending requests.
+        // Their errors still need the cause, so clear it only when we initiate shutdown (2.6.4 #72293).
+        if self.client.is_attached() {
+            *self.last_error.lock() = None;
+        }
         if let Some(events) = &self.events {
             events.stop();
         }

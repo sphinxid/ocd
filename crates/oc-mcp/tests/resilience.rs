@@ -635,6 +635,7 @@ impl Legacy {
             }
             "resources/list" => json!({"resources": [{"name": "readme", "uri": "file:///readme"}]}),
             "resources/templates/list" => json!({"resourceTemplates": []}),
+            "resources/read" => json!({"contents": [{"uri": "file:///readme", "mimeType": "text/plain", "text": "Read me."}]}),
             "prompts/list" => json!({"prompts": [{"name": "greet"}]}),
             _ => return reply(200, json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "Method not found"}}), None),
         };
@@ -720,6 +721,67 @@ async fn recovers_a_private_pooled_connection_after_session_expiry() {
     assert!(!place.echo().await.unwrap().is_error);
     assert_eq!(place.status(), Status::Connected);
     assert!(!place.manager.tools().is_empty());
+    place.manager.shutdown().await;
+}
+
+// resilience.test.ts "treats a 404 as gone on a first start, but not while a connected server restarts" (2.6.4,
+// #70207)
+#[tokio::test]
+async fn treats_a_404_as_gone_on_a_first_start_but_not_while_a_connected_server_restarts() {
+    let server = Legacy::serve().await;
+    let refusing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flag = refusing.clone();
+    server.intercept(move |_, _, _| flag.load(Ordering::SeqCst).then(|| Box::pin(async { empty(404) }) as Reply));
+    let dir = tempfile::tempdir().unwrap();
+    let place = Place::one(Options::new(dir.path()), server.config(None, Some(Protocol::Legacy), false)).await;
+    assert!(failed(&place.settled().await));
+    let initializations = server.initializations();
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    place.echo().await.unwrap_err();
+    assert_eq!(server.initializations(), initializations);
+    place.manager.shutdown().await;
+    refusing.store(false, Ordering::SeqCst);
+
+    // A deploy: the new instance doesn't know the old session, and answers 404 until it's up.
+    let running = Legacy::serve().await;
+    let dir = tempfile::tempdir().unwrap();
+    let deployed = Place::one(Options::new(dir.path()), running.config(None, Some(Protocol::Legacy), false)).await;
+    assert_eq!(deployed.settled().await, Status::Connected);
+    until("the prompts listing", || !deployed.manager.prompts().is_empty()).await;
+    let tools = deployed.tools();
+    assert!(!tools.is_empty());
+    running.restart();
+    let starting = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flag = starting.clone();
+    running.intercept(move |_, _, _| flag.load(Ordering::SeqCst).then(|| Box::pin(async { empty(404) }) as Reply));
+    deployed.echo().await.unwrap_err();
+    assert!(failed(&deployed.status()), "{:?}", deployed.status());
+    assert_eq!(deployed.tools(), tools);
+
+    starting.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    assert!(!deployed.echo().await.unwrap().is_error);
+    assert_eq!(deployed.status(), Status::Connected);
+    assert_eq!(deployed.tools(), tools);
+    deployed.manager.shutdown().await;
+}
+
+// quirks.test.ts "retries a resource read after a transient HTTP failure" (2.6.4, #71473)
+#[tokio::test]
+async fn retries_a_resource_read_after_a_transient_http_failure() {
+    let server = Legacy::serve().await;
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = reads.clone();
+    server.intercept(move |_, _, body| {
+        let first = body?["method"] == "resources/read" && count.fetch_add(1, Ordering::SeqCst) == 0;
+        first.then(|| Box::pin(async { empty(503) }) as Reply)
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let place = Place::one(Options::new(dir.path()), server.legacy()).await;
+    assert_eq!(place.settled().await, Status::Connected);
+    let result = place.manager.read_resource("fixture", "file:///readme").await.unwrap().unwrap();
+    assert_eq!(serde_json::to_value(&result.contents[0]).unwrap()["text"], "Read me.");
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
     place.manager.shutdown().await;
 }
 

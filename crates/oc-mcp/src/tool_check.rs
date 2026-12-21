@@ -22,19 +22,34 @@ pub fn check_tool(tool: &Value) -> Result<Map<String, Value>, &'static str> {
     if input.get("type").is_some_and(|t| t.as_str() != Some("object")) {
         return Err("inputSchema type is not \"object\"");
     }
-    // Providers that check tool parameters against the JSON Schema metaschema reject the whole request over a
-    // malformed top level. Nested property schemas are left as sent.
-    let mut schema: Map<String, Value> =
-        input.iter().filter(|(k, _)| *k != "properties" && *k != "required").map(|(k, v)| (k.clone(), v.clone())).collect();
+    // Match the saved listing's key order (`type`, `properties`, `required`, then the rest) so switching to live
+    // tools preserves the prompt prefix (2.6.4 #69692). Providers reject malformed top-level fields. Leave nested
+    // schemas as sent.
+    Ok(out_tool(tool, name, ordered_schema(input)))
+}
+
+/// `{type: "object", properties?, required?, ...rest}`: the input schema in the saved order, with `properties` only
+/// when it is an object and `required` only when it lists strings.
+pub fn ordered_schema(input: &Map<String, Value>) -> Map<String, Value> {
+    let mut schema = Map::new();
     schema.insert("type".into(), Value::String("object".into()));
     if let Some(properties) = record(input.get("properties")) {
         schema.insert("properties".into(), Value::Object(properties.clone()));
     }
-    if let Some(Value::Array(required)) = input.get("required") {
-        if required.iter().all(Value::is_string) {
-            schema.insert("required".into(), Value::Array(required.clone()));
+    if let Some(Value::Array(required)) = input.get("required")
+        && required.iter().all(Value::is_string)
+    {
+        schema.insert("required".into(), Value::Array(required.clone()));
+    }
+    for (key, value) in input {
+        if !matches!(key.as_str(), "type" | "properties" | "required") {
+            schema.insert(key.clone(), value.clone());
         }
     }
+    schema
+}
+
+fn out_tool(tool: &Map<String, Value>, name: String, schema: Map<String, Value>) -> Map<String, Value> {
     let mut out = Map::new();
     out.insert("name".into(), Value::String(name));
     for key in ["title", "description"] {
@@ -48,7 +63,7 @@ pub fn check_tool(tool: &Value) -> Result<Map<String, Value>, &'static str> {
             out.insert(key.into(), value.clone());
         }
     }
-    Ok(out)
+    out
 }
 
 /// Checks every listed tool, logging each skipped one (`{server, tool, reason}`) after the list is built.
@@ -113,11 +128,14 @@ mod tests {
             })
         );
         let keys: Vec<&String> = tool["inputSchema"].as_object().unwrap().keys().collect();
-        assert_eq!(keys, ["$schema", "additionalProperties", "type"]);
-        // `type` keeps its place; properties and required go last.
+        assert_eq!(keys, ["type", "$schema", "additionalProperties"]);
+        // `type`, `properties` and `required` come first, as the saved listing has them (2.6.4 #69692).
         let tool = check_tool(&json!({"name": "t", "inputSchema": {"required": ["q"], "type": "object", "properties": {"q": {}}, "x": 1}})).unwrap();
         let keys: Vec<&String> = tool["inputSchema"].as_object().unwrap().keys().collect();
-        assert_eq!(keys, ["type", "x", "properties", "required"]);
+        assert_eq!(keys, ["type", "properties", "required", "x"]);
+        // As Python (pydantic) servers send them: `properties`, an extra top-level `title`, then `type`.
+        let tool = check_tool(&json!({"name": "echo", "inputSchema": {"properties": {}, "title": "echoArguments", "type": "object"}})).unwrap();
+        assert_eq!(serde_json::to_string(&tool["inputSchema"]).unwrap(), r#"{"type":"object","properties":{},"title":"echoArguments"}"#);
     }
 
     #[test]

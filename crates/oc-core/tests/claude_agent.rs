@@ -98,6 +98,7 @@ impl Env {
         env.insert("CLAUDE_STANDIN_LOG".into(), self.dir.path().join("log.jsonl").to_string_lossy().into_owned());
         env.insert("CLAUDE_STANDIN_SCENARIO".into(), self.dir.path().join("scenario.json").to_string_lossy().into_owned());
         env.insert("CLAUDE_CODE_SIMPLE".into(), "1".into());
+        env.insert("CLAUDE_CODE_AUTO_COMPACT_WINDOW".into(), "200000".into());
         env.insert("NODE_OPTIONS".into(), "--inspect".into());
         env
     }
@@ -190,9 +191,28 @@ impl Reporter for Reports {
     fn missing(&self) {
         self.0.lock().push("missing".into());
     }
-    fn ready(&self, probe: ProbeResult, config_dir: Option<String>) {
+    fn ready(&self, probe: ProbeResult, config_dir: Option<String>, context: Option<(String, f64)>) {
         let folder = config_dir.map(|d| format!(" {d}")).unwrap_or_default();
-        self.0.lock().push(format!("ready {}{folder}", probe.version.unwrap_or_default()));
+        let window = context.map(|(id, window)| format!(" {id}={window}")).unwrap_or_default();
+        self.0.lock().push(format!("ready {}{folder}{window}", probe.version.unwrap_or_default()));
+    }
+    fn context(&self, config_dir: Option<String>, (id, window): (String, f64)) {
+        let folder = config_dir.map(|d| format!(" {d}")).unwrap_or_default();
+        self.0.lock().push(format!("context{folder} {id}={window}"));
+    }
+}
+
+impl Reports {
+    /// The reports once there are `count`: a chat that measures its model's window reports after the answer, without
+    /// holding the prompt for it (2.6.4).
+    async fn settled(&self, count: usize) -> Vec<String> {
+        for _ in 0..200 {
+            if self.0.lock().len() >= count {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        self.0.lock().clone()
     }
 }
 
@@ -239,7 +259,6 @@ fn request(session: Option<&str>, prompt: Vec<Value>, tools: Vec<Value>) -> (Req
         prompt,
         tools,
         emit: Box::new(move |message: &Value| sink.lock().extend(convert.convert(message))),
-        holding: None,
     };
     (request, parts)
 }
@@ -321,6 +340,8 @@ async fn probe_reports_version_account_and_context_windows() {
         assert_eq!(child.get(k), Some(&json!(v)), "{k}");
     }
     assert!(!child.contains_key("CLAUDE_CODE_SIMPLE"));
+    // 2.6.4: it caps the capacity the probe reads, even with auto-compaction off.
+    assert!(!child.contains_key("CLAUDE_CODE_AUTO_COMPACT_WINDOW"));
     assert!(!child.contains_key("NODE_OPTIONS"));
 }
 
@@ -388,7 +409,8 @@ async fn text_turns_continue_the_same_process() {
     let users: Vec<Value> = env.received().into_iter().filter(|m| m["type"] == "user").collect();
     assert_eq!(users[1]["message"]["content"], json!([{ "type": "text", "text": "Another" }]));
     assert_eq!(users[1]["client_composed"], json!(true));
-    assert_eq!(reports.0.lock().clone(), vec!["ready 2.1.302".to_string()]);
+    // The chat measured its model's window on startup (2.6.4).
+    assert_eq!(reports.settled(1).await, vec!["ready 2.1.302 haiku=200000".to_string()]);
     let spawn = &env.spawns()[0];
     let argv: Vec<&str> = spawn["argv"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert!(argv.contains(&"--model=haiku"));
@@ -511,6 +533,8 @@ async fn cancelling_interrupts_and_drains() {
     registry.close().await;
 }
 
+/// A failed turn settles like any other (2.6.4): its record is not interrupted, so the next prompt, which has no reply
+/// between the two inputs, no longer matches it. The process is stopped and a fresh CLI session gets both inputs.
 #[tokio::test]
 async fn failures_become_stream_errors() {
     if standin().is_none() {
@@ -519,14 +543,39 @@ async fn failures_become_stream_errors() {
     let env = Env::new(json!({ "turns": [[
         { "assistant_error": "billing_error", "text": "Credit balance is too low" },
         { "result": { "is_error": true, "result": "Credit balance is too low" } }
-    ]] }));
-    let ctx = context(&env, Arc::default(), Arc::default());
+    ], [{ "text": "LILAC-HERON" }]] }));
+    let storage = Arc::new(MemoryStorage::default());
+    let ctx = context(&env, storage.clone(), Arc::default());
     let registry = Registry::new();
     let (first, parts) = request(Some("ses_e"), vec![user("hi")], vec![]);
     registry.run(&ctx, first, CancellationToken::new()).await.unwrap();
     let error = parts.lock().iter().find(|p| p["type"] == "error").cloned().unwrap();
     assert_eq!(error["error"]["message"], json!("Credit balance is too low"));
     assert!(!kinds(&parts).contains(&"finish".to_string()));
+    let record = storage.get("sessions/ses_e").await.unwrap();
+    assert_eq!(record["interrupted"], json!(false));
+    assert_eq!(record["history"].as_array().unwrap().len(), 1);
+
+    let (second, parts) = request(Some("ses_e"), vec![user("hi"), user("again")], vec![]);
+    registry.run(&ctx, second, CancellationToken::new()).await.unwrap();
+    assert_eq!(text(&parts), "LILAC-HERON");
+    let spawns = env.spawns();
+    assert_eq!(spawns.len(), 2, "the next prompt starts a new process");
+    let session = |spawn: &Value| {
+        let argv = spawn["argv"].as_array().unwrap();
+        argv.iter().filter_map(Value::as_str).find_map(|a| a.strip_prefix("--session-id=")).map(String::from)
+    };
+    let (one, two) = (session(&spawns[0]).unwrap(), session(&spawns[1]).unwrap());
+    assert_ne!(one, two, "in a fresh CLI session");
+    let received = env.received();
+    // Stopping the first process interrupts it before it exits.
+    assert!(received.iter().any(|m| m["request"]["subtype"] == "interrupt"));
+    let users: Vec<&Value> = received.iter().filter(|m| m["type"] == "user").collect();
+    assert_eq!(users.len(), 2);
+    let texts: Vec<&str> = users[1]["message"]["content"].as_array().unwrap().iter().filter_map(|p| p["text"].as_str()).collect();
+    assert_eq!(texts, ["hi", "again"]);
+    let record = storage.get("sessions/ses_e").await.unwrap();
+    assert_eq!(record["claudeSessionID"], json!(two));
     registry.close().await;
 }
 
@@ -766,6 +815,45 @@ fn limit() -> Value {
     json!([{ "limit": {} }])
 }
 
+/// plugin.test.ts "refreshes stale context windows on chat start and model switch without another process" (2.6.4,
+/// #71135): a chat measures its model's window when its process starts and when it switches models, in the same
+/// process, before the prompt goes out but without holding it for the answer.
+#[tokio::test]
+async fn a_chat_measures_its_models_window_on_start_and_on_a_model_switch() {
+    if standin().is_none() {
+        return;
+    }
+    let env = Env::new(json!({ "contextWindows": { "haiku": 200000, "opus": 1000000 }, "turns": [[{ "text": "COPPER-OTTER" }], [{ "text": "LILAC-HERON" }]] }));
+    let reports = Arc::new(Reports::default());
+    let ctx = context(&env, Arc::default(), reports.clone());
+    let registry = Registry::new();
+    let (first, _) = request(Some("ses_w"), vec![user("Reply with a marker")], vec![]);
+    registry.run(&ctx, first, CancellationToken::new()).await.unwrap();
+    let prompt =
+        vec![user("Reply with a marker"), json!({ "role": "assistant", "content": [{ "type": "text", "text": "COPPER-OTTER" }] }), user("Another")];
+    let (mut second, parts) = request(Some("ses_w"), prompt, vec![]);
+    second.model = "opus".into();
+    registry.run(&ctx, second, CancellationToken::new()).await.unwrap();
+    assert_eq!(text(&parts), "LILAC-HERON");
+    assert_eq!(reports.settled(2).await, ["ready 2.1.302 haiku=200000", "context opus=1000000"]);
+    assert_eq!(env.spawns().len(), 1, "no other process measures it");
+    // Each control goes out before its prompt.
+    let sent: Vec<String> = env
+        .received()
+        .iter()
+        .filter_map(|m| m["request"]["subtype"].as_str().map(String::from).or_else(|| (m["type"] == "user").then(|| "user".into())))
+        .collect();
+    assert_eq!(sent, ["initialize", "get_context_usage", "user", "set_model", "get_context_usage", "user"]);
+    // The process runs without the variable that caps the window it reports.
+    assert!(!env.spawns()[0]["env"].as_object().unwrap().contains_key("CLAUDE_CODE_AUTO_COMPACT_WINDOW"));
+    // A side call has no session to measure for.
+    let (side, _) = request(None, vec![user("Title this")], vec![]);
+    let before = reports.0.lock().len();
+    registry.run(&ctx, side, CancellationToken::new()).await.unwrap();
+    assert_eq!(reports.settled(before + 1).await[before], "ready 2.1.302");
+    registry.close().await;
+}
+
 fn text_turn() -> Value {
     json!([{ "text": "COPPER-OTTER" }])
 }
@@ -790,7 +878,8 @@ async fn a_refused_chat_retries_unseen_on_the_next_account_and_stays_there() {
     assert_eq!(folders(&env), [Some(dirs[0].clone()), Some(dirs[1].clone())]);
     assert_eq!(storage.get("accounts/session-a").await, Some(json!(dirs[1])));
     assert_eq!(storage.get("last-account").await, Some(json!(dirs[1])));
-    assert_eq!(reports.0.lock().last().cloned(), Some(format!("ready 2.1.302 {}", dirs[1])));
+    let settled = reports.settled(2).await;
+    assert!(settled.last().is_some_and(|last| last.starts_with(&format!("ready 2.1.302 {} ", dirs[1]))), "{settled:?}");
     // Nothing of the refused attempt reached OpenCode, so it did not cancel the turn: the first account's record
     // settled, and a later switch back catches up from the end of that turn.
     let refused = storage.get(&format!("sessions/session-a:{}", dirs[0])).await.unwrap();

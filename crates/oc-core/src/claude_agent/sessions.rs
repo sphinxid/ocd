@@ -22,6 +22,8 @@ use super::sync::{self, Record};
 pub const HANDOVER: Duration = Duration::from_millis(10_000);
 pub const IDLE: Duration = Duration::from_millis(5 * 60_000);
 const START: Duration = Duration::from_secs(60);
+/// How long a chat's report waits for its model's context window (2.6.4).
+const CONTEXT_WAIT: Duration = Duration::from_secs(1);
 
 /// Claude Code features that duplicate opencode's. opencode's version wins.
 pub const ISOLATION_ENV: [(&str, &str); 12] = [
@@ -47,8 +49,11 @@ pub const ISOLATION_ENV: [(&str, &str); 12] = [
 ];
 
 /// Removed from the environment: `CLAUDE_CODE_SIMPLE` skips OAuth, `CLAUDE_CODE_EFFORT_LEVEL` would
-/// override OpenCode's live effort, `MCP_TOOL_TIMEOUT` caps every OpenCode tool call.
-pub const ISOLATION_REMOVED: [&str; 3] = ["CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_EFFORT_LEVEL", "MCP_TOOL_TIMEOUT"];
+/// override OpenCode's live effort, `MCP_TOOL_TIMEOUT` caps every OpenCode tool call, and
+/// `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, even with auto-compaction disabled, caps the capacity the agent CLI reports in
+/// `rawMaxTokens` (2.6.4).
+pub const ISOLATION_REMOVED: [&str; 4] =
+    ["CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_EFFORT_LEVEL", "MCP_TOOL_TIMEOUT"];
 
 /// `{...io.env(), ...connection, ...ISOLATION_ENV}`.
 pub fn base_env(process: BTreeMap<String, String>, connection: &[(String, String)]) -> BTreeMap<String, String> {
@@ -98,11 +103,17 @@ pub trait Storage: Send + Sync {
     async fn scan(&self, prefix: &str) -> Vec<String>;
 }
 
-/// What a chat's own process found (`ClaudeStatus.report`).
+/// A model's measured context window (`{id, window}`): the model the chat asked for, by the ID the chat used.
+pub type ContextWindow = (String, f64);
+
+/// What a chat's own process found on startup or a model switch (`ClaudeStatus.report`).
 pub trait Reporter: Send + Sync {
     fn missing(&self);
-    /// `config_dir`: the `CLAUDE_CONFIG_DIR` the process ran with.
-    fn ready(&self, probe: ProbeResult, config_dir: Option<String>);
+    /// `config_dir`: the `CLAUDE_CONFIG_DIR` the process ran with; `context`: the window it measured for the chat's
+    /// model, when it did (2.6.4).
+    fn ready(&self, probe: ProbeResult, config_dir: Option<String>, context: Option<ContextWindow>);
+    /// A running process switched models and measured the new one's window (2.6.4, `{type: "context"}`).
+    fn context(&self, config_dir: Option<String>, context: ContextWindow);
 }
 
 /// The location a request runs for.
@@ -128,9 +139,6 @@ pub struct Request {
     pub prompt: Vec<Value>,
     pub tools: Vec<Value>,
     pub emit: Box<dyn FnMut(&Value) + Send + Sync>,
-    /// Set while the account rotation holds this attempt's messages back (2.4.1): a failure it holds reaches OpenCode
-    /// only after the turn, so the turn settles instead of being cancelled by the error.
-    pub holding: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Request {
@@ -612,22 +620,37 @@ async fn open(ctx: &Context, entry: &Arc<Entry>, request: &Request, cancel: &Can
             return Err(error);
         }
     };
-    // A new process reports its version, login and models, which keeps the model list current without a separate check.
-    if starting {
+    // Apply controls before sending input or releasing parked tool results.
+    let switching = *live.model.lock() != request.model;
+    if switching {
+        live.session.set_model(&request.model).await?;
+        *live.model.lock() = request.model.clone();
+    }
+    // A new process reports its version, login and models, which keeps the model list current without a separate
+    // check; it and a model switch also measure the chat model's context window (2.6.4, #71135).
+    if starting || switching {
         let config_dir = request.config_dir();
         let logged_in = super::probe::is_logged_in(&probe.account);
-        ctx.reporter.ready(probe, config_dir.clone());
+        if request.session_id.is_some() && logged_in && super::probe::supports_context(probe.version.as_deref()) {
+            // Start the control on the selected model, but don't hold the prompt for its reply.
+            let window = live.session.context_window();
+            let (reporter, model, config_dir) = (ctx.reporter.clone(), request.model.clone(), config_dir.clone());
+            tokio::spawn(async move {
+                let context = tokio::time::timeout(CONTEXT_WAIT, window).await.ok().and_then(Result::ok).map(|window| (model, window));
+                match (starting, context) {
+                    (true, context) => reporter.ready(probe, config_dir, context),
+                    (false, Some(context)) => reporter.context(config_dir, context),
+                    (false, None) => {}
+                }
+            });
+        } else if starting {
+            ctx.reporter.ready(probe, config_dir.clone(), None);
+        }
         // Fail before sending the prompt, because Claude Code's own error does not say which folder needs a login.
         if !logged_in {
             stop(entry).await;
             return Err(super::login_message(config_dir.as_deref()));
         }
-    }
-    // Apply controls before sending input or releasing parked tool results.
-    let model = live.model.lock().clone();
-    if model != request.model {
-        live.session.set_model(&request.model).await?;
-        *live.model.lock() = request.model.clone();
     }
     let effort = live.effort.lock().clone();
     if effort != request.effort {
@@ -658,7 +681,6 @@ async fn turn(
     let user_id = adds_user.then(|| uuid::Uuid::new_v4().to_string());
     let log = Mutex::new(TurnLog::default());
     let (mut completed, mut interrupted, mut started, mut parked) = (false, false, false, false);
-    let holding = request.holding.clone();
 
     let step: Result<(), String> = async {
         match &continuation {
@@ -747,16 +769,6 @@ async fn turn(
                 return Err(CANCELLED.to_string());
             }
         };
-        // A failed result becomes an error part, which ends OpenCode's stream and cancels this run before it
-        // settles: upstream's turn ends interrupted, so the next prompt continues after the submitted input. An error
-        // the account rotation holds back cancels nothing, so that turn settles.
-        if let Step::Result(result) = &outcome
-            && result_failed(result)
-            && !holding.as_ref().is_some_and(|h| h.load(std::sync::atomic::Ordering::SeqCst))
-        {
-            interrupted = true;
-            return Ok(());
-        }
         parked = matches!(outcome, Step::Tools);
         completed = true;
         *live.waiting.lock() = if parked { Some(log.lock().waiting.clone()) } else { None };
@@ -790,13 +802,6 @@ async fn turn(
         ctx.storage.set(&records_key(session_id, request.config_dir().as_deref()), serde_json::to_value(&record).unwrap_or(Value::Null)).await;
     }
     step
-}
-
-/// Whether a result is a failure (`ClaudeAgentError`: not `success`, `is_error`, or an HTTP error status).
-fn result_failed(result: &Value) -> bool {
-    let success = result.get("subtype").and_then(Value::as_str) == Some("success");
-    let status = if success { result.get("api_error_status").and_then(Value::as_f64) } else { None };
-    !success || result.get("is_error").is_some_and(oc_ai::json::truthy) || status.is_some_and(|s| s >= 400.0)
 }
 
 /// Whether `error` is a run's cancellation rather than a failure.

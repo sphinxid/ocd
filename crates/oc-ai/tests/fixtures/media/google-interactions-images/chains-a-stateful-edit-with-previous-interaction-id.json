@@ -1,0 +1,178 @@
+{
+  "version": 1,
+  "metadata": {
+    "tags": [
+      "prefix:google-interactions-images",
+      "provider:google",
+      "protocol:google-interactions-images"
+    ],
+    "name": "google-interactions-images/chains-a-stateful-edit-with-previous-interaction-id",
+    "recordedAt": "2026-12-11T09:14:23.089Z"
+  },
+  "interactions": [
+    {
+      "transport": "http",
+      "request": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/interactions",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"model\":\"gemini-nano-banana-3\",\"input\":[{\"type\":\"text\",\"text\":\"A simple flat red square centered on a plain white background.\"}],\"background\":true,\"store\":true,\"response_format\":{\"type\":\"image\",\"aspect_ratio\":\"1:1\",\"image_size\":\"1K\",\"mime_type\":\"image/jpeg\"},\"generation_config\":{\"thinking_level\":\"minimal\"}}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"id\":\"v1_ChcyNzRiYTV2Sk5mYVZtdGtQbEt1OThRbxIXMjc0YmE1dkpOZmFWbXRrUGxLdTk4UW8\",\"status\":\"in_progress\",\"created\":\"2026-12-11T09:14:04Z\",\"updated\":\"2026-12-11T09:14:04Z\",\"service_tier\":\"standard\",\"object\":\"interaction\",\"model\":\"gemini-nano-banana-3\"}"
+      }
+    },
+    {
+      "transport": "http",
+      "request": {
+        "method": "GET",
+        "url": "https://generativelanguage.googleapis.com/v1beta/interactions/v1_ChcyNzRiYTV2Sk5mYVZtdGtQbEt1OThRbxIXMjc0YmE1dkpOZmFWbXRrUGxLdTk4UW8",
+        "headers": {},
+        "body": ""
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"id\":\"v1_ChcyNzRiYTV2Sk5mYVZtdGtQbEt1OThRbxIXMjc0YmE1dkpOZmFWbXRrUGxLdTk4UW8\",\"status\":\"in_progress\",\"created\":\"2026-12-11T09:14:04Z\",\"updated\":\"2026-12-11T09:14:04Z\",\"steps\":[{\"type\":\"user_input\",\"content\":[{\"text\":\"A simple flat red square centered on a plain white background.\",\"type\":\"text\"}]}],\"object\":\"interaction\",\"response_format\":{\"mime_type\":\"image/jpeg\",\"aspect_ratio\":\"1:1\",\"image_size\":\"1K\",\"type\":\"image\"},\"model\":\"gemini-nano-banana-3\",\"generation_config\":{\"thinking_level\":\"minimal\"}}"
+      }
+    },
+    {
+      "transport": "http",
+      "request": {
+        "method": "GET",
+        "url": "https://generativelanguage.googleapis.com/v1beta/interactions/v1_ChcyNzRiYTV2Sk5mYVZtdGtQbEt1OThRbxIXMjc0YmE1dkpOZmFWbXRrUGxLdTk4UW8",
+        "headers": {},
+        "body": ""
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"id\":\"v1_ChcyNzRiYTV2Sk5mYVZtdGtQbEt1OThRbxIXMjc0YmE1dkpOZmFWbXRrUGxLdTk4UW8\",\"status\":\"in_progress\",\"created\":\"2026-12-11T09:14:04Z\",\"updated\":\"2026-12-11T09:14:04Z\",\"steps\":[{\"type\":\"user_input\",\"content\":[{\"text\":\"A simple flat red square centered on a plain white background.\",\"type\":\"text\"}]}],\"object\":\"interaction\",\"response_format\":{\"mime_type\":\"image/jpeg\",\"aspect_ratio\":\"1:1\",\"image_size\":\"1K\",\"type\":\"image\"},\"model\":\"gemini-nano-banana-3\",\"generation_config\":{\"thinking_level\":\"minimal\"}}"
+      }
+    },
+    {
+      "transport": "http",
+      "request": {
+        "method": "GET",
+        "url": "https://generativelanguage.googleapis.com/v1beta/interactions/v1_ChcyNzRiYTV2Sk5mYVZtdGtQbEt1OThRbxIXMjc0YmE1dkpOZmFWbXRrUGxLdTk4UW8",
+        "headers": {},
+        "body": ""
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"id\":\"v1_ChcyNzRiYTV2Sk5mYVZtdGtQbEt1OThRbxIXMjc0YmE1dkpOZmFWbXRrUGxLdTk4UW8\",\"status\":\"completed\",\"usage\":{\"total_tokens\":1306,\"total_input_tokens\":13,\"input_tokens_by_modality\":[{\"modality\":\"text\",\"tokens\":13}],\"total_cached_tokens\":0,\"total_output_tokens\":1120,\"output_tokens_by_modality\":[{\"modality\":\"image\",\"tokens\":1120}],\"total_tool_use_tokens\":0,\"total_thought_tokens\":173,\"initial_input_tokens\":13},\"created\":\"2026-12-11T09:14:08Z\",\"updated\":\"2026-12-11T09:14:08Z\",\"service_tier\":\"standard\",\"steps\":[{\"type\":\"user_input\",\"content\":[{\"text\":\"A simple flat red square centered on a plain white background.\",\"type\":\"text\"}]},{\"signature\":\"Er6WCAq6lggBWNUHe1tA7TpsEX6r8Mxrs71oRCzYKn+Uu4VflalsCgPg4yQxnqvI\",\"type\":\"thought\"},{\"content\":[{\"data\":\"/9j/4AAQSkZJRgABAQEBLAEsAAD/6zqvSlAAAQAAAAEAADqlanVtYgAAAB5qdW1k\",\"mime_type\":\"image/jpeg\",\"type\":\"image\"}],\"type\":\"model_output\"}],\"object\":\"interaction\",\"response_format\":{\"mime_type\":\"image/jpeg\",\"aspect_ratio\":\"1:1\",\"image_size\":\"1K\",\"type\":\"image\"},\"model\":\"gemini-nano-banana-3\",\"generation_config\":{\"thinking_level\":\"minimal\"}}"
+      }
+    },
+    {
+      "transport": "http",
+      "request": {
+        "method": "GET",
+        "url": "https://generativelanguage.googleapis.com/v1beta/interactions/v1_ChcyNzRiYTV2Sk5mYVZtdGtQbEt1OThRbxIXMjc0YmE1dkpOZmFWbXRrUGxLdTk4UW8",
+        "headers": {},
+        "body": ""
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"id\":\"v1_ChcyNzRiYTV2Sk5mYVZtdGtQbEt1OThRbxIXMjc0YmE1dkpOZmFWbXRrUGxLdTk4UW8\",\"status\":\"completed\",\"usage\":{\"total_tokens\":1306,\"total_input_tokens\":13,\"input_tokens_by_modality\":[{\"modality\":\"text\",\"tokens\":13}],\"total_cached_tokens\":0,\"total_output_tokens\":1120,\"output_tokens_by_modality\":[{\"modality\":\"image\",\"tokens\":1120}],\"total_tool_use_tokens\":0,\"total_thought_tokens\":173,\"initial_input_tokens\":13},\"created\":\"2026-12-11T09:14:08Z\",\"updated\":\"2026-12-11T09:14:08Z\",\"service_tier\":\"standard\",\"steps\":[{\"type\":\"user_input\",\"content\":[{\"text\":\"A simple flat red square centered on a plain white background.\",\"type\":\"text\"}]},{\"signature\":\"Er6WCAq6lggBWNUHe1tA7TpsEX6r8Mxrs71oRCzYKn+Uu4VflalsCgPg4yQxnqvI\",\"type\":\"thought\"},{\"content\":[{\"data\":\"/9j/4AAQSkZJRgABAQEBLAEsAAD/6zqvSlAAAQAAAAEAADqlanVtYgAAAB5qdW1k\",\"mime_type\":\"image/jpeg\",\"type\":\"image\"}],\"type\":\"model_output\"}],\"object\":\"interaction\",\"response_format\":{\"mime_type\":\"image/jpeg\",\"aspect_ratio\":\"1:1\",\"image_size\":\"1K\",\"type\":\"image\"},\"model\":\"gemini-nano-banana-3\",\"generation_config\":{\"thinking_level\":\"minimal\"}}"
+      }
+    },
+    {
+      "transport": "http",
+      "request": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/interactions",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"model\":\"gemini-nano-banana-3\",\"input\":[{\"type\":\"text\",\"text\":\"Turn the red square into a green triangle on the same plain white background.\"}],\"background\":true,\"store\":true,\"response_format\":{\"type\":\"image\",\"aspect_ratio\":\"1:1\",\"image_size\":\"1K\",\"mime_type\":\"image/jpeg\"},\"previous_interaction_id\":\"v1_ChcyNzRiYTV2Sk5mYVZtdGtQbEt1OThRbxIXMjc0YmE1dkpOZmFWbXRrUGxLdTk4UW8\",\"generation_config\":{\"thinking_level\":\"minimal\"}}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"id\":\"v1_ChcyNzRiYTV2Sk5mYVZtdGtQbEt1OThRbxIXNWI0YmE0bUhIX2JYejdJUDlLLXg4QXc\",\"status\":\"in_progress\",\"created\":\"2026-12-11T09:14:14Z\",\"updated\":\"2026-12-11T09:14:14Z\",\"service_tier\":\"standard\",\"object\":\"interaction\",\"model\":\"gemini-nano-banana-3\"}"
+      }
+    },
+    {
+      "transport": "http",
+      "request": {
+        "method": "GET",
+        "url": "https://generativelanguage.googleapis.com/v1beta/interactions/v1_ChcyNzRiYTV2Sk5mYVZtdGtQbEt1OThRbxIXNWI0YmE0bUhIX2JYejdJUDlLLXg4QXc",
+        "headers": {},
+        "body": ""
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"id\":\"v1_ChcyNzRiYTV2Sk5mYVZtdGtQbEt1OThRbxIXNWI0YmE0bUhIX2JYejdJUDlLLXg4QXc\",\"status\":\"in_progress\",\"previous_interaction_id\":\"v1_ChcyNzRiYTV2Sk5mYVZtdGtQbEt1OThRbxIXMjc0YmE1dkpOZmFWbXRrUGxLdTk4UW8\",\"created\":\"2026-12-11T09:14:14Z\",\"updated\":\"2026-12-11T09:14:14Z\",\"steps\":[{\"type\":\"user_input\",\"content\":[{\"text\":\"Turn the red square into a green triangle on the same plain white background.\",\"type\":\"text\"}]}],\"object\":\"interaction\",\"response_format\":{\"mime_type\":\"image/jpeg\",\"aspect_ratio\":\"1:1\",\"image_size\":\"1K\",\"type\":\"image\"},\"model\":\"gemini-nano-banana-3\",\"generation_config\":{\"thinking_level\":\"minimal\"}}"
+      }
+    },
+    {
+      "transport": "http",
+      "request": {
+        "method": "GET",
+        "url": "https://generativelanguage.googleapis.com/v1beta/interactions/v1_ChcyNzRiYTV2Sk5mYVZtdGtQbEt1OThRbxIXNWI0YmE0bUhIX2JYejdJUDlLLXg4QXc",
+        "headers": {},
+        "body": ""
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"id\":\"v1_ChcyNzRiYTV2Sk5mYVZtdGtQbEt1OThRbxIXNWI0YmE0bUhIX2JYejdJUDlLLXg4QXc\",\"status\":\"in_progress\",\"previous_interaction_id\":\"v1_ChcyNzRiYTV2Sk5mYVZtdGtQbEt1OThRbxIXMjc0YmE1dkpOZmFWbXRrUGxLdTk4UW8\",\"created\":\"2026-12-11T09:14:14Z\",\"updated\":\"2026-12-11T09:14:14Z\",\"steps\":[{\"type\":\"user_input\",\"content\":[{\"text\":\"Turn the red square into a green triangle on the same plain white background.\",\"type\":\"text\"}]}],\"object\":\"interaction\",\"response_format\":{\"mime_type\":\"image/jpeg\",\"aspect_ratio\":\"1:1\",\"image_size\":\"1K\",\"type\":\"image\"},\"model\":\"gemini-nano-banana-3\",\"generation_config\":{\"thinking_level\":\"minimal\"}}"
+      }
+    },
+    {
+      "transport": "http",
+      "request": {
+        "method": "GET",
+        "url": "https://generativelanguage.googleapis.com/v1beta/interactions/v1_ChcyNzRiYTV2Sk5mYVZtdGtQbEt1OThRbxIXNWI0YmE0bUhIX2JYejdJUDlLLXg4QXc",
+        "headers": {},
+        "body": ""
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"id\":\"v1_ChcyNzRiYTV2Sk5mYVZtdGtQbEt1OThRbxIXNWI0YmE0bUhIX2JYejdJUDlLLXg4QXc\",\"status\":\"completed\",\"usage\":{\"total_tokens\":2556,\"total_input_tokens\":1183,\"input_tokens_by_modality\":[{\"modality\":\"text\",\"tokens\":30},{\"modality\":\"image\",\"tokens\":1153}],\"total_cached_tokens\":0,\"total_output_tokens\":1120,\"output_tokens_by_modality\":[{\"modality\":\"image\",\"tokens\":1120}],\"total_tool_use_tokens\":0,\"total_thought_tokens\":253,\"initial_input_tokens\":1183},\"previous_interaction_id\":\"v1_ChcyNzRiYTV2Sk5mYVZtdGtQbEt1OThRbxIXMjc0YmE1dkpOZmFWbXRrUGxLdTk4UW8\",\"created\":\"2026-12-11T09:14:19Z\",\"updated\":\"2026-12-11T09:14:19Z\",\"service_tier\":\"standard\",\"steps\":[{\"type\":\"user_input\",\"content\":[{\"text\":\"Turn the red square into a green triangle on the same plain white background.\",\"type\":\"text\"}]},{\"signature\":\"EpCPCQqMjwkBWNUHezvTyZJVe+hmLTG+63aI61SW9dtbfYX6SH2RdrCp+ubPq/o7\",\"type\":\"thought\"},{\"content\":[{\"data\":\"/9j/4AAQSkZJRgABAQEBLAEsAAD/64BmSlAAAQAAAAEAAIBcanVtYgAAAB5qdW1k\",\"mime_type\":\"image/jpeg\",\"type\":\"image\"}],\"type\":\"model_output\"}],\"object\":\"interaction\",\"response_format\":{\"mime_type\":\"image/jpeg\",\"aspect_ratio\":\"1:1\",\"image_size\":\"1K\",\"type\":\"image\"},\"model\":\"gemini-nano-banana-3\",\"generation_config\":{\"thinking_level\":\"minimal\"}}"
+      }
+    },
+    {
+      "transport": "http",
+      "request": {
+        "method": "GET",
+        "url": "https://generativelanguage.googleapis.com/v1beta/interactions/v1_ChcyNzRiYTV2Sk5mYVZtdGtQbEt1OThRbxIXNWI0YmE0bUhIX2JYejdJUDlLLXg4QXc",
+        "headers": {},
+        "body": ""
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"id\":\"v1_ChcyNzRiYTV2Sk5mYVZtdGtQbEt1OThRbxIXNWI0YmE0bUhIX2JYejdJUDlLLXg4QXc\",\"status\":\"completed\",\"usage\":{\"total_tokens\":2556,\"total_input_tokens\":1183,\"input_tokens_by_modality\":[{\"modality\":\"text\",\"tokens\":30},{\"modality\":\"image\",\"tokens\":1153}],\"total_cached_tokens\":0,\"total_output_tokens\":1120,\"output_tokens_by_modality\":[{\"modality\":\"image\",\"tokens\":1120}],\"total_tool_use_tokens\":0,\"total_thought_tokens\":253,\"initial_input_tokens\":1183},\"previous_interaction_id\":\"v1_ChcyNzRiYTV2Sk5mYVZtdGtQbEt1OThRbxIXMjc0YmE1dkpOZmFWbXRrUGxLdTk4UW8\",\"created\":\"2026-12-11T09:14:19Z\",\"updated\":\"2026-12-11T09:14:19Z\",\"service_tier\":\"standard\",\"steps\":[{\"type\":\"user_input\",\"content\":[{\"text\":\"Turn the red square into a green triangle on the same plain white background.\",\"type\":\"text\"}]},{\"signature\":\"EpCPCQqMjwkBWNUHezvTyZJVe+hmLTG+63aI61SW9dtbfYX6SH2RdrCp+ubPq/o7\",\"type\":\"thought\"},{\"content\":[{\"data\":\"/9j/4AAQSkZJRgABAQEBLAEsAAD/64BmSlAAAQAAAAEAAIBcanVtYgAAAB5qdW1k\",\"mime_type\":\"image/jpeg\",\"type\":\"image\"}],\"type\":\"model_output\"}],\"object\":\"interaction\",\"response_format\":{\"mime_type\":\"image/jpeg\",\"aspect_ratio\":\"1:1\",\"image_size\":\"1K\",\"type\":\"image\"},\"model\":\"gemini-nano-banana-3\",\"generation_config\":{\"thinking_level\":\"minimal\"}}"
+      }
+    }
+  ]
+}

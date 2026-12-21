@@ -697,6 +697,11 @@ impl Query {
         self.request_value(request).await
     }
 
+    /// Writes the control request now; the returned future waits for its answer.
+    pub fn request_now(&self, request: Value) -> impl std::future::Future<Output = Result<Value, String>> + Send + 'static {
+        self.request_value(request)
+    }
+
     /// `initializationResult()`.
     pub async fn initialization(&self) -> Result<Value, String> {
         let mut init = self.init.clone();

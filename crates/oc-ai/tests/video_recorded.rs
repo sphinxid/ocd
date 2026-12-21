@@ -8,6 +8,9 @@
 //! The fixtures under `tests/fixtures/video/` are upstream's, with large base64 payloads (the downloaded videos and
 //! Google's inline video `data`) cut to their first 48 bytes, enough for type sniffing. Upstream had no Seedance
 //! recording (`seedance-video.recorded.test.ts` had no fixture, and 2.4.6 deleted it), so that case is not ported.
+//!
+//! The queued Interactions image recordings (`google-interactions-images.recorded.test.ts`, 2.6.4) are replayed here
+//! too, from `tests/fixtures/media/`, with their generated JPEGs cut the same way.
 
 #[path = "common/http_mock.rs"]
 mod http_mock;
@@ -344,4 +347,143 @@ async fn google_interactions_generates_a_video() {
     assert!(!bytes(video).await.is_empty());
     server.finish();
     assert_eq!(server.requests_to("https://generativelanguage.googleapis.com")[0].header("x-goog-api-key"), Some("fixture"));
+}
+
+// provider/meta-video.recorded.test.ts: "generates a video" (2.6.4)
+#[tokio::test]
+async fn meta_generates_a_video() {
+    let rec = load("meta-video/generates-a-video.json");
+    let server = replay(&rec).await;
+    let m = model("meta", "muse-video-2.0", &format!("{}/v1", server.base("https://api.meta.ai")));
+    let mut r = VideoRequest::new(m.clone(), "A single red balloon drifting slowly upward against a clear blue sky. No dialogue.");
+    r.aspect = Some("16:9".into());
+    r.duration = Some(4.0);
+    let id = video::start(&client(), r).await.unwrap();
+    assert_eq!(settle(&m, &id).await.last().unwrap(), &VideoStatus::Completed);
+
+    let response = video::result(&client(), &m, &id).await.unwrap();
+    assert_eq!(response.videos.len(), 1);
+    let video = &response.videos[0];
+    assert_eq!(video.asset.source_type(), "url");
+    let info = video.asset.info.clone().unwrap();
+    assert_eq!((info.width, info.height, info.duration_seconds), (Some(1280.0), Some(720.0), Some(4.0)));
+    assert!(matches!(response.usage, Some(VideoUsage::Metered { output_seconds: Some(4.0), .. })), "{:?}", response.usage);
+    // The content endpoint only downloads with the API key, which the result attaches to the asset.
+    assert_eq!(detect_media_type(&bytes(video).await), Some("video/mp4"));
+    server.finish();
+    let calls = server.requests_to("https://api.meta.ai");
+    assert_eq!(calls.last().unwrap().header("authorization"), Some("Bearer fixture"));
+}
+
+/// The queued Interactions image recordings (`tests/fixtures/media/google-interactions-images/`) share this replay:
+/// a job is a submit, status reads and the result read, like a video's.
+fn load_image(path: &str) -> Recording {
+    recording(&std::fs::read_to_string(format!("{}/tests/fixtures/media/{path}", env!("CARGO_MANIFEST_DIR"))).unwrap())
+}
+
+/// `Google.google({apiKey: "fixture"}).image("gemini-nano-banana-3", {api: "interactions-images"})` at the replay.
+fn interactions_image(server: &Replay) -> oc_ai::image::ImageModel {
+    let base = format!("{}/v1beta", server.base("https://generativelanguage.googleapis.com"));
+    let settings: Object = json!({ "apiKey": "fixture", "baseURL": base }).as_object().unwrap().clone();
+    oc_ai::providers::media::image_model("@opencode/ai/providers/google/interactions-images", "gemini-nano-banana-3", &settings)
+        .unwrap()
+        .unwrap()
+}
+
+fn interactions_request(model: &oc_ai::image::ImageModel, prompt: &str, size: &str, native: Value) -> oc_ai::image::ImageRequest {
+    let mut request = oc_ai::image::ImageRequest::new(model.clone(), prompt);
+    request.aspect = Some("1:1".into());
+    request.resolution = Some(size.into());
+    request.provider_options = native.as_object().cloned();
+    request
+}
+
+/// No wait between status reads: the replay answers at once.
+fn at_once() -> oc_ai::image::Polling {
+    oc_ai::image::Polling { interval: std::time::Duration::ZERO, ..Default::default() }
+}
+
+fn jpeg_native(thinking: &str) -> Value {
+    json!({ "response_format": { "mime_type": "image/jpeg" }, "generation_config": { "thinking_level": thinking } })
+}
+
+fn image_tokens(response: &oc_ai::image::ImageResponse) -> f64 {
+    response.usage.as_ref().and_then(|u| u.output).unwrap_or_default()
+}
+
+// provider/google-interactions-images.recorded.test.ts: "generates an image" (2.6.4)
+#[tokio::test]
+async fn google_interactions_generates_an_image() {
+    let rec = load_image("google-interactions-images/generates-an-image.json");
+    let server = replay(&rec).await;
+    let m = interactions_image(&server);
+    let request = interactions_request(&m, "A simple flat blue circle centered on a plain white background.", "1K", jpeg_native("minimal"));
+    let id = oc_ai::image::start(&client(), request).await.unwrap();
+    let mut observed = vec![];
+    for _ in 0..100 {
+        let status = oc_ai::image::status(&client(), &m, &id).await.unwrap();
+        let running = matches!(status, VideoStatus::Running(_));
+        observed.push(status);
+        if !running {
+            break;
+        }
+    }
+    assert_eq!(observed.last().unwrap(), &VideoStatus::Completed);
+
+    let response = oc_ai::image::result(&client(), &m, &id).await.unwrap();
+    assert_eq!(response.images.len(), 1);
+    assert_eq!(response.images[0].media_type(), "image/jpeg");
+    assert!(image_tokens(&response) > 0.0);
+    assert_eq!(response.provider_metadata.unwrap()["google"]["interactionId"], json!(id));
+    server.finish();
+}
+
+// provider/google-interactions-images.recorded.test.ts: "chains a stateful edit with previous_interaction_id" (2.6.4)
+#[tokio::test]
+async fn google_interactions_chains_a_stateful_edit() {
+    let rec = load_image("google-interactions-images/chains-a-stateful-edit-with-previous-interaction-id.json");
+    let server = replay(&rec).await;
+    let m = interactions_image(&server);
+    let mut native = jpeg_native("minimal");
+    native["store"] = json!(true);
+    let first = interactions_request(&m, "A simple flat red square centered on a plain white background.", "1K", native.clone());
+    let first = oc_ai::image::generate_with(&client(), first, at_once(), None).await.unwrap();
+    let first_id = first.provider_metadata.unwrap()["google"]["interactionId"].as_str().unwrap().to_string();
+
+    native["previous_interaction_id"] = json!(first_id);
+    let prompt = "Turn the red square into a green triangle on the same plain white background.";
+    let edited = oc_ai::image::generate_with(&client(), interactions_request(&m, prompt, "1K", native), at_once(), None).await.unwrap();
+    assert_eq!(edited.images.len(), 1);
+    assert_eq!(edited.images[0].media_type(), "image/jpeg");
+    assert_ne!(edited.provider_metadata.unwrap()["google"]["interactionId"], json!(first_id));
+    server.finish();
+}
+
+// provider/google-interactions-images.recorded.test.ts: "edits an input image" (2.6.4)
+#[tokio::test]
+async fn google_interactions_edits_an_input_image() {
+    let rec = load_image("google-interactions-images/edits-an-input-image.json");
+    let server = replay(&rec).await;
+    let m = interactions_image(&server);
+    let prompt = "Transform this minimal source into a bright orange sun icon with eight rounded rays on a pale blue background.";
+    let mut request = interactions_request(&m, prompt, "1K", jpeg_native("minimal"));
+    let source = std::fs::read(format!("{}/tests/fixtures/media/edit-source.jpg", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    request.images = vec![oc_ai::MediaAsset::bytes(source, Some("image/jpeg"))];
+    let response = oc_ai::image::generate_with(&client(), request, at_once(), None).await.unwrap();
+    assert_eq!(response.images.len(), 1);
+    assert_eq!(response.images[0].media_type(), "image/jpeg");
+    assert!(image_tokens(&response) > 0.0);
+    server.finish();
+}
+
+// provider/google-interactions-images.recorded.test.ts: "cancels a background generation" (2.6.4)
+#[tokio::test]
+async fn google_interactions_cancels_a_background_generation() {
+    let rec = load_image("google-interactions-images/cancels-a-background-generation.json");
+    let server = replay(&rec).await;
+    let m = interactions_image(&server);
+    let request = interactions_request(&m, "An intricate hand-drawn architectural cutaway of a lighthouse.", "2K", jpeg_native("high"));
+    let id = oc_ai::image::start(&client(), request).await.unwrap();
+    oc_ai::image::cancel(&client(), &m, &id).await.unwrap();
+    server.finish();
 }

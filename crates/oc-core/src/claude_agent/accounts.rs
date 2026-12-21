@@ -3,7 +3,6 @@
 //! that worked sticks to the chat (`accounts/<sessionID>`) and to new chats (`last-account`).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -27,14 +26,12 @@ type Emit = Box<dyn FnMut(&Value) + Send + Sync>;
 struct Watch {
     failure: Failure,
     held: Option<Vec<Value>>,
-    /// Whether messages are still held (the turn's view of `held`).
-    holding: Arc<AtomicBool>,
     error: Option<Failed>,
 }
 
 impl Watch {
     fn new() -> Watch {
-        Watch { failure: Failure::default(), held: Some(vec![]), holding: Arc::new(AtomicBool::new(true)), error: None }
+        Watch { failure: Failure::default(), held: Some(vec![]), error: None }
     }
 
     fn emit(&mut self, message: &Value, out: &mut Emit) {
@@ -58,7 +55,6 @@ impl Watch {
     }
 
     fn flush(&mut self, out: &mut Emit) {
-        self.holding.store(false, Ordering::SeqCst);
         for message in self.held.take().unwrap_or_default() {
             out(&message);
         }
@@ -98,7 +94,6 @@ pub async fn run(registry: &Arc<Registry>, ctx: &Context, request: Request, conf
     let out = Arc::new(Mutex::new(emit));
     for (i, dir) in dirs.iter().enumerate() {
         let watch = Arc::new(Mutex::new(Watch::new()));
-        let holding = watch.lock().holding.clone();
         let mut connection = connection.clone();
         match connection.iter_mut().find(|(k, _)| k == "CLAUDE_CONFIG_DIR") {
             Some(slot) => slot.1 = dir.clone(),
@@ -118,7 +113,6 @@ pub async fn run(registry: &Arc<Registry>, ctx: &Context, request: Request, conf
                 let (watch, out) = (watch.clone(), out.clone());
                 Box::new(move |message: &Value| watch.lock().emit(message, &mut out.lock()))
             },
-            holding: Some(holding),
         };
         registry.run(ctx, attempt, cancel.clone()).await?;
         let (error, shown) = {

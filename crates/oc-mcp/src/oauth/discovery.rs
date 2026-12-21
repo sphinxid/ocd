@@ -300,13 +300,36 @@ impl IssuerMismatch {
         ))
     }
 
-    /// `slashOnly`: RFC 8414 §3.3 compares the issuer with the URL its metadata was discovered at. The SDK forgives
-    /// only the trailing slash URL parsing adds to that URL, not one the authorization server adds to its issuer
-    /// (JumpCloud), so that is forgiven here.
-    fn slash_only(&self) -> bool {
+    /// `forgivableIssuer`: RFC 8414 §3.3 compares the issuer with the URL its metadata was discovered at. The SDK
+    /// forgives only the trailing slash URL parsing adds to that URL, not one the authorization server adds to its
+    /// issuer (JumpCloud), nor Entra's `{tenantid}` template, so both are forgiven here.
+    fn forgivable(&self) -> bool {
         let trim = |s: &str| s.strip_suffix('/').unwrap_or(s).to_string();
-        trim(&self.expected) == trim(&self.received)
+        trim(&self.expected) == trim(&self.received) || tenant_template(&self.expected, &self.received)
     }
+}
+
+/// `tenantTemplate`: Entra's multi-tenant authorities (common, organizations) name the literal `{tenantid}` template
+/// as the issuer, which the SDK's check rejects. Forgive the tenant segment on the same origin and nothing else.
+fn tenant_template(expected: &str, received: &str) -> bool {
+    let Ok(url) = Url::parse(expected) else { return false };
+    if url.scheme() != "https" && url.scheme() != "http" {
+        return false;
+    }
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some_and(|q| !q.is_empty())
+        || url.fragment().is_some_and(|f| !f.is_empty())
+    {
+        return false;
+    }
+    let segments: Vec<&str> = url.path().split('/').collect();
+    if segments.get(1).is_none_or(|segment| segment.is_empty()) {
+        return false;
+    }
+    let mut path = vec!["", "{tenantid}"];
+    path.extend_from_slice(&segments[2..]);
+    received == format!("{}{}", url.origin().ascii_serialization(), path.join("/"))
 }
 
 /// `discoverAuthorizationServerMetadata`. `authorization_server_url` is the string form the
@@ -319,14 +342,14 @@ pub async fn discover_authorization_server(
 }
 
 /// `discoverMetadata` (`oauth.ts`): [`discover_authorization_server`], forgiving an issuer that differs only by a
-/// trailing slash. Without validation any issuer passes, so the retry holds it to the one the failed check reported.
+/// trailing slash or is Entra's `{tenantid}` template. Without validation any issuer passes, so the retry holds it to the one the failed check reported.
 pub async fn discover_metadata(
     fetch: &Fetcher,
     authorization_server_url: &str,
 ) -> Result<Option<AuthServerMetadata>, McpError> {
     match discover_authorization_server_checked(fetch, authorization_server_url, true).await? {
         Ok(metadata) => Ok(metadata),
-        Err(mismatch) if mismatch.slash_only() => {
+        Err(mismatch) if mismatch.forgivable() => {
             let metadata = discover_authorization_server_checked(fetch, authorization_server_url, false)
                 .await?
                 .map_err(|mismatch| mismatch.error())?;
@@ -398,8 +421,8 @@ pub async fn discover_server_info(
     discover_server_info_checked(fetch, server_url, resource_metadata_url, true).await?.map_err(|mismatch| mismatch.error())
 }
 
-/// `discover` (`oauth.ts`): [`discover_server_info`], forgiving an issuer that differs only by a trailing slash. The
-/// retry discovers again without validation and holds the issuer to the one the failed check reported.
+/// `discover` (`oauth.ts`): [`discover_server_info`], forgiving an issuer that differs only by a trailing slash or is
+/// Entra's `{tenantid}` template. The retry discovers again without validation and holds the issuer to the one the failed check reported.
 pub async fn discover(
     fetch: &Fetcher,
     server_url: &Url,
@@ -407,7 +430,7 @@ pub async fn discover(
 ) -> Result<ServerInfo, McpError> {
     match discover_server_info_checked(fetch, server_url, resource_metadata_url, true).await? {
         Ok(info) => Ok(info),
-        Err(mismatch) if mismatch.slash_only() => {
+        Err(mismatch) if mismatch.forgivable() => {
             let info = discover_server_info_checked(fetch, server_url, resource_metadata_url, false)
                 .await?
                 .map_err(|mismatch| mismatch.error())?;
@@ -490,6 +513,27 @@ mod tests {
             "https://a.test/mcp?x=1"
         );
         assert!(issuers_match("https://a/", "https://a"));
+        // Entra's multi-tenant `{tenantid}` issuer template (2.6.4 #64886), on the same origin only.
+        let expected = "https://login.test/organizations/v2.0";
+        assert!(tenant_template(expected, "https://login.test/{tenantid}/v2.0"));
+        for received in [
+            "https://login.test/other/v2.0",
+            "https://login.test/{tenant}/v2.0",
+            "https://login.test/{tenantid}/v1.0",
+            "https://login.test/{tenantid}",
+            "https://login.test/{tenantid}/v2.0/",
+            "https://login.test/{tenantid}/v2.0?x=1",
+            "https://login.test/{tenantid}/v2.0#x",
+            "https://login.test/other/../{tenantid}/v2.0",
+            "https://login.example/{tenantid}/v2.0",
+            "https://user@login.test/{tenantid}/v2.0",
+        ] {
+            assert!(!tenant_template(expected, received), "{received}");
+        }
+        assert!(!tenant_template("https://login.test", "https://login.test/{tenantid}"));
+        assert!(!tenant_template("https://login.test/", "https://login.test/{tenantid}/"));
+        assert!(!tenant_template("https://u:p@login.test/common", "https://login.test/{tenantid}"));
+        assert!(tenant_template("http://127.0.0.1:8080/common", "http://127.0.0.1:8080/{tenantid}"));
         assert!(!issuers_match("https://a/x", "https://a"));
         assert_eq!(build_well_known_path("oauth-protected-resource", "/"), "/.well-known/oauth-protected-resource");
         assert_eq!(build_well_known_path("oauth-protected-resource", "/mcp/"), "/.well-known/oauth-protected-resource/mcp");

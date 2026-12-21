@@ -200,26 +200,80 @@ pub fn from_claude(models: &[Value], saved: &[CatalogModel]) -> Vec<CatalogModel
     result.into_values().collect()
 }
 
-/// `toModel(model, prices)`.
-pub fn to_model(model: &CatalogModel, prices: Option<&indexmap::IndexMap<String, ModelInfo>>) -> ModelInfo {
+/// The model families Claude Code's picker labels start with (`FAMILY_LABEL`).
+const FAMILIES: [&str; 5] = ["Opus", "Sonnet", "Haiku", "Fable", "Mythos"];
+
+/// `FAMILY_LABEL.exec(text)` (or `FAMILY_ALIAS`'s, ignoring case): the family a text starts with, as written, when a
+/// word boundary follows it.
+fn family_prefix(text: &str, ignore_case: bool) -> Option<&str> {
+    FAMILIES.iter().find_map(|family| {
+        let head = text.get(..family.len())?;
+        let matched = if ignore_case { head.eq_ignore_ascii_case(family) } else { head == *family };
+        let bounded = text[family.len()..].chars().next().is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+        (matched && bounded).then_some(head)
+    })
+}
+
+/// `modelName(label)`: Claude Code names a model by its `/model` picker label ("Opus 5.5", "Fable", "Sonnet 4.6 (1M
+/// context)"). Every other provider says "Claude Opus 5.5", so a label that starts with a family gets the brand. A
+/// label that doesn't is a raw ID (`us.anthropic.claude-opus-4-6-v1` on Bedrock, Vertex or Foundry), a name the user
+/// set in `ANTHROPIC_DEFAULT_*_MODEL_NAME`, or one Anthropic's server sent, and stays as Claude Code gave it (2.6.4).
+pub fn model_name(label: &str) -> String {
+    if family_prefix(label, false).is_some() { format!("Claude {label}") } else { label.to_string() }
+}
+
+/// `id.replace(/^.*\bclaude-(?:\d+-)*/, "")`: what follows the last `claude-` that starts a word, without the version
+/// numbers before the family (`claude-3-5-haiku-…` → `haiku-…`).
+fn after_claude(id: &str) -> &str {
+    static PREFIX: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^.*(?-u:\b)claude-(?:\d+-)*").unwrap());
+    match PREFIX.find(id) {
+        Some(found) => &id[found.end()..],
+        None => id,
+    }
+}
+
+/// Applies a measured window to the model the chat asked for, and to every ID of the same resolved model: the chat and
+/// the picker can use different IDs for the same model (2.6.4).
+pub fn with_context(models: &mut [CatalogModel], (id, window): &sessions::ContextWindow) {
+    let resolved = models.iter().find(|m| &m.id == id).and_then(|m| m.resolved_model.clone());
+    for model in models.iter_mut() {
+        if &model.id == id || (resolved.is_some() && model.resolved_model == resolved) {
+            model.context_window = Some(*window);
+        }
+    }
+}
+
+/// `toModel(model, catalog, billable)`: `catalog` is the price source's models, or Anthropic's for a subscription,
+/// whose family metadata it still uses but never its API prices (2.6.4, #70842, #70093).
+pub fn to_model(model: &CatalogModel, catalog: Option<&indexmap::IndexMap<String, ModelInfo>>, billable: bool) -> ModelInfo {
     let mut info = ModelInfo::default_for(PROVIDER_ID, &model.id);
     // The 1M context version's price tiers are on the base model
     let id = model.resolved_model.as_deref().unwrap_or(&model.id);
     let id = id.strip_suffix("[1m]").unwrap_or(id);
     // Mantle names models `anthropic.claude-…`, and Vertex lists current models as `claude-…@default`
-    let priced =
-        prices.and_then(|p| p.get(id).or_else(|| p.get(id.strip_prefix("anthropic.").unwrap_or(id))).or_else(|| p.get(&format!("{id}@default"))));
-    info.name = model.name.clone();
-    // The SDK reports context windows before a prompt, but not output limits. 0 means unknown in OpenCode.
-    info.limit = Limit { context: model.context_window.map(|c| c as i64).unwrap_or(Limit::default().context), input: None, output: 0 };
-    // OpenCode picks the title model by family (Model.small).
-    info.family = model.id.contains("haiku").then(|| "claude-haiku".to_string());
+    let listed =
+        catalog.and_then(|p| p.get(id).or_else(|| p.get(id.strip_prefix("anthropic.").unwrap_or(id))).or_else(|| p.get(&format!("{id}@default"))));
+    let preferred = listed.and_then(|m| m.experimental.as_ref()).and_then(|e| e.default_variant.clone());
+    // A saved alias or provider-qualified ID may not have an exact catalog entry.
+    let family = family_prefix(after_claude(id), true).or_else(|| family_prefix(&model.id, true));
+    info.name = model_name(&model.name);
+    // The SDK reports context windows before a prompt, but not output limits. 0 means unknown in OpenCode. A window
+    // nobody measured is taken as 1M (2.6.4, #71151).
+    info.limit = Limit { context: model.context_window.map(|c| c as i64).unwrap_or(1_000_000), input: None, output: 0 };
+    info.family = listed
+        .and_then(|m| m.family.clone())
+        .or_else(|| family.map(|family| format!("claude-{}", family.to_ascii_lowercase())));
     info.capabilities = Capabilities {
         tools: true,
         input: vec!["text".into(), "image".into(), "pdf".into()],
         output: vec!["text".into()],
         ..Capabilities::default()
     };
+    if let Some(preferred) = preferred.filter(|p| model.efforts.contains(p)) {
+        info.experimental =
+            Some(Box::new(oc_ai::catalog::types::ModelExperimental { default_variant: Some(preferred), ..Default::default() }));
+    }
     info.variants = model
         .efforts
         .iter()
@@ -230,7 +284,7 @@ pub fn to_model(model: &CatalogModel, prices: Option<&indexmap::IndexMap<String,
             body: None,
         })
         .collect();
-    info.cost = priced.map(|m| m.cost.clone()).unwrap_or_default();
+    info.cost = if billable { listed.map(|m| m.cost.clone()).unwrap_or_default() } else { Vec::new() };
     // opencode keeps a deprecated model out of its pickers and still runs chats on it
     if model.is_hidden() {
         info.status = oc_ai::catalog::types::ModelStatus::Deprecated;
@@ -245,8 +299,10 @@ pub struct ProviderPlugin {
 
 impl CatalogPlugin for ProviderPlugin {
     fn providers(&mut self, editor: &mut ProviderEditor) {
-        let prices = self.catalog.price_source.as_deref().and_then(|s| editor.get(s)).map(|r| r.models.clone());
-        let models = self.catalog.models.iter().map(|m| to_model(m, prices.as_ref())).collect();
+        // Subscriptions still use Anthropic's family metadata, but never its API prices.
+        let source = self.catalog.price_source.as_deref();
+        let catalog = editor.get(source.unwrap_or("anthropic")).map(|r| r.models.clone());
+        let models = self.catalog.models.iter().map(|m| to_model(m, catalog.as_ref(), source.is_some())).collect();
         let mut info = ProviderInfo::empty(PROVIDER_ID);
         info.name = "Claude Agent".into();
         info.activation = Activation::Auto;
@@ -435,6 +491,9 @@ pub struct Location {
     refreshing: tokio::sync::Mutex<()>,
     /// Models a chat reported without a context size that a full check already ran for (`checked`).
     checked: parking_lot::Mutex<std::collections::HashSet<String>>,
+    /// The catalog's updates, applied one at a time in the order they came (`status.updates`): login has a current
+    /// state, but the catalog needs every measurement in order (2.6.4).
+    updates: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Update>>>,
     /// Whether the integration has an active connection, which offers the web search provider (2.4.1).
     connected: std::sync::atomic::AtomicBool,
     owner: Weak<ClaudeAgent>,
@@ -444,42 +503,93 @@ impl sessions::Reporter for Location {
     fn missing(&self) {
         self.report(State::Missing);
     }
-    /// A chat's own process reported (`fromChat`). A model with its own `configDir` runs another account, which must
-    /// not replace the provider's login, prices and models. Every folder in the provider's list is its own, so those
-    /// follow the folder a chat last started on (2.4.1).
-    fn ready(&self, probe: ProbeResult, config_dir: Option<String>) {
-        if let Some(owner) = self.owner.upgrade() {
-            let process = process_env();
-            let mut own = vec![config_dir_of(&without_default_folder(&owner.connection(&self.key), &process))];
-            for dir in owner.config_dirs(&self.key) {
-                own.push(config_dir_of(&without_default_folder(&[("CLAUDE_CONFIG_DIR".into(), dir)], &process)));
-            }
-            if !own.contains(&config_dir) {
-                return;
-            }
+    /// A chat's own process reported (`fromChat`), with the window it measured for the chat's model.
+    fn ready(&self, probe: ProbeResult, config_dir: Option<String>, context: Option<sessions::ContextWindow>) {
+        if !self.owns(&config_dir) {
+            return;
         }
-        self.report_from(State::Ready(probe, config_dir), true);
+        self.report_from(State::Ready(probe, config_dir), true, context);
     }
+    /// A chat's process switched models and measured the new one: only the catalog changes, not the login.
+    fn context(&self, config_dir: Option<String>, context: sessions::ContextWindow) {
+        if !self.owns(&config_dir) {
+            return;
+        }
+        self.enqueue(Update::Context(context));
+    }
+}
+
+/// One update of the catalog (`Ready | Switch` on `status.updates`).
+enum Update {
+    State { state: State, from_chat: bool, context: Option<sessions::ContextWindow> },
+    Context(sessions::ContextWindow),
 }
 
 impl Location {
     /// `status.report(next)` (and the state's subscribers: the connection status and the catalog).
     pub fn report(&self, next: State) {
-        self.report_from(next, false);
+        self.report_from(next, false, None);
     }
 
-    /// [`Location::report`]; `from_chat` when a chat's own process found `next` as it started.
-    fn report_from(&self, next: State, from_chat: bool) {
+    /// A model with its own `configDir` runs another account, which must not replace the provider's login, prices and
+    /// models. Every folder in the provider's list is its own, so those follow the folder a chat last started on
+    /// (2.4.1).
+    fn owns(&self, config_dir: &Option<String>) -> bool {
+        let Some(owner) = self.owner.upgrade() else { return true };
+        let process = process_env();
+        let mut own = vec![config_dir_of(&without_default_folder(&owner.connection(&self.key), &process))];
+        for dir in owner.config_dirs(&self.key) {
+            own.push(config_dir_of(&without_default_folder(&[("CLAUDE_CONFIG_DIR".into(), dir)], &process)));
+        }
+        own.contains(config_dir)
+    }
+
+    /// [`Location::report`]; `from_chat` when a chat's own process found `next` as it started, with the window it
+    /// measured.
+    fn report_from(&self, next: State, from_chat: bool, context: Option<sessions::ContextWindow>) {
         self.state.send_replace(next.clone());
-        let Some(owner) = self.owner.upgrade() else { return };
-        let me = owner.location(&self.key);
-        tokio::spawn(async move {
-            let Some(me) = me else { return };
-            me.changed(&owner, next, from_chat).await;
-        });
+        self.enqueue(Update::State { state: next, from_chat, context });
     }
 
-    async fn changed(self: &Arc<Self>, owner: &Arc<ClaudeAgent>, state: State, from_chat: bool) {
+    /// Queues a catalog update; one task per location applies them in order.
+    fn enqueue(&self, update: Update) {
+        let mut sender = self.updates.lock();
+        if sender.as_ref().is_none_or(|s| s.is_closed()) {
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Update>();
+            let (owner, key) = (self.owner.clone(), self.key.clone());
+            runtime.spawn(async move {
+                while let Some(update) = rx.recv().await {
+                    let Some(owner) = owner.upgrade() else { break };
+                    let Some(me) = owner.location(&key) else { break };
+                    match update {
+                        Update::State { state, from_chat, context } => me.changed(&owner, state, from_chat, context).await,
+                        Update::Context(context) => me.measured(&owner, context).await,
+                    }
+                }
+            });
+            *sender = Some(tx);
+        }
+        if let Some(sender) = sender.as_ref() {
+            let _ = sender.send(update);
+        }
+    }
+
+    /// The saved catalog, as another project folder may have saved it since this one loaded.
+    async fn previous(&self, owner: &Arc<ClaudeAgent>) -> Catalog {
+        let stored = Catalog::decode(sessions::Storage::get(&Kv::new(owner.db.clone()), CATALOG_KEY).await.as_ref());
+        stored.unwrap_or_else(|| self.catalog.read().clone())
+    }
+
+    /// A switch measured one model's window. Its process's startup list may already be stale, so only that window
+    /// changes.
+    async fn measured(self: &Arc<Self>, owner: &Arc<ClaudeAgent>, context: sessions::ContextWindow) {
+        let mut next = self.previous(owner).await;
+        with_context(&mut next.models, &context);
+        self.save(owner, next).await;
+    }
+
+    async fn changed(self: &Arc<Self>, owner: &Arc<ClaudeAgent>, state: State, from_chat: bool, context: Option<sessions::ContextWindow>) {
         if state == State::Checking {
             return;
         }
@@ -498,13 +608,12 @@ impl Location {
             .find(|(k, _)| k == "ANTHROPIC_BASE_URL")
             .map(|(_, v)| v)
             .or_else(|| std::env::var("ANTHROPIC_BASE_URL").ok());
-        // Another project folder may have saved IDs since this one loaded
-        let stored = Catalog::decode(sessions::Storage::get(&Kv::new(owner.db.clone()), CATALOG_KEY).await.as_ref());
-        let next = {
-            let current = self.catalog.read();
-            let saved = stored.as_ref().unwrap_or(&current);
-            Catalog { price_source: price_source(&probe.account, base_url.as_deref()), models: from_claude(&probe.models, &saved.models) }
-        };
+        let saved = self.previous(owner).await;
+        let mut next =
+            Catalog { price_source: price_source(&probe.account, base_url.as_deref()), models: from_claude(&probe.models, &saved.models) };
+        if let Some(context) = &context {
+            with_context(&mut next.models, context);
+        }
         // A freshly started process reports its models without context sizes, which only the full check finds: run it
         // once per such model, so the model doesn't fall back to the default window.
         let unknown: Vec<String> = {
@@ -516,6 +625,11 @@ impl Location {
             let (me, owner) = (self.clone(), owner.clone());
             tokio::spawn(async move { me.refresh(&owner).await });
         }
+        self.save(owner, next).await;
+    }
+
+    /// Saves and offers `next` when it differs from the catalog this location offers.
+    async fn save(&self, owner: &Arc<ClaudeAgent>, next: Catalog) {
         if serde_json::to_string(&next).ok() == serde_json::to_string(&*self.catalog.read()).ok() {
             return;
         }
@@ -620,6 +734,7 @@ impl ClaudeAgent {
                 catalog: RwLock::new(saved),
                 refreshing: tokio::sync::Mutex::new(()),
                 checked: Default::default(),
+                updates: Mutex::new(None),
                 connected: Default::default(),
                 owner: self.me.clone(),
             });
@@ -810,10 +925,10 @@ mod tests {
                 { "id": "haiku", "name": "Haiku 5.5", "efforts": [], "contextWindow": 200000 },
             ])
         );
-        let model = to_model(&models[1], None);
+        let model = to_model(&models[1], None, false);
         assert_eq!(model.family.as_deref(), Some("claude-haiku"));
         assert_eq!(model.limit.output, 0);
-        assert_eq!(to_model(&models[0], None).variants.len(), 2);
+        assert_eq!(to_model(&models[0], None, false).variants.len(), 2);
     }
 
     fn saved(id: &str, name: &str, resolved: Option<&str>) -> CatalogModel {
@@ -845,7 +960,7 @@ mod tests {
         let models = from_claude(&listed(), &saved);
         let status = |id: &str| {
             let model = models.iter().find(|m| m.id == id).unwrap_or_else(|| panic!("{id} is listed"));
-            to_model(model, None).status
+            to_model(model, None, false).status
         };
         use oc_ai::catalog::types::ModelStatus;
         assert_eq!(status("claude-fable-5-1"), ModelStatus::Active);
@@ -868,6 +983,101 @@ mod tests {
         let again = from_claude(&listed(), &models);
         assert_eq!(serde_json::to_value(&again).unwrap(), serde_json::to_value(&models).unwrap());
         assert!(Catalog::decode(Some(&json!({ "models": [{ "id": "a", "name": "A", "efforts": [], "hidden": "yes" }] }))).is_none());
+    }
+
+    fn bare(id: &str, name: &str) -> CatalogModel {
+        saved(id, name, None)
+    }
+
+    // plugin.test.ts "names a model the way other providers do, and leaves raw IDs and custom names alone" (2.6.4)
+    #[test]
+    fn names_a_model_the_way_other_providers_do() {
+        let bedrock = "us.anthropic.claude-opus-4-6-v1";
+        let model = |id: &str, name: &str| to_model(&bare(id, name), None, false);
+        assert_eq!(model("opus", "Opus 5.5").name, "Claude Opus 5.5");
+        assert_eq!(model("fable", "Fable").name, "Claude Fable");
+        assert_eq!(model("sonnet[1m]", "Sonnet 4.6 (1M context)").name, "Claude Sonnet 4.6 (1M context)");
+        assert_eq!(model(bedrock, bedrock).family.as_deref(), Some("claude-opus"));
+        assert_eq!(model(bedrock, bedrock).name, bedrock);
+        assert_eq!(model("work", "Work model").name, "Work model");
+        // The label needs the family as a whole word, written as Claude Code writes it.
+        assert_eq!(model_name("Opusx"), "Opusx");
+        assert_eq!(model_name("opus 5"), "opus 5");
+        assert_eq!(model_name("Haiku_5"), "Haiku_5");
+    }
+
+    // plugin.test.ts "applies Claude context caps to subscription aliases and resolved IDs without prices" (2.6.4)
+    #[test]
+    fn applies_claude_context_caps_to_subscription_aliases_and_resolved_ids_without_prices() {
+        let large = |id: &str, name: &str, resolved: Option<&str>| CatalogModel {
+            context_window: Some(1_000_000.0),
+            ..saved(id, name, resolved)
+        };
+        let catalog = Catalog {
+            price_source: None,
+            models: vec![
+                large("opus", "Opus", None),
+                large("sonnet[1m]", "Sonnet 4.6", None),
+                large("work", "Work", Some("claude-fable-5-1")),
+                bare("custom", "Opus"),
+                large("preview", "Preview", Some("claude-next-1")),
+                CatalogModel { resolved_model: Some("my-gateway-model".into()), ..bare("haiku", "Custom") },
+                bare("us.anthropic.claude-3-5-haiku-20241022", "Legacy"),
+            ],
+        };
+        let mut next = ModelInfo::default_for("anthropic", "claude-next-1");
+        next.family = Some("claude-next".into());
+        next.cost = vec![serde_json::from_value(json!({ "input": 3, "output": 15, "cache": { "read": 0.3, "write": 3.75 } })).unwrap()];
+        let mut anthropic = ProviderInfo::empty("anthropic");
+        anthropic.name = "Anthropic".into();
+        let mut plugins: Vec<Box<dyn oc_ai::catalog::registry::CatalogPlugin>> = vec![
+            Box::new(Seed { provider: anthropic, models: vec![next] }),
+            Box::new(oc_ai::catalog::openai::ClaudeContextCaps),
+            Box::new(ProviderPlugin { catalog }),
+        ];
+        let built = oc_ai::catalog::Catalog::build(&mut plugins, &oc_ai::catalog::registry::Access::new());
+        let find = |id: &str| built.model(PROVIDER_ID, id).unwrap_or_else(|| panic!("{id}")).clone();
+        assert_eq!(find("opus").family.as_deref(), Some("claude-opus"));
+        assert_eq!(find("sonnet[1m]").family.as_deref(), Some("claude-sonnet"));
+        assert_eq!(find("work").family.as_deref(), Some("claude-fable"));
+        assert_eq!(find("haiku").family.as_deref(), Some("claude-haiku"));
+        assert_eq!(find("us.anthropic.claude-3-5-haiku-20241022").family.as_deref(), Some("claude-haiku"));
+        assert_eq!(find("preview").family.as_deref(), Some("claude-next"));
+        assert!(find("preview").cost.is_empty());
+        assert_eq!(find("preview").limit.context, 432_000);
+        assert_eq!(find("work").limit.context, 432_000);
+        // A window nobody measured is 1M, which the caps take to 432k for a known family.
+        assert_eq!(find("haiku").limit.context, 432_000);
+        assert_eq!(find("custom").limit.context, 1_000_000);
+    }
+
+    /// One provider and its models, as an earlier provider plugin adds them.
+    struct Seed {
+        provider: ProviderInfo,
+        models: Vec<ModelInfo>,
+    }
+
+    impl oc_ai::catalog::registry::CatalogPlugin for Seed {
+        fn providers(&mut self, editor: &mut ProviderEditor) {
+            editor.add(self.provider.clone(), self.models.clone(), None);
+        }
+    }
+
+    /// 2.6.4 (#71135): a measured window goes to the chat's model and every ID of the same resolved model.
+    #[test]
+    fn a_measured_window_goes_to_every_id_of_the_model() {
+        let fable = |id: &str| CatalogModel { context_window: Some(200_000.0), ..saved(id, "Fable", Some("claude-fable-5-1")) };
+        let mut models =
+            vec![fable("claude-fable-5-1"), CatalogModel { hidden: Some(true), ..fable("fable") }, CatalogModel { context_window: Some(200_000.0), ..bare("sonnet", "Sonnet") }];
+        with_context(&mut models, &("fable".into(), 1_000_000.0));
+        let windows: Vec<Option<f64>> = models.iter().map(|m| m.context_window).collect();
+        assert_eq!(windows, [Some(1_000_000.0), Some(1_000_000.0), Some(200_000.0)]);
+        with_context(&mut models, &("sonnet".into(), 1_000_000.0));
+        assert_eq!(models[2].context_window, Some(1_000_000.0));
+        // A model the catalog doesn't list changes nothing.
+        let before = models.clone();
+        with_context(&mut models, &("opus".into(), 500_000.0));
+        assert_eq!(models, before);
     }
 
     // accounts.test.ts "configDir takes one folder or a list, expanding ~, and the login check uses the first" (2.4.1)

@@ -147,6 +147,34 @@ pub struct Listen {
     pub closed: oneshot::Receiver<()>,
 }
 
+/// A request whose caller may stop waiting before it settles. Dropped unsettled, it forgets the request and tells the
+/// server it was cancelled (the SDK's abort signal), so a late response is not mistaken for anything else.
+struct InFlight {
+    client: std::sync::Weak<Client>,
+    key: String,
+    id: i64,
+    request_cancel: Option<CancellationToken>,
+    done: bool,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let Some(client) = self.client.upgrade() else { return };
+        if client.pending.lock().remove(&self.key).is_none() || !client.connected.load(Ordering::SeqCst) {
+            return;
+        }
+        let (id, request_cancel) = (self.id, self.request_cancel.take());
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                client.cancel_request(id, "AbortError: This operation was aborted", request_cancel.as_ref()).await;
+            });
+        }
+    }
+}
+
 impl Listen {
     /// `close()`: aborts the request and sends `notifications/cancelled` for it without waiting on the server, unless the
     /// stream already ended.
@@ -676,6 +704,11 @@ impl Client {
         message
     }
 
+    /// Whether the transport is still attached (`client.transport !== undefined`): false once the connection closed.
+    pub fn is_attached(&self) -> bool {
+        self.connected.load(Ordering::SeqCst)
+    }
+
     /// Sends a notification (`Protocol.notification`).
     pub async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {
         if !self.connected.load(Ordering::SeqCst) {
@@ -853,6 +886,8 @@ impl Client {
                 let _ = send_err_tx.send(error);
             }
         });
+        // A caller that stops waiting (an interrupted tool call) aborts the request, as the SDK's abort signal does.
+        let mut in_flight = InFlight { client: self.weak(), key: key.clone(), id, request_cancel: request_cancel.clone(), done: false };
         let timeout = options.timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT);
         let cancel = options.cancel.clone().unwrap_or_default();
         let outcome = tokio::select! {
@@ -880,6 +915,7 @@ impl Client {
                 Err(McpError::sdk(SdkErrorCode::RequestTimeout, "AbortError: This operation was aborted"))
             }
         };
+        in_flight.done = true;
         self.pending.lock().remove(&key);
         self.progress.lock().remove(&id);
         let response = outcome?;

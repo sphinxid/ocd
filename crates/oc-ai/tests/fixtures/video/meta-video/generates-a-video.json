@@ -1,0 +1,113 @@
+{
+  "version": 1,
+  "metadata": {
+    "tags": [
+      "prefix:meta-video",
+      "provider:meta",
+      "protocol:meta-video"
+    ],
+    "name": "meta-video/generates-a-video",
+    "recordedAt": "2026-12-17T03:52:21.983Z"
+  },
+  "interactions": [
+    {
+      "transport": "http",
+      "request": {
+        "method": "POST",
+        "url": "https://api.meta.ai/v1/videos",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"model\":\"muse-video-2.0\",\"prompt\":\"A single red balloon drifting slowly upward against a clear blue sky. No dialogue.\",\"duration\":4,\"ratio\":\"16:9\"}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"type\":\"video\",\"id\":\"video_6b235c60b6226db56aec4be8\",\"object\":\"video\",\"model\":\"muse-video-2.0\",\"status\":\"queued\",\"progress\":0,\"created_at\":1797479521,\"size\":\"1280x720\",\"seconds\":\"4\"}"
+      }
+    },
+    {
+      "transport": "http",
+      "request": {
+        "method": "GET",
+        "url": "https://api.meta.ai/v1/videos/video_6b235c60b6226db56aec4be8",
+        "headers": {},
+        "body": ""
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"type\":\"video\",\"id\":\"video_6b235c60b6226db56aec4be8\",\"object\":\"video\",\"model\":\"muse-video-2.0\",\"status\":\"queued\",\"progress\":0,\"created_at\":1797479520,\"prompt\":\"A single red balloon drifting slowly upward against a clear blue sky. No dialogue.\",\"size\":\"1280x720\",\"seconds\":\"4\"}"
+      }
+    },
+    {
+      "transport": "http",
+      "request": {
+        "method": "GET",
+        "url": "https://api.meta.ai/v1/videos/video_6b235c60b6226db56aec4be8",
+        "headers": {},
+        "body": ""
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"type\":\"video\",\"id\":\"video_6b235c60b6226db56aec4be8\",\"object\":\"video\",\"model\":\"muse-video-2.0\",\"status\":\"in_progress\",\"progress\":0,\"created_at\":1797479520,\"prompt\":\"A single red balloon drifting slowly upward against a clear blue sky. No dialogue.\",\"size\":\"1280x720\",\"seconds\":\"4\"}"
+      }
+    },
+    {
+      "transport": "http",
+      "request": {
+        "method": "GET",
+        "url": "https://api.meta.ai/v1/videos/video_6b235c60b6226db56aec4be8",
+        "headers": {},
+        "body": ""
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"type\":\"video\",\"id\":\"video_6b235c60b6226db56aec4be8\",\"object\":\"video\",\"model\":\"muse-video-2.0\",\"status\":\"completed\",\"progress\":100,\"created_at\":1797479520,\"completed_at\":1797479534,\"prompt\":\"A single red balloon drifting slowly upward against a clear blue sky. No dialogue.\",\"size\":\"1280x720\",\"seconds\":\"4\",\"usage\":{\"output_video_seconds\":4,\"input_video_seconds\":0,\"input_images\":0}}"
+      }
+    },
+    {
+      "transport": "http",
+      "request": {
+        "method": "GET",
+        "url": "https://api.meta.ai/v1/videos/video_6b235c60b6226db56aec4be8",
+        "headers": {},
+        "body": ""
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"type\":\"video\",\"id\":\"video_6b235c60b6226db56aec4be8\",\"object\":\"video\",\"model\":\"muse-video-2.0\",\"status\":\"completed\",\"progress\":100,\"created_at\":1797479520,\"completed_at\":1797479534,\"prompt\":\"A single red balloon drifting slowly upward against a clear blue sky. No dialogue.\",\"size\":\"1280x720\",\"seconds\":\"4\",\"usage\":{\"output_video_seconds\":4,\"input_video_seconds\":0,\"input_images\":0}}"
+      }
+    },
+    {
+      "transport": "http",
+      "request": {
+        "method": "GET",
+        "url": "https://api.meta.ai/v1/videos/video_6b235c60b6226db56aec4be8/content",
+        "headers": {},
+        "body": ""
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "video/mp4"
+        },
+        "body": "AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAABAEbW9vdgAAAGxtdmhk",
+        "bodyEncoding": "base64"
+      }
+    }
+  ]
+}

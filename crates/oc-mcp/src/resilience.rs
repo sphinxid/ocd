@@ -151,7 +151,24 @@ fn saved_tool(value: &Value) -> Option<Map<String, Value>> {
     let fine = optional_string(tool, "title")
         && optional_string(tool, "description")
         && ["outputSchema", "annotations", "execution", "_meta"].iter().all(|key| optional_record(tool, key));
-    fine.then(|| tool.clone())
+    if !fine {
+        return None;
+    }
+    // Decoded as `Saved` decodes it: the tool's fields and its input schema's (`type`, `properties`, `required`, then
+    // the rest) in the schema's order, which live listings follow too (2.6.4 #69692).
+    let mut out = Map::new();
+    for key in ["name", "title", "description"] {
+        if let Some(value) = tool.get(key) {
+            out.insert(key.into(), value.clone());
+        }
+    }
+    out.insert("inputSchema".into(), Value::Object(crate::tool_check::ordered_schema(schema)));
+    for key in ["outputSchema", "annotations", "execution", "_meta"] {
+        if let Some(value) = tool.get(key) {
+            out.insert(key.into(), value.clone());
+        }
+    }
+    Some(out)
 }
 
 /// `decodeSaved`: `None` for anything that is not a whole, well-formed listing.
@@ -311,6 +328,13 @@ mod tests {
         assert!(decode_saved(&json!({"nope": true})).is_none());
         assert!(decode_saved(&json!({"updated": 1, "tools": [{"name": "x", "inputSchema": {"type": "string"}}]})).is_none());
         assert_eq!(decode_saved(&json!({"updated": 1, "tools": []})).unwrap().skills, Vec::<Value>::new());
+        // A listing saved by an older build reads back in the schema's key order, as live tools now list (#69692).
+        let old = json!({"updated": 1, "tools": [{"description": "d", "inputSchema": {"title": "t", "properties": {}, "type": "object"}, "name": "echo"}]});
+        let saved = decode_saved(&old).unwrap();
+        assert_eq!(
+            serde_json::to_string(&saved.tools[0]).unwrap(),
+            r#"{"name":"echo","description":"d","inputSchema":{"type":"object","properties":{},"title":"t"}}"#
+        );
     }
 
     /// `prunes expired and malformed saved entries`, `does not delete a fresh save that landed between a prune scan

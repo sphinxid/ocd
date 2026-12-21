@@ -1,0 +1,96 @@
+{
+  "version": 1,
+  "metadata": {
+    "tags": [
+      "prefix:google-interactions-images",
+      "provider:google",
+      "protocol:google-interactions-images"
+    ],
+    "name": "google-interactions-images/edits-an-input-image",
+    "recordedAt": "2026-12-11T09:14:32.827Z"
+  },
+  "interactions": [
+    {
+      "transport": "http",
+      "request": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/interactions",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"model\":\"gemini-nano-banana-3\",\"input\":[{\"type\":\"image\",\"data\":\"/9j/4AAQSkZJRgABAgAAAQABAAD//gAQTGF2YzYwLjMxLjEwMgD/2wBDAAgQEBMQExYWFhYWFhoYGhsbGxoaGhobGxsdHR0iIiIdHR0bGx0dICAiIiUmJSMjIiMmJigoKDAwLi44ODpFRVP/xABrAAEBAQEBAQAAAAAAAAAAAAAABwgGBAUBAQAAAAAAAAAAAAAAAAAAAAAQAAICAQEFBwMEAwEAAAAAAAABAwIEEQYFEiFhwXGBUUExE6GRU0LwciLh8bEjEQEAAAAAAAAAAAAAAAAAAAAA/8AAEQgAgACAAwEiAAIRAAMRAP/aAAwDAQACEQMRAD8Av4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB458iLFjtLNesdK+9rPRf76e4yMiPFivNLbhpHV2s+i7X6LzMhb33xPvabitrWKrfxxa8qrzfnZ+r8EBTc/bPm64USa/LLrz61omvq/AnMu0W9ZXq8q9elFSi+ldTigB2se0W9Ynqsq9ul1S6+tSiYG2b1Vc2Jafli15dXRt/R+BBgBuvHyIcqOssN6yUt7Wq9V/h9HzPYY03RvefdM3HTW0dn/AOkWvKy815WXo/ua+x8iPKhpNFbipJVWq/36r2a8wPaAAAAAAAAAAIDtnnvWLCq+WnyydfSlX9X9iDHZ7QyuXeuW3+m6ou6lUjjAAAAAAAXbYzeDVpcKz5NfLH0ftdLv5P7kJOw2flcW9cRr1k4H3XTr2gbHAAAAAAAAAAGO9oYnFvXLT/VdXXdeqZxhdts8Bq0WZVcmvik6NaujffzX2ISAAAAAADr9wRuXeuGl6ScfhRO3YcgXHYzAdpZcyy/rRfFH1s+dmu5aLxA0MAAAAAAAAAAPDk40WXDJDLXipJXha7V1Xuupj7eu6p91TuORO1Hr8cmnK67LL1Rs8+fk4sOZFaKeOslLe6f/AFP3T8muYGGAXHP2Nkq3bDlV6/jl5WXRXXJ+KROpdxb0ielsOZ/wXGvvRsDkwdXHuLekr0WHMv5V4F97tFDwNjZrtWzJVHX8cb4rvo7acK8NQJtuvdc+9Z1FGtKrT5JNP60r2vyXqbBxMWLCgjgiXDSNaLzfm31b5sYuJBhRKKCOsdF6L1fm37t9WfRAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/9k=\",\"mime_type\":\"image/jpeg\"},{\"type\":\"text\",\"text\":\"Transform this minimal source into a bright orange sun icon with eight rounded rays on a pale blue background.\"}],\"background\":true,\"store\":true,\"response_format\":{\"type\":\"image\",\"aspect_ratio\":\"1:1\",\"image_size\":\"1K\",\"mime_type\":\"image/jpeg\"},\"generation_config\":{\"thinking_level\":\"minimal\"}}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"id\":\"v1_Chc3NzRiYTlERER1dWN6N0lQbUk3T3VBNBIXNzc0YmE5REREdXVjejdJUG1JN091QTQ\",\"status\":\"in_progress\",\"created\":\"2026-12-11T09:14:24Z\",\"updated\":\"2026-12-11T09:14:24Z\",\"service_tier\":\"standard\",\"object\":\"interaction\",\"model\":\"gemini-nano-banana-3\"}"
+      }
+    },
+    {
+      "transport": "http",
+      "request": {
+        "method": "GET",
+        "url": "https://generativelanguage.googleapis.com/v1beta/interactions/v1_Chc3NzRiYTlERER1dWN6N0lQbUk3T3VBNBIXNzc0YmE5REREdXVjejdJUG1JN091QTQ",
+        "headers": {},
+        "body": ""
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"id\":\"v1_Chc3NzRiYTlERER1dWN6N0lQbUk3T3VBNBIXNzc0YmE5REREdXVjejdJUG1JN091QTQ\",\"status\":\"in_progress\",\"created\":\"2026-12-11T09:14:24Z\",\"updated\":\"2026-12-11T09:14:24Z\",\"steps\":[{\"type\":\"user_input\",\"content\":[{\"data\":\"/9j/4AAQSkZJRgABAgAAAQABAAD//gAQTGF2YzYwLjMxLjEwMgD/2wBDAAgQEBMQExYWFhYWFhoYGhsbGxoaGhobGxsdHR0iIiIdHR0bGx0dICAiIiUmJSMjIiMmJigoKDAwLi44ODpFRVP/xABrAAEBAQEBAQAAAAAAAAAAAAAABwgGBAUBAQAAAAAAAAAAAAAAAAAAAAAQAAICAQEFBwMEAwEAAAAAAAABAwIEEQYFEiFhwXGBUUExE6GRU0LwciLh8bEjEQEAAAAAAAAAAAAAAAAAAAAA/8AAEQgAgACAAwEiAAIRAAMRAP/aAAwDAQACEQMRAD8Av4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB458iLFjtLNesdK+9rPRf76e4yMiPFivNLbhpHV2s+i7X6LzMhb33xPvabitrWKrfxxa8qrzfnZ+r8EBTc/bPm64USa/LLrz61omvq/AnMu0W9ZXq8q9elFSi+ldTigB2se0W9Ynqsq9ul1S6+tSiYG2b1Vc2Jafli15dXRt/R+BBgBuvHyIcqOssN6yUt7Wq9V/h9HzPYY03RvefdM3HTW0dn/AOkWvKy815WXo/ua+x8iPKhpNFbipJVWq/36r2a8wPaAAAAAAAAAAIDtnnvWLCq+WnyydfSlX9X9iDHZ7QyuXeuW3+m6ou6lUjjAAAAAAAXbYzeDVpcKz5NfLH0ftdLv5P7kJOw2flcW9cRr1k4H3XTr2gbHAAAAAAAAAAGO9oYnFvXLT/VdXXdeqZxhdts8Bq0WZVcmvik6NaujffzX2ISAAAAAADr9wRuXeuGl6ScfhRO3YcgXHYzAdpZcyy/rRfFH1s+dmu5aLxA0MAAAAAAAAAAPDk40WXDJDLXipJXha7V1Xuupj7eu6p91TuORO1Hr8cmnK67LL1Rs8+fk4sOZFaKeOslLe6f/AFP3T8muYGGAXHP2Nkq3bDlV6/jl5WXRXXJ+KROpdxb0ielsOZ/wXGvvRsDkwdXHuLekr0WHMv5V4F97tFDwNjZrtWzJVHX8cb4rvo7acK8NQJtuvdc+9Z1FGtKrT5JNP60r2vyXqbBxMWLCgjgiXDSNaLzfm31b5sYuJBhRKKCOsdF6L1fm37t9WfRAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/9k=\",\"mime_type\":\"image/jpeg\",\"type\":\"image\"},{\"text\":\"Transform this minimal source into a bright orange sun icon with eight rounded rays on a pale blue background.\",\"type\":\"text\"}]}],\"object\":\"interaction\",\"response_format\":{\"mime_type\":\"image/jpeg\",\"aspect_ratio\":\"1:1\",\"image_size\":\"1K\",\"type\":\"image\"},\"model\":\"gemini-nano-banana-3\",\"generation_config\":{\"thinking_level\":\"minimal\"}}"
+      }
+    },
+    {
+      "transport": "http",
+      "request": {
+        "method": "GET",
+        "url": "https://generativelanguage.googleapis.com/v1beta/interactions/v1_Chc3NzRiYTlERER1dWN6N0lQbUk3T3VBNBIXNzc0YmE5REREdXVjejdJUG1JN091QTQ",
+        "headers": {},
+        "body": ""
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"id\":\"v1_Chc3NzRiYTlERER1dWN6N0lQbUk3T3VBNBIXNzc0YmE5REREdXVjejdJUG1JN091QTQ\",\"status\":\"in_progress\",\"created\":\"2026-12-11T09:14:24Z\",\"updated\":\"2026-12-11T09:14:24Z\",\"steps\":[{\"type\":\"user_input\",\"content\":[{\"data\":\"/9j/4AAQSkZJRgABAgAAAQABAAD//gAQTGF2YzYwLjMxLjEwMgD/2wBDAAgQEBMQExYWFhYWFhoYGhsbGxoaGhobGxsdHR0iIiIdHR0bGx0dICAiIiUmJSMjIiMmJigoKDAwLi44ODpFRVP/xABrAAEBAQEBAQAAAAAAAAAAAAAABwgGBAUBAQAAAAAAAAAAAAAAAAAAAAAQAAICAQEFBwMEAwEAAAAAAAABAwIEEQYFEiFhwXGBUUExE6GRU0LwciLh8bEjEQEAAAAAAAAAAAAAAAAAAAAA/8AAEQgAgACAAwEiAAIRAAMRAP/aAAwDAQACEQMRAD8Av4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB458iLFjtLNesdK+9rPRf76e4yMiPFivNLbhpHV2s+i7X6LzMhb33xPvabitrWKrfxxa8qrzfnZ+r8EBTc/bPm64USa/LLrz61omvq/AnMu0W9ZXq8q9elFSi+ldTigB2se0W9Ynqsq9ul1S6+tSiYG2b1Vc2Jafli15dXRt/R+BBgBuvHyIcqOssN6yUt7Wq9V/h9HzPYY03RvefdM3HTW0dn/AOkWvKy815WXo/ua+x8iPKhpNFbipJVWq/36r2a8wPaAAAAAAAAAAIDtnnvWLCq+WnyydfSlX9X9iDHZ7QyuXeuW3+m6ou6lUjjAAAAAAAXbYzeDVpcKz5NfLH0ftdLv5P7kJOw2flcW9cRr1k4H3XTr2gbHAAAAAAAAAAGO9oYnFvXLT/VdXXdeqZxhdts8Bq0WZVcmvik6NaujffzX2ISAAAAAADr9wRuXeuGl6ScfhRO3YcgXHYzAdpZcyy/rRfFH1s+dmu5aLxA0MAAAAAAAAAAPDk40WXDJDLXipJXha7V1Xuupj7eu6p91TuORO1Hr8cmnK67LL1Rs8+fk4sOZFaKeOslLe6f/AFP3T8muYGGAXHP2Nkq3bDlV6/jl5WXRXXJ+KROpdxb0ielsOZ/wXGvvRsDkwdXHuLekr0WHMv5V4F97tFDwNjZrtWzJVHX8cb4rvo7acK8NQJtuvdc+9Z1FGtKrT5JNP60r2vyXqbBxMWLCgjgiXDSNaLzfm31b5sYuJBhRKKCOsdF6L1fm37t9WfRAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/9k=\",\"mime_type\":\"image/jpeg\",\"type\":\"image\"},{\"text\":\"Transform this minimal source into a bright orange sun icon with eight rounded rays on a pale blue background.\",\"type\":\"text\"}]}],\"object\":\"interaction\",\"response_format\":{\"mime_type\":\"image/jpeg\",\"aspect_ratio\":\"1:1\",\"image_size\":\"1K\",\"type\":\"image\"},\"model\":\"gemini-nano-banana-3\",\"generation_config\":{\"thinking_level\":\"minimal\"}}"
+      }
+    },
+    {
+      "transport": "http",
+      "request": {
+        "method": "GET",
+        "url": "https://generativelanguage.googleapis.com/v1beta/interactions/v1_Chc3NzRiYTlERER1dWN6N0lQbUk3T3VBNBIXNzc0YmE5REREdXVjejdJUG1JN091QTQ",
+        "headers": {},
+        "body": ""
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"id\":\"v1_Chc3NzRiYTlERER1dWN6N0lQbUk3T3VBNBIXNzc0YmE5REREdXVjejdJUG1JN091QTQ\",\"status\":\"completed\",\"usage\":{\"total_tokens\":2511,\"total_input_tokens\":1141,\"input_tokens_by_modality\":[{\"modality\":\"image\",\"tokens\":1120},{\"modality\":\"text\",\"tokens\":21}],\"total_cached_tokens\":0,\"total_output_tokens\":1120,\"output_tokens_by_modality\":[{\"modality\":\"image\",\"tokens\":1120}],\"total_tool_use_tokens\":0,\"total_thought_tokens\":250,\"initial_input_tokens\":1141},\"created\":\"2026-12-11T09:14:28Z\",\"updated\":\"2026-12-11T09:14:28Z\",\"service_tier\":\"standard\",\"steps\":[{\"type\":\"user_input\",\"content\":[{\"data\":\"/9j/4AAQSkZJRgABAgAAAQABAAD//gAQTGF2YzYwLjMxLjEwMgD/2wBDAAgQEBMQExYWFhYWFhoYGhsbGxoaGhobGxsdHR0iIiIdHR0bGx0dICAiIiUmJSMjIiMmJigoKDAwLi44ODpFRVP/xABrAAEBAQEBAQAAAAAAAAAAAAAABwgGBAUBAQAAAAAAAAAAAAAAAAAAAAAQAAICAQEFBwMEAwEAAAAAAAABAwIEEQYFEiFhwXGBUUExE6GRU0LwciLh8bEjEQEAAAAAAAAAAAAAAAAAAAAA/8AAEQgAgACAAwEiAAIRAAMRAP/aAAwDAQACEQMRAD8Av4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB458iLFjtLNesdK+9rPRf76e4yMiPFivNLbhpHV2s+i7X6LzMhb33xPvabitrWKrfxxa8qrzfnZ+r8EBTc/bPm64USa/LLrz61omvq/AnMu0W9ZXq8q9elFSi+ldTigB2se0W9Ynqsq9ul1S6+tSiYG2b1Vc2Jafli15dXRt/R+BBgBuvHyIcqOssN6yUt7Wq9V/h9HzPYY03RvefdM3HTW0dn/AOkWvKy815WXo/ua+x8iPKhpNFbipJVWq/36r2a8wPaAAAAAAAAAAIDtnnvWLCq+WnyydfSlX9X9iDHZ7QyuXeuW3+m6ou6lUjjAAAAAAAXbYzeDVpcKz5NfLH0ftdLv5P7kJOw2flcW9cRr1k4H3XTr2gbHAAAAAAAAAAGO9oYnFvXLT/VdXXdeqZxhdts8Bq0WZVcmvik6NaujffzX2ISAAAAAADr9wRuXeuGl6ScfhRO3YcgXHYzAdpZcyy/rRfFH1s+dmu5aLxA0MAAAAAAAAAAPDk40WXDJDLXipJXha7V1Xuupj7eu6p91TuORO1Hr8cmnK67LL1Rs8+fk4sOZFaKeOslLe6f/AFP3T8muYGGAXHP2Nkq3bDlV6/jl5WXRXXJ+KROpdxb0ielsOZ/wXGvvRsDkwdXHuLekr0WHMv5V4F97tFDwNjZrtWzJVHX8cb4rvo7acK8NQJtuvdc+9Z1FGtKrT5JNP60r2vyXqbBxMWLCgjgiXDSNaLzfm31b5sYuJBhRKKCOsdF6L1fm37t9WfRAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/9k=\",\"mime_type\":\"image/jpeg\",\"type\":\"image\"},{\"text\":\"Transform this minimal source into a bright orange sun icon with eight rounded rays on a pale blue background.\",\"type\":\"text\"}]},{\"signature\":\"EtfRDQrT0Q0BWNUHe1sniPer7MB9LzSna2lLk29HGe7w4KwkoqYIiqkzR6ifwvu8\",\"type\":\"thought\"},{\"content\":[{\"data\":\"/9j/4AAQSkZJRgABAQEBLAEsAAD/6zyESlAAAQAAAAEAADx6anVtYgAAAB5qdW1k\",\"mime_type\":\"image/jpeg\",\"type\":\"image\"}],\"type\":\"model_output\"}],\"object\":\"interaction\",\"response_format\":{\"mime_type\":\"image/jpeg\",\"aspect_ratio\":\"1:1\",\"image_size\":\"1K\",\"type\":\"image\"},\"model\":\"gemini-nano-banana-3\",\"generation_config\":{\"thinking_level\":\"minimal\"}}"
+      }
+    },
+    {
+      "transport": "http",
+      "request": {
+        "method": "GET",
+        "url": "https://generativelanguage.googleapis.com/v1beta/interactions/v1_Chc3NzRiYTlERER1dWN6N0lQbUk3T3VBNBIXNzc0YmE5REREdXVjejdJUG1JN091QTQ",
+        "headers": {},
+        "body": ""
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"id\":\"v1_Chc3NzRiYTlERER1dWN6N0lQbUk3T3VBNBIXNzc0YmE5REREdXVjejdJUG1JN091QTQ\",\"status\":\"completed\",\"usage\":{\"total_tokens\":2511,\"total_input_tokens\":1141,\"input_tokens_by_modality\":[{\"modality\":\"image\",\"tokens\":1120},{\"modality\":\"text\",\"tokens\":21}],\"total_cached_tokens\":0,\"total_output_tokens\":1120,\"output_tokens_by_modality\":[{\"modality\":\"image\",\"tokens\":1120}],\"total_tool_use_tokens\":0,\"total_thought_tokens\":250,\"initial_input_tokens\":1141},\"created\":\"2026-12-11T09:14:28Z\",\"updated\":\"2026-12-11T09:14:28Z\",\"service_tier\":\"standard\",\"steps\":[{\"type\":\"user_input\",\"content\":[{\"data\":\"/9j/4AAQSkZJRgABAgAAAQABAAD//gAQTGF2YzYwLjMxLjEwMgD/2wBDAAgQEBMQExYWFhYWFhoYGhsbGxoaGhobGxsdHR0iIiIdHR0bGx0dICAiIiUmJSMjIiMmJigoKDAwLi44ODpFRVP/xABrAAEBAQEBAQAAAAAAAAAAAAAABwgGBAUBAQAAAAAAAAAAAAAAAAAAAAAQAAICAQEFBwMEAwEAAAAAAAABAwIEEQYFEiFhwXGBUUExE6GRU0LwciLh8bEjEQEAAAAAAAAAAAAAAAAAAAAA/8AAEQgAgACAAwEiAAIRAAMRAP/aAAwDAQACEQMRAD8Av4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB458iLFjtLNesdK+9rPRf76e4yMiPFivNLbhpHV2s+i7X6LzMhb33xPvabitrWKrfxxa8qrzfnZ+r8EBTc/bPm64USa/LLrz61omvq/AnMu0W9ZXq8q9elFSi+ldTigB2se0W9Ynqsq9ul1S6+tSiYG2b1Vc2Jafli15dXRt/R+BBgBuvHyIcqOssN6yUt7Wq9V/h9HzPYY03RvefdM3HTW0dn/AOkWvKy815WXo/ua+x8iPKhpNFbipJVWq/36r2a8wPaAAAAAAAAAAIDtnnvWLCq+WnyydfSlX9X9iDHZ7QyuXeuW3+m6ou6lUjjAAAAAAAXbYzeDVpcKz5NfLH0ftdLv5P7kJOw2flcW9cRr1k4H3XTr2gbHAAAAAAAAAAGO9oYnFvXLT/VdXXdeqZxhdts8Bq0WZVcmvik6NaujffzX2ISAAAAAADr9wRuXeuGl6ScfhRO3YcgXHYzAdpZcyy/rRfFH1s+dmu5aLxA0MAAAAAAAAAAPDk40WXDJDLXipJXha7V1Xuupj7eu6p91TuORO1Hr8cmnK67LL1Rs8+fk4sOZFaKeOslLe6f/AFP3T8muYGGAXHP2Nkq3bDlV6/jl5WXRXXJ+KROpdxb0ielsOZ/wXGvvRsDkwdXHuLekr0WHMv5V4F97tFDwNjZrtWzJVHX8cb4rvo7acK8NQJtuvdc+9Z1FGtKrT5JNP60r2vyXqbBxMWLCgjgiXDSNaLzfm31b5sYuJBhRKKCOsdF6L1fm37t9WfRAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/9k=\",\"mime_type\":\"image/jpeg\",\"type\":\"image\"},{\"text\":\"Transform this minimal source into a bright orange sun icon with eight rounded rays on a pale blue background.\",\"type\":\"text\"}]},{\"signature\":\"EtfRDQrT0Q0BWNUHe1sniPer7MB9LzSna2lLk29HGe7w4KwkoqYIiqkzR6ifwvu8\",\"type\":\"thought\"},{\"content\":[{\"data\":\"/9j/4AAQSkZJRgABAQEBLAEsAAD/6zyESlAAAQAAAAEAADx6anVtYgAAAB5qdW1k\",\"mime_type\":\"image/jpeg\",\"type\":\"image\"}],\"type\":\"model_output\"}],\"object\":\"interaction\",\"response_format\":{\"mime_type\":\"image/jpeg\",\"aspect_ratio\":\"1:1\",\"image_size\":\"1K\",\"type\":\"image\"},\"model\":\"gemini-nano-banana-3\",\"generation_config\":{\"thinking_level\":\"minimal\"}}"
+      }
+    }
+  ]
+}

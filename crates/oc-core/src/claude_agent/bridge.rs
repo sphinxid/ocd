@@ -167,7 +167,6 @@ fn do_stream(claude: Arc<ClaudeAgent>, key: String, call: StreamCall) -> Result<
                 let _ = parts.send(Ok(part));
             }
         }),
-        holding: None,
     };
     let cancel = CancellationToken::new();
     // The consumer going away (or the call's abort) cancels the run; the run still drains and saves its turn.

@@ -1090,14 +1090,15 @@ fn safe_segment(value: &str) -> bool {
 /// A parsed `skill://<id>[/<file>]` URI: the skill, the file's path in its memory filesystem, and the canonical URI
 /// that permission rules match (so `skill://id/file/` can't slip past a rule for `skill://id/file`).
 #[derive(Debug, PartialEq, Eq)]
-struct SkillUri {
-    id: String,
+pub(crate) struct SkillUri {
+    pub(crate) id: String,
     target: String,
     uri: String,
 }
 
-fn parse_skill_uri(value: &str) -> Option<SkillUri> {
-    let trimmed = value["skill://".len()..].trim_end_matches('/');
+/// `Skill.parseAddress`: `None` for anything but a safe `skill://<id>[/<file>]` URI.
+pub(crate) fn parse_skill_uri(value: &str) -> Option<SkillUri> {
+    let trimmed = value.strip_prefix("skill://")?.trim_end_matches('/');
     let (id, rest) = trimmed.split_once('/').unwrap_or((trimmed, ""));
     if !safe_segment(id) || (!rest.is_empty() && !rest.split('/').all(safe_segment)) {
         return None;

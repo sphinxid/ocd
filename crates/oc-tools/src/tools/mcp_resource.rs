@@ -84,6 +84,16 @@ impl Tool for ReadMcpResource {
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
         let input: ReadInput = decode(input)?;
+        // A skill's `skill://<id>/<file>` path isn't the server's resource URI, so point the model at `read` (2.6.4).
+        if let Some(address) = crate::tools::read::parse_skill_uri(&input.uri)
+            && let Ok(Some(skill)) = ctx.host.get_skill(&address.id).await
+            && skill.path.to_string_lossy().starts_with("skill://")
+        {
+            return Err(ToolError::new(format!(
+                "{} is a file of skill {}, not an MCP resource. Read it with the read tool at that exact path.",
+                input.uri, skill.id
+            )));
+        }
         let resource = format!("{}:{}", input.server, input.uri);
         let fail = |m: String| ToolError::with_cause(format!("Unable to read MCP resource {resource}: {m}"), ErrorCause::Error(m));
         let request = ctx.permission(
@@ -104,24 +114,32 @@ impl Tool for ReadMcpResource {
         let Some(output) = ctx.host.mcp_read_resource(&input.server, &input.uri).await.map_err(fail)? else {
             return Err(ToolError::new(format!("MCP server \"{}\" is not connected or does not expose resources", input.server)));
         };
-        let content: Vec<ToolContent> = output
-            .get("contents")
-            .and_then(Value::as_array)
-            .map(|parts| {
-                parts
-                    .iter()
-                    .filter_map(|part| {
-                        let mime = crate::mime::essence(part.get("mimeType").and_then(Value::as_str)?);
-                        let blob = part.get("blob").and_then(Value::as_str)?;
-                        if part.get("type").and_then(Value::as_str) != Some("blob") || !crate::tools::read::MEDIA_MIMES.contains(&mime.as_str()) {
-                            return None;
-                        }
-                        // The bare type (2.4.6, #69008), as tool file results send it.
-                        Some(ToolContent::File { uri: format!("data:{mime};base64,{blob}"), mime, name: None })
-                    })
-                    .collect()
+        let parts = output.get("contents").and_then(Value::as_array).cloned().unwrap_or_default();
+        let content: Vec<ToolContent> = parts
+            .iter()
+            .flat_map(|part| {
+                let uri = part.get("uri").and_then(Value::as_str).unwrap_or_default();
+                if part.get("type").and_then(Value::as_str) == Some("text") {
+                    let text = part.get("text").and_then(Value::as_str).unwrap_or_default();
+                    return vec![ToolContent::Text { text: format!("[Resource {uri}]\n{text}") }];
+                }
+                let Some(mime) = part.get("mimeType").and_then(Value::as_str).map(crate::mime::essence) else {
+                    return Vec::new();
+                };
+                if !crate::tools::read::MEDIA_MIMES.contains(&mime.as_str()) {
+                    return Vec::new();
+                }
+                let blob = part.get("blob").and_then(Value::as_str).unwrap_or_default();
+                vec![
+                    ToolContent::Text { text: format!("[Resource {uri} ({mime})]") },
+                    // The bare type (2.4.6, #69008), as tool file results send it.
+                    ToolContent::File { uri: format!("data:{mime};base64,{blob}"), mime, name: None },
+                ]
             })
-            .unwrap_or_default();
+            .collect();
+        // Without media the model reads the stringified output; with it, it reads only `content`, so the text parts
+        // have to come along (2.6.4 #69561).
+        let content = if content.iter().any(|part| matches!(part, ToolContent::File { .. })) { content } else { Vec::new() };
         Ok(ToolResult { output: Some(without_part_meta(output)), content, metadata: None })
     }
 }
@@ -192,7 +210,22 @@ mod tests {
             Ok(catalog())
         }
 
+        async fn get_skill(&self, id: &str) -> Result<Option<crate::host::SkillInfo>, String> {
+            Ok((id == "team:deploy").then(|| crate::host::SkillInfo {
+                id: id.into(),
+                name: "deploy".into(),
+                description: None,
+                path: "skill://team:deploy/SKILL.md".into(),
+                content: String::new(),
+                files: vec![("scripts/run.sh".into(), String::new())],
+                origin: Some(crate::host::SkillOrigin { server: "team".into(), version: "1".into() }),
+            }))
+        }
+
         async fn mcp_read_resource(&self, server: &str, uri: &str) -> Result<Option<Value>, String> {
+            if uri == "docs://notes" {
+                return Ok(Some(json!({"server": server, "uri": uri, "contents": [{"type": "text", "uri": uri, "text": "plain"}]})));
+            }
             let meta = json!({"ui": {"csp": {"connectDomains": ["https://api.example.com"]}, "prefersBorder": false}});
             Ok(Some(json!({"server": server, "uri": uri, "contents": [
                 {"type": "text", "uri": uri, "text": "hello", "mimeType": "text/plain", "_meta": meta},
@@ -259,9 +292,41 @@ mod tests {
                 {"type": "blob", "uri": "docs://readme", "blob": "aGVsbG8=", "mimeType": "image/png"}
             ]})
         );
+        // Called directly, the model reads only `content`, so the text parts come along with the image (2.6.4).
         assert_eq!(
             result.content,
-            vec![ToolContent::File { uri: "data:image/png;base64,aGVsbG8=".into(), mime: "image/png".into(), name: None }]
+            vec![
+                ToolContent::Text { text: "[Resource docs://readme]\nhello".into() },
+                ToolContent::Text { text: "[Resource docs://readme (image/png)]".into() },
+                ToolContent::File { uri: "data:image/png;base64,aGVsbG8=".into(), mime: "image/png".into(), name: None },
+            ]
         );
+    }
+
+    /// `mcp/skills.test.ts` "point read_mcp_resource at read for a skill's files" (2.6.4): a `skill://` file of an MCP
+    /// skill isn't read from the server.
+    #[tokio::test]
+    async fn points_read_mcp_resource_at_read_for_a_skills_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = ReadMcpResource
+            .execute(json!({"server": "team", "uri": "skill://team:deploy/scripts/run.sh"}), context(dir.path()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "skill://team:deploy/scripts/run.sh is a file of skill team:deploy, not an MCP resource. Read it with the read tool at that exact path."
+        );
+        // A `skill://` URI of no known skill is read as any other resource.
+        let read = ReadMcpResource.execute(json!({"server": "team", "uri": "skill://other/x.md"}), context(dir.path())).await;
+        assert!(read.is_ok());
+    }
+
+    /// Without media the model reads the stringified output, so `content` stays empty (2.6.4).
+    #[tokio::test]
+    async fn leaves_content_empty_for_a_text_only_resource() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = ReadMcpResource.execute(json!({"server": "fixture", "uri": "docs://notes"}), context(dir.path())).await.unwrap();
+        assert!(result.content.is_empty());
+        assert_eq!(result.output.unwrap()["contents"][0]["text"], "plain");
     }
 }

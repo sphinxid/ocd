@@ -112,7 +112,9 @@ pub async fn shape(
     omit_openai_output_limit(plugins, key, kind, model, req);
     // The Claude Agent plugin's `context` / `generate` / `compaction` hooks (a provider plugin).
     if claude_agent_applies(plugins, key, &model.provider_id) {
-        crate::claude_agent::hooks::shape(kind, agent_system, req);
+        let entries = plugins.entries(key).unwrap_or_default();
+        let output = crate::claude_agent::hooks::configured_output(&entries, &model.provider_id, &model.id);
+        crate::claude_agent::hooks::shape(kind, agent_system, output, req);
     }
     default_text_verbosity(plugins, key, model, req);
     // The Copilot plugin's `compaction` hook: the request after a compaction routes Auto again.

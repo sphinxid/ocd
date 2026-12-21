@@ -10,7 +10,7 @@ use super::process::{Options, Query};
 
 /// Older binaries silently ignore `verbatimPrompts` and can interpret user text as Claude commands.
 pub const MINIMUM_VERSION: &str = "2.1.248";
-/// Older binaries do not support summary-only context usage. Their models keep the conservative fallback.
+/// Older binaries do not support summary-only context usage.
 pub const CONTEXT_DISCOVERY_VERSION: &str = "2.1.257";
 pub const START_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -78,13 +78,30 @@ async fn probe(query: &std::sync::Arc<Query>) -> Result<ProbeResult, String> {
     // The version is checked when a chat starts, and that chat's error tells the user to update.
     let version = init.get("claude_code_version").and_then(Value::as_str).map(String::from);
     let mut models = init.get("models").and_then(Value::as_array).cloned().unwrap_or_default();
-    if version.as_deref().is_some_and(|v| !v.is_empty() && at_least(v, CONTEXT_DISCOVERY_VERSION)) {
+    if supports_context(version.as_deref()) {
         let discovery = discover(query, &mut models);
         if tokio::time::timeout(START_TIMEOUT, discovery).await.is_err() {
-            tracing::warn!("Claude Code context discovery timed out; undiscovered models use conservative limits");
+            tracing::warn!("Claude Code context discovery timed out");
         }
     }
     Ok(ProbeResult { version, account: init.get("account").cloned().unwrap_or(json!({})), models })
+}
+
+/// `ClaudeProbe.supportsContext`: whether this version reports summary-only context usage.
+pub fn supports_context(version: Option<&str>) -> bool {
+    version.is_some_and(|v| !v.is_empty() && at_least(v, CONTEXT_DISCOVERY_VERSION))
+}
+
+/// The `get_context_usage` control that `contextWindow` sends.
+pub fn context_usage() -> Value {
+    json!({ "subtype": "get_context_usage", "detail": "summary" })
+}
+
+/// `ClaudeProbe.contextWindow`, from the control's reply: `rawMaxTokens` is capacity; `maxTokens` can reflect Claude's
+/// own compaction window.
+pub fn context_window(usage: &Value) -> Result<f64, String> {
+    let raw = usage.get("rawMaxTokens").and_then(Value::as_f64).filter(|v| v.fract() == 0.0 && *v > 0.0 && *v <= 9_007_199_254_740_991.0);
+    raw.ok_or_else(|| "Claude Code did not report a valid context window".to_string())
 }
 
 /// Sets each model's context window in place, so models discovered before a timeout keep theirs.
@@ -96,10 +113,7 @@ async fn discover(query: &std::sync::Arc<Query>, models: &mut [Value]) {
         }
         let attempt = async {
             query.request(json!({ "subtype": "set_model", "model": value })).await?;
-            let usage = query.request(json!({ "subtype": "get_context_usage", "detail": "summary" })).await?;
-            // rawMaxTokens is capacity; maxTokens can reflect Claude's own compaction window.
-            let raw = usage.get("rawMaxTokens").and_then(Value::as_f64).filter(|v| v.fract() == 0.0 && *v > 0.0 && *v <= 9_007_199_254_740_991.0);
-            raw.ok_or_else(|| "Claude Code did not report a valid context window".to_string())
+            context_window(&query.request(context_usage()).await?)
         };
         match attempt.await {
             Ok(window) => {

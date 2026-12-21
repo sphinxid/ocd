@@ -352,6 +352,9 @@ struct Entry {
     /// The last tool list the server served, as read (`tagged.source`): what a shared connection that already emptied
     /// its catalogs falls back to.
     tagged: Mutex<Option<Listed>>,
+    /// Set once the server connects: a remote server's 404 or 410 after that is a restart that forgot the session,
+    /// not a server that's gone (2.6.4 #70207).
+    connected: AtomicBool,
 }
 
 impl Entry {
@@ -371,6 +374,7 @@ impl Entry {
             startup: watch::channel(false).0,
             conn: OnceLock::new(),
             announced: AtomicBool::new(false),
+            connected: AtomicBool::new(false),
             credential: Mutex::new(None),
             tagged: Mutex::new(None),
         })
@@ -550,6 +554,7 @@ impl LinkEvents for EntryEvents {
         let Some((manager, entry)) = self.parts() else { return };
         // Only skills the connection has yet to list still show the retained ones, until it lists them.
         let kept = entry.retained();
+        entry.connected.store(true, Ordering::SeqCst);
         let pending = kept.filter(|_| entry.conn().skills().is_none());
         entry.advance(Transition::Reset(
             pending.map(|kept| Retained { tools: Arc::new(Vec::new()), instructions: None, skills: kept.skills }),
@@ -571,10 +576,12 @@ impl LinkEvents for EntryEvents {
         let previous = entry.retry();
         let now = tokio::time::Instant::now();
         // A server that isn't there (a local command that doesn't exist, a URL that answers 404 or 410) is gone: it
-        // isn't retried, and its saved tools go with it. A first start that a remote server answered and refused
-        // would fail the same way again, as would one that needs auth or has an invalid config; a local process that
-        // exited, or a server that couldn't be reached for now, may come back.
-        let gone = refusal == Some(Refusal::Missing);
+        // isn't retried, and its saved tools go with it. Once a remote server has connected, a 404 is a restart: the
+        // new instance doesn't know the session, so it is retried and keeps its tools. A first start that a remote
+        // server answered and refused would fail the same way again, as would one that needs auth or has an invalid
+        // config; a local process that exited, or a server that couldn't be reached for now, may come back.
+        let gone = refusal == Some(Refusal::Missing)
+            && !(entry.connected.load(Ordering::SeqCst) && matches!(entry.config, ServerConfig::Remote(_)));
         let kept = if gone { None } else { entry.retained() };
         let retry = if gone {
             None

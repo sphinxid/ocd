@@ -137,6 +137,9 @@ pub struct Failed {
     pub message: String,
     pub limited: bool,
     pub retry_after_ms: Option<f64>,
+    /// The rejected usage window the local agent CLI reported, as JSON, so plugins can read it without parsing the
+    /// message (2.6.4, #72241).
+    pub body: Option<String>,
 }
 
 impl Failure {
@@ -206,15 +209,16 @@ impl Failure {
             (true, Some(at)) => Some((at * 1000.0 - oc_schema::id::now_ms() as f64).ceil().max(0.0)),
             _ => None,
         };
+        let body = self.rejected.as_ref().filter(|_| limited).map(js::stringify);
         if !text.is_empty() {
-            return Some(Failed { message: text, limited, retry_after_ms });
+            return Some(Failed { message: text, limited, retry_after_ms, body });
         }
         let message = if let Some(status) = status.filter(|s| *s != 0.0) {
             format!("Claude Code could not finish its reply (HTTP {})", js::number(status))
         } else {
             "Claude Code could not finish its reply".into()
         };
-        Some(Failed { message, limited, retry_after_ms: None })
+        Some(Failed { message, limited, retry_after_ms: None, body: None })
     }
 }
 
@@ -225,10 +229,13 @@ fn js_truthy(value: &Value) -> bool {
 /// A spent plan as an `AIError` with a `QuotaExceeded` reason (2.5.1, #69369), the shape the AI SDK route passes
 /// through as it is: clients read the failure's kind and its reset from the error instead of its text, and quota
 /// failures are never retried, which matters because the wait can be days.
-pub fn quota_shape(message: &str, retry_after_ms: Option<f64>) -> Value {
+pub fn quota_shape(message: &str, retry_after_ms: Option<f64>, body: Option<&str>) -> Value {
     let mut shape = json!({ "kind": "quota", "message": message });
     if let Some(ms) = retry_after_ms {
         shape["retryAfterMs"] = num(ms);
+    }
+    if let Some(body) = body {
+        shape["body"] = json!(body);
     }
     shape
 }
@@ -302,7 +309,7 @@ impl Converter {
         let mut parts = vec![];
         if let Some(error) = self.failure.failed(message) {
             if error.limited {
-                return vec![json!({ "type": "error", "error": quota_shape(&error.message, error.retry_after_ms) })];
+                return vec![json!({ "type": "error", "error": quota_shape(&error.message, error.retry_after_ms, error.body.as_deref()) })];
             }
             return vec![json!({ "type": "error", "error": error_shape(&error.message) })];
         }
@@ -554,6 +561,13 @@ mod tests {
         let session = crate::errors::from_ai(&waiting);
         assert_eq!(session.kind, "provider.quota");
         assert!(session.retry_after_ms.is_some_and(|ms| ms > 0));
+        // Plugins read the refused window and its reset from the session error instead of the message text (2.6.4).
+        let body = session.response.as_ref().map(|r| r.body.clone()).unwrap_or_default();
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            json!({ "status": "rejected", "rateLimitType": "five_hour", "resetsAt": (now + hour) as i64 })
+        );
+        assert!(crate::errors::from_ai(&unknown).response.is_none());
     }
 
     #[test]

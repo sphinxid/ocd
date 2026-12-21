@@ -1033,6 +1033,125 @@ async fn accepts_an_issuer_that_adds_a_trailing_slash_and_nothing_else() {
     assert!(refused.err().unwrap().to_string().contains("Issuer mismatch"));
 }
 
+/// Entra's multi-tenant authority under `/organizations/v2.0`, which names `issuer` (relative to the origin unless
+/// absolute) as its issuer, and an MCP endpoint at `/mcp` (or `resource`) that answers 401 pointing at it.
+async fn entra(issuer: Arc<Mutex<String>>, resource: &'static str, authority: &'static str) -> Server {
+    serve(Arc::new(move |req, origin| match (req.method.as_str(), req.path.as_str()) {
+        (_, "/prm") => {
+            json(200, json!({"resource": format!("{origin}{resource}"), "authorization_servers": [format!("{origin}{authority}")]}))
+        }
+        (_, path) if path == format!("/.well-known/oauth-authorization-server{authority}") => {
+            let named = issuer.lock().clone();
+            let named = if url::Url::parse(&named).is_ok() { named } else { format!("{origin}{named}") };
+            json(
+                200,
+                json!({"issuer": named, "authorization_endpoint": format!("{origin}{authority}/authorize"),
+                       "token_endpoint": format!("{origin}{authority}/token"), "response_types_supported": ["code"]}),
+            )
+        }
+        ("POST", path) if path == format!("{authority}/token") => {
+            json(200, json!({"access_token": "a2", "token_type": "Bearer", "refresh_token": "r2", "expires_in": 3600}))
+        }
+        (_, path) if path == resource => Some(
+            Response::builder()
+                .status(401)
+                .header("www-authenticate", format!(r#"Bearer resource_metadata="{origin}/prm""#))
+                .body(Body::empty())
+                .unwrap(),
+        ),
+        _ => status(404),
+    }))
+    .await
+}
+
+async fn sign_in(server: &Server) -> Result<AuthorizeHandle, String> {
+    oc_mcp::oauth::authorize(oc_mcp::oauth::AuthorizeOptions {
+        name: "test".into(),
+        config: remote_with(&server.url("/mcp"), oauth(OAuthConfig { client_id: Some("client".into()), ..Default::default() })),
+        integration_id: "mcp_test".into(),
+        method_id: "oauth".into(),
+        credentials: None,
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// `accepts Entra's {tenantid} issuer template on a multi-tenant authority, and nothing else (#64854)` (2.6.4).
+#[tokio::test]
+async fn accepts_entras_tenantid_issuer_template_on_a_multi_tenant_authority_and_nothing_else() {
+    let issuer = Arc::new(Mutex::new("/{tenantid}/v2.0".to_string()));
+    let server = entra(issuer.clone(), "/mcp", "/organizations/v2.0").await;
+    let handle = sign_in(&server).await.unwrap();
+    let sent = url::Url::parse(&handle.url).unwrap();
+    assert_eq!(sent.path(), "/organizations/v2.0/authorize");
+    let redirect = format!("{}?code=accepted&state={}", param(&sent, "redirect_uri"), param(&sent, "state"));
+    reqwest::get(&redirect).await.unwrap();
+    let credential = handle.wait().await.unwrap();
+    assert_eq!(credential["access"], "a2");
+    assert_eq!(credential["metadata"]["issuer"], format!("{}/{{tenantid}}/v2.0", server.origin));
+    assert_eq!(
+        credential["metadata"]["discovery"],
+        json!({"authorizationServer": server.url("/organizations/v2.0"), "resource": server.url("/mcp")})
+    );
+    for named in [
+        "/other/v2.0".to_string(),
+        "/{tenant}/v2.0".to_string(),
+        "/{tenantid}/v1.0".to_string(),
+        "/{tenantid}".to_string(),
+        "/{tenantid}/v2.0/".to_string(),
+        "/{tenantid}/v2.0?x=1".to_string(),
+        "/{tenantid}/v2.0#x".to_string(),
+        "/other/../{tenantid}/v2.0".to_string(),
+        "https://login.example/{tenantid}/v2.0".to_string(),
+        format!("{}/{{tenantid}}/v2.0", server.origin.replace("://", "://user@")),
+    ] {
+        *issuer.lock() = named.clone();
+        let refused = sign_in(&server).await.err().unwrap_or_default();
+        assert!(refused.contains("Issuer mismatch"), "{named}: {refused}");
+    }
+}
+
+/// `rejects Entra's {tenantid} issuer template when the authority has no tenant segment (#64854)` (2.6.4).
+#[tokio::test]
+async fn rejects_entras_tenantid_issuer_template_when_the_authority_has_no_tenant_segment() {
+    let server = entra(Arc::new(Mutex::new("/{tenantid}".to_string())), "/mcp", "").await;
+    let refused = sign_in(&server).await.err().unwrap_or_default();
+    assert!(refused.contains("Issuer mismatch"), "{refused}");
+}
+
+/// `rediscovers through Entra's {tenantid} issuer template after a 401 (#64854)` (2.6.4).
+#[tokio::test]
+async fn rediscovers_through_entras_tenantid_issuer_template_after_a_401() {
+    let server = entra(Arc::new(Mutex::new("/{tenantid}/v2.0".to_string())), "/", "/organizations/v2.0").await;
+    let issuer = format!("{}/{{tenantid}}/v2.0", server.origin);
+    let setup = Setup::new(&server.url("/"), Some(now() - 1_000), json!({"issuer": issuer}), None).await;
+    let provider = setup.provider().await;
+    let _ = provider.token().await;
+    let rm = format!(r#"Bearer resource_metadata="{}/prm""#, server.origin);
+    provider.on_unauthorized(&challenge(&rm)).await.unwrap();
+    let stored = setup.value().await;
+    assert_eq!((stored["access"].as_str(), stored["metadata"]["issuer"].as_str()), (Some("a2"), Some(issuer.as_str())));
+    assert_eq!(
+        stored["metadata"]["discovery"],
+        json!({"authorizationServer": server.url("/organizations/v2.0"), "resource": server.url("/")})
+    );
+}
+
+/// `refreshes through a saved discovery whose issuer is Entra's {tenantid} template (#64854)` (2.6.4).
+#[tokio::test]
+async fn refreshes_through_a_saved_discovery_whose_issuer_is_entras_tenantid_template() {
+    let server = entra(Arc::new(Mutex::new("/{tenantid}/v2.0".to_string())), "/mcp", "/organizations/v2.0").await;
+    let metadata = json!({
+        "issuer": format!("{}/{{tenantid}}/v2.0", server.origin),
+        "discovery": {"authorizationServer": server.url("/organizations/v2.0"), "resource": server.url("/mcp")},
+    });
+    let setup = Setup::new(&server.url("/mcp"), Some(now() + 10_000), metadata, None).await;
+    assert_eq!(setup.provider().await.token().await.unwrap().as_deref(), Some("a2"));
+    let grants: Vec<String> = token_requests(&server).iter().map(|f| f["grant_type"].clone()).collect();
+    assert_eq!(grants, ["refresh_token"]);
+    assert!(!server.paths().contains(&"/mcp".to_string()));
+}
+
 /// `asks Google for offline access so it issues a refresh token (#59820)`.
 #[tokio::test]
 async fn asks_google_for_offline_access_so_it_issues_a_refresh_token() {

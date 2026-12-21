@@ -3,7 +3,8 @@
 //! provider, ahead of the identity and tool-guidance hooks):
 //!
 //! - `model.request`: the request kind header, and for a forked session's primary request its source.
-//! - `context`: no `maxTokens` (Claude picks its own budget), and failed tool results flagged in
+//! - `context` / `compaction`: no `maxTokens` unless config sets the model's `limit.output` (Claude picks its own
+//!   budget; 2.6.4 #71162), and for `context` failed tool results flagged in
 //!   `providerMetadata["claude-agent"]` (`toolError`, `toolAborted`) before the AI SDK lowering
 //!   flattens them to text.
 //! - `context` / `generate` / `compaction`: the agent's role and the rendered instructions (minus the
@@ -52,19 +53,43 @@ pub fn instructions(system: &[oc_ai::types::SystemPart]) -> String {
     texts.join("\n\n")
 }
 
-/// The `context`, `generate` and `compaction` hooks.
-pub fn shape(kind: Kind, agent_system: Option<&str>, req: &mut LLMRequest) {
+/// The output limit config sets for the model (`providers.<provider>.models.<model>.limit.output`), the last document
+/// that sets one winning; 0 when none does.
+pub fn configured_output(entries: &[oc_config::schema::Entry], provider: &str, model: &str) -> i64 {
+    let mut output = 0;
+    for entry in entries {
+        let oc_config::schema::Entry::Document { info, .. } = entry else { continue };
+        let configured = info
+            .providers
+            .as_ref()
+            .and_then(|p| p.get(provider))
+            .and_then(|p| p.models.as_ref())
+            .and_then(|m| m.get(model))
+            .and_then(|m| m.limit.as_ref())
+            .and_then(|l| l.output);
+        output = configured.unwrap_or(output);
+    }
+    output
+}
+
+/// The `context`, `generate` and `compaction` hooks. `configured_output` is the model's configured output limit
+/// ([`configured_output`]).
+pub fn shape(kind: Kind, agent_system: Option<&str>, configured_output: i64, req: &mut LLMRequest) {
     if kind == Kind::Title {
         return;
     }
-    if kind == Kind::Primary {
-        // Let Claude choose its normal output budget. Later hooks can still set an explicit maxTokens.
-        if let Some(generation) = req.generation.as_mut() {
-            generation.max_tokens = None;
-            if generation.is_empty() {
-                req.generation = None;
-            }
+    // Let Claude choose its normal output budget, for chat and compaction alike. The fallback and an explicit limit can
+    // both be 32k, so the fitted budget stays only for a configured limit (2.6.4 #71162).
+    if matches!(kind, Kind::Primary | Kind::Compaction)
+        && configured_output <= 0
+        && let Some(generation) = req.generation.as_mut()
+    {
+        generation.max_tokens = None;
+        if generation.is_empty() {
+            req.generation = None;
         }
+    }
+    if kind == Kind::Primary {
         // Preserve tool error status before the AI SDK bridge flattens error results to plain text.
         for message in req.messages.iter_mut() {
             for part in message.content.iter_mut() {
@@ -122,5 +147,47 @@ mod tests {
             SystemPart::text("Plugin note"),
         ];
         assert_eq!(instructions(&system), "AGENTS\n\nPlugin note");
+    }
+
+    fn request(max_tokens: f64) -> LLMRequest {
+        let settings = json!({"baseURL": "http://127.0.0.1:1/v1", "apiKey": "k"});
+        let lm = oc_ai::providers::language_model("openai-compatible", "m1", settings.as_object().unwrap()).unwrap();
+        let mut req = LLMRequest::new(lm);
+        req.generation = Some(oc_ai::types::GenerationOptions { max_tokens: Some(max_tokens), ..Default::default() });
+        req
+    }
+
+    /// plugin.test.ts (2.6.4, #71162): without a configured output limit, chat and compaction both let the agent CLI
+    /// pick its budget; a configured one is kept for both, even when it matches the 32k fallback.
+    #[test]
+    fn keeps_max_tokens_only_for_a_configured_output_limit() {
+        for kind in [Kind::Primary, Kind::Compaction] {
+            let mut req = request(32_000.0);
+            shape(kind, None, 0, &mut req);
+            assert!(req.generation.is_none(), "{kind:?}");
+            let mut req = request(32_000.0);
+            shape(kind, None, 32_000, &mut req);
+            assert_eq!(req.generation.and_then(|g| g.max_tokens), Some(32_000.0), "{kind:?}");
+        }
+        let mut req = request(1_000.0);
+        shape(Kind::Generate, None, 0, &mut req);
+        assert_eq!(req.generation.and_then(|g| g.max_tokens), Some(1_000.0));
+    }
+
+    #[test]
+    fn reads_the_configured_output_limit_last_document_first() {
+        use oc_config::decode::Decode;
+        let document = |value: Value| oc_config::schema::Entry::Document {
+            path: None,
+            info: oc_config::schema::Info::decode(&value).unwrap(),
+            integration: None,
+            wellknown: None,
+        };
+        let limited = document(json!({"providers": {"claude-agent": {"models": {"haiku": {"limit": {"output": 32000}}}}}}));
+        let other = document(json!({"providers": {"claude-agent": {"models": {"opus": {"limit": {"output": 8000}}}}}}));
+        assert_eq!(configured_output(&[limited.clone(), other.clone()], "claude-agent", "haiku"), 32_000);
+        assert_eq!(configured_output(&[limited.clone(), other], "claude-agent", "opus"), 8_000);
+        assert_eq!(configured_output(&[limited], "claude-agent", "sonnet"), 0);
+        assert_eq!(configured_output(&[], "claude-agent", "haiku"), 0);
     }
 }

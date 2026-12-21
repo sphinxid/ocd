@@ -894,8 +894,8 @@ fn http_failure(message: String, url: Option<&str>, status: Option<u16>, data: O
 /// - `{kind: "api", message, url?, statusCode?, data?, responseHeaders?, responseBody?, isRetryable, code?, cause?}`:
 ///   an `APICallError` (message already resolved by `providerErrorMessage`; `code`: its cause's network code);
 /// - `{kind: "network", message, code?, cause?}`: a runtime network failure;
-/// - `{kind: "quota", message, retryAfterMs?}`: an `AIError` whose reason is `QuotaExceeded`, which passes through
-///   as it is (the local agent CLI's spent plan, 2.5.1, #69369);
+/// - `{kind: "quota", message, retryAfterMs?, body?}`: an `AIError` whose reason is `QuotaExceeded`, which passes
+///   through as it is (the local agent CLI's spent plan, 2.5.1, #69369; its rejected window as `body`, 2.6.4);
 /// - `{kind: "unknown", message, data?, responseBody?, cause?}`: anything else (`unknownErrorMessage`).
 pub fn error_from_shape(shape: &Value, operation: TransportOperation) -> AIError {
     let kind = shape.get("kind").and_then(Value::as_str).unwrap_or("unknown");
@@ -929,7 +929,12 @@ pub fn error_from_shape(shape: &Value, operation: TransportOperation) -> AIError
             error.cause = failure.cause.clone();
             error
         }
-        "quota" => AIError::new(ErrorKind::QuotaExceeded { retry_after_ms: shape.get("retryAfterMs").and_then(Value::as_f64) }, message),
+        "quota" => {
+            let mut error =
+                AIError::new(ErrorKind::QuotaExceeded { retry_after_ms: shape.get("retryAfterMs").and_then(Value::as_f64) }, message);
+            error.body = shape.get("body").and_then(Value::as_str).map(String::from);
+            error
+        }
         "network" => {
             let code = shape.get("code").and_then(Value::as_str);
             let mut error = AIError::transport(operation, message, code, None);

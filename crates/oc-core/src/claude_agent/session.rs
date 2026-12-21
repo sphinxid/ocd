@@ -281,6 +281,13 @@ impl ClaudeSession {
         self.query.request(json!({ "subtype": "set_model", "model": model })).await.map(|_| ())
     }
 
+    /// `contextWindow()`: asks the selected model's context window now (the control is written before this returns),
+    /// and the returned future waits for the answer (2.6.4).
+    pub fn context_window(&self) -> impl std::future::Future<Output = Result<f64, String>> + Send + 'static {
+        let reply = self.query.request_now(super::probe::context_usage());
+        async move { super::probe::context_window(&reply.await?) }
+    }
+
     pub async fn set_effort(&self, effort: Option<&str>) -> Result<(), String> {
         self.query.request(json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": effort } })).await.map(|_| ())
     }
