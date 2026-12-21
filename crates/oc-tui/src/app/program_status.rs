@@ -20,11 +20,24 @@ pub const QUERY: &str = "\x1b]7501;?\x1b\\";
 pub enum Pending {
     Blocked { id: String, title: Option<String>, kind: String, message: String },
     Working { id: String, title: Option<String> },
+    /// An unread result (the `terminal-results` experiment, 2.6.4): the session succeeded or failed.
+    Done { id: String, title: Option<String> },
+    Error { id: String, title: Option<String> },
 }
 
 impl Pending {
-    fn blocked(&self) -> bool {
-        matches!(self, Pending::Blocked { .. })
+    fn state(&self) -> &'static str {
+        match self {
+            Pending::Blocked { .. } => "blocked",
+            Pending::Working { .. } => "working",
+            Pending::Done { .. } => "done",
+            Pending::Error { .. } => "error",
+        }
+    }
+    fn id(&self) -> &str {
+        match self {
+            Pending::Blocked { id, .. } | Pending::Working { id, .. } | Pending::Done { id, .. } | Pending::Error { id, .. } => id,
+        }
     }
 }
 
@@ -100,14 +113,13 @@ pub fn clip(input: Option<&str>, bytes: usize) -> Option<String> {
 
 fn record(p: &Pending, id: Option<String>) -> Record {
     match p {
-        Pending::Working { title, .. } => Record { state: "working", id, app: true, title: clip(title.as_deref(), 192), ..Default::default() },
+        Pending::Working { title, .. } | Pending::Done { title, .. } | Pending::Error { title, .. } => Record { state: p.state(), id, app: true, title: clip(title.as_deref(), 192), ..Default::default() },
         Pending::Blocked { title, kind, message, .. } => Record { state: "blocked", id, kind: Some(kind.clone()), app: true, title: clip(title.as_deref(), 192), message: clip(Some(message), 2048) },
     }
 }
 
 fn root(sessions: &[Pending]) -> Record {
-    let blocked: Vec<&Pending> = sessions.iter().filter(|s| s.blocked()).collect();
-    let working: Vec<&Pending> = sessions.iter().filter(|s| !s.blocked()).collect();
+    let blocked: Vec<&Pending> = sessions.iter().filter(|s| s.state() == "blocked").collect();
     if blocked.len() == 1 {
         return record(blocked[0], None);
     }
@@ -120,11 +132,16 @@ fn root(sessions: &[Pending]) -> Record {
         let same = blocked.iter().all(|b| kind(b) == first);
         return Record { state: "blocked", kind: same.then_some(first), app: true, message: Some(format!("{} sessions need input", blocked.len())), ..Default::default() };
     }
-    if working.len() == 1 {
-        return record(working[0], None);
-    }
-    if working.len() > 1 {
-        return Record { state: "working", app: true, message: Some(format!("{} sessions working", working.len())), ..Default::default() };
+    // Prompts, then work, then unread results with failures before successes.
+    for state in ["working", "error", "done"] {
+        let matches: Vec<&Pending> = sessions.iter().filter(|s| s.state() == state).collect();
+        if matches.len() == 1 {
+            return record(matches[0], None);
+        }
+        if matches.len() > 1 {
+            let label = if state == "error" { "failed" } else { state };
+            return Record { state, app: true, message: Some(format!("{} sessions {label}", matches.len())), ..Default::default() };
+        }
     }
     Record { state: "idle", app: true, ..Default::default() }
 }
@@ -134,9 +151,7 @@ pub fn reports(sessions: &[Pending]) -> IndexMap<String, Record> {
     let mut out = IndexMap::new();
     out.insert(ROOT.to_string(), root(sessions));
     for s in sessions {
-        let id = match s {
-            Pending::Blocked { id, .. } | Pending::Working { id, .. } => record_id(id),
-        };
+        let id = record_id(s.id());
         out.insert(id.clone(), record(s, Some(id)));
     }
     out
@@ -193,6 +208,7 @@ impl App {
 
     /// Pending sessions this terminal reports (`createProgramStatus` in `session-tabs.tsx`).
     pub fn program_status_sessions(&mut self) -> Vec<Pending> {
+        let viewed = self.session_id().map(|s| self.store.root(s));
         self.program_sessions()
             .into_iter()
             .filter_map(|id| {
@@ -204,10 +220,37 @@ impl App {
                         Some(Pending::Blocked { id, title, kind: kind.to_string(), message: message.to_string() })
                     }
                     None if st.busy => Some(Pending::Working { id, title }),
-                    None => None,
+                    None => self.program_result(&id, viewed.as_deref()).map(|failed| if failed { Pending::Error { id, title } } else { Pending::Done { id, title } }),
                 }
             })
             .collect()
+    }
+
+    /// The `terminal-results` experiment (2.6.4, #71422): an unread session that succeeded (`Some(false)`) or failed
+    /// (`Some(true)`) and has no job that can wake it. The viewed session reports nothing while the terminal has focus,
+    /// so reading it does not flash a badge while `session.view` is in flight.
+    fn program_result(&self, id: &str, viewed: Option<&str>) -> Option<bool> {
+        if !self.config.terminal_results() {
+            return None;
+        }
+        let s = self.store.session(id)?;
+        // `isUnread`: the root's idle time is past what any client viewed.
+        let idle = s.time.idle?;
+        if s.time.viewed.is_some_and(|v| idle <= v) {
+            return None;
+        }
+        if viewed == Some(id) && self.focused != Some(false) {
+            return None;
+        }
+        let failed = match s.outcome.as_deref() {
+            Some("succeeded") => false,
+            Some("failed") => true,
+            _ => return None,
+        };
+        if !self.store.jobs_for(id).is_empty() {
+            return None;
+        }
+        Some(failed)
     }
 }
 
@@ -237,6 +280,44 @@ mod tests {
         );
         assert_eq!(ps.update(&[]), format!("\x1b]7501;state=clear:id={id}\x1b\\\x1b]7501;state=idle:app=opencode\x1b\\"));
         assert_eq!(ProgramStatus::clear(), "\x1b]7501;state=clear\x1b\\");
+    }
+
+    /// `program-status.test.ts` "keeps unread results below prompts and work, with failures before successes".
+    #[test]
+    fn keeps_unread_results_below_prompts_and_work_with_failures_before_successes() {
+        let done = Pending::Done { id: "ses_a".into(), title: Some("Build".into()) };
+        let error = Pending::Error { id: "ses_b".into(), title: Some("Lint".into()) };
+        let busy = working("ses_c", "Test");
+        let blocked = Pending::Blocked { id: "ses_d".into(), title: None, kind: "question".into(), message: "m".into() };
+        let r = reports(&[done.clone(), error.clone(), busy.clone(), blocked.clone()]);
+        assert_eq!((r[""].state, r[""].kind.as_deref()), ("blocked", Some("question")));
+        assert_eq!(r["ses_a"], Record { state: "done", id: Some("ses_a".into()), app: true, title: Some("Build".into()), ..Default::default() });
+        assert_eq!(r["ses_b"], Record { state: "error", id: Some("ses_b".into()), app: true, title: Some("Lint".into()), ..Default::default() });
+        let mut ps = ProgramStatus::default();
+        ps.update(&reports_input(&[&done, &error, &busy, &blocked]));
+        let mut seen = Vec::new();
+        for sessions in [vec![&done, &error, &busy], vec![&done, &error], vec![&done], vec![]] {
+            seen.push(ps.update(&reports_input(&sessions)));
+        }
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        assert_eq!(
+            seen,
+            [
+                format!("\x1b]7501;state=clear:id=ses_d\x1b\\\x1b]7501;state=working:app=opencode:title={}\x1b\\", b64("Test")),
+                format!("\x1b]7501;state=clear:id=ses_c\x1b\\\x1b]7501;state=error:app=opencode:title={}\x1b\\", b64("Lint")),
+                format!("\x1b]7501;state=clear:id=ses_b\x1b\\\x1b]7501;state=done:app=opencode:title={}\x1b\\", b64("Build")),
+                "\x1b]7501;state=clear:id=ses_a\x1b\\\x1b]7501;state=idle:app=opencode\x1b\\".to_string(),
+            ]
+        );
+        // Several results of one kind are summed up.
+        let r = reports(&[done.clone(), Pending::Done { id: "ses_e".into(), title: None }]);
+        assert_eq!(r[""].message.as_deref(), Some("2 sessions done"));
+        let r = reports(&[error.clone(), Pending::Error { id: "ses_e".into(), title: None }, done]);
+        assert_eq!((r[""].state, r[""].message.as_deref()), ("error", Some("2 sessions failed")));
+    }
+
+    fn reports_input(sessions: &[&Pending]) -> Vec<Pending> {
+        sessions.iter().map(|p| (*p).clone()).collect()
     }
 
     #[test]

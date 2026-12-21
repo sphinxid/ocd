@@ -323,6 +323,10 @@ impl App {
             let grouping = if self.config.grouping() == "none" { "Group related tool calls" } else { "Show tool calls individually" };
             v.push(cmd("session.toggle.exploration_grouping", grouping, "Session").hidden());
             v.push(cmd("session.verbosity.cycle", format!("Verbosity: {}", titlecase(self.config.verbosity())), "Session"));
+            // `compaction_fold`: only while a compaction with a summary to fold is on screen.
+            if self.shown_compaction().is_some() {
+                v.push(cmd("session.compaction.toggle", "Toggle compaction summary", "Session"));
+            }
             v.push(cmd("session.messages_last_user", "Jump to last user message", "Session").hidden());
             v.push(cmd("session.message.next", "Next message", "Session").hidden());
             v.push(cmd("session.message.previous", "Previous message", "Session").hidden());
@@ -704,6 +708,10 @@ impl App {
             "session.toggle.exploration_grouping" => {
                 let v = if self.config.grouping() == "none" { "auto" } else { "none" };
                 self.config.set("session.grouping", Some(json!(v)));
+            }
+            "session.compaction.toggle" => {
+                let (Some(s), Some(id)) = (sid, self.shown_compaction()) else { return false };
+                self.toggle_compaction(&s, &id);
             }
             "session.verbosity.cycle" => {
                 let v = match self.config.verbosity() {

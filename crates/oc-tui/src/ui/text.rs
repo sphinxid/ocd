@@ -62,6 +62,8 @@ pub fn seg(text: impl Into<String>, style: Style) -> Seg {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Click {
     ToggleGroup(String),
+    /// A folded compaction's line (`compaction_fold`): opens or closes its summary, by message ID.
+    ToggleCompaction(String),
     ToggleTool(String),
     ToggleError(String),
     OpenMessage(String),

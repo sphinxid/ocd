@@ -3,6 +3,7 @@
 pub mod busy;
 pub mod client_mcp;
 pub mod commands;
+pub mod compaction_fold;
 pub mod config_watch;
 pub mod composer;
 pub mod diffview;
@@ -180,6 +181,11 @@ pub struct SessionView {
     pub loaded: bool,
     /// Invisible lines appended so a jump target can reach the viewport top.
     pub nav_slack: usize,
+    /// The `compaction_fold` experiment: the compactions folded as last drawn, where the viewport's top line was
+    /// then, and a fold the reader asked for (message ID, open) not drawn yet.
+    pub folded: Option<Vec<String>>,
+    pub fold_anchor: Option<(crate::ui::transcript::Row, usize)>,
+    pub fold_toggle: Option<(String, bool)>,
 }
 
 /// Autocomplete popup state.
@@ -361,6 +367,8 @@ pub struct App {
     pub theme_preview_initial: Option<String>,
     pub notified: HashSet<String>,
     pub focused: Option<bool>,
+    /// The folded compaction line under the mouse (`compaction_fold`).
+    pub compaction_hover: Option<String>,
     pub prompt_rect: Rect,
     pub transcript_rect: Rect,
     pub transcript_lines: usize,
@@ -562,6 +570,7 @@ impl App {
             theme_preview_initial: None,
             notified: HashSet::new(),
             focused: None,
+            compaction_hover: None,
             prompt_rect: Rect::default(),
             transcript_rect: Rect::default(),
             transcript_lines: 0,
@@ -1934,3 +1943,5 @@ mod opentui094_tests;
 mod new_designs_tests;
 #[cfg(test)]
 mod find_tests;
+#[cfg(test)]
+mod experiments264_tests;

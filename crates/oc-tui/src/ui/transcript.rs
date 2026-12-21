@@ -405,6 +405,28 @@ pub struct RCtx<'a> {
     /// Find in session, while its bar is open with a query: prompts, assistant text and compaction summaries paint
     /// their matches and report how many they show.
     pub find: Option<&'a crate::ui::find::FindCtx>,
+    /// The `compaction_fold` experiment (2.6.4), while on: what a foldable compaction's line reads besides its
+    /// message.
+    pub fold: Option<&'a FoldCtx>,
+}
+
+/// What a folded compaction reads (`compaction_fold`, #70462): the message holding Find's current match (its summary
+/// shows for it), the line under the mouse, and Find's matches by message (a folded summary counts them).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FoldCtx {
+    pub found: Option<String>,
+    pub hover: Option<String>,
+    pub matches: HashMap<String, usize>,
+}
+
+/// `canFold`: only a finished summary folds; a running one streams, and a failure shows its error.
+pub fn compaction_foldable(m: &Message) -> bool {
+    m.kind == "compaction" && m.status.as_deref() == Some("completed") && m.summary.as_deref().is_some_and(|s| !s.trim().is_empty())
+}
+
+/// The key a compaction's fold is kept under in the session view's toggles.
+pub fn compaction_key(id: &str) -> String {
+    format!("compaction:{id}")
 }
 
 impl RCtx<'_> {
@@ -1898,7 +1920,8 @@ fn chip(label: &str, name: &str, ctx: &RCtx, light: bool) -> Vec<Seg> {
 fn rule_line(ctx: &RCtx, center: Vec<Seg>, color: Rgba) -> SLine {
     let cw: usize = center.iter().map(|s| s.width()).sum::<usize>() + 2;
     let total = ctx.width;
-    let left = total.saturating_sub(cw) / 2;
+    // The two rules share what is left (`flexGrow`); Yoga rounds the split up on the left.
+    let left = total.saturating_sub(cw).div_ceil(2);
     let right = total.saturating_sub(cw + left);
     let mut segs = vec![s("─".repeat(left), color), pad(1)];
     segs.extend(center);
@@ -2042,13 +2065,21 @@ fn render_message(ctx: &RCtx, id: &str, light: bool) -> Vec<SLine> {
             let status = m.status.as_deref().unwrap_or("running");
             let cancelled = status == "failed" && m.error.as_ref().is_some_and(|e| e.kind == "aborted");
             let color = if status == "failed" && !cancelled { th.text.feedback.error.base } else { th.text.muted };
+            // `compaction_fold`: a finished summary folds to its line, which opens it (High verbosity and Find's
+            // current match open it too).
+            let foldable = ctx.fold.is_some() && compaction_foldable(m);
+            let fold = ctx.fold.filter(|_| foldable);
+            let expanded = fold.is_none_or(|f| f.found.as_deref() == Some(id) || ctx.is_expanded(&compaction_key(id), ctx.config.verbosity() == "high"));
+            let label = if fold.is_some_and(|f| f.hover.as_deref() == Some(id)) { th.text.base } else { color };
             let mut center = Vec::new();
-            if status == "running" {
+            if fold.is_some() {
+                center.push(s(if expanded { "− " } else { "+ " }, label));
+            } else if status == "running" {
                 center.push(s(format!("{} ", ctx.spinner()), color));
             } else if status == "failed" && !cancelled {
                 center.push(s("✗ ", color));
             }
-            center.push(s(if status == "completed" && m.native.as_ref().is_some_and(|n| n.get("messages").is_some_and(|w| !w.is_null())) { "Provider compaction" } else { "Compaction" }, color));
+            center.push(s(if status == "completed" && m.native.as_ref().is_some_and(|n| n.get("messages").is_some_and(|w| !w.is_null())) { "Provider compaction" } else { "Compaction" }, label));
             if cancelled {
                 center.push(s(" · cancelled", color));
             }
@@ -2058,15 +2089,26 @@ fn render_message(ctx: &RCtx, id: &str, light: bool) -> Vec<SLine> {
                 let input = t.input + t.cache.read + t.cache.write;
                 let output = t.output + t.reasoning;
                 if input + output > 0.0 {
-                    center.push(s(format!(" · {} in · {} out", locale::number(input), locale::number(output)), color));
+                    center.push(s(format!(" · {} in · {} out", locale::number(input), locale::number(output)), label));
                 }
             }
-            let mut out = vec![rule_line(ctx, center, color)];
+            // A folded summary counts Find's matches in it.
+            let matches = if expanded { 0 } else { fold.and_then(|f| f.matches.get(id)).copied().unwrap_or(0) };
+            if matches > 0 {
+                center.push(s(" · ", label));
+                center.push(Seg::new(format!("{matches} {}", if matches == 1 { "match" } else { "matches" }), fg(label).bg(th.find.background_match.tui())));
+            }
+            let click = fold.map(|_| Click::ToggleCompaction(id.to_string()));
+            let mut out = vec![rule_line(ctx, center, color).on_click(click)];
             let content = if status == "failed" { if cancelled { String::new() } else { m.error.as_ref().map(|e| e.message.clone()).unwrap_or_default() } } else { m.summary.clone().unwrap_or_default() };
             let content = content.trim();
-            if !content.is_empty() {
-                out.push(SLine::blank());
-                out.extend(md_lines_found(ctx, content, w.saturating_sub(3), false, status == "running", Some((id, "message"))).into_iter().map(|l| l.prefixed(&[pad(3)])));
+            // Find counts what Markdown shows, so a folded summary still renders while it searches.
+            if !content.is_empty() && (expanded || ctx.find.is_some()) {
+                let body = md_lines_found(ctx, content, w.saturating_sub(3), false, status == "running", Some((id, "message")));
+                if expanded {
+                    out.push(SLine::blank());
+                    out.extend(body.into_iter().map(|l| l.prefixed(&[pad(3)])));
+                }
             }
             out
         }

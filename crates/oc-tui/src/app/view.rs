@@ -963,7 +963,12 @@ impl App {
         let from_bottom = self.views.get(sid).map(|v| v.scroll_from_bottom).unwrap_or(0);
         // While Find has a query every row renders, so each part counts what it shows (`ensureAllRows`).
         let need = if self.find_pattern().is_some() { None } else { Some((from_bottom + h).saturating_sub(slack)) };
-        self.transcript_sync_need(sid, width, need);
+        // A compaction that folded or opened keeps the reader's line in place, which needs every row (`compaction_fold`).
+        let fold = self.fold_plan(sid, h);
+        self.transcript_sync_need(sid, width, if fold.is_some() { None } else { need });
+        if let Some(plan) = fold {
+            self.fold_apply(sid, plan, h);
+        }
         if self.find.is_some() {
             self.find_after_sync(sid);
         }
@@ -978,6 +983,7 @@ impl App {
             let hits = draw_line_iter(buf, area, lines.into_iter(), SPINNER_FRAMES[0]);
             self.hits.extend(hits);
             self.draw_strip_rows(buf, area, &rows, area);
+            self.fold_record(sid, h);
             return;
         }
         let total = self.tcache.len() + slack;
@@ -999,6 +1005,7 @@ impl App {
         let hits = draw_line_iter(buf, area, lines, SPINNER_FRAMES[0]);
         self.hits.extend(hits);
         self.draw_strip_rows(buf, area, &rows, area);
+        self.fold_record(sid, h);
     }
 
     fn draw_sidebar(&mut self, buf: &mut Buffer, area: Rect, t: &Theme, sid: &str) {

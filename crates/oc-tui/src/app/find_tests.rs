@@ -14,7 +14,12 @@ const SID: &str = "ses_find";
 /// An app showing the upstream fixture: a prompt, an answer with bold text, a code block and a table, an answer
 /// mentioning typescript, a compaction summary, 16 filler prompts and a last prompt.
 fn fixture(find: bool) -> App {
-    let mut a = app_with(json!({ "tabs": { "mode": "off" }, "animations": false, "experimental": { "session-find": find } }));
+    fixture_with(find, false)
+}
+
+/// [`fixture`], with the `compaction_fold` experiment as 2.6.4's test sets it.
+fn fixture_with(find: bool, fold: bool) -> App {
+    let mut a = app_with(json!({ "tabs": { "mode": "off" }, "animations": false, "experimental": { "session-find": find, "compaction_fold": fold } }));
     a.store.remember(SessionInfo {
         id: SID.into(),
         title: Some("Find fixture".into()),
@@ -30,7 +35,7 @@ fn fixture(find: bool) -> App {
             "content": [{ "type": "text", "text": "The **Needle** is in the code:\n\n```ts\nconst needle = 1\n```\n\n| a | b |\n|---|---|\n| hay | needle |" }] }),
         json!({ "id": "message-01a", "type": "assistant", "agent": "build", "model": model, "finish": "stop", "time": { "created": 4, "completed": 5 },
             "content": [{ "type": "text", "text": "```typescript\nconst x = 1\n```\n\nWe use typescript, **foo**bar." }] }),
-        json!({ "id": "message-01b", "type": "compaction", "status": "completed", "reason": "manual", "summary": "The haystack was summarized.", "time": { "created": 6 } }),
+        json!({ "id": "message-01b", "type": "compaction", "status": "completed", "reason": "manual", "summary": "The haystack was summarized, **foo**bar.", "time": { "created": 6 } }),
     ];
     for i in 0..16 {
         messages.push(json!({ "id": format!("message-{:02}", i + 2), "type": "user", "text": format!("Filler message {i}"), "time": { "created": i + 10 } }));
@@ -108,7 +113,7 @@ fn typ(a: &mut App, s: &str) {
 /// `session-find.test.tsx` "Find highlights prompts and markdown, moves between matches, and clears on close".
 #[test]
 fn highlights_prompts_and_markdown_moves_between_matches_and_clears_on_close() {
-    let mut a = fixture(true);
+    let mut a = fixture_with(true, true);
     let buf = frame(&mut a);
     assert!(text(&buf).contains("Last needle here") && text(&buf).contains("Claude Sonnet"));
     assert!(!text(&buf).contains("Where is the needle?"));
@@ -182,15 +187,23 @@ fn highlights_prompts_and_markdown_moves_between_matches_and_clears_on_close() {
     assert!(text(&buf).contains("Find · 1 of 2"), "{}", text(&buf));
     assert_eq!(painted(&a, &buf).iter().filter(|(s, _, _)| s == "typescript").count(), 2);
     a.on_key(Stroke::key("escape"));
+    // A folded summary counts what it would show, and opens only while it holds the current match.
     search(&mut a, "foobar");
     let buf = frame(&mut a);
-    assert!(text(&buf).contains("Find · 1 of 1"));
+    assert!(text(&buf).contains("Find · 1 of 2") && text(&buf).contains("+ Compaction · 1 match"), "{}", text(&buf));
     assert_eq!(current_line(&a, &buf), ["We use typescript, foobar."]);
+    a.on_key(Stroke::key("return"));
+    let buf = frame(&mut a);
+    assert!(text(&buf).contains("Find · 2 of 2") && text(&buf).contains("− Compaction ─"), "{}", text(&buf));
+    assert_eq!(painted(&a, &buf).iter().filter(|(s, _, _)| s == "foobar").count(), 2);
+    a.on_key(Stroke::key("return"));
+    let buf = frame(&mut a);
+    assert!(text(&buf).contains("Find · 1 of 2") && text(&buf).contains("+ Compaction · 1 match"), "{}", text(&buf));
     a.on_key(Stroke::key("escape"));
     search(&mut a, "haystack");
     let buf = frame(&mut a);
     assert!(text(&buf).contains("Find · 1 of 1"));
-    assert_eq!(current_line(&a, &buf), ["The haystack was summarized."]);
+    assert_eq!(current_line(&a, &buf), ["The haystack was summarized, foobar."]);
     // A query with no match says so; an empty one shows only the label.
     a.on_key(Stroke::key("escape"));
     search(&mut a, "zzz");

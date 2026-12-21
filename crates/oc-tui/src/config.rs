@@ -12,6 +12,8 @@ pub const EXPERIMENTS: &[(&str, &str, &str, bool)] = &[
     ("new-designs", "New designs", "Preview the new TUI designs", true),
     ("client-mcp", "TUI tools", "Let the agent open terminals in this TUI (requires server support)", false),
     ("session-find", "Find in session", "Search the open session's messages with /find or <leader>f", false),
+    ("compaction_fold", "Fold compactions", "Show a finished compaction as one line that opens its summary", false),
+    ("terminal-results", "Terminal result badges", "Report unread completions and errors to terminals that support OSC 7501", false),
 ];
 
 #[derive(Clone, Debug)]
@@ -202,6 +204,16 @@ impl Config {
     pub fn session_find(&self) -> bool {
         self.get("experimental").and_then(|e| e.get("session-find")) == Some(&Value::Bool(true))
     }
+    /// `useCompactionFoldExperiment()`: a finished compaction folds to one line, on only when
+    /// `experimental.compaction_fold` is `true` (2.6.4, #70462).
+    pub fn compaction_fold(&self) -> bool {
+        self.get("experimental").and_then(|e| e.get("compaction_fold")) == Some(&Value::Bool(true))
+    }
+    /// `config.experimental["terminal-results"]`: OSC 7501 `done`/`error` records for unread results, on only when
+    /// set to `true` (2.6.4, #71422).
+    pub fn terminal_results(&self) -> bool {
+        self.get("experimental").and_then(|e| e.get("terminal-results")) == Some(&Value::Bool(true))
+    }
     /// `useClientMcpExperiment()`: TUI tools, on only when `experimental["client-mcp"]` is `true` (2.4.3).
     pub fn client_mcp(&self) -> bool {
         self.get("experimental").and_then(|e| e.get("client-mcp")) == Some(&Value::Bool(true))
@@ -363,18 +375,21 @@ mod tests {
         assert_eq!(c.volume(), 0.4);
     }
 
-    /// `useSessionFindExperiment()` and `useClientMcpExperiment()` (2.4.3): only `true` turns either on; the new
-    /// designs are the one experiment on by default.
+    /// `useSessionFindExperiment()` and `useClientMcpExperiment()` (2.4.3), `compaction_fold` and `terminal-results`
+    /// (2.6.4): only `true` turns one on; the new designs are the one experiment on by default.
     #[test]
     fn experiments_are_off_unless_set_to_true() {
         let off = Config::from_value(serde_json::json!({}));
-        assert!(!off.session_find() && !off.client_mcp() && off.new_designs());
-        let odd = Config::from_value(serde_json::json!({ "experimental": { "session-find": "true", "client-mcp": 1 } }));
-        assert!(!odd.session_find() && !odd.client_mcp());
-        let on = Config::from_value(serde_json::json!({ "experimental": { "session-find": true, "client-mcp": true } }));
-        assert!(on.session_find() && on.client_mcp());
+        assert!(!off.session_find() && !off.client_mcp() && off.new_designs() && !off.compaction_fold() && !off.terminal_results());
+        let odd = Config::from_value(serde_json::json!({ "experimental": { "session-find": "true", "client-mcp": 1, "compaction_fold": "true", "terminal-results": 1 } }));
+        assert!(!odd.session_find() && !odd.client_mcp() && !odd.compaction_fold() && !odd.terminal_results());
+        let on = Config::from_value(serde_json::json!({ "experimental": { "session-find": true, "client-mcp": true, "compaction_fold": true, "terminal-results": true } }));
+        assert!(on.session_find() && on.client_mcp() && on.compaction_fold() && on.terminal_results());
         let ids: Vec<&str> = EXPERIMENTS.iter().map(|e| e.0).collect();
-        assert_eq!(ids, ["new-designs", "client-mcp", "session-find"]);
+        // 2.6.4 lists `rich_media` last, which ocd leaves out.
+        assert_eq!(ids, ["new-designs", "client-mcp", "session-find", "compaction_fold", "terminal-results"]);
+        assert_eq!(EXPERIMENTS[3].2, "Show a finished compaction as one line that opens its summary");
+        assert_eq!(EXPERIMENTS[4].2, "Report unread completions and errors to terminals that support OSC 7501");
         assert_eq!(EXPERIMENTS[2].2, "Search the open session's messages with /find or <leader>f");
         assert!(EXPERIMENTS.iter().all(|e| e.3 == (e.0 == "new-designs")));
     }

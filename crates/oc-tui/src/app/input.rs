@@ -2430,6 +2430,10 @@ impl App {
                     self.dialog_button_hover(i);
                 }
             }
+            // A folded compaction's line lights up under the mouse (`compaction_fold`).
+            MouseEventKind::Moved => {
+                self.compaction_hover_at(m.column, m.row);
+            }
             MouseEventKind::Down(MouseButton::Left) => self.selection_down(m.column, m.row),
             MouseEventKind::Drag(MouseButton::Left) => {
                 self.selection_drag(m.column, m.row);
@@ -2698,6 +2702,7 @@ impl App {
                 let default = self.config.verbosity() == "high" && (id.contains("\"exploration\"") || id.contains("\"instructions\""));
                 toggle(self, id, default);
             }
+            Click::ToggleCompaction(id) => self.toggle_compaction(&sid, &id),
             Click::ToggleTool(id) => toggle(self, id, false),
             Click::ToggleError(id) => toggle(self, format!("error:{id}"), false),
             Click::ToggleThinking(id) => toggle(self, id, false),

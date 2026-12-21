@@ -76,6 +76,7 @@ struct DepSnap {
     running: HashSet<String>,
     costs: HashMap<String, f64>,
     find: Option<FindDep>,
+    fold: Option<transcript::FoldCtx>,
 }
 
 /// Find in session as rows read it: the pattern's source and the current match.
@@ -91,6 +92,7 @@ struct DepView<'a> {
     running: HashSet<String>,
     costs: HashMap<String, f64>,
     find: Option<FindDep>,
+    fold: Option<transcript::FoldCtx>,
 }
 
 impl DepView<'_> {
@@ -103,6 +105,7 @@ impl DepView<'_> {
             && self.costs == s.costs
             && *self.shell_output == s.shell_output
             && self.find == s.find
+            && self.fold == s.fold
     }
     fn snapshot(&self) -> DepSnap {
         DepSnap {
@@ -114,6 +117,7 @@ impl DepView<'_> {
             running: self.running.clone(),
             costs: self.costs.clone(),
             find: self.find.clone(),
+            fold: self.fold.clone(),
         }
     }
 }
@@ -291,6 +295,7 @@ pub(super) struct Env<'a> {
     pub costs: HashMap<String, f64>,
     pub session_agent: Option<String>,
     pub home: String,
+    pub fold: Option<transcript::FoldCtx>,
 }
 
 static NO_EXPANDED: std::sync::LazyLock<HashMap<String, bool>> = std::sync::LazyLock::new(HashMap::new);
@@ -356,6 +361,7 @@ impl App {
             costs: self.session_costs(),
             session_agent: self.store.session(sid).and_then(|s| s.agent.clone()),
             home: self.location_dir(),
+            fold: self.fold_ctx(),
         }
     }
 
@@ -399,6 +405,7 @@ impl App {
             tool_images: std::cell::Cell::new(true),
             images_outside: std::cell::Cell::new(false),
             find: None,
+            fold: env.fold.as_ref(),
         }
     }
 
@@ -556,6 +563,24 @@ impl TranscriptCache {
     /// The first transcript line of the row that shows a searchable part (valid when complete).
     pub fn part_line(&self, message: &str, part: &str) -> Option<usize> {
         self.rows.iter().find(|c| c.span() > 0 && c.info.finds.iter().any(|(m, p)| m == message && p == part)).map(|c| c.start + 1)
+    }
+
+    /// The rows from the bottom up: each row, the lines below it (to the end of the transcript) and the lines it
+    /// spans (a blank separator plus its lines), until the first row not rendered yet. Valid before the rows above
+    /// are rendered.
+    pub fn rows_from_bottom(&self) -> impl Iterator<Item = (&Row, usize, usize)> + '_ {
+        let mut below = self.extra.len();
+        self.rows.iter().rev().map_while(move |c| {
+            c.lines.as_ref()?;
+            let at = below;
+            below += c.span();
+            Some((&c.row, at, c.span()))
+        })
+    }
+
+    /// The session the cache holds.
+    pub fn sid(&self) -> &str {
+        &self.sid
     }
 
     /// Number of transcript lines (valid when [`TranscriptCache::is_complete`]).
@@ -718,6 +743,7 @@ impl TranscriptCache {
             running: app.running_ids(),
             costs: app.session_costs(),
             find: app.find_dep(),
+            fold: app.fold_ctx(),
         };
         let deps_changed = self.deps.as_ref().is_none_or(|d| !view.matches(d));
         if deps_changed {
@@ -1045,7 +1071,7 @@ impl Cx<'_, '_> {
         let mut exp: Vec<(&String, &bool)> = v
             .expanded
             .iter()
-            .filter(|(k, _)| match k.strip_prefix("error:").or_else(|| k.strip_prefix("shell:")).or_else(|| k.strip_prefix("tool:")) {
+            .filter(|(k, _)| match k.strip_prefix("error:").or_else(|| k.strip_prefix("shell:")).or_else(|| k.strip_prefix("tool:")).or_else(|| k.strip_prefix("compaction:")) {
                 Some(id) => info.tokens.iter().any(|t| t == id),
                 None => info.groups.iter().any(|g| g == *k),
             })
@@ -1059,6 +1085,10 @@ impl Cx<'_, '_> {
             v.shell_output.get(t).hash(&mut h);
             v.running.contains(t).hash(&mut h);
             v.costs.get(t).map(|c| c.to_bits()).hash(&mut h);
+            // A folded compaction's line: Find's message, the hover and its match count.
+            if let Some(f) = &v.fold {
+                (f.found.as_deref() == Some(t.as_str()), f.hover.as_deref() == Some(t.as_str()), f.matches.get(t)).hash(&mut h);
+            }
         }
         // Find in session: a searchable part paints the pattern's matches and the current one.
         if let Some((source, current)) = &v.find

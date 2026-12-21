@@ -31,6 +31,9 @@ pub struct FindState {
     /// The match a reveal waits for (`findSeek`), and whether the next sync reveals whatever is current.
     pub seek: Option<FindMatch>,
     pub reveal: bool,
+    /// The message of the match last revealed (`foundMessage`): a folded compaction shows its summary for it
+    /// (`compaction_fold`), until the reader toggles it or Find moves to another message.
+    pub found: Option<String>,
 }
 
 impl FindState {
@@ -60,9 +63,15 @@ impl App {
         self.dirty = true;
     }
 
-    /// Close the bar; the prompt comes back with its draft.
+    /// Close the bar; the prompt comes back with its draft. A summary that only Find held open stays open, so its
+    /// match stays on screen.
     pub fn find_close(&mut self) {
-        if self.find.take().is_some() {
+        if let Some(f) = self.find.take() {
+            if let (Some(found), Some(sid)) = (f.found, self.session_id().map(str::to_string))
+                && self.compaction_folded(&sid, &found)
+            {
+                self.view(&sid).expanded.insert(crate::ui::transcript::compaction_key(&found), true);
+            }
             self.dirty = true;
             self.redraw = true;
         }
@@ -96,6 +105,7 @@ impl App {
         }
         f.selected = None;
         f.current = None;
+        f.found = None;
         f.list.clear();
         f.index = 0;
         f.reveal = true;
@@ -113,6 +123,7 @@ impl App {
         f.index = ((f.index as isize + delta + n) % n) as usize;
         f.selected = Some(next.clone());
         f.current = Some(next.clone());
+        f.found = Some(next.message_id.clone());
         f.seek = Some(next);
         f.reveal = false;
         self.dirty = true;
@@ -136,6 +147,7 @@ impl App {
             // Parts recount once they render: follow the match that is now current.
             if !f.reveal && current.is_some() && current != f.seek {
                 f.seek = current.clone();
+                f.found = current.as_ref().map(|m| m.message_id.clone());
             }
             f.current = current;
             dirty = true;
@@ -143,6 +155,10 @@ impl App {
         if f.reveal {
             f.reveal = false;
             f.seek = f.current.clone();
+            let found = f.current.as_ref().map(|m| m.message_id.clone());
+            // A summary that opens for its match lays out again.
+            dirty |= found != f.found;
+            f.found = found;
         }
         let seek = f.seek.clone();
         let ready = seek.is_some() && f.current == seek;
