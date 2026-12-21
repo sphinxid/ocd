@@ -387,7 +387,15 @@ pub fn http_hooks(plugins: &Arc<Plugins>, key: &str, kind: Kind, session_id: &st
     let console = plugins.console_hooks(key, &model.provider_id);
     // The Kong AI Gateway plugin's `http.request` and `http.response` for its provider (2.6.4).
     let kong = model.provider_id == crate::kong::PROVIDER_ID && plugins.builtin_enabled(key, crate::kong::PLUGIN_ID);
-    if !request && !response && copilot.is_none() && azure.is_none() && google_ai_plan.is_none() && !console && !kong {
+    // The Portkey plugin's `http.request` and the Bifrost plugin's `http.request` and `http.response`, while each runs
+    // with its flag on (2.6.4).
+    let portkey = model.provider_id == crate::portkey::PROVIDER_ID
+        && plugins.builtin_enabled(key, crate::portkey::PLUGIN_ID)
+        && crate::portkey::running(&plugins.portkey, key);
+    let bifrost = model.provider_id == crate::bifrost::PROVIDER_ID
+        && plugins.builtin_enabled(key, crate::bifrost::PLUGIN_ID)
+        && crate::bifrost::running(&plugins.bifrost, key);
+    if !request && !response && copilot.is_none() && azure.is_none() && google_ai_plan.is_none() && !console && !kong && !portkey && !bifrost {
         return None;
     }
     let mut scope = Map::new();
@@ -406,6 +414,8 @@ pub fn http_hooks(plugins: &Arc<Plugins>, key: &str, kind: Kind, session_id: &st
         google_ai_plan,
         console,
         kong,
+        portkey,
+        bifrost,
     }))
 }
 
@@ -425,6 +435,10 @@ struct PluginHttp {
     console: bool,
     /// The Kong AI Gateway hooks apply.
     kong: bool,
+    /// The Portkey hook applies.
+    portkey: bool,
+    /// The Bifrost hooks apply.
+    bifrost: bool,
 }
 
 fn headers_json(headers: &indexmap::IndexMap<String, String>) -> Value {
@@ -463,6 +477,12 @@ impl HttpHook for PluginHttp {
         if self.kong {
             crate::kong::http_request(&self.plugins.kong, &self.key, &mut request).await;
         }
+        if self.portkey {
+            crate::portkey::http_request(&mut request);
+        }
+        if self.bifrost {
+            crate::bifrost::http_request(&self.plugins.bifrost, &self.key, &mut request).await;
+        }
         if !self.request {
             return Ok((request, None));
         }
@@ -500,6 +520,10 @@ impl HttpHook for PluginHttp {
             Some(rewritten) => rewritten,
             None => response,
         };
+        let response = match self.bifrost.then(|| crate::bifrost::http_response(&response)).flatten() {
+            Some(rewritten) => rewritten,
+            None => response,
+        };
         if !self.response {
             return Ok(response);
         }
@@ -533,6 +557,7 @@ impl HttpHook for PluginHttp {
             || (self.google_ai_plan.is_some() && oc_ai::credentials::flows::google_ai_plan::rewrites(status))
             || (self.console && status == 429)
             || (self.kong && crate::kong::rewrites(status))
+            || (self.bifrost && crate::bifrost::rewrites(status))
     }
 }
 

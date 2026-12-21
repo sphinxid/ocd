@@ -78,6 +78,43 @@ pub fn configured_api_key(settings: Option<&Map<String, Value>>) -> Option<Strin
     settings?.get("apiKey")?.as_str().filter(|k| !k.is_empty()).map(String::from)
 }
 
+/// A gateway plugin's integration (Kong's, Portkey's, Bifrost's): its name, the key method (with `form` when the key method
+/// asks for the gateway's URL), then its env variables, registered on every catalog build while the plugin runs, and
+/// removed when it stops. `registered` remembers whether the last build registered them.
+#[allow(clippy::too_many_arguments)]
+pub fn register_integration(
+    integrations: &Integrations,
+    id: &str,
+    name: &str,
+    label: &str,
+    env: &[&str],
+    form: Option<Vec<Value>>,
+    registered: &std::sync::atomic::AtomicBool,
+    enabled: bool,
+) {
+    use oc_ai::credentials::Method;
+    use std::sync::atomic::Ordering;
+    let key = |form: Option<Vec<Value>>| Method::Key { label: Some(label.into()), form };
+    if !enabled {
+        if registered.swap(false, Ordering::SeqCst) {
+            integrations.remove_method(id, &key(None));
+            integrations.remove_method(id, &Method::Env { names: vec![] });
+            if integrations.methods(id).is_empty() {
+                integrations.remove(id);
+            }
+        }
+        return;
+    }
+    // The plugin's methods come first, as when it starts before config's own plugin.
+    if !registered.swap(true, Ordering::SeqCst) {
+        integrations.remove_method(id, &key(None));
+        integrations.remove_method(id, &Method::Env { names: vec![] });
+    }
+    integrations.update(id, |r| r.name = name.into());
+    integrations.register_method(id, key(form));
+    integrations.register_method(id, Method::Env { names: env.iter().map(|n| n.to_string()).collect() });
+}
+
 /// What a chat request to a provider authenticates with (`chatAuth`), for the gateway's other requests.
 #[derive(Debug, Clone)]
 pub struct ChatAuth {

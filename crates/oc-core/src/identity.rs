@@ -252,11 +252,20 @@ pub struct SignIn {
     pub integration_id: String,
     pub id: String,
     pub identity: IdentityOidc,
+    /// Whether the integration reports that it needs a sign-in while nobody is signed in to the identity (2.6.4,
+    /// `identity_status`, #71027).
+    pub required: bool,
 }
 
 impl SignIn {
     pub fn new(integration_id: impl Into<String>, id: impl Into<String>, identity: IdentityOidc) -> Self {
-        Self { integration_id: integration_id.into(), id: id.into(), identity }
+        Self { integration_id: integration_id.into(), id: id.into(), identity, required: false }
+    }
+
+    /// [`SignIn::new`] whose integration reports "Sign in with <name>" while nobody is signed in.
+    pub fn required(mut self, required: bool) -> Self {
+        self.required = required;
+        self
     }
 
     /// The method ID it registers: `identity:<id>`.
@@ -281,6 +290,7 @@ impl OAuthMethod for SignIn {
             integration_id: integration_id(&self.id),
             name: self.identity.name.clone(),
             status: Some(Arc::new(move |credential: &CredentialValue| sign_in_status(&identity, credential))),
+            required: self.required.then(|| ConnectionStatus::needs_auth(format!("Sign in with {}", self.identity.name), None)),
         })
     }
 

@@ -26,7 +26,7 @@ pub const CHAT_MODES: [&str; 2] = ["chat", "responses"];
 /// The most pages one list is followed for.
 pub const MAX_PAGES: usize = 50;
 /// models.dev's IDs for the provider names gateways put before a model ID, where they differ.
-const CATALOG_ALIASES: [(&str, &str); 5] = [
+pub const CATALOG_ALIASES: [(&str, &str); 5] = [
     ("bedrock", "amazon-bedrock"),
     ("fireworks", "fireworks-ai"),
     ("gemini", "google"),
@@ -34,7 +34,7 @@ const CATALOG_ALIASES: [(&str, &str); 5] = [
     ("vertex", "google-vertex"),
 ];
 /// When the catalog a model ID names doesn't know it, its maker's entry has the limits and capabilities.
-const MAKERS: [&str; 6] = ["openai", "anthropic", "google", "xai", "mistral", "deepseek"];
+pub const MAKERS: [&str; 6] = ["openai", "anthropic", "google", "xai", "mistral", "deepseek"];
 
 /// `Config.Provider.DiscoveryFormat`: how to read the gateway's model list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -183,7 +183,7 @@ pub fn per_token(value: f64) -> f64 {
 }
 
 /// `perMillion`: a price string per token (`Number(value)`), when it is a finite non-negative number.
-fn per_million(value: Option<&str>) -> Option<f64> {
+pub fn per_million(value: Option<&str>) -> Option<f64> {
     let value = value.filter(|v| !v.is_empty())?;
     let trimmed = value.trim();
     let parsed = if trimmed.is_empty() { 0.0 } else { trimmed.parse::<f64>().ok()? };

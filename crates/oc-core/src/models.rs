@@ -327,6 +327,9 @@ struct LocationIntegrations {
     litellm: std::sync::atomic::AtomicBool,
     /// `opencode.provider.kong` registered its integration's methods last build (2.6.4).
     kong: std::sync::atomic::AtomicBool,
+    /// `opencode.provider.portkey` and `opencode.provider.bifrost` registered theirs (2.6.4, behind their flags).
+    portkey: std::sync::atomic::AtomicBool,
+    bifrost: std::sync::atomic::AtomicBool,
 }
 
 /// See [`LocationIntegrations::identity_registrations`].
@@ -345,6 +348,8 @@ impl LocationIntegrations {
             identity_registrations: parking_lot::Mutex::new(IdentityRegistrations::default()),
             litellm: std::sync::atomic::AtomicBool::new(false),
             kong: std::sync::atomic::AtomicBool::new(false),
+            portkey: std::sync::atomic::AtomicBool::new(false),
+            bifrost: std::sync::atomic::AtomicBool::new(false),
             integrations,
             oauth: std::sync::Once::new(),
             catalog: parking_lot::Mutex::new(None),
@@ -449,8 +454,13 @@ fn method(m: &IntegrationMethod) -> Method {
 ///
 /// Also undoes what config no longer asks for: a sign-in from the last build, and, for a provider that now names an
 /// identity, the key method the configured-provider plugin gave it before (upstream rebuilds the registry instead).
+///
+/// With `identity_status` (2.6.4, #71027, off in a release), a provider that signs in through an OpenID Connect
+/// identity reports that it needs a sign-in while nobody is signed in to it. The flag is read on every build, as
+/// upstream reads it again with each config change.
 fn register_identity_sign_ins(state: &LocationIntegrations, entries: &[Entry], enabled: bool) {
     use oc_ai::credentials::OAuthMethod;
+    let required = oc_config::flag::enabled(entries, "identity_status");
     let integrations = &state.integrations;
     let configured = crate::identity::configured(entries);
     let providers = crate::identity::providers(entries);
@@ -500,7 +510,7 @@ fn register_identity_sign_ins(state: &LocationIntegrations, entries: &[Entry], e
         if let Some(name) = name.filter(|n| !n.is_empty()) {
             integrations.update(&provider_id, |r| r.name = name);
         }
-        let sign_in = crate::identity::SignIn::new(provider_id.clone(), id, identity);
+        let sign_in = crate::identity::SignIn::new(provider_id.clone(), id, identity).required(required);
         let method = sign_in.info().method();
         integrations.register_oauth_with(Arc::new(sign_in), true);
         registrations.sign_ins.push((provider_id, method, created));
@@ -915,6 +925,29 @@ impl Models {
         if kong_on {
             state.identity_registrations.lock().config_keys.remove(crate::kong::INTEGRATION_ID);
         }
+        // opencode.provider.bifrost and opencode.provider.portkey (2.6.4): their integrations while each plugin runs
+        // with its flag on (off in a release; read on every build, as config can turn it on or off).
+        let gateway_on = |id: &str, flag: &str| {
+            oc_config::flag::enabled(entries, flag)
+                && match (&host, key) {
+                    (Some(plugins), Some(key)) => plugins.builtin_enabled(key, id),
+                    _ => true,
+                }
+        };
+        let previous_provider = |id: &str| host.as_ref().zip(key).and_then(|(plugins, key)| plugins.catalog(key)).and_then(|c| c.provider(id).cloned());
+        let env = |name: &str| std::env::var(name).ok();
+        let bifrost_on = gateway_on(crate::bifrost::PLUGIN_ID, crate::bifrost::FLAG);
+        let bifrost_inputs = crate::bifrost::Inputs::read(entries, previous_provider(crate::bifrost::PROVIDER_ID).as_ref(), &env);
+        let bifrost_preset = bifrost_inputs.preset(&env);
+        crate::bifrost::register(integrations, bifrost_preset.is_some(), &state.bifrost, bifrost_on);
+        let portkey_on = gateway_on(crate::portkey::PLUGIN_ID, crate::portkey::FLAG);
+        let portkey_inputs = crate::portkey::Inputs::read(entries, previous_provider(crate::portkey::PROVIDER_ID).as_ref(), &env);
+        crate::portkey::register(integrations, portkey_inputs.preset(&env).is_some(), &state.portkey, portkey_on);
+        for (on, id) in [(bifrost_on, crate::bifrost::INTEGRATION_ID), (portkey_on, crate::portkey::INTEGRATION_ID)] {
+            if on {
+                state.identity_registrations.lock().config_keys.remove(id);
+            }
+        }
         // opencode.provider.claude-agent: its integration, saved catalog and login check start with the location.
         let claude = match (&host, key) {
             (Some(plugins), Some(key)) if plugins.builtin_enabled(key, crate::claude_agent::PLUGIN_ID) => {
@@ -1051,6 +1084,28 @@ impl Models {
             }
             _ => None,
         };
+        // opencode.provider.bifrost and opencode.provider.portkey: the models their gateways list, loading in the
+        // background from the first build while their flags are on.
+        let bifrost = match (&host, key) {
+            (Some(plugins), Some(key)) if bifrost_on => {
+                crate::bifrost::discovery(&plugins.bifrost, key, integrations, &state.identities, bifrost_inputs.clone()).await
+            }
+            (Some(plugins), Some(key)) => {
+                plugins.bifrost.close(key);
+                None
+            }
+            _ => None,
+        };
+        let portkey = match (&host, key) {
+            (Some(plugins), Some(key)) if portkey_on => {
+                crate::portkey::discovery(&plugins.portkey, key, integrations, &state.identities, portkey_inputs.clone()).await
+            }
+            (Some(plugins), Some(key)) => {
+                plugins.portkey.close(key);
+                None
+            }
+            _ => None,
+        };
         // opencode.provider.discovery (2.6.4): the models each provider config gives `discovery` lists.
         let gateways = match (&host, key) {
             (Some(plugins), Some(key)) if builtin(crate::gateway::PLUGIN_ID) => {
@@ -1080,6 +1135,8 @@ impl Models {
             configured_litellm.sort();
             configured_litellm.hash(&mut fingerprint);
             (kong_on, format!("{kong:?}"), format!("{:?}", kong_inputs.models), &kong_preset).hash(&mut fingerprint);
+            (bifrost_on, format!("{bifrost:?}"), &bifrost_inputs.models, &bifrost_preset).hash(&mut fingerprint);
+            (portkey_on, format!("{portkey:?}")).hash(&mut fingerprint);
             format!("{gateways:?}").hash(&mut fingerprint);
             plugin_state.hash(&mut fingerprint);
             serde_json::to_string(&claude.as_ref().map(|c| &c.catalog)).unwrap_or_default().hash(&mut fingerprint);
@@ -1129,6 +1186,14 @@ impl Models {
                     logins: logins.clone(),
                 }),
             ];
+            // opencode.provider.bifrost (2.6.4, after Azure, before Cerebras and ChatGPT).
+            if bifrost_on {
+                plugins.push(Box::new(catalog::bifrost::BifrostProviders {
+                    discovery: bifrost.clone(),
+                    configured: !bifrost_inputs.models.is_empty(),
+                    preset: bifrost_preset.clone(),
+                }));
+            }
             // opencode.provider.chatgpt (token sharing), ahead of the other provider plugins.
             if chatgpt_on {
                 plugins.push(Box::new(catalog::openai::ChatGpt {
@@ -1184,6 +1249,10 @@ impl Models {
             // opencode.provider.openrouter's model transform.
             if openrouter_on {
                 plugins.push(Box::new(catalog::plugins::OpenRouterUserModels { allowed: openrouter_models.clone() }));
+            }
+            // opencode.provider.portkey (2.6.4, after Poe, before vLLM).
+            if portkey_on {
+                plugins.push(Box::new(catalog::portkey::PortkeyProviders { discovery: portkey.clone() }));
             }
             // opencode.provider.vllm.
             plugins.push(Box::new(catalog::local::LocalProviders { providers: late }));

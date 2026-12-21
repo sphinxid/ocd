@@ -37,7 +37,7 @@ use crate::location::Location;
 
 /// Built-in (internal) plugin ids in activation order (`core/src/plugin/internal.ts` `pre`, the
 /// provider and web-search plugins, `post`), as `plugin.list` reports them.
-pub const BUILTIN_PLUGINS: [&str; 114] = [
+pub const BUILTIN_PLUGINS: [&str; 116] = [
     "opencode.tool.input.repair",
     "opencode.config.worktree",
     "opencode.config.mcp",
@@ -56,6 +56,8 @@ pub const BUILTIN_PLUGINS: [&str; 114] = [
     "opencode.models.dev",
     "opencode.provider.amazon.bedrock",
     "opencode.provider.azure",
+    // 2.6.4: Bifrost, nothing without the `bifrost` flag.
+    "opencode.provider.bifrost",
     "opencode.provider.cerebras",
     "opencode.provider.chatgpt",
     "opencode.provider.cloudflare.ai.gateway",
@@ -83,6 +85,8 @@ pub const BUILTIN_PLUGINS: [&str; 114] = [
     "opencode.provider.openai-context-caps",
     "opencode.provider.openrouter",
     "opencode.provider.poe",
+    // 2.6.4: Portkey, nothing without the `portkey` flag.
+    "opencode.provider.portkey",
     "opencode.provider.prompt-cache-key",
     "opencode.provider.sap.ai.core",
     "opencode.provider.vllm",
@@ -176,7 +180,7 @@ pub const BUILTIN_PLUGINS: [&str; 114] = [
 ];
 
 /// Index of the first `post` internal plugin in [`BUILTIN_PLUGINS`].
-const POST_START: usize = 92;
+const POST_START: usize = 94;
 
 /// The ocd-native internal plugins in upstream order.
 pub fn internal_plugins() -> InternalPlugins {
@@ -453,6 +457,10 @@ pub struct Plugins {
     pub gateway: Arc<crate::gateway::GatewayDiscovery>,
     /// The built-in Kong AI Gateway provider plugin's discovery (2.6.4).
     pub kong: Arc<crate::kong::Kong>,
+    /// The built-in Portkey provider plugin's discovery (2.6.4, `portkey`).
+    pub portkey: Arc<crate::portkey::Portkey>,
+    /// The built-in Bifrost provider plugin's discovery (2.6.4, `bifrost`).
+    pub bifrost: Arc<crate::bifrost::Bifrost>,
     /// Each location's latest model catalog, for built-in hooks that look up the request's model
     /// (`Model.Service.get` in upstream's plugins).
     catalogs: Mutex<HashMap<String, oc_ai::catalog::Catalog>>,
@@ -522,6 +530,8 @@ impl Plugins {
             litellm: crate::litellm::new(bus.clone(), version),
             gateway: crate::gateway::GatewayDiscovery::new(bus.clone(), version),
             kong: crate::kong::new(bus.clone(), version),
+            portkey: crate::portkey::new(bus.clone(), version),
+            bifrost: crate::bifrost::new(bus.clone(), version),
             openai: Arc::new(crate::openai::OpenAi::new()),
             azure: Arc::default(),
             google_ai_plan: Arc::default(),
@@ -1316,6 +1326,8 @@ impl Plugins {
         self.litellm.close(key);
         self.gateway.close(key);
         self.kong.close(key);
+        self.portkey.close(key);
+        self.bifrost.close(key);
         // The Claude Agent plugin's scope ends; live `claude` processes are handed over to the next owner.
         self.claude.close(key);
         self.local.close(key);

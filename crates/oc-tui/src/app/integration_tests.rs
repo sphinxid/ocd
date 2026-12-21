@@ -193,6 +193,32 @@ fn row<'a>(lines: &'a [String], needle: &str) -> &'a str {
     lines.iter().find(|l| l.contains(needle)).map(|s| s.as_str()).unwrap_or_else(|| panic!("no row with {needle:?}:\n{}", lines.join("\n")))
 }
 
+/// `identity_status` (2.6.4, #71027): the integration's own status stands in for a sign-in nobody has made yet.
+#[test]
+fn asks_for_a_sign_in_an_integration_reports_it_needs_before_it_has_any_connection() {
+    let mut a = app();
+    a.store.location_mut("/work/proj").integrations = Some(vec![
+        json!({ "id": "openai", "name": "OpenAI", "methods": [{ "type": "key", "label": "API key" }], "connections": [] }),
+        json!({ "id": "anthropic", "name": "Anthropic", "methods": [{ "type": "key", "label": "API key" }], "connections": [] }),
+        json!({
+            "id": "litellm",
+            "name": "LiteLLM",
+            "methods": [{ "type": "oauth", "id": "identity:acme", "label": "Sign in with Acme SSO" }],
+            "connections": [],
+            "experimental": { "status": { "status": "needs_auth", "message": "Sign in with Acme SSO" } },
+        }),
+    ]);
+    a.run_command("provider.connect", None);
+    for c in "litellm".chars() {
+        a.on_key(Stroke::key(&c.to_string()));
+    }
+    let lines = render(&mut a, 100, 30);
+    let joined = lines.join("\n");
+    assert!(!joined.contains("OpenAI"), "{joined}");
+    assert!(row(&lines, "LiteLLM").contains("Sign in required →"), "{joined}");
+    assert!(!joined.contains('✓'), "{joined}");
+}
+
 #[test]
 fn the_list_groups_popular_and_services_with_connection_markers() {
     let mut a = app();

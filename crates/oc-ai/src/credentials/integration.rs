@@ -305,6 +305,17 @@ pub struct IntegrationInfo {
     pub metadata: Option<Metadata>,
     pub methods: Vec<Method>,
     pub connections: Vec<ConnectionInfo>,
+    /// Experimental: a problem with the integration itself rather than one of its connections, such as a company
+    /// identity it signs in through that nobody has signed in to yet (2.6.4, `identity_status`, #71027).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub experimental: Option<IntegrationExperimental>,
+}
+
+/// `Integration.Info.experimental` (2.6.4).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct IntegrationExperimental {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<ConnectionStatus>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -408,6 +419,9 @@ pub struct SharedSignIn {
     pub integration_id: String,
     pub name: String,
     pub status: Option<SharedStatus>,
+    /// Reported on each integration that offers this sign-in while it has none, before the first and after a
+    /// sign-out (2.6.4, `identity_status`).
+    pub required: Option<ConnectionStatus>,
 }
 
 /// `OAuthImplementation`: one OAuth method of an integration.
@@ -944,9 +958,21 @@ impl Integrations {
     }
 
     fn project(&self, reference: &IntegrationRef, methods: Vec<Method>, connections: Vec<ConnectionInfo>) -> IntegrationInfo {
+        // A shared sign-in's credentials are listed with the identity's name, so none listed means nobody signed in.
+        let required = self
+            .shared_sign_ins(&reference.id)
+            .into_iter()
+            .find(|identity| {
+                identity.required.is_some()
+                    && !connections.iter().any(|connection| {
+                        matches!(connection, ConnectionInfo::Credential { experimental: Some(e), .. } if e.identity.as_deref() == Some(identity.name.as_str()))
+                    })
+            })
+            .and_then(|identity| identity.required);
         let methods = self.offered(&reference.id, methods);
         let statuses = self.statuses.lock();
         IntegrationInfo {
+            experimental: required.map(|status| IntegrationExperimental { status: Some(status) }),
             id: reference.id.clone(),
             name: reference.name.clone(),
             metadata: reference.metadata.clone(),

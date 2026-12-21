@@ -17,7 +17,7 @@ use indexmap::IndexMap;
 use oc_ai::catalog::kong::{self as catalog, Discovery, BASE_URL_ENV, KEY_ENV, KEY_HEADER, KEY_LABEL};
 use oc_ai::catalog::types::{HeaderMap, ProviderInfo};
 use oc_ai::credentials::integration::{ConnectionInfo, ConnectionStatus};
-use oc_ai::credentials::{CredentialValue, Integrations, Method};
+use oc_ai::credentials::{CredentialValue, Integrations};
 use oc_ai::route::transport::{WireRequest, WireResponse};
 use oc_config::schema::Entry;
 use serde_json::{json, Value};
@@ -85,27 +85,9 @@ impl Inputs {
 /// The integration's methods: the key method, with the route's URL field unless config or the environment names it,
 /// then `KONG_API_KEY`. Registered on every catalog build while the plugin runs.
 pub fn register(integrations: &Integrations, preset: bool, registered: &std::sync::atomic::AtomicBool, enabled: bool) {
-    use std::sync::atomic::Ordering;
-    let key = |form: Option<Vec<Value>>| Method::Key { label: Some(KEY_LABEL.into()), form };
-    if !enabled {
-        if registered.swap(false, Ordering::SeqCst) {
-            integrations.remove_method(INTEGRATION_ID, &key(None));
-            integrations.remove_method(INTEGRATION_ID, &Method::Env { names: vec![] });
-            if integrations.methods(INTEGRATION_ID).is_empty() {
-                integrations.remove(INTEGRATION_ID);
-            }
-        }
-        return;
-    }
-    // The plugin's methods come first, as when it starts before config's own plugin.
-    if !registered.swap(true, Ordering::SeqCst) {
-        integrations.remove_method(INTEGRATION_ID, &key(None));
-        integrations.remove_method(INTEGRATION_ID, &Method::Env { names: vec![] });
-    }
-    integrations.update(INTEGRATION_ID, |r| r.name = catalog::NAME.into());
     // A URL from config or the environment is used instead, so the field would only collect an ignored value.
-    integrations.register_method(INTEGRATION_ID, key((!preset).then(|| vec![catalog::base_url_field()])));
-    integrations.register_method(INTEGRATION_ID, Method::Env { names: KEY_ENV.iter().map(|n| n.to_string()).collect() });
+    let form = (!preset).then(|| vec![catalog::base_url_field()]);
+    crate::gateway::register_integration(integrations, INTEGRATION_ID, catalog::NAME, KEY_LABEL, &KEY_ENV, form, registered, enabled);
 }
 
 // ------------------------------------------------------------------------------------------------ discovery

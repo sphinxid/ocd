@@ -930,24 +930,6 @@ async fn asks_to_sign_in_to_the_identity_when_the_selected_model_went_with_the_s
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn asks_for_no_sign_in_for_a_command_identity_which_needs_none() {
-    let models = models();
-    let integrations = integrations(&models);
-    integrations.update("gateway", |r| r.name = "Gateway".into());
-    integrations.register_method("gateway", Method::Key { label: Some("API key".into()), form: None });
-    configure(
-        &models,
-        &[document(json!({
-            "identities": {"acme": {"type": "command", "name": "Acme SSO", "command": ["acme-token"]}},
-            "providers": {"gateway": {"package": "@opencode/ai/providers/openai-compatible", "identity": "acme"}},
-        }))],
-    )
-    .await;
-    // The command's token is what the provider sends, so a key entered in /connect would go unused.
-    assert!(integrations.get("gateway").await.unwrap().unwrap().methods.is_empty());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn renews_an_id_token_that_expires_before_its_credential() {
     let (idp, issuer) = identity_provider().await;
     let models = models();
@@ -1024,4 +1006,77 @@ async fn refuses_a_commands_token_that_is_cut_off_already_expired_or_has_an_expi
         let error = token(&models, id).await.unwrap_err();
         assert!(error.contains("the command printed an expires_at that is neither ISO 8601 nor Unix seconds"), "{id}: {error}");
     }
+}
+
+// ---- identity_status (2.6.4, #71027, off in a release) ----------------------------------------------------------
+
+fn with_status(mut info: Value, enabled: bool) -> Value {
+    info["experimental"] = json!({"identity_status": enabled});
+    info
+}
+
+async fn required_status(models: &Models, id: &str) -> Option<Value> {
+    let integration = integrations(models).get(id).await.unwrap().unwrap();
+    integration.experimental.map(|e| serde_json::to_value(e).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn asks_each_provider_that_uses_the_identity_for_a_sign_in_while_nobody_is_signed_in_to_it() {
+    let (_idp, issuer) = identity_provider().await;
+    let models = models();
+    configure(&models, &[document(with_status(oidc(&issuer, json!({})), true))]).await;
+    let required = json!({"status": {"status": "needs_auth", "message": "Sign in with Acme SSO"}});
+
+    assert_eq!(required_status(&models, "acme-ai").await, Some(required.clone()));
+    let listed = integrations(&models).list().await.unwrap();
+    let acme_ai = listed.iter().find(|i| i.id == "acme-ai").unwrap();
+    assert_eq!(serde_json::to_value(acme_ai).unwrap()["experimental"], required);
+    let (_, _, status) = sign_in(&models, "acme-ai").await;
+    assert!(complete(&status), "{status:?}");
+    assert_eq!(required_status(&models, "acme-ai").await, None);
+
+    let listed = connections(&models, "acme-ai").await;
+    let id = listed[0]["id"].as_str().unwrap().to_string();
+    integrations(&models).remove_connection(&id).await.unwrap();
+    assert_eq!(required_status(&models, "acme-ai").await, Some(required));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn asks_for_no_sign_in_while_its_flag_is_off() {
+    let (_idp, issuer) = identity_provider().await;
+    for config in [with_status(oidc(&issuer, json!({})), false), oidc(&issuer, json!({}))] {
+        let models = models();
+        configure(&models, &[document(config)]).await;
+        assert_eq!(required_status(&models, "acme-ai").await, None);
+        let listed = integrations(&models).list().await.unwrap();
+        assert!(serde_json::to_value(listed.iter().find(|i| i.id == "acme-ai").unwrap()).unwrap().get("experimental").is_none());
+    }
+    // Config can turn it on later, and the next build reports it.
+    let models = models();
+    configure(&models, &[document(oidc(&issuer, json!({})))]).await;
+    assert_eq!(required_status(&models, "acme-ai").await, None);
+    configure(&models, &[document(with_status(oidc(&issuer, json!({})), true))]).await;
+    assert!(required_status(&models, "acme-ai").await.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn asks_for_no_sign_in_for_a_command_identity_which_needs_none() {
+    let models = models();
+    let integrations = integrations(&models);
+    integrations.update("gateway", |r| r.name = "Gateway".into());
+    integrations.register_method("gateway", Method::Key { label: Some("API key".into()), form: None });
+    configure(
+        &models,
+        &[document(json!({
+            "experimental": {"identity_status": true},
+            "identities": {"acme": {"type": "command", "name": "Acme SSO", "command": ["acme-token"]}},
+            "providers": {"gateway": {"package": "@opencode/ai/providers/openai-compatible", "identity": "acme"}},
+        }))],
+    )
+    .await;
+
+    // The command's token is what the provider sends, so a key entered in /connect would go unused.
+    let gateway = integrations.get("gateway").await.unwrap().unwrap();
+    assert!(gateway.methods.is_empty());
+    assert_eq!(gateway.experimental, None);
 }

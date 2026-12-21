@@ -22,6 +22,7 @@
 //! let resolved = catalog.resolve("anthropic", "claude-sonnet-4-5", Some("high"), credential.as_ref())?;
 //! ```
 
+pub mod bifrost;
 pub mod config;
 pub mod copilot;
 pub mod gateway;
@@ -35,6 +36,7 @@ pub mod native;
 pub mod native_options;
 pub mod openai;
 pub mod plugins;
+pub mod portkey;
 pub mod registry;
 pub mod resolve;
 pub mod transforms;
