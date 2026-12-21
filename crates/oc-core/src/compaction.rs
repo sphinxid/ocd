@@ -88,6 +88,11 @@ pub const CACHE_MARGIN: i64 = 30_000;
 pub const PRECOMPUTED_TAIL_SHARE: f64 = 0.4;
 /// Failed background summaries after which no new one starts until the next compaction.
 pub const PRECOMPUTE_MAX_FAILURES: u32 = 2;
+/// Idle compaction (`idle_compaction`, opt-in, 2.6.4): the prompt a session's final response measured must reach this
+/// many input tokens before the timer is armed.
+pub const IDLE_MIN_PROMPT: u64 = 200_000;
+/// Idle compaction: a cache that lives less than this is never prepared for.
+pub const IDLE_MIN_TTL: i64 = 30 * 60_000;
 
 pub const SUMMARY_TEMPLATE: &str = "You MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.
 <template>
@@ -838,11 +843,82 @@ enum Mode {
 /// A summary run off the critical path: it covers only `messages`, streams no deltas, and bills into `usage`.
 struct Background {
     messages: Vec<Message>,
+    /// Written for an idle session, which keeps recent context beside it (2.6.4).
+    idle: bool,
     usage: Arc<Mutex<Vec<(f64, TokenUsage)>>>,
+}
+
+/// `IdleWindow`: the response an idle summary is prepared for, when to start writing it (90% of the cache lifetime)
+/// and when the cache expires, in epoch milliseconds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IdleWindow {
+    id: String,
+    start: f64,
+    expires: f64,
+}
+
+/// Idle compaction's timers, one per session (`FiberMap` `timers`), and the clock they and background summaries read.
+#[derive(Default)]
+pub struct Idle {
+    timers: Mutex<std::collections::HashMap<String, tokio::task::AbortHandle>>,
+    /// Added to the wall clock: tests move time forward with [`Idle::advance`]. Always 0 otherwise.
+    offset: std::sync::atomic::AtomicI64,
+    changed: tokio::sync::Notify,
+}
+
+impl Idle {
+    /// The current time in epoch milliseconds (`Clock.currentTimeMillis`).
+    pub fn now(&self) -> i64 {
+        oc_schema::id::now_ms() as i64 + self.offset.load(Ordering::SeqCst)
+    }
+
+    /// A wall-clock time in epoch milliseconds on the compaction clock (the same unless a test moved it).
+    pub fn on_clock(&self, wall: u64) -> u64 {
+        (wall as i64 + self.offset.load(Ordering::SeqCst)).max(0) as u64
+    }
+
+    /// Moves the compaction clock forward (`TestClock.adjust`), waking timers that are now due.
+    #[doc(hidden)]
+    pub fn advance(&self, ms: i64) {
+        self.offset.fetch_add(ms, Ordering::SeqCst);
+        self.changed.notify_waiters();
+    }
+
+    /// Whether an idle timer is armed for the session.
+    #[doc(hidden)]
+    pub fn armed(&self, session_id: &str) -> bool {
+        self.timers.lock().get(session_id).is_some_and(|t| !t.is_finished())
+    }
+
+    /// `FiberMap.remove(timers, sessionID)`.
+    fn cancel(&self, session_id: &str) {
+        if let Some(timer) = self.timers.lock().remove(session_id) {
+            timer.abort();
+        }
+    }
+
+    /// Sleeps until the clock reads `at`.
+    async fn sleep_until(&self, at: f64) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let left = at - self.now() as f64;
+            if left <= 0.0 {
+                return;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(left.ceil() as u64)) => {}
+                _ = changed => {}
+            }
+        }
+    }
 }
 
 /// A background summary of everything before `keep_id`, held until automatic compaction is due.
 pub struct Precomputed {
+    /// Prepared for an idle session: a cold prompt takes it once the cache expired (2.6.4).
+    idle: Option<IdleWindow>,
     first_id: Option<String>,
     keep_id: String,
     /// The longest tail since `keep_id` that compaction still accepts beside this summary.
@@ -989,7 +1065,13 @@ impl Run<'_> {
             &self.loaded.rendered,
         );
         let key = metadata_key(model);
-        let mut lowered = crate::lower::to_request_messages(messages, &model.model_ref(), Some(&key), model.credential_id.as_deref());
+        let mut lowered = crate::lower::to_request_messages(
+            messages,
+            &model.model_ref(),
+            Some(&key),
+            model.credential_id.as_deref(),
+            self.loaded.attachment_paths.as_deref(),
+        );
         crate::prompt::unsupported_parts(&mut lowered, &model.capabilities().input, &model.model.provider_id, Some(model.language_model.route.api_name()));
         crate::prompt::bound_media(&mut lowered, crate::media_limit::bounds(&self.session_id, model).as_ref());
         req.messages = lowered;
@@ -1247,8 +1329,9 @@ impl Run<'_> {
         let Some(split) = split_conversation(messages, keep) else {
             return Err(failure("compaction.unavailable", "Nothing to compact yet"));
         };
-        // A background summary covers all of its messages; what follows them is kept when it is swapped in.
-        let keep_id = if self.background.is_some() { None } else { split.keep_id };
+        // Near the limit, new messages form the tail. An idle session may only add a single reply, so keep recent
+        // context too.
+        let keep_id = if self.background.as_ref().is_some_and(|b| !b.idle) { None } else { split.keep_id };
         let previous = previous_compaction(messages).and_then(previous_summary);
         let prompt = build_prompt(
             previous.is_some(),
@@ -1402,6 +1485,7 @@ impl Engine {
     async fn compact_in_span(self: &Arc<Self>, loaded: &Loaded, trigger: Trigger, cancel: CancellationToken) -> anyhow::Result<CompactOutcome> {
         let settings = Settings::from_entries(&loaded.sel.location.entries);
         let session_model = &loaded.resolved;
+        self.idle.cancel(&loaded.sel.session.id);
         // Only the user compacts when automatic compaction is off, overflow included.
         if !matches!(trigger, Trigger::Manual { .. }) && !settings.auto {
             return Ok(CompactOutcome::Skipped);
@@ -1515,6 +1599,13 @@ impl Engine {
     /// until compaction takes it, or until it fails or falls too far behind, when a newer response replaces it.
     /// `fresh`: load the session's latest history into the context first (the step before going idle).
     pub async fn precompute(self: &Arc<Self>, loaded: &Loaded, fresh: bool) -> anyhow::Result<()> {
+        self.precompute_with(loaded, fresh, None).await
+    }
+
+    /// [`Engine::precompute`] at the end of a turn: `idle`, the final response's cache window, can also arm idle
+    /// compaction (2.6.4, opt-in `idle_compaction`): a timer that summarizes the session at 90% of the cache lifetime,
+    /// for the next prompt to swap in once the cache expired ([`Engine::resume_idle`]).
+    pub async fn precompute_with(self: &Arc<Self>, loaded: &Loaded, fresh: bool, idle: Option<crate::step::CacheWindow>) -> anyhow::Result<()> {
         let settings = Settings::from_entries(&loaded.sel.location.entries);
         if !settings.background || !settings.auto {
             return Ok(());
@@ -1522,7 +1613,8 @@ impl Engine {
         let reloaded;
         let loaded = if fresh {
             let messages = crate::history::load(&self.app.db, &loaded.sel.session.id, crate::history::Boundary::Latest)?;
-            reloaded = Loaded { messages, ..loaded.clone() };
+            let attachment_paths = self.attachment_paths(&loaded.sel.location.entries, &messages);
+            reloaded = Loaded { messages, attachment_paths, ..loaded.clone() };
             &reloaded
         } else {
             loaded
@@ -1533,20 +1625,127 @@ impl Engine {
         let limit = loaded.resolved.limit();
         // An unknown window has an infinite ceiling, which this never reaches. Past the ceiling it still starts: at
         // the end of a turn, the next prompt then swaps it in instead of waiting for a summary.
-        let Some(ceiling) = calculate_ceiling(limit.context, limit.input, settings.buffer.as_ref()) else { return Ok(()) };
+        let ceiling = calculate_ceiling(limit.context, limit.input, settings.buffer.as_ref());
         let estimate = self.estimate_prompt(loaded);
         let model_ref = loaded.resolved.model_ref();
-        let messages = &loaded.messages;
         // On a small window the lead is at most half the room the cycle started with, so the summary still covers
         // more than the previous one.
-        let cycle_start = match messages.iter().find(|m| has_measured_prompt(m, &model_ref)) {
+        let cycle_start = match loaded.messages.iter().find(|m| has_measured_prompt(m, &model_ref)) {
             Some(Message::Assistant(first)) => first.tokens.as_ref().map(prompt_tokens).unwrap_or(0),
             _ => 0,
         };
-        let lead = PRECOMPUTE_LEAD.min((ceiling as f64 - cycle_start as f64) / 2.0);
-        if ((estimate.0 + estimate.1) as f64) < ceiling as f64 - lead {
+        let window = match idle {
+            Some(request) => self.idle_window(loaded, request),
+            None => None,
+        };
+        let near = ceiling.is_some_and(|ceiling| {
+            let lead = PRECOMPUTE_LEAD.min((ceiling as f64 - cycle_start as f64) / 2.0);
+            (estimate.0 + estimate.1) as f64 >= ceiling as f64 - lead
+        });
+        if near {
+            return self.start_summary(loaded, window, false).await;
+        }
+        let Some(window) = window else { return Ok(()) };
+        // Reload history when the timer fires rather than holding hundreds of thousands of tokens in memory.
+        let armed = Loaded { messages: Vec::new(), ..loaded.clone() };
+        let session_id = armed.sel.session.id.clone();
+        let engine = self.clone();
+        let mut timers = self.idle.timers.lock();
+        if let Some(previous) = timers.remove(&session_id) {
+            previous.abort();
+        }
+        let task = tokio::spawn(oc_util::trace::inherit(async move {
+            if let Err(error) = engine.prepare_idle(armed, window).await {
+                tracing::warn!(%error, "idle compaction failed");
+            }
+            let id = tokio::task::id();
+            let mut timers = engine.idle.timers.lock();
+            if let Some(timer) = timers.get(&session_id).filter(|t| t.id() == id) {
+                let _ = timer;
+                timers.remove(&session_id);
+            }
+        }));
+        timers.insert(loaded.sel.session.id.clone(), task.abort_handle());
+        Ok(())
+    }
+
+    /// `idleAnchor`: the latest response, when idle compaction may prepare a summary for it: automatic and background
+    /// compaction on, a root session not compacting natively, a response measured on the session's model at 200k input
+    /// tokens or more, the flag on and no background work left in the session or a descendant.
+    fn idle_anchor(&self, loaded: &Loaded) -> Option<String> {
+        let settings = Settings::from_entries(&loaded.sel.location.entries);
+        if !settings.auto || !settings.background || loaded.sel.session.parent_id.is_some() {
+            return None;
+        }
+        if loaded.resolved.compaction.as_deref() == Some("native") {
+            return None;
+        }
+        let model = loaded.resolved.model_ref();
+        let last = loaded.messages.iter().rev().find(|m| matches!(m, Message::Assistant(_)))?;
+        let Message::Assistant(anchor) = last else { return None };
+        let tokens = anchor.tokens.as_ref()?;
+        if !has_measured_prompt(last, &model) {
+            return None;
+        }
+        if anchor.model.provider_id != model.provider_id || anchor.model.id != model.id || anchor.model.variant != model.variant {
+            return None;
+        }
+        if prompt_tokens(tokens) < IDLE_MIN_PROMPT {
+            return None;
+        }
+        if !oc_config::flag::enabled(&loaded.sel.location.entries, "idle_compaction") {
+            return None;
+        }
+        if !self.outstanding(&loaded.sel.session.id).is_empty() {
+            return None;
+        }
+        Some(anchor.id.clone())
+    }
+
+    /// `idleWindow`: when to prepare the summary for the final response. The lifetime the response reported, else the
+    /// model's `cache.ttl`, counts from the request's start; with neither, an hour of inactivity from now. Caches that
+    /// live less than 30 minutes aren't prepared for.
+    fn idle_window(&self, loaded: &Loaded, request: crate::step::CacheWindow) -> Option<IdleWindow> {
+        let lifetime = request.ttl.or(loaded.resolved.cache_ttl());
+        let ttl = cache_lifetime(Some(lifetime.unwrap_or("1h")));
+        if ttl < IDLE_MIN_TTL {
+            return None;
+        }
+        let id = self.idle_anchor(loaded)?;
+        let start = if lifetime.is_some() { request.started as f64 } else { self.idle.now() as f64 };
+        Some(IdleWindow { id, start: start + ttl as f64 * 0.9, expires: start + ttl as f64 })
+    }
+
+    /// `prepareIdle`: at the window's start, summarizes the session if it is still where it was left: not archived, at
+    /// the same location and model, with the same latest response.
+    async fn prepare_idle(self: &Arc<Self>, armed: Loaded, window: IdleWindow) -> anyhow::Result<()> {
+        self.idle.sleep_until(window.start).await;
+        let Ok(session) = self.app.sessions.get(&armed.sel.session.id) else { return Ok(()) };
+        if session.time.archived.is_some() {
             return Ok(());
         }
+        if session.location != armed.sel.session.location || session.model != armed.sel.session.model {
+            return Ok(());
+        }
+        let messages = crate::history::load(&self.app.db, &session.id, crate::history::Boundary::Latest)?;
+        let attachment_paths = self.attachment_paths(&armed.sel.location.entries, &messages);
+        let mut current = Loaded { messages, attachment_paths, ..armed };
+        // The settings and the flag as the location reads them now.
+        if let Ok(location) = self.location(&session.location.directory).await {
+            current.sel.location = location;
+        }
+        current.sel.session = session;
+        if self.idle_anchor(&current).as_deref() != Some(window.id.as_str()) {
+            return Ok(());
+        }
+        self.start_summary(&current, Some(window), true).await
+    }
+
+    /// `startSummary`: summarizes everything before the latest measured response in the background and holds it.
+    async fn start_summary(self: &Arc<Self>, loaded: &Loaded, window: Option<IdleWindow>, idle: bool) -> anyhow::Result<()> {
+        let settings = Settings::from_entries(&loaded.sel.location.entries);
+        let model_ref = loaded.resolved.model_ref();
+        let messages = &loaded.messages;
         let Some(anchor_index) = messages.iter().rposition(|m| has_measured_prompt(m, &model_ref)).filter(|i| *i > 0) else {
             return Ok(());
         };
@@ -1558,10 +1757,15 @@ impl Engine {
         let existing = self.precomputed.lock().remove(&session_id);
         let failed = existing.as_ref().is_some_and(|e| e.state.load(Ordering::SeqCst) == 2);
         let failures = existing.as_ref().map(|e| e.failures).unwrap_or(0) + failed as u32;
-        if let Some(existing) = existing {
+        if let Some(mut existing) = existing {
             let index = held_index(&existing, messages);
             let keep = match index {
-                Some(i) if !failed && tail_tokens(messages, i) <= existing.tail_limit => true,
+                Some(i) if !failed && tail_tokens(messages, i) <= existing.tail_limit => {
+                    if let Some(window) = &window {
+                        existing.idle = Some(window.clone());
+                    }
+                    true
+                }
                 // Summarizing up to the same response again would repeat the same request.
                 Some(_) => existing.keep_id == anchor.id || failures >= PRECOMPUTE_MAX_FAILURES,
                 None => false,
@@ -1579,8 +1783,11 @@ impl Engine {
         }
         // The same once the latest response is older than the cache lifetime, as when the user comes back from a
         // break: the summary would write the whole prefix again, at the same time as the next request.
-        let age = oc_schema::id::now_ms() as i64 - anchor.time.created as i64;
-        if age > cache_lifetime(loaded.resolved.cache_ttl()) - CACHE_MARGIN {
+        let expires = match &window {
+            Some(window) => window.expires,
+            None => anchor.time.created as f64 + cache_lifetime(loaded.resolved.cache_ttl()) as f64,
+        };
+        if self.idle.now() as f64 > expires - CACHE_MARGIN as f64 {
             return Ok(());
         }
         let model = self.compaction_model(loaded).await.unwrap_or_else(|| loaded.resolved.clone());
@@ -1590,7 +1797,7 @@ impl Engine {
             .unwrap_or(i64::MAX);
         let usage = Arc::new(Mutex::new(Vec::new()));
         let state = Arc::new(AtomicU8::new(0));
-        let background = Background { messages: messages[..anchor_index].to_vec(), usage: usage.clone() };
+        let background = Background { messages: messages[..anchor_index].to_vec(), idle, usage: usage.clone() };
         let (engine, context, keep, done) = (self.clone(), loaded.clone(), settings.keep, state.clone());
         // Forked inside the `SessionCompaction.precompute` span: the drain's trace, and that span is the parent of the
         // summary's requests.
@@ -1616,6 +1823,7 @@ impl Engine {
         self.precomputed.lock().insert(
             session_id,
             Precomputed {
+                idle: window,
                 first_id: messages.first().map(|m| m.id().to_string()),
                 keep_id: anchor.id.clone(),
                 tail_limit: tail_limit(cap),
@@ -1628,14 +1836,73 @@ impl Engine {
         Ok(())
     }
 
+    /// `SessionCompaction.resume`, its cheap half: stops the session's idle timer, then whether a summary prepared for
+    /// it while idle is written and its cache has expired. A cold resume is opportunistic: it never waits or pays for
+    /// a fallback.
+    pub fn idle_ready(&self, session_id: &str) -> bool {
+        self.idle.cancel(session_id);
+        let now = self.idle.now() as f64;
+        self.precomputed
+            .lock()
+            .get(session_id)
+            .is_some_and(|held| held.idle.as_ref().is_some_and(|w| now >= w.expires) && held.state.load(Ordering::SeqCst) == 1)
+    }
+
+    /// `SessionCompaction.resume`: before the next prompt is promoted, swaps in the summary prepared while the session
+    /// was idle, when [`Engine::idle_ready`] and its response is still the latest one idle compaction would prepare
+    /// for. True when the session was compacted; the prompt then follows the checkpoint, out of its recent history.
+    pub async fn resume_idle(self: &Arc<Self>, loaded: &Loaded) -> anyhow::Result<bool> {
+        let session_id = loaded.sel.session.id.clone();
+        let window = self.precomputed.lock().get(&session_id).and_then(|held| held.idle.clone());
+        let Some(window) = window else { return Ok(false) };
+        if self.idle_anchor(loaded).as_deref() != Some(window.id.as_str()) {
+            return Ok(false);
+        }
+        let settings = Settings::from_entries(&loaded.sel.location.entries);
+        let agent_model = self.compaction_model(loaded).await;
+        let model = agent_model.as_ref().unwrap_or(&loaded.resolved);
+        let limit = model.limit();
+        let cap = calculate_ceiling(limit.context, limit.input, settings.buffer.as_ref())
+            .or_else(|| calculate_ceiling(UNKNOWN_WINDOW, limit.input, settings.buffer.as_ref()))
+            .unwrap_or(i64::MAX);
+        let Some(held) = self.precomputed.lock().remove(&session_id) else { return Ok(false) };
+        let trigger = Trigger::Auto;
+        let run = Run {
+            engine: self,
+            loaded,
+            model,
+            trigger: &trigger,
+            session_id: session_id.clone(),
+            cancel: CancellationToken::new(),
+            spent: Mutex::new(None),
+            background: None,
+        };
+        let Some(result) = use_precomputed(&run, held, cap, false).await else { return Ok(false) };
+        self.app.bus.commit_one(SessionEvent::CompactionStarted {
+            session_id: session_id.clone(),
+            reason: CompactionReason::Auto,
+            input_id: None,
+        })?;
+        run.publish(Ok(result))?;
+        Ok(true)
+    }
+
     /// Whether a background summary held for `session_id` is still being written (for tests that need it settled).
     #[doc(hidden)]
     pub fn precompute_running(&self, session_id: &str) -> bool {
         self.precomputed.lock().get(session_id).is_some_and(|held| held.state.load(Ordering::SeqCst) == 0)
     }
 
-    /// Stops the background summaries of the sessions `matches` selects (their location closed).
+    /// Stops the background summaries and idle timers of the sessions `matches` selects (their location closed).
     pub fn cancel_precomputed(&self, matches: impl Fn(&str) -> bool) {
+        self.idle.timers.lock().retain(|session, timer| {
+            if matches(session) {
+                timer.abort();
+                false
+            } else {
+                true
+            }
+        });
         self.precomputed.lock().retain(|session, held| {
             if matches(session) {
                 held.cancel();

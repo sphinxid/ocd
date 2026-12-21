@@ -90,6 +90,16 @@ pub struct NotFound {
     pub id: String,
 }
 
+/// Why [`Store::remove`] removed nothing: no such blob (`BlobStore.NotFoundError`), or a session message or pending
+/// prompt still references it (`BlobStore.InUseError`, 2.6.4), so it cannot be deleted directly.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum RemoveError {
+    #[error(transparent)]
+    NotFound(#[from] NotFound),
+    #[error("Blob {id} is still referenced by a session")]
+    InUse { id: String },
+}
+
 /// `BlobStore.InvalidCursorError`.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[error("Invalid cursor")]
@@ -353,28 +363,32 @@ impl Store {
     }
 
     /// `remove`: deletes the row, and the file when no other row shares its bytes, in one write transaction with the
-    /// check, so a write of the same bytes can't land between them and lose its file.
-    pub fn remove(&self, id: &str) -> Result<(), NotFound> {
-        let missing = || NotFound { id: id.to_string() };
+    /// check, so a write of the same bytes can't land between them and lose its file. A blob a session still
+    /// references stays (2.6.4).
+    pub fn remove(&self, id: &str) -> Result<(), RemoveError> {
+        let missing = || RemoveError::NotFound(NotFound { id: id.to_string() });
         if !valid_id(id) {
             return Err(missing());
         }
         let dir = directory(&self.data);
         let removed = self.db.immediate(|c| {
+            let shown = c.query_row("SELECT blob_id FROM blob_ref_v2 WHERE blob_id = ? LIMIT 1", [id], |_| Ok(())).optional()?;
+            if shown.is_some() {
+                return Ok(Err(RemoveError::InUse { id: id.to_string() }));
+            }
             let Some(hash) =
                 c.query_row("DELETE FROM blob_v2 WHERE id = ? RETURNING hash", [id], |r| r.get::<_, String>(0)).optional()?
             else {
-                return Ok(false);
+                return Ok(Err(missing()));
             };
             let shared = c.query_row("SELECT id FROM blob_v2 WHERE hash = ? LIMIT 1", [&hash], |_| Ok(())).optional()?;
             if shared.is_none() {
-                let _ = std::fs::remove_file(dir.join(&hash));
+                oc_storage::blob_files::unlink(&dir.join(&hash));
             }
-            Ok(true)
+            Ok(Ok(()))
         });
         match removed {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(missing()),
+            Ok(result) => result,
             Err(e) => {
                 tracing::warn!(id, error = %e, "blob remove failed");
                 Err(missing())
@@ -433,15 +447,16 @@ impl Store {
                 time_created: now,
                 time_updated: now,
             };
-            // The row and the file land together; renaming over a file with the same bytes changes nothing.
-            let target = dir.join(&info.hash);
+            // The row and the file land together.
             self.db
                 .immediate(|c| {
                     c.execute(
                         &format!("INSERT INTO blob_v2 ({COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?)"),
                         params![info.id, info.session_id, info.hash, info.mime, info.bytes as i64, info.name, now, now],
                     )?;
-                    std::fs::rename(&part, &target)?;
+                    // A file already there has the same bytes, so the new one is dropped rather than renamed over
+                    // it; stored files are read-only (2.6.4).
+                    oc_storage::blob_files::BlobFiles::new(&self.data).publish(&part, &info.hash)?;
                     Ok(())
                 })
                 .map_err(|e| unavailable(&e))?;
@@ -547,7 +562,7 @@ mod tests {
         assert!(blobs.get(&big.id).is_err());
         blobs.remove(&image.id).unwrap();
         assert!(files(dir.path()).is_empty());
-        assert_eq!(blobs.remove(&image.id), Err(NotFound { id: image.id.clone() }));
+        assert_eq!(blobs.remove(&image.id), Err(RemoveError::NotFound(NotFound { id: image.id.clone() })));
     }
 
     // "filters the list by a mime prefix, and a cursor keeps the filter".
@@ -595,6 +610,32 @@ mod tests {
         blobs.remove(&first.id).unwrap();
         assert_eq!(std::fs::read(blobs.content(&second.id).unwrap().1).unwrap(), PNG);
         blobs.remove(&second.id).unwrap();
+        assert!(files(dir.path()).is_empty());
+    }
+
+    // "never ... deletes one a message shows" (2.6.4): a blob a session references can't be removed directly.
+    #[tokio::test]
+    async fn a_blob_a_session_references_is_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = store(dir.path());
+        let shown = blobs.write(chunks(&[&PNG]), WriteOptions::default()).await.unwrap();
+        blobs
+            .db
+            .with(|c| {
+                c.execute_batch(
+                    "PRAGMA foreign_keys = OFF;
+                     INSERT INTO blob_ref_v2 (session_id, message_id, blob_id, seq) VALUES ('ses_shown', 'msg_shown', '__ID__', 1);
+                     PRAGMA foreign_keys = ON;"
+                        .replace("__ID__", &shown.id)
+                        .as_str(),
+                )
+            })
+            .unwrap();
+        assert_eq!(blobs.remove(&shown.id), Err(RemoveError::InUse { id: shown.id.clone() }));
+        assert_eq!(blobs.remove(&shown.id).unwrap_err().to_string(), format!("Blob {} is still referenced by a session", shown.id));
+        assert_eq!(files(dir.path()), [sha256(&PNG)]);
+        blobs.db.with(|c| c.execute("DELETE FROM blob_ref_v2", [])).unwrap();
+        blobs.remove(&shown.id).unwrap();
         assert!(files(dir.path()).is_empty());
     }
 

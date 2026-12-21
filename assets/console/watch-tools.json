@@ -65,7 +65,7 @@
      "anyOf": [
       {
        "type": "boolean",
-       "description": "For a session whose job is to keep handling a stream unattended, such as a router: its updates keep waking the session past 20 since the user's last prompt, though never more than 5 in 10 minutes"
+       "description": "For a session whose job is to keep handling a stream unattended, such as a router: its updates keep waking the session past 20 since the user's last prompt, though never more than 5 in 10 minutes. On an existing watch, setting it applies immediately and it stays set for that watch; omitting it or passing false on a later call leaves the existing setting unchanged"
       },
       {
        "type": "null"

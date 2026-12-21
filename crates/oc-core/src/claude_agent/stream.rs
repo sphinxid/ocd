@@ -33,6 +33,8 @@ struct Counts {
 pub struct Usage {
     messages: Vec<(String, Counts)>,
     last: Option<String>,
+    /// The last call's `cache_creation` breakdown, which tells idle compaction the cache write lifetime (2.6.4).
+    creation: Option<Value>,
 }
 
 fn count(usage: &Value, key: &str) -> f64 {
@@ -46,9 +48,16 @@ impl Usage {
             None => {
                 self.messages.push((id.to_string(), Counts::default()));
                 self.last = Some(id.to_string());
+                self.creation = None;
                 self.messages.len() - 1
             }
         };
+        // The final delta often omits the breakdown sent with message_start.
+        if self.last.as_deref() == Some(id)
+            && let Some(creation) = usage.get("cache_creation").filter(|c| !c.is_null())
+        {
+            self.creation = Some(creation.clone());
+        }
         let counts = &mut self.messages[index].1;
         counts.input = counts.input.max(count(usage, "input_tokens"));
         counts.read = counts.read.max(count(usage, "cache_read_input_tokens"));
@@ -78,10 +87,14 @@ impl Usage {
             input.insert("cacheRead".into(), num(c.read));
             input.insert("cacheWrite".into(), num(c.write));
         }
-        json!({
+        let mut out = json!({
             "inputTokens": input,
             "outputTokens": { "total": num(output), "reasoning": num(reasoning), "text": num(output - reasoning) },
-        })
+        });
+        if let Some(creation) = &self.creation {
+            out["raw"] = json!({ "cache_creation": creation });
+        }
+        out
     }
 }
 
@@ -554,5 +567,18 @@ mod tests {
             u.snapshot(),
             json!({ "inputTokens": { "total": 4, "noCache": 3, "cacheRead": 1, "cacheWrite": 0 }, "outputTokens": { "total": 37, "reasoning": 4, "text": 33 } })
         );
+    }
+
+    /// 2.6.4 (#71266, `sessions.test.ts`): the last call's `cache_creation` breakdown rides along as `raw`, kept when the
+    /// final delta omits it and dropped when a new call starts without one.
+    #[test]
+    fn usage_keeps_the_last_calls_cache_creation_breakdown() {
+        let creation = json!({ "ephemeral_1h_input_tokens": 5, "ephemeral_5m_input_tokens": 0 });
+        let mut u = Usage::default();
+        u.update("a", &json!({ "input_tokens": 2, "cache_creation_input_tokens": 5, "cache_creation": creation }));
+        u.update("a", &json!({ "output_tokens": 30 }));
+        assert_eq!(u.snapshot()["raw"], json!({ "cache_creation": creation }));
+        u.update("b", &json!({ "input_tokens": 3, "cache_creation": null }));
+        assert_eq!(u.snapshot().get("raw"), None);
     }
 }

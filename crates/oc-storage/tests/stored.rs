@@ -33,8 +33,17 @@ fn created(sid: &str) -> SessionEvent {
     }
 }
 
+/// A blob folder of the test's own, kept for the process: session media are files there (2.6.4).
+fn blob_dir() -> std::path::PathBuf {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    std::mem::forget(dir);
+    path
+}
+
 fn setup() -> (Database, String) {
     let db = Database::memory().unwrap();
+    db.set_blob_dir(&blob_dir());
     db.with(|c| {
         c.execute(
             "INSERT INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('global', '/', 0, 0, '[]')",
@@ -670,6 +679,126 @@ fn forks_record_refs_for_copied_media() {
     let user = msgs.iter().find(|(_, m)| matches!(m, Message::User { .. })).unwrap();
     let v = serde_json::to_value(&user.1).unwrap();
     assert_eq!(v["files"][0]["data"], json!(base64::engine::general_purpose::STANDARD.encode(PNG)));
+    // "keeps reading, forking and releasing pre-blob-store media left in the legacy SQLite tables": the bytes stay
+    // until the child goes too.
+    let read = |h: &str| db.with(|c| oc_storage::stored::read_blob(c, h)).unwrap();
+    assert_eq!(read(&h).map(|b| b.1), Some(PNG.to_vec()));
+    commit(&db, SessionEvent::Deleted { session_id: child.clone() }, 12);
+    assert_eq!(read(&h), None);
+    assert_eq!((count(&db, "blob"), count(&db, "blob_ref")), (0, 0));
+}
+
+/// `blob-store.test.ts` "removes a released file only once no row names its bytes" (2.6.4): bytes staged with no
+/// row and bytes a row still names are both released; reclaiming removes only the first.
+#[test]
+fn reclaim_removes_a_released_file_only_once_no_row_names_its_bytes() {
+    let (db, sid) = setup();
+    let files = db.blob_files().unwrap();
+    let loose: &[u8] = &[1, 2, 3];
+    files.stage(&hash(loose), loose).unwrap();
+    files.stage(&hash(PNG), PNG).unwrap();
+    exec(
+        &db,
+        "INSERT INTO blob_v2 (id, session_id, hash, mime, bytes, time_created, time_updated) VALUES ('blob_000000000001aaaaaaaaaaaaaa', ?, ?, 'image/png', ?, 0, 0)",
+        rusqlite::params![sid, hash(PNG), PNG.len() as i64],
+    );
+    files.release([hash(loose), hash(PNG)]);
+    files.reclaim(&db);
+    let mut left: Vec<String> =
+        std::fs::read_dir(files.dir()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    left.sort();
+    assert_eq!(left, [hash(PNG)]);
+}
+
+/// "never takes over or removes a blob no ref links to, such as a video with the same bytes" (2.6.4): a prompt with
+/// the same bytes gets a row of its own, and releasing it leaves the other row and its file.
+#[test]
+fn media_never_take_over_a_blob_no_ref_links_to() {
+    let (db, sid) = setup();
+    let files = db.blob_files().unwrap();
+    files.stage(&hash(PNG), PNG).unwrap();
+    let video = "blob_000000000001bbbbbbbbbbbbbb";
+    exec(
+        &db,
+        "INSERT INTO blob_v2 (id, session_id, hash, mime, bytes, time_created, time_updated) VALUES (?, ?, ?, 'image/png', ?, 0, 0)",
+        rusqlite::params![video, sid, hash(PNG), PNG.len() as i64],
+    );
+    let inbox = "msg_media_beside_video";
+    commit_media(
+        &db,
+        SessionEvent::InboxEnqueued {
+            session_id: sid.clone(),
+            inbox_id: inbox.into(),
+            item: InboxItem { kind: "user".into(), payload: json!({"text": "same bytes", "files": [inline_file("shot.png")]}), delivery: Delivery::Queue },
+        },
+        1,
+    );
+    let linked: Vec<String> = db
+        .with(|c| {
+            let mut s = c.prepare("SELECT blob_id FROM blob_ref_v2")?;
+            let r = s.query_map([], |r| r.get(0))?.collect();
+            r
+        })
+        .unwrap();
+    assert_eq!(linked.len(), 1);
+    assert_ne!(linked[0], video);
+    commit(&db, SessionEvent::InboxCancelled { session_id: sid.clone(), inbox_id: inbox.into() }, 2);
+    let ids: Vec<String> = db
+        .with(|c| {
+            let mut s = c.prepare("SELECT id FROM blob_v2")?;
+            let r = s.query_map([], |r| r.get(0))?.collect();
+            r
+        })
+        .unwrap();
+    assert_eq!(ids, [video]);
+    files.reclaim(&db);
+    assert!(files.path(&hash(PNG)).exists());
+}
+
+/// "names the stored, read-only file of each pasted attachment read back from the blob store" (2.6.4): reading a user
+/// message back notes which of its files came from a ref (`noteStored`), for the request to name the stored file;
+/// text kept inline and attachments never stored as refs have none.
+#[test]
+fn reads_note_which_attachments_came_from_stored_refs() {
+    let (db, sid) = setup();
+    let text = json!({"data": base64::engine::general_purpose::STANDARD.encode("t"), "mime": "text/plain", "source": {"type": "inline"}, "name": "notes.txt"});
+    let id = "msg_media_path";
+    commit_media(
+        &db,
+        SessionEvent::InboxEnqueued {
+            session_id: sid.clone(),
+            inbox_id: id.into(),
+            item: InboxItem { kind: "user".into(), payload: json!({"text": "look", "files": [inline_file("shot.png"), text]}), delivery: Delivery::Steer },
+        },
+        1,
+    );
+    commit_media(&db, SessionEvent::InboxDelivered { session_id: sid.clone(), inbox_id: id.into() }, 2);
+    message_json(&db, &sid, id);
+    assert_eq!(oc_storage::stored::stored_hash(id, 0), Some(hash(PNG)));
+    assert_eq!(oc_storage::stored::stored_hash(id, 1), None);
+    let file = db.blob_files().unwrap().path(&hash(PNG));
+    #[cfg(unix)]
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file).unwrap().permissions()) & 0o222, 0);
+    assert_eq!(oc_storage::stored::stored_hash("msg_never_stored", 0), None);
+}
+
+/// Text and folder listings stay inline (`keptInline`, 2.6.4): they reach the model as text anyway.
+#[test]
+fn text_attachments_stay_inline() {
+    let (db, sid) = setup();
+    let text = json!({"data": base64::engine::general_purpose::STANDARD.encode("t"), "mime": "text/plain", "source": {"type": "inline"}, "name": "notes.txt"});
+    commit_media(
+        &db,
+        SessionEvent::InboxEnqueued {
+            session_id: sid.clone(),
+            inbox_id: "msg_media_text".into(),
+            item: InboxItem { kind: "user".into(), payload: json!({"text": "look", "files": [inline_file("shot.png"), text.clone()]}), delivery: Delivery::Queue },
+        },
+        1,
+    );
+    let payload = inbox_payload(&db, "msg_media_text");
+    assert_eq!(payload["files"][0]["uri"], json!(format!("media:{}", hash(PNG))));
+    assert_eq!(payload["files"][1], text);
 }
 
 /// `20261030054400_job` (`job.test.ts` "migrates legacy kv job.background/* markers into the job table"): background
@@ -757,9 +886,12 @@ fn inbox_payload(db: &Database, id: &str) -> Value {
     serde_json::from_str(&raw).unwrap()
 }
 
+/// `refRows`: each session media ref with its blob row's hash, oldest first.
 fn refs(db: &Database) -> Vec<(String, String, String, i64)> {
     db.with(|c| {
-        let mut s = c.prepare("SELECT session_id, message_id, hash, seq FROM blob_ref ORDER BY seq, message_id")?;
+        let mut s = c.prepare(
+            "SELECT r.session_id, r.message_id, b.hash, r.seq FROM blob_ref_v2 r JOIN blob_v2 b ON b.id = r.blob_id ORDER BY r.seq, r.message_id",
+        )?;
         let r = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect();
         r
     })
@@ -829,14 +961,21 @@ fn stores_media_once_and_refs_it_from_inbox_message_and_tool_rows() {
         json!(format!("data:image/png;base64,{b64}"))
     );
 
-    let blobs: Vec<(String, String, i64)> = db
+    // One row for the session's copy of these bytes, shared by the prompt, its message and the tool result.
+    let blobs: Vec<(String, String, String, i64)> = db
         .with(|c| {
-            let mut s = c.prepare("SELECT hash, mime, bytes FROM blob")?;
-            let r = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect();
+            let mut s = c.prepare("SELECT session_id, hash, mime, bytes FROM blob_v2")?;
+            let r = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect();
             r
         })
         .unwrap();
-    assert_eq!(blobs, [(h.clone(), "image/png".to_string(), PNG.len() as i64)]);
+    assert_eq!(blobs, [(sid.clone(), h.clone(), "image/png".to_string(), PNG.len() as i64)]);
+    assert_eq!(count(&db, "blob"), 0);
+    // The bytes are one read-only file named by their hash.
+    let file = db.blob_files().unwrap().path(&h);
+    assert_eq!(std::fs::read(&file).unwrap(), PNG);
+    #[cfg(unix)]
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file).unwrap().permissions()) & 0o222, 0);
     assert_eq!(refs(&db), [(sid.clone(), assistant.to_string(), h.clone(), 0), (sid.clone(), inbox.clone(), h.clone(), delivered)]);
 }
 
@@ -855,8 +994,8 @@ fn keeps_media_inline_unless_media_blob_is_on() {
     );
     commit(&db, SessionEvent::InboxDelivered { session_id: sid.clone(), inbox_id: "msg_media_inline".into() }, 2);
     assert_eq!(row_data(&db, "msg_media_inline")["files"], json!([inline_file("shot.png")]));
-    assert_eq!(count(&db, "blob"), 0);
-    assert_eq!(count(&db, "blob_ref"), 0);
+    assert_eq!(count(&db, "blob_v2"), 0);
+    assert_eq!(count(&db, "blob_ref_v2"), 0);
 }
 
 /// "deletes a cancelled inbox row's blob refs and blobs"
@@ -872,9 +1011,15 @@ fn a_cancelled_inbox_row_releases_the_blobs_it_stored() {
         },
         1,
     );
-    assert_eq!((count(&db, "blob_ref"), count(&db, "blob")), (1, 1));
+    assert_eq!((count(&db, "blob_ref_v2"), count(&db, "blob_v2")), (1, 1));
+    let files = db.blob_files().unwrap();
+    let file = files.path(&hash(PNG));
     commit(&db, SessionEvent::InboxCancelled { session_id: sid.clone(), inbox_id: "msg_media_cancel".into() }, 2);
-    assert_eq!((count(&db, "blob_ref"), count(&db, "blob")), (0, 0));
+    assert_eq!((count(&db, "blob_ref_v2"), count(&db, "blob_v2")), (0, 0));
+    // The file goes once the blob store reclaims what the cancelled row released.
+    assert!(file.exists() && files.pending(&hash(PNG)));
+    files.reclaim(&db);
+    assert!(!file.exists());
 }
 
 /// "forks a session's inline media into blobs when its location enables media_blob" (`ForkMedia`); without it the
@@ -910,7 +1055,7 @@ fn forks_store_inline_media_as_blobs_only_with_fork_media() {
             assert_eq!(refs(&db), [(child.clone(), copy.0.clone(), h, 1)]);
         } else {
             assert_eq!(data["files"], json!([inline_file("shot.png")]));
-            assert_eq!(count(&db, "blob"), 0);
+            assert_eq!(count(&db, "blob_v2"), 0);
         }
     }
 }

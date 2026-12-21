@@ -171,7 +171,8 @@ pub fn language_model(info: &ModelInfo, bridge: Arc<dyn AiSdkBridge>) -> Languag
         .initial_provider(&provider_id, Some(&option_key));
     // The route literal's defaults are used as given (no header normalization).
     route.defaults = ModelDefaults { generation: None, provider_options: settings, http };
-    route.stream = Some(Arc::new(AiSdkStream { bridge, info: serde_json::to_value(info).unwrap_or(Value::Null) }));
+    route.stream =
+        Some(Arc::new(AiSdkStream { bridge, info: serde_json::to_value(info).unwrap_or(Value::Null), option_key: option_key.clone() }));
     LanguageModel {
         id: model_id,
         provider: provider_id,
@@ -546,6 +547,8 @@ fn request_provider_options(input: Option<&Object>, package: &str, model_id: &st
 struct AiSdkStream {
     bridge: Arc<dyn AiSdkBridge>,
     info: Value,
+    /// `optionKey`: the finish usage's raw provider usage is kept under it (2.6.4, #71266).
+    option_key: String,
 }
 
 impl PreparedStream for AiSdkStream {
@@ -556,8 +559,9 @@ impl PreparedStream for AiSdkStream {
         // before `finish` fails as an incomplete (retryable) stream. The step starts with the first event the SDK
         // streams, as on the other routes, so a call that fails before any (a 400, say) never starts one.
         let label = crate::protocols::route_label(&request);
+        let option_key = self.option_key.clone();
         let stream = async_stream::stream! {
-            let mut state = StreamState::default();
+            let mut state = StreamState { option_key, ..StreamState::default() };
             let mut terminal = false;
             let mut step_started = false;
             let call = StreamCall { model: info, options: body, hook, cancel: cancel.clone() };
@@ -623,6 +627,8 @@ impl PreparedStream for AiSdkStream {
 
 #[derive(Default)]
 struct StreamState {
+    /// `optionKey`.
+    option_key: String,
     step: u32,
     tool_names: HashMap<String, String>,
     text: Option<String>,
@@ -653,9 +659,22 @@ fn number(value: Option<&Value>) -> Option<u64> {
     value.and_then(Value::as_f64).filter(|v| v.is_finite()).map(|v| v.max(0.0) as u64)
 }
 
-/// `usage(input)`.
-fn usage(input: Option<&Value>) -> Option<Usage> {
+/// `usage(input, key)`: the SDK's `raw` provider usage is kept as native metadata under `key`, where idle compaction
+/// reads the cache write lifetime (2.6.4, #71266).
+fn usage(input: Option<&Value>, key: &str) -> Option<Usage> {
     let input = input?;
+    // `input.raw && …`: a falsy raw value adds nothing.
+    let truthy = |raw: &&Value| match raw {
+        Value::Null | Value::Bool(false) => false,
+        Value::Number(n) => n.as_f64().is_some_and(|n| n != 0.0),
+        Value::String(s) => !s.is_empty(),
+        _ => true,
+    };
+    let native = input.get("raw").filter(truthy).map(|raw| {
+        let mut pm = ProviderMetadata::new();
+        pm.insert(key.to_string(), raw.clone());
+        pm
+    });
     let tokens = |side: &str, key: &str| number(input.get(side).and_then(|s| s.get(key)));
     let input_total = tokens("inputTokens", "total");
     let output_total = tokens("outputTokens", "total");
@@ -672,7 +691,7 @@ fn usage(input: Option<&Value>) -> Option<Usage> {
             _ => None,
         },
         cost: None,
-        provider_metadata: None,
+        provider_metadata: native,
     };
     if out == Usage::default() { None } else { Some(out) }
 }
@@ -818,7 +837,7 @@ impl StreamState {
                 let index = self.step;
                 self.step += 1;
                 let reason = finish_reason(part.get("finishReason"));
-                let usage = usage(part.get("usage"));
+                let usage = usage(part.get("usage"), &self.option_key);
                 vec![
                     LLMEvent::StepFinish { index, reason: reason.clone(), usage: usage.clone(), provider_metadata: metadata.clone() },
                     LLMEvent::Finish { reason, usage, provider_metadata: metadata },
@@ -1100,6 +1119,24 @@ mod tests {
         assert_eq!(err.message, "boom");
     }
 
+    /// 2.6.4 `aisdk.test.ts` "preserves cache write lifetimes from AI SDK usage for idle compaction": the finish usage's
+    /// `raw` is kept under the option key; a usage without one keeps none.
+    #[test]
+    fn preserves_cache_write_lifetimes_from_ai_sdk_usage() {
+        let raw = json!({ "cache_creation": { "ephemeral_1h_input_tokens": 1, "ephemeral_5m_input_tokens": 0 } });
+        let finish = |usage: Value| json!({ "type": "finish", "finishReason": { "unified": "stop", "raw": "stop" }, "usage": usage });
+        let mut state = StreamState { option_key: "anthropic".into(), ..StreamState::default() };
+        let tokens = json!({ "inputTokens": { "total": 10 }, "outputTokens": { "total": 5 } });
+        let mut with_raw = tokens.clone();
+        with_raw["raw"] = raw.clone();
+        let events = state.events(&finish(with_raw)).unwrap();
+        let LLMEvent::Finish { usage, .. } = events.last().unwrap() else { panic!() };
+        assert_eq!(usage.as_ref().unwrap().provider_metadata.as_ref().unwrap().get("anthropic"), Some(&raw));
+        let events = state.events(&finish(tokens)).unwrap();
+        let LLMEvent::Finish { usage, .. } = events.last().unwrap() else { panic!() };
+        assert_eq!(usage.as_ref().unwrap().provider_metadata, None);
+    }
+
     #[test]
     fn errors() {
         let api = error_from_shape(
@@ -1143,7 +1180,7 @@ mod tests {
         for (parts, complete) in [(text.to_vec(), false), ([&text[..], &[finish]].concat(), true)] {
             let model = language_model(&info("aisdk:my-provider"), Arc::new(NoBridge));
             let request = LLMRequest::new(model);
-            let stream = AiSdkStream { bridge: Arc::new(Parts(parts)), info: json!({}) };
+            let stream = AiSdkStream { bridge: Arc::new(Parts(parts)), info: json!({}), option_key: "anthropic".into() };
             let events: Vec<_> = stream.stream(request, json!({}), None, CancellationToken::new()).collect().await;
             let last = events.last().unwrap();
             if complete {

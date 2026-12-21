@@ -279,7 +279,16 @@ where
             if taken.is_empty() { (data, taken) } else { (value.to_string(), taken) }
         })
         .collect();
-    let media = split.iter().any(|(_, t)| !t.is_empty()) && media_for().await;
+    let blobs = bus.db().blob_files();
+    let media = split.iter().any(|(_, t)| !t.is_empty()) && blobs.is_some() && media_for().await;
+    // Staged before the transaction, so its write lock isn't held while every file is written.
+    if media && let Some(blobs) = &blobs {
+        for blob in split.iter().flat_map(|(_, taken)| taken.blobs()) {
+            if let Err(error) = blobs.stage(&blob.hash, &blob.data) {
+                tracing::warn!(%error, hash = blob.hash, "could not stage imported media");
+            }
+        }
+    }
     let event = SessionEvent::Created {
         session_id: info.id.clone(),
         project_id: project.id.clone(),
@@ -310,7 +319,8 @@ where
         }
         if media {
             for (i, m) in messages.iter().enumerate() {
-                oc_storage::stored::record_taken(c, &sid, m.id(), (i + 1) as i64, &split[i].1.hashes())?;
+                let data: Value = serde_json::from_str(&split[i].0).unwrap_or(Value::Null);
+                oc_storage::stored::record_taken(c, &sid, m.id(), (i + 1) as i64, &data, &split[i].1.hashes())?;
             }
         }
         if !messages.is_empty() {

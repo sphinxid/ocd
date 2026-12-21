@@ -257,7 +257,8 @@ async fn serves_stored_media_as_refs_only_to_clients_that_opt_in_while_media_blo
         refs["data"][0]["files"],
         json!([
             file(PNG, "image/png", json!({ "type": "inline" }), "shot.png"),
-            file(&text, "text/plain", json!({ "type": "uri", "uri": "file:///workspace/readme.txt" }), "readme.txt"),
+            // Text stays inline: it reaches the model as text anyway (2.6.4).
+            json!({ "data": text, "mime": "text/plain", "source": { "type": "uri", "uri": "file:///workspace/readme.txt" }, "name": "readme.txt" }),
             file(&svg, "image/svg+xml", json!({ "type": "inline" }), "xss.svg"),
             file(&html, "text/html", json!({ "type": "inline" }), "xss.html"),
         ])
@@ -269,7 +270,8 @@ async fn serves_stored_media_as_refs_only_to_clients_that_opt_in_while_media_blo
     // Key order follows `Prompt.MediaFileAttachment`.
     assert!(serde_json::to_string(&refs["data"][0]["files"][0]).unwrap().starts_with("{\"mime\":\"image/png\",\"source\""));
     let single = send(&h, "GET", &format!("/api/session/{sid}/message/msg_media_user"), &[REFS], None).await.json();
-    assert_eq!(single["data"]["files"][1]["uri"], json!(format!("media:{}", hash(&text))));
+    assert_eq!(single["data"]["files"][0]["uri"], json!(format!("media:{}", hash(PNG))));
+    assert_eq!(single["data"]["files"][1]["data"], json!(text));
     assert_eq!(h.get(&format!("/api/session/{sid}/message/msg_media_user")).await.json()["data"], user);
     let exported = send(&h, "GET", &format!("/api/experimental/session/{sid}/export"), &[REFS], None).await.json();
     assert_eq!(exported["data"]["messages"], json!([user, assistant]));

@@ -232,8 +232,70 @@ pub fn directory_id(directory: &Path) -> String {
     hash::fast(format!("directory:{}", directory.display()))
 }
 
+// ---- scratch folders (`no_project`, 2.6.4 #71430) ------------------------------------------------
+
+/// The prefix of a scratch folder's project ID (`visibleProject` leaves these out).
+pub const SCRATCH_PREFIX: &str = "scratch-";
+
+/// `<data>/scratch` of each app in this process, resolved: a scratch folder is a UUID v4 folder right under one.
+static SCRATCH_ROOTS: parking_lot::RwLock<Vec<PathBuf>> = parking_lot::RwLock::new(Vec::new());
+
+/// Records an app's data folder, so its scratch folders resolve to their own projects (`Project.layer`'s
+/// `scratchRoot`). Called once per app.
+pub fn register_scratch_root(data: &Path) {
+    let data = oc_util::fs::canonicalize(data).unwrap_or_else(|_| data.to_path_buf());
+    let root = data.join("scratch");
+    let mut roots = SCRATCH_ROOTS.write();
+    if !roots.contains(&root) {
+        roots.push(root);
+    }
+}
+
+/// `Schema.isUUID(4)`.
+fn is_uuid_v4(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            14 => *c == b'4',
+            19 => matches!(c, b'8' | b'9' | b'a' | b'b' | b'A' | b'B'),
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
+/// The project ID of a scratch folder (`scratch-<uuid>`), whatever `no_project` says, so sessions made while it was on
+/// still resolve after it is turned off.
+pub fn scratch_id(directory: &Path) -> Option<String> {
+    let name = directory.file_name()?.to_str()?;
+    if !is_uuid_v4(name) {
+        return None;
+    }
+    let parent = directory.parent()?;
+    SCRATCH_ROOTS.read().iter().any(|root| root == parent).then(|| format!("{SCRATCH_PREFIX}{name}"))
+}
+
+/// Whether a project is a scratch folder's, which backs sessions but is no user-managed project.
+pub fn is_scratch(project_id: &str) -> bool {
+    project_id.starts_with(SCRATCH_PREFIX)
+}
+
+/// `Project.scratch`: a new folder `<data>/scratch/<uuid v4>` (mode 0700), resolved. Each gets its own project, so
+/// their permissions and working roots stay apart.
+pub fn scratch(data: &Path) -> std::io::Result<PathBuf> {
+    let directory = data.join("scratch").join(uuid::Uuid::new_v4().to_string());
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&directory)?;
+    Ok(oc_util::fs::canonicalize(&directory).unwrap_or(directory))
+}
+
 pub async fn resolve(input: &Path) -> Resolved {
     let directory = oc_util::fs::canonicalize(input).unwrap_or_else(|_| input.to_path_buf());
+    if let Some(id) = scratch_id(&directory) {
+        return Resolved { id, previous: None, canonical: directory.clone(), directory, vcs: None };
+    }
     let native = find_vcs(&directory);
     if let Some(native) = native.as_ref().filter(|p| p.file_name().is_some_and(|n| n == ".git"))
         && let Some(resolved) = git_lookup(native).await
@@ -562,8 +624,9 @@ pub fn get(bus: &Bus, id: &str) -> anyhow::Result<Option<Value>> {
 }
 
 /// `Project.list`: archived Projects are left out unless `archived` is true.
+/// Scratch folders' projects are left out (`visibleProject`).
 pub fn list(bus: &Bus, archived: bool) -> anyhow::Result<Vec<Value>> {
-    let filter = if archived { "" } else { " WHERE time_archived IS NULL" };
+    let filter = if archived { " WHERE id NOT LIKE 'scratch-%'" } else { " WHERE id NOT LIKE 'scratch-%' AND time_archived IS NULL" };
     bus.db().with(|c| {
         let mut s = c.prepare(&format!("SELECT * FROM project{filter} ORDER BY time_active DESC, id ASC"))?;
         let r = s.query_map([], project_json)?.collect();
@@ -583,7 +646,7 @@ pub fn sweep(bus: &Bus) -> anyhow::Result<()> {
     let cutoff = oc_schema::id::now_ms() as i64 - SWEEP_INTERVAL_MS;
     const IDLE: &str = "time_archived IS NULL AND time_updated < ?1 AND time_active < ?1";
     let projects: Vec<(String, String)> = db.with(|c| {
-        let mut s = c.prepare(&format!("SELECT id, worktree FROM project WHERE {IDLE} AND id <> ?2"))?;
+        let mut s = c.prepare(&format!("SELECT id, worktree FROM project WHERE id NOT LIKE 'scratch-%' AND {IDLE} AND id <> ?2"))?;
         s.query_map(params![cutoff, GLOBAL], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
     })?;
     if projects.is_empty() {
@@ -645,6 +708,9 @@ pub const ACTIVATE_INTERVAL: std::time::Duration = std::time::Duration::from_sec
 /// `Project.activate`: records the project's activity (`time_active`) at most once per minute and announces the
 /// updated row (`project.updated`, carrying `location` when it runs inside a Location's scope).
 pub fn activate(bus: &Bus, activity: &Activity, project_id: &str, location: Option<oc_schema::types::LocationRef>) {
+    if is_scratch(project_id) {
+        return;
+    }
     {
         let mut activated = activity.0.lock();
         let now = std::time::Instant::now();
@@ -690,6 +756,10 @@ pub fn persist(bus: &Bus, project: &Resolved) -> anyhow::Result<()> {
             params![project.id, canonical, now],
         ),
     })?;
+    // A scratch folder's project is only recorded (2.6.4 `Project.resolve`).
+    if is_scratch(&project.id) {
+        return Ok(());
+    }
     // Resolving a Project unarchives it (time_updated kept).
     let unarchived = db.with(|c| {
         c.execute("UPDATE project SET time_archived = NULL WHERE id = ? AND time_archived IS NOT NULL", [&project.id])

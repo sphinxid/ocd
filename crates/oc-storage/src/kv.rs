@@ -12,6 +12,21 @@ impl Database {
         Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
     }
 
+    /// `KV.get(key, { onInvalid })` (2.6.4, #70271): a row whose JSON doesn't parse reads as `on_invalid` instead of
+    /// a miss, so a caller can tell a damaged row from an absent one.
+    pub fn kv_get_or_invalid(&self, key: &str, on_invalid: Value) -> anyhow::Result<Option<Value>> {
+        let raw: Option<String> =
+            self.with(|c| c.query_row("SELECT value FROM kv WHERE key = ?", [key], |r| r.get(0)).optional())?;
+        let Some(raw) = raw else { return Ok(None) };
+        match serde_json::from_str(&raw) {
+            Ok(value) => Ok(Some(value)),
+            Err(_) => {
+                tracing::warn!(key, "Invalid JSON in KV entry");
+                Ok(Some(on_invalid))
+            }
+        }
+    }
+
     pub fn kv_set(&self, key: &str, value: &Value) -> anyhow::Result<()> {
         let now = now_ms();
         self.with(|c| {

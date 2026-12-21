@@ -114,3 +114,52 @@ fn audio_and_video_attachments_are_media() {
         vec![ContentPart::text("Listen"), media("AAAA", "audio/mpeg", "clip.mp3"), media("AAAA", "video/webm", "clip.webm")]
     );
 }
+
+/// 2.6.4 (#67909) "names a pasted attachment's stored file, and offers types the model can't view as files".
+#[test]
+fn names_a_pasted_attachments_stored_file_and_offers_types_the_model_cant_view_as_files() {
+    let message = user(
+        "Look",
+        json!([
+            {"data": "aGVsbG8=", "mime": "image/png", "source": {"type": "inline"}, "name": "cat.png"},
+            {"data": "aGVsbG8=", "mime": "application/vnd.ms-excel", "source": {"type": "inline"}, "name": "data.xls"},
+        ]),
+    );
+    let paths: oc_core::lower::AttachmentPaths =
+        [(("msg_user".to_string(), 0), "/data/blobs/abc".to_string()), (("msg_user".to_string(), 1), "/data/blobs/def".to_string())].into();
+    let messages = oc_core::lower::to_request_messages(&[message], &model(), None, None, Some(&paths));
+    assert_eq!(
+        messages[0].content,
+        vec![
+            ContentPart::text("Look"),
+            ContentPart::text(
+                "The attached file \"cat.png\" is also saved, read-only, at \"/data/blobs/abc\" (image/png). To edit or move it, copy it to a path ending in .png and make the copy writable."
+            ),
+            media("aGVsbG8=", "image/png", "cat.png"),
+            ContentPart::text(
+                "File \"data.xls\" is saved, read-only, at \"/data/blobs/def\" (application/vnd.ms-excel). Read it with your file tools when you need its contents. To edit or move it, copy it to a path ending in .xls and make the copy writable."
+            ),
+        ]
+    );
+}
+
+/// 2.6.4 "combines an @-mention and stored blob path into one line".
+#[test]
+fn combines_an_at_mention_and_stored_blob_path_into_one_line() {
+    let message = user(
+        "Compare @cat.png",
+        json!([{"data": "aGVsbG8=", "mime": "image/png", "source": {"type": "inline"}, "name": "cat.png", "mention": {"text": "@cat.png", "start": 8, "end": 16}}]),
+    );
+    let paths: oc_core::lower::AttachmentPaths = [(("msg_user".to_string(), 0), "/data/blobs/abc".to_string())].into();
+    let messages = oc_core::lower::to_request_messages(&[message], &model(), None, None, Some(&paths));
+    assert_eq!(
+        messages[0].content,
+        vec![
+            ContentPart::text("Compare @cat.png"),
+            ContentPart::text(
+                "The attached file \"cat.png\" (@cat.png) is also saved, read-only, at \"/data/blobs/abc\" (image/png). To edit or move it, copy it to a path ending in .png and make the copy writable."
+            ),
+            media("aGVsbG8=", "image/png", "cat.png"),
+        ]
+    );
+}

@@ -9,6 +9,8 @@ use rusqlite::Connection;
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
     pub path: PathBuf,
+    /// The blob store's files for session media (2.6.4): `<data>/blobs` of a database file opened for a data folder.
+    blobs: Arc<parking_lot::RwLock<Option<Arc<crate::blob_files::BlobFiles>>>>,
 }
 
 pub fn now_ms() -> i64 {
@@ -55,7 +57,8 @@ impl Database {
         )?;
         // 2.4.1 (#64532): no `PRAGMA wal_checkpoint(PASSIVE)` on open.
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        let db = Database { conn: Arc::new(Mutex::new(conn)), path: path.to_path_buf() };
+        let blobs = data_dir.filter(|_| path != Path::new(":memory:")).map(|d| Arc::new(crate::blob_files::BlobFiles::new(d)));
+        let db = Database { conn: Arc::new(Mutex::new(conn)), path: path.to_path_buf(), blobs: Arc::new(parking_lot::RwLock::new(blobs)) };
         // 2.3.1: only a database file the user opens imports their legacy `auth.json`; an in-memory one belongs to
         // embedders and tests, which must not pick up the user's credentials.
         let data_dir = data_dir.filter(|_| path != Path::new(":memory:"));
@@ -76,15 +79,26 @@ impl Database {
     pub fn memory_through(through: &str) -> anyhow::Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        let db = Database { conn: Arc::new(Mutex::new(conn)), path: Path::new(":memory:").to_path_buf() };
+        let db = Database { conn: Arc::new(Mutex::new(conn)), path: Path::new(":memory:").to_path_buf(), blobs: Default::default() };
         crate::migrate::apply_through(&db, through)?;
         Ok(db)
+    }
+
+    /// The blob store's files for session media, where this database has a local blob folder.
+    pub fn blob_files(&self) -> Option<Arc<crate::blob_files::BlobFiles>> {
+        self.blobs.read().clone()
+    }
+
+    /// Stores session media under `data`'s blob folder (an in-memory database for tests or embedders keeps them
+    /// inline until given one).
+    pub fn set_blob_dir(&self, data: &Path) {
+        *self.blobs.write() = Some(Arc::new(crate::blob_files::BlobFiles::new(data)));
     }
 
     /// Run `f` with exclusive access to the connection.
     pub fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> anyhow::Result<T> {
         let conn = self.conn.lock();
-        Ok(f(&conn)?)
+        Ok(crate::blob_files::scope(self.blob_files(), || f(&conn))?)
     }
 
     /// `BEGIN DEFERRED` transaction.
@@ -100,7 +114,7 @@ impl Database {
     fn tx<T>(&self, begin: &str, f: impl FnOnce(&Connection) -> anyhow::Result<T>) -> anyhow::Result<T> {
         let conn = self.conn.lock();
         conn.execute_batch(begin)?;
-        match f(&conn) {
+        match crate::blob_files::scope(self.blob_files(), || f(&conn)) {
             Ok(v) => {
                 if let Err(e) = conn.execute_batch("COMMIT") {
                     // SQLite keeps the transaction open after some commit failures.

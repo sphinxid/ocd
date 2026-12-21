@@ -65,6 +65,10 @@ fn model() -> ModelRef {
 
 fn setup() -> (Database, String) {
     let db = Database::memory().unwrap();
+    // Session media are files in a blob folder (2.6.4).
+    let blobs = tempfile::tempdir().unwrap();
+    db.set_blob_dir(blobs.path());
+    std::mem::forget(blobs);
     exec(&db, "INSERT INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('global', '/project', 0, 0, '[]')", []);
     let sid = "ses_projector_test".to_string();
     commit(&db, created(&sid), 0, OFF);
@@ -333,10 +337,15 @@ fn a_tool_part_row_stores_its_media_as_a_blob() {
         json!({ "content": [{ "state": { "content": [{ "type": "file", "uri": png_uri(), "mime": "image/png" }] } }] }),
     );
     let blob: (String, String, i64) =
-        db.with(|c| c.query_row("SELECT hash, mime, bytes FROM blob", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))).unwrap();
+        db.with(|c| c.query_row("SELECT hash, mime, bytes FROM blob_v2", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))).unwrap();
     assert_eq!(blob, (hash.clone(), "image/png".into(), 68));
     let refs: (String, String, i64) =
-        db.with(|c| c.query_row("SELECT message_id, hash, seq FROM blob_ref", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))).unwrap();
+        db.with(|c| {
+            c.query_row("SELECT r.message_id, b.hash, r.seq FROM blob_ref_v2 r JOIN blob_v2 b ON b.id = r.blob_id", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+        })
+        .unwrap();
     assert_eq!(refs, (msg.into(), hash, 0));
 }
 
@@ -510,11 +519,11 @@ fn a_revert_deletes_the_messages_part_rows_and_the_blobs_only_they_referenced() 
         MEDIA_ROWS,
     );
     assert_eq!(count(&db, "SELECT count(*) FROM session_part"), 1);
-    assert_eq!(count(&db, "SELECT count(*) FROM blob"), 1);
+    assert_eq!(count(&db, "SELECT count(*) FROM blob_v2"), 1);
     publish(&db, "session.revert.committed", json!({ "sessionID": sid, "to": msg }), 0, MEDIA_ROWS);
     assert_eq!(count(&db, "SELECT count(*) FROM session_part"), 0);
-    assert_eq!(count(&db, "SELECT count(*) FROM blob_ref"), 0);
-    assert_eq!(count(&db, "SELECT count(*) FROM blob"), 0);
+    assert_eq!(count(&db, "SELECT count(*) FROM blob_ref_v2"), 0);
+    assert_eq!(count(&db, "SELECT count(*) FROM blob_v2"), 0);
 }
 
 fn inline_shot() -> Value {
@@ -548,8 +557,10 @@ fn a_content_rewrite_moves_a_legacy_inline_media_message_to_part_rows() {
             { "type": "tool", "state": { "content": [{ "type": "file", "uri": format!("media:{hash}") }] } },
         ]),
     );
-    assert_eq!(count(&db, "SELECT count(*) FROM blob"), 1);
-    let refs: (String, String) = db.with(|c| c.query_row("SELECT message_id, hash FROM blob_ref", [], |r| Ok((r.get(0)?, r.get(1)?)))).unwrap();
+    assert_eq!(count(&db, "SELECT count(*) FROM blob_v2"), 1);
+    let refs: (String, String) = db
+        .with(|c| c.query_row("SELECT r.message_id, b.hash FROM blob_ref_v2 r JOIN blob_v2 b ON b.id = r.blob_id", [], |r| Ok((r.get(0)?, r.get(1)?))))
+        .unwrap();
     assert_eq!(refs, (msg.into(), hash));
     assert_matches(
         &assistant(&db, &sid, msg),
@@ -561,8 +572,8 @@ fn a_content_rewrite_moves_a_legacy_inline_media_message_to_part_rows() {
     // A rewrite that drops the media releases it.
     publish(&db, "session.message.content.updated", json!({ "sessionID": sid, "messageID": msg, "content": [{ "type": "text", "text": "only text" }] }), 1, MEDIA_ROWS);
     assert_eq!(parts(&db, msg).iter().map(|p| (p.0, p.3, p.4)).collect::<Vec<_>>(), vec![(0, 1, 1)]);
-    assert_eq!(count(&db, "SELECT count(*) FROM blob_ref"), 0);
-    assert_eq!(count(&db, "SELECT count(*) FROM blob"), 0);
+    assert_eq!(count(&db, "SELECT count(*) FROM blob_ref_v2"), 0);
+    assert_eq!(count(&db, "SELECT count(*) FROM blob_v2"), 0);
 }
 
 /// `projectTwoSteps`: two assistant steps, the first with reasoning, text and a tool call; event `index` projects

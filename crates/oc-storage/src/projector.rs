@@ -19,7 +19,7 @@ pub struct Committing<'a> {
     pub metadata: Option<&'a Metadata>,
     pub event: &'a SessionEvent,
     /// `SessionBlob.enabled` where the event projects: `experimental.media_blob` of the session's location (the
-    /// parent's for `session.forked`, `ForkMedia`). On, inline media is stored in `blob` behind `media:` refs.
+    /// parent's for `session.forked`, `ForkMedia`). On, inline media is stored in the blob store behind `media:` refs.
     pub media: bool,
     /// `partRowsEnabled`: `experimental.part_rows` of the config the event projects under (the session's location;
     /// off outside any location). On, each assistant part is its own `session_part` row written by the part methods
@@ -176,6 +176,8 @@ fn fork_title(value: Option<String>) -> Option<String> {
 
 fn project(c: &Connection, e: &Committing<'_>, seq: i64) -> anyhow::Result<()> {
     use SessionEvent as E;
+    // `SessionBlob.enabled`: off where this runtime can't store blobs, which keeps media inline.
+    let e = &Committing { media: e.media && crate::stored::supported(), ..*e };
     let created = e.created;
     match e.event {
         E::Created {
@@ -725,9 +727,6 @@ fn fork_externalize(c: &Connection, session: &str) -> anyhow::Result<()> {
 
 /// `SessionBlob.recordRefs` for every copied row: the child keeps the blobs its copies name alive.
 fn fork_record_refs(c: &Connection, session: &str) -> anyhow::Result<()> {
-    if c.query_row("SELECT 1 FROM blob LIMIT 1", [], |_| Ok(())).optional()?.is_none() {
-        return Ok(());
-    }
     let rows: Vec<(i64, String, String)> = {
         let mut s = c.prepare("SELECT seq, id, data FROM session_message WHERE session_id = ? AND data LIKE '%\"media:%'")?;
         let rows = s.query_map([session], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;

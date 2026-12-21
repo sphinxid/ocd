@@ -50,21 +50,36 @@ pub fn verify(public: &[u8], bytes: &[u8], signature: &[u8]) -> bool {
     UnparsedPublicKey::new(&ED25519, public).verify(bytes, signature).is_ok()
 }
 
+/// `KV_KEY`: where [`Identity::kv`] keeps the seed, as base64url.
+pub const KV_KEY: &str = "machine.home-key";
+
+/// Where the seed lives.
+enum Source {
+    File(PathBuf),
+    Kv(oc_storage::Database),
+}
+
 /// `Identity.Service`: loads the key on first use; a failed load is tried again on the next call.
 pub struct Identity {
-    file: PathBuf,
+    source: Source,
     loaded: Mutex<Option<std::sync::Arc<Key>>>,
 }
 
 impl Identity {
     /// The node layer: `<state>/machine/home-key`.
     pub fn new(state: &Path) -> Self {
-        Self { file: state.join("machine").join("home-key"), loaded: Mutex::new(None) }
+        Self { source: Source::File(state.join("machine").join("home-key")), loaded: Mutex::new(None) }
+    }
+
+    /// `kvLayer`: the seed in the KV table (base64url), for runtimes without a local disk. ocd itself always has
+    /// one; this keeps upstream's rule that only an absent key is made (2.6.4, #70271).
+    pub fn kv(db: oc_storage::Database) -> Self {
+        Self { source: Source::Kv(db), loaded: Mutex::new(None) }
     }
 
     /// A fixed key, for tests that pin the transcript.
     pub fn fixed(seed: &[u8]) -> Self {
-        Self { file: PathBuf::new(), loaded: Mutex::new(Some(std::sync::Arc::new(Key::from_seed(seed)))) }
+        Self { source: Source::File(PathBuf::new()), loaded: Mutex::new(Some(std::sync::Arc::new(Key::from_seed(seed)))) }
     }
 
     pub fn key(&self) -> Result<std::sync::Arc<Key>, InvalidKey> {
@@ -72,7 +87,10 @@ impl Identity {
         if let Some(key) = loaded.as_ref() {
             return Ok(key.clone());
         }
-        let key = std::sync::Arc::new(load(&self.file)?);
+        let key = std::sync::Arc::new(match &self.source {
+            Source::File(file) => load(file)?,
+            Source::Kv(db) => load_from_kv(db)?,
+        });
         *loaded = Some(key.clone());
         Ok(key)
     }
@@ -110,6 +128,30 @@ fn create(file: &Path) -> Result<Vec<u8>, InvalidKey> {
     };
     write().map_err(|e| invalid(file, format!("could not be created: {e}")))?;
     Ok(seed)
+}
+
+/// `loadFromKv`: only a genuinely absent key may be generated. A damaged one (a row that isn't JSON, isn't a string or
+/// isn't a 32-byte base64url seed) fails validation and is never replaced.
+fn load_from_kv(db: &oc_storage::Database) -> Result<Key, InvalidKey> {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let failed = |e: anyhow::Error| invalid(Path::new(KV_KEY), format!("could not be read: {e}"));
+    let existing = db.kv_get_or_invalid(KV_KEY, serde_json::Value::Null).map_err(failed)?;
+    let Some(existing) = existing else {
+        let mut seed = vec![0u8; SEED_BYTES];
+        rand::Rng::fill(&mut rand::rng(), &mut seed[..]);
+        db.kv_set(KV_KEY, &serde_json::Value::String(b64.encode(&seed))).map_err(failed)?;
+        return Ok(Key::from_seed(&seed));
+    };
+    let serde_json::Value::String(existing) = existing else {
+        return Err(invalid(Path::new(KV_KEY), "stored home key is not a string"));
+    };
+    // Node's base64url decoding skips characters it doesn't know, so upstream checks an exact round trip; a strict
+    // decoder refuses the same strings.
+    match b64.decode(existing.as_bytes()) {
+        Ok(seed) if seed.len() == SEED_BYTES && b64.encode(&seed) == existing => Ok(Key::from_seed(&seed)),
+        _ => Err(invalid(Path::new(KV_KEY), format!("expected a {SEED_BYTES}-byte base64url key"))),
+    }
 }
 
 fn load(file: &Path) -> Result<Key, InvalidKey> {

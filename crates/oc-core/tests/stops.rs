@@ -211,7 +211,7 @@ async fn runs_do_not_stop_early() {
     })
     .await;
     let shown = match &outcome {
-        Ok(Outcome::Completed { needs_continuation }) => format!("completed {needs_continuation}"),
+        Ok(Outcome::Completed { needs_continuation, .. }) => format!("completed {needs_continuation}"),
         Ok(Outcome::Retry { error, fresh_assistant: false, .. }) => format!("retry {error:?}"),
         Ok(Outcome::Retry { error, fresh_assistant: true, .. }) => format!("retry fresh {error:?}"),
         Ok(_) => "other".into(),
@@ -317,7 +317,7 @@ async fn runs_do_not_stop_early() {
         ends_turn_tool: None,
     })
     .await;
-    assert!(matches!(outcome, Ok(Outcome::Completed { needs_continuation: true })));
+    assert!(matches!(outcome, Ok(Outcome::Completed { needs_continuation: true, .. })));
     // What had been published when each execution started.
     let mut log = tools.log.lock().clone();
     log.sort();
@@ -399,7 +399,7 @@ async fn runs_do_not_stop_early() {
         ends_turn_tool: Some("read".into()),
     })
     .await;
-    assert!(matches!(outcome, Ok(Outcome::Completed { needs_continuation: false })), "{:?}", outcome.is_ok());
+    assert!(matches!(outcome, Ok(Outcome::Completed { needs_continuation: false, .. })), "{:?}", outcome.is_ok());
     let msgs = messages(&app, &s.id);
     match tool_state(&msgs, "call_x") {
         Some(ToolState::Error { error, .. }) => assert_eq!(error.message, "Tools are disabled on the last step."),

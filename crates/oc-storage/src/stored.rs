@@ -9,6 +9,7 @@
 //! `Committing::media`, imports), read back inline or kept as refs for clients that opt in, and released.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -235,6 +236,43 @@ pub fn hashes_of(data: &Value) -> HashSet<String> {
     out
 }
 
+/// `refsOf`: what each ref a stored row names says about its file, by hash, in the order first named (a later ref
+/// to the same bytes wins), used when a session needs its own `blob_v2` row for them.
+pub fn refs_of(data: &Value) -> Vec<(String, RefInfo)> {
+    let mut out: Vec<(String, RefInfo)> = Vec::new();
+    let mut add = |item: &Value| {
+        let hash = ref_hash(str_field(item, "uri").unwrap_or_default()).to_string();
+        let info = RefInfo {
+            mime: str_field(item, "mime").unwrap_or_default().to_string(),
+            name: str_field(item, "name").map(str::to_string),
+        };
+        match out.iter_mut().find(|(h, _)| *h == hash) {
+            Some(entry) => entry.1 = info,
+            None => out.push((hash, info)),
+        }
+    };
+    if let Some(files) = data.get("files").and_then(Value::as_array) {
+        for f in files.iter().filter(|f| is_file_ref(f)) {
+            add(f);
+        }
+    }
+    if let Some(content) = data.get("content").and_then(Value::as_array) {
+        for part in content {
+            for item in tool_items(part).into_iter().flatten().filter(|i| is_tool_file_ref(i)) {
+                add(item);
+            }
+        }
+    }
+    out
+}
+
+/// `RefInfo`: what a stored ref says about its file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefInfo {
+    pub mime: String,
+    pub name: Option<String>,
+}
+
 /// A ref whose blob is gone reads as this text, so clients and the model never see a bare ref.
 fn unavailable(mime: &str, name: Option<&str>) -> String {
     match name {
@@ -243,7 +281,7 @@ fn unavailable(mime: &str, name: Option<&str>) -> String {
     }
 }
 
-fn inline_file(file: &mut Value, blobs: &HashMap<String, String>) {
+fn inline_file(file: &mut Value, blobs: &Blobs) {
     if !is_file_ref(file) {
         return;
     }
@@ -251,7 +289,7 @@ fn inline_file(file: &mut Value, blobs: &HashMap<String, String>) {
     let uri = obj.shift_remove("uri").and_then(|u| u.as_str().map(str::to_string)).unwrap_or_default();
     match blobs.get(ref_hash(&uri)) {
         Some(data) => {
-            obj.insert("data".into(), Value::String(data.clone()));
+            obj.insert("data".into(), Value::String(data.to_string()));
         }
         None => {
             let mime = obj.get("mime").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -262,7 +300,7 @@ fn inline_file(file: &mut Value, blobs: &HashMap<String, String>) {
     }
 }
 
-fn inline_tool_item(item: &mut Value, blobs: &HashMap<String, String>) {
+fn inline_tool_item(item: &mut Value, blobs: &Blobs) {
     if !is_tool_file_ref(item) {
         return;
     }
@@ -274,23 +312,51 @@ fn inline_tool_item(item: &mut Value, blobs: &HashMap<String, String>) {
     }
 }
 
-/// Base64 bytes of the given blobs, 500 hashes per query.
-fn load_blobs(c: &Connection, hashes: &HashSet<String>) -> rusqlite::Result<HashMap<String, String>> {
-    let all: Vec<&String> = hashes.iter().collect();
-    let mut out = HashMap::new();
-    for chunk in all.chunks(BATCH) {
-        let mut s = c.prepare(&format!("SELECT hash, data FROM blob WHERE hash IN ({})", placeholders(chunk.len())))?;
-        let rows = s.query_map(params_from_iter(chunk.iter()), |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
-        for row in rows {
-            let (hash, data) = row?;
-            out.insert(hash, STANDARD.encode(data));
+/// Base64 bytes by blob hash.
+type Blobs = HashMap<String, Arc<str>>;
+
+/// `load`: the bytes of each hash some `blob_v2` row still names and whose file is there, from the cache when they
+/// were read before; media stored before the blob store stay readable in the legacy `blob` table without migrating
+/// them at startup. Others read as unavailable.
+fn load_blobs(c: &Connection, hashes: &HashSet<String>) -> rusqlite::Result<Blobs> {
+    let mut out = Blobs::new();
+    if let Some(files) = crate::blob_files::current() {
+        let all: Vec<&String> = hashes.iter().collect();
+        let mut named = Vec::new();
+        for chunk in all.chunks(BATCH) {
+            let mut s = c.prepare(&format!("SELECT DISTINCT hash FROM blob_v2 WHERE hash IN ({})", placeholders(chunk.len())))?;
+            let rows = s.query_map(params_from_iter(chunk.iter()), |r| r.get::<_, String>(0))?;
+            for row in rows {
+                named.push(row?);
+            }
+        }
+        for hash in named {
+            if let Some(hit) = crate::blob_files::cached(&hash) {
+                out.insert(hash, hit);
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(files.path(&hash)) else { continue };
+            let data: Arc<str> = STANDARD.encode(bytes).into();
+            crate::blob_files::remember(&hash, data.clone());
+            out.insert(hash, data);
+        }
+    }
+    if out.len() < hashes.len() {
+        let missing: Vec<&String> = hashes.iter().filter(|h| !out.contains_key(*h)).collect();
+        for chunk in missing.chunks(BATCH) {
+            let mut s = c.prepare(&format!("SELECT hash, data FROM blob WHERE hash IN ({})", placeholders(chunk.len())))?;
+            let rows = s.query_map(params_from_iter(chunk.iter()), |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+            for row in rows {
+                let (hash, data) = row?;
+                out.insert(hash, STANDARD.encode(data).into());
+            }
         }
     }
     Ok(out)
 }
 
 /// `rewriteMessage` with `inlineFile` / `inlineToolItem`.
-fn inline_message(data: &mut Value, blobs: &HashMap<String, String>) {
+fn inline_message(data: &mut Value, blobs: &Blobs) {
     if let Some(files) = data.get_mut("files").and_then(Value::as_array_mut)
         && files.iter().any(is_file_ref)
     {
@@ -337,6 +403,10 @@ pub fn hydrate<R: MessageRow>(c: &Connection, rows: &mut [R]) -> rusqlite::Resul
     let blobs = load_blobs(c, &hashes)?;
     for (r, value) in rows.iter_mut().zip(parsed) {
         let Some(mut value) = value else { continue };
+        let (id, kind, _) = r.row();
+        if kind == "user" {
+            note_stored(id, &value);
+        }
         inline_message(&mut value, &blobs);
         let (_, _, data) = r.row();
         *data = value.to_string();
@@ -376,8 +446,19 @@ pub fn hydrate_inbox(c: &Connection, payloads: &mut [&mut Value]) -> rusqlite::R
     Ok(())
 }
 
-/// `SessionBlob.read`: a blob's mime and bytes, only while some message or inbox item references it.
+/// `SessionBlob.read`: a blob's mime and bytes, for the media route and `media:` prompt attachments. Only a blob some
+/// message or inbox item still references is readable; an unreferenced one awaiting release reads as missing.
 pub fn read_blob(c: &Connection, hash: &str) -> rusqlite::Result<Option<(String, Vec<u8>)>> {
+    if let Some(files) = crate::blob_files::current() {
+        let mime: Option<String> = c
+            .query_row(&format!("SELECT mime FROM blob_v2 WHERE hash = ? AND {REFERENCED} LIMIT 1"), [hash], |r| r.get(0))
+            .optional()?;
+        if let Some(mime) = mime
+            && let Ok(data) = std::fs::read(files.path(hash))
+        {
+            return Ok(Some((mime, data)));
+        }
+    }
     c.query_row(
         "SELECT mime, data FROM blob WHERE hash = ? AND EXISTS (SELECT 1 FROM blob_ref WHERE blob_ref.hash = blob.hash)",
         [hash],
@@ -386,46 +467,155 @@ pub fn read_blob(c: &Connection, hash: &str) -> rusqlite::Result<Option<(String,
     .optional()
 }
 
-/// `recordRefs`: records that a message (or pending inbox row) at `seq` references each blob its
-/// stored data names. A ref whose blob is already gone keeps nothing alive.
-pub fn record_refs(c: &Connection, session: &str, message: &str, seq: i64, data: &Value) -> rusqlite::Result<()> {
-    record_hashes(c, session, message, seq, &hashes_of(data))
+/// `referenced`: a `blob_v2` row some message or inbox row links to.
+const REFERENCED: &str = "EXISTS (SELECT 1 FROM blob_ref_v2 WHERE blob_ref_v2.blob_id = blob_v2.id)";
+
+/// `Owner`: the row a ref keeps its blob alive for: a message at its `seq`, or a pending inbox row at its
+/// `enqueued_seq`.
+pub struct Owner<'a> {
+    pub session: &'a str,
+    pub message: &'a str,
+    pub seq: i64,
 }
 
-fn record_hashes(c: &Connection, session: &str, message: &str, seq: i64, hashes: &HashSet<String>) -> rusqlite::Result<()> {
-    if hashes.is_empty() {
+/// `recordRefs`: records that a message (or pending inbox row) at `seq` references each blob its stored data names,
+/// so release keeps them until it lets go. A ref whose bytes are gone keeps nothing alive.
+pub fn record_refs(c: &Connection, session: &str, message: &str, seq: i64, data: &Value) -> rusqlite::Result<()> {
+    link(c, &Owner { session, message, seq }, &refs_of(data))
+}
+
+/// `link`: links the owner to each ref's blob. Each session links to a `blob_v2` row of its own for those bytes, which a
+/// fork or a delivered prompt creates without writing them again; bytes only the legacy `blob` table holds link there.
+fn link(c: &Connection, owner: &Owner<'_>, refs: &[(String, RefInfo)]) -> rusqlite::Result<()> {
+    if refs.is_empty() {
         return Ok(());
     }
-    let list: Vec<&String> = hashes.iter().collect();
-    let found: Vec<String> = {
-        let mut s = c.prepare(&format!("SELECT hash FROM blob WHERE hash IN ({})", placeholders(list.len())))?;
-        let rows = s.query_map(params_from_iter(list.iter()), |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        rows
-    };
-    for hash in found {
-        c.execute(
-            "INSERT INTO blob_ref (session_id, message_id, hash, seq) VALUES (?, ?, ?, ?) ON CONFLICT (session_id, message_id, hash) DO UPDATE SET seq = ?",
-            params![session, message, hash, seq, seq],
-        )?;
+    let mut unlinked = Vec::new();
+    for (hash, info) in refs {
+        match blob_for(c, owner.session, hash, info)? {
+            Some(id) => {
+                c.execute(
+                    "INSERT INTO blob_ref_v2 (session_id, message_id, blob_id, seq) VALUES (?, ?, ?, ?)
+                     ON CONFLICT (session_id, message_id, blob_id) DO UPDATE SET seq = ?",
+                    params![owner.session, owner.message, id, owner.seq, owner.seq],
+                )?;
+            }
+            None => unlinked.push(hash),
+        }
+    }
+    for chunk in unlinked.chunks(BATCH) {
+        let found: Vec<String> = {
+            let mut s = c.prepare(&format!("SELECT hash FROM blob WHERE hash IN ({})", placeholders(chunk.len())))?;
+            let rows = s.query_map(params_from_iter(chunk.iter()), |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            rows
+        };
+        for hash in found {
+            c.execute(
+                "INSERT INTO blob_ref (session_id, message_id, hash, seq) VALUES (?, ?, ?, ?) ON CONFLICT (session_id, message_id, hash) DO UPDATE SET seq = ?",
+                params![owner.session, owner.message, hash, owner.seq, owner.seq],
+            )?;
+        }
     }
     Ok(())
 }
 
+/// `blobFor`: the session's own `blob_v2` row for these bytes: one a message of the session already links to, or a new
+/// one. A row no ref links to, such as a generated video with the same bytes, is never reused, so releasing refs can't
+/// remove it. Bytes whose file is gone get no row, and their refs read as unavailable.
+fn blob_for(c: &Connection, session: &str, hash: &str, info: &RefInfo) -> rusqlite::Result<Option<String>> {
+    let own: Option<String> = c
+        .query_row(
+            &format!("SELECT id FROM blob_v2 WHERE session_id = ? AND hash = ? AND {REFERENCED} LIMIT 1"),
+            params![session, hash],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if own.is_some() {
+        return Ok(own);
+    }
+    let known: Option<(i64, Option<i64>, Option<i64>)> = c
+        .query_row("SELECT bytes, width, height FROM blob_v2 WHERE hash = ? LIMIT 1", [hash], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()?;
+    let Some(files) = crate::blob_files::current() else { return Ok(None) };
+    let size = match known {
+        Some((bytes, _, _)) => Some(bytes),
+        None => std::fs::metadata(files.path(hash)).ok().map(|m| m.len() as i64),
+    };
+    let Some(size) = size else { return Ok(None) };
+    let now = crate::db::now_ms();
+    let id = oc_schema::id::descending("blob");
+    let (width, height) = known.map(|(_, w, h)| (w, h)).unwrap_or((None, None));
+    c.execute(
+        "INSERT INTO blob_v2 (id, session_id, hash, mime, bytes, name, width, height, duration_ms, metadata, time_created, time_updated)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)",
+        params![id, session, hash, info.mime, size, info.name, width, height, now, now],
+    )?;
+    Ok(Some(id))
+}
+
 /// `syncRefs`: records the refs a rewritten message names and releases the ones it no longer does.
 pub fn sync_refs(c: &Connection, session: &str, message: &str, seq: i64, data: &Value) -> rusqlite::Result<()> {
-    let present = hashes_of(data);
-    record_hashes(c, session, message, seq, &present)?;
+    let present = refs_of(data);
+    link(c, &Owner { session, message, seq }, &present)?;
+    if present.is_empty() {
+        return release_message(c, session, message);
+    }
+    let present: HashSet<String> = present.into_iter().map(|(hash, _)| hash).collect();
+    let stale: Vec<String> = {
+        let mut s = c.prepare(
+            "SELECT blob_ref_v2.blob_id, blob_v2.hash FROM blob_ref_v2 JOIN blob_v2 ON blob_v2.id = blob_ref_v2.blob_id
+             WHERE blob_ref_v2.session_id = ? AND blob_ref_v2.message_id = ?",
+        )?;
+        let rows = s
+            .query_map(params![session, message], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter().filter(|(_, hash)| !present.contains(hash)).map(|(id, _)| id).collect()
+    };
+    for chunk in stale.chunks(BATCH) {
+        let mut args: Vec<rusqlite::types::Value> = vec![session.to_string().into(), message.to_string().into()];
+        args.extend(chunk.iter().cloned().map(rusqlite::types::Value::Text));
+        release(c, &format!("session_id = ? AND message_id = ? AND blob_id IN ({})", placeholders(chunk.len())), args)?;
+    }
     let mut args: Vec<rusqlite::types::Value> = vec![session.to_string().into(), message.to_string().into()];
     let mut sql = "session_id = ? AND message_id = ?".to_string();
     if !present.is_empty() {
         sql.push_str(&format!(" AND hash NOT IN ({})", placeholders(present.len())));
         args.extend(present.into_iter().map(rusqlite::types::Value::Text));
     }
-    release(c, &sql, args)
+    release_legacy(c, &sql, args)
 }
 
-/// Deletes the matching refs, then every blob among theirs that no ref names anymore.
+/// `release`: deletes the matching `blob_ref_v2` refs, then every `blob_v2` row among theirs that no ref names
+/// anymore. Their files are left to the blob store to remove after this transaction, which may still roll back.
 fn release(c: &Connection, filter: &str, args: Vec<rusqlite::types::Value>) -> rusqlite::Result<()> {
+    let released: Vec<String> = {
+        let mut s = c.prepare(&format!("DELETE FROM blob_ref_v2 WHERE {filter} RETURNING blob_id"))?;
+        let rows = s.query_map(params_from_iter(args), |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        rows
+    };
+    let mut seen = HashSet::new();
+    let ids: Vec<String> = released.into_iter().filter(|h| seen.insert(h.clone())).collect();
+    let files = crate::blob_files::current();
+    for chunk in ids.chunks(BATCH) {
+        let removed: Vec<String> = {
+            let mut s = c.prepare(&format!(
+                "DELETE FROM blob_v2 WHERE id IN ({}) AND NOT {REFERENCED} RETURNING hash",
+                placeholders(chunk.len())
+            ))?;
+            let rows = s.query_map(params_from_iter(chunk.iter()), |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+            rows
+        };
+        if let Some(files) = &files {
+            files.release(removed);
+        }
+    }
+    Ok(())
+}
+
+/// `releaseLegacy`: the same cleanup for pre-blob-store rows left in the legacy `blob` and `blob_ref` tables.
+fn release_legacy(c: &Connection, filter: &str, args: Vec<rusqlite::types::Value>) -> rusqlite::Result<()> {
     if !any_rows(c, "blob_ref")? {
         return Ok(());
     }
@@ -450,17 +640,28 @@ fn release(c: &Connection, filter: &str, args: Vec<rusqlite::types::Value>) -> r
 
 /// `releaseMessage`: the blobs a removed message or cancelled inbox row referenced.
 pub fn release_message(c: &Connection, session: &str, message: &str) -> rusqlite::Result<()> {
-    release(c, "session_id = ? AND message_id = ?", vec![session.to_string().into(), message.to_string().into()])
+    let args = || vec![session.to_string().into(), message.to_string().into()];
+    release(c, "session_id = ? AND message_id = ?", args())?;
+    release_legacy(c, "session_id = ? AND message_id = ?", args())
 }
 
 /// `releaseFrom`: the blobs referenced at or after `seq`, for a revert.
 pub fn release_from(c: &Connection, session: &str, seq: i64) -> rusqlite::Result<()> {
-    release(c, "session_id = ? AND seq >= ?", vec![session.to_string().into(), seq.into()])
+    let args = || vec![session.to_string().into(), seq.into()];
+    release(c, "session_id = ? AND seq >= ?", args())?;
+    release_legacy(c, "session_id = ? AND seq >= ?", args())
 }
 
 /// `releaseSession`: every blob a deleted session referenced.
 pub fn release_session(c: &Connection, session: &str) -> rusqlite::Result<()> {
-    release(c, "session_id = ?", vec![session.to_string().into()])
+    release(c, "session_id = ?", vec![session.to_string().into()])?;
+    release_legacy(c, "session_id = ?", vec![session.to_string().into()])
+}
+
+/// Whether this runtime can store session media (`supported`): the database call in scope has a blob folder.
+/// Without one, media stay inline.
+pub fn supported() -> bool {
+    crate::blob_files::current().is_some()
 }
 
 // ---- media blobs: writes (`experimental.media_blob`) ----------------------------------------
@@ -526,6 +727,42 @@ impl Taken {
     }
 }
 
+/// `keptInline`: text and folder listings are read inline anyway, and @-mentions add many of them, so they stay in the
+/// row (2.6.4).
+pub fn kept_inline(mime: &str) -> bool {
+    matches!(mime, "text/plain" | "application/x-directory")
+}
+
+/// `storedHashes` (`noteStored`): which file of each stored user message came from which ref, by message ID, so the
+/// request builder can name the stored file without hashing its bytes again. Bounded: an entry dropped early is only
+/// a path the request doesn't name.
+static STORED: std::sync::LazyLock<parking_lot::Mutex<HashMap<String, Vec<(usize, String)>>>> = std::sync::LazyLock::new(Default::default);
+const STORED_LIMIT: usize = 20_000;
+
+/// `noteStored`: remembers which of a stored user message's files are refs, by index.
+fn note_stored(message: &str, data: &Value) {
+    let Some(files) = data.get("files").and_then(Value::as_array) else { return };
+    let refs: Vec<(usize, String)> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| is_file_ref(f))
+        .map(|(i, f)| (i, ref_hash(str_field(f, "uri").unwrap_or_default()).to_string()))
+        .collect();
+    if refs.is_empty() {
+        return;
+    }
+    let mut stored = STORED.lock();
+    if stored.len() >= STORED_LIMIT && !stored.contains_key(message) {
+        stored.clear();
+    }
+    stored.insert(message.to_string(), refs);
+}
+
+/// The hash of the ref a user message's file at `index` was decoded from, when it was stored as one.
+pub fn stored_hash(message: &str, index: usize) -> Option<String> {
+    STORED.lock().get(message)?.iter().find(|(i, _)| *i == index).map(|(_, hash)| hash.clone())
+}
+
 /// `DATA_URI` (`^data:[^,]*;base64,(.*)$`, dot-all): the payload of a base64 `data:` URI.
 fn data_uri_payload(uri: &str) -> Option<&str> {
     let rest = uri.strip_prefix("data:")?;
@@ -535,7 +772,7 @@ fn data_uri_payload(uri: &str) -> Option<&str> {
 
 /// `fileRef`: an inline user file becomes a ref (`data` dropped, `uri` appended); refs pass through.
 fn file_ref(taken: &mut Taken, file: &mut Value) {
-    if is_file_ref(file) {
+    if is_file_ref(file) || str_field(file, "mime").is_some_and(kept_inline) {
         return;
     }
     let Some(obj) = file.as_object_mut() else { return };
@@ -605,46 +842,66 @@ pub fn split(data: &mut Value) -> Taken {
     taken
 }
 
-/// `save`: inserts blobs, keeping any that already exist.
-pub fn save(c: &Connection, taken: &Taken) -> rusqlite::Result<()> {
-    let now = crate::db::now_ms();
+/// `save`: makes sure each blob's bytes are on disk. Rows come later, when [`record_refs`] links the owning message, so
+/// bytes no message keeps never get a row. Usually already staged before the transaction, which makes this a check.
+pub fn save(_c: &Connection, taken: &Taken) -> rusqlite::Result<()> {
+    if taken.is_empty() {
+        return Ok(());
+    }
+    let Some(files) = crate::blob_files::current() else {
+        return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other("Session media need a blob store"))));
+    };
     for blob in taken.blobs() {
-        c.execute(
-            "INSERT INTO blob (hash, mime, bytes, width, height, data, time_created) VALUES (?, ?, ?, NULL, NULL, ?, ?) ON CONFLICT DO NOTHING",
-            params![blob.hash, blob.mime, blob.data.len() as i64, blob.data, now],
-        )?;
+        files.stage(&blob.hash, &blob.data).map_err(|e| {
+            rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(format!("Could not store blob bytes {}: {e}", blob.hash))))
+        })?;
     }
     Ok(())
 }
 
-/// `recordHashes`: refs for the given hashes only (what an import took out of its own data).
-pub fn record_taken(c: &Connection, session: &str, message: &str, seq: i64, hashes: &HashSet<String>) -> rusqlite::Result<()> {
-    record_hashes(c, session, message, seq, hashes)
+/// `recordRefs` with `only`: refs for the given hashes only, such as the blobs an import took out of its own inline
+/// data, so refs it carried in can't keep or expose blobs it never held.
+pub fn record_taken(c: &Connection, session: &str, message: &str, seq: i64, data: &Value, only: &HashSet<String>) -> rusqlite::Result<()> {
+    let refs: Vec<(String, RefInfo)> = refs_of(data).into_iter().filter(|(hash, _)| only.contains(hash)).collect();
+    link(c, &Owner { session, message, seq }, &refs)
 }
 
 /// What a client that fetches bytes itself learns about a blob (`SessionBlob.Meta`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Meta {
+    pub mime: String,
     pub bytes: i64,
     pub width: Option<i64>,
     pub height: Option<i64>,
 }
 
-/// `loadMeta`: size and dimensions of the referenced blobs among `hashes`.
-fn load_meta(c: &Connection, hashes: &HashSet<String>) -> rusqlite::Result<HashMap<String, Meta>> {
-    let all: Vec<&String> = hashes.iter().collect();
+/// `loadMeta`: type, size and dimensions of the blobs among `hashes`, from `blob_v2` and then the legacy `blob` table;
+/// with `referenced_only`, only of blobs some message or inbox row still references.
+pub fn load_meta(c: &Connection, hashes: &HashSet<String>, referenced_only: bool) -> rusqlite::Result<HashMap<String, Meta>> {
     let mut out = HashMap::new();
-    for chunk in all.chunks(BATCH) {
-        let mut s = c.prepare(&format!(
-            "SELECT hash, bytes, width, height FROM blob WHERE hash IN ({}) AND EXISTS (SELECT 1 FROM blob_ref WHERE blob_ref.hash = blob.hash)",
-            placeholders(chunk.len())
-        ))?;
+    let query = |sql: &str, chunk: &[&String], out: &mut HashMap<String, Meta>| -> rusqlite::Result<()> {
+        let mut s = c.prepare(sql)?;
         let rows = s.query_map(params_from_iter(chunk.iter()), |r| {
-            Ok((r.get::<_, String>(0)?, Meta { bytes: r.get(1)?, width: r.get(2)?, height: r.get(3)? }))
+            Ok((r.get::<_, String>(0)?, Meta { mime: r.get(1)?, bytes: r.get(2)?, width: r.get(3)?, height: r.get(4)? }))
         })?;
         for row in rows {
             let (hash, meta) = row?;
             out.insert(hash, meta);
+        }
+        Ok(())
+    };
+    let all: Vec<&String> = hashes.iter().collect();
+    for chunk in all.chunks(BATCH) {
+        let filter = if referenced_only { format!(" AND {REFERENCED}") } else { String::new() };
+        let sql = format!("SELECT hash, mime, bytes, width, height FROM blob_v2 WHERE hash IN ({}){filter}", placeholders(chunk.len()));
+        query(&sql, chunk, &mut out)?;
+    }
+    if out.len() < hashes.len() {
+        let missing: Vec<&String> = hashes.iter().filter(|h| !out.contains_key(*h)).collect();
+        for chunk in missing.chunks(BATCH) {
+            let filter = if referenced_only { " AND EXISTS (SELECT 1 FROM blob_ref WHERE blob_ref.hash = blob.hash)" } else { "" };
+            let sql = format!("SELECT hash, mime, bytes, width, height FROM blob WHERE hash IN ({}){filter}", placeholders(chunk.len()));
+            query(&sql, chunk, &mut out)?;
         }
     }
     Ok(out)
@@ -703,7 +960,7 @@ pub fn keep_refs<R: MessageRow>(c: &Connection, rows: &mut [R]) -> rusqlite::Res
         hashes.extend(found);
         parsed.push(value);
     }
-    let meta = load_meta(c, &hashes)?;
+    let meta = load_meta(c, &hashes, true)?;
     for (r, value) in rows.iter_mut().zip(parsed) {
         let Some(mut value) = value else { continue };
         if let Some(files) = value.get_mut("files").and_then(Value::as_array_mut)
@@ -733,7 +990,7 @@ pub fn keep_inbox_refs(c: &Connection, payloads: &mut [&mut Value]) -> rusqlite:
     for p in payloads.iter() {
         hashes.extend(hashes_of(p));
     }
-    let meta = load_meta(c, &hashes)?;
+    let meta = load_meta(c, &hashes, true)?;
     for p in payloads.iter_mut() {
         if let Some(files) = p.get_mut("files").and_then(Value::as_array_mut)
             && files.iter().any(is_file_ref)

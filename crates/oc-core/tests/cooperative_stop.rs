@@ -563,7 +563,7 @@ async fn user_stop_lets_tools_settle_their_own_calls() {
             }
             assert_eq!(stopped, if user { vec!["user"] } else { vec![] }, "{label}");
             if !user && closed {
-                assert!(matches!(outcome, Ok(step::Outcome::Completed { needs_continuation: true })), "{label}");
+                assert!(matches!(outcome, Ok(step::Outcome::Completed { needs_continuation: true, .. })), "{label}");
             } else {
                 assert!(matches!(outcome, Err(StepError::Interrupted)), "{label}");
             }

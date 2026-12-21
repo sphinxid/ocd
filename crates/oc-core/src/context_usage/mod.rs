@@ -600,18 +600,11 @@ fn tool_blob_meta(c: &Connection, visible: &[Entry]) -> rusqlite::Result<HashMap
             }
         }
     }
-    let mut out = HashMap::new();
-    for hash in hashes {
-        let row = c
-            .query_row("SELECT bytes, width, height, mime FROM blob WHERE hash = ?", [&hash], |r| {
-                Ok(BlobMeta { bytes: r.get(0)?, width: r.get(1)?, height: r.get(2)?, mime: r.get(3)? })
-            })
-            .optional()?;
-        if let Some(row) = row {
-            out.insert(hash, row);
-        }
-    }
-    Ok(out)
+    // `SessionBlob.loadMeta(..., {referencedOnly: false})`: `blob_v2`, then the legacy table (2.6.4).
+    Ok(oc_storage::stored::load_meta(c, &hashes, false)?
+        .into_iter()
+        .map(|(hash, m)| (hash, BlobMeta { bytes: m.bytes, width: m.width, height: m.height, mime: m.mime }))
+        .collect())
 }
 
 // ---- the prompt -----------------------------------------------------------------------------------------------

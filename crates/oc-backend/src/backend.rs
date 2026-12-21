@@ -453,7 +453,7 @@ impl Backend for Engine {
                 ))
                 .with_field("files"));
             }
-            let content = oc_core::lower::user_content(&body.prompt, &files, skills.as_deref().unwrap_or(&[]));
+            let content = oc_core::lower::user_content(&body.prompt, &files, skills.as_deref().unwrap_or(&[]), |_| None);
             oc_ai::types::Message::new(oc_ai::types::Role::User, content)
         } else {
             oc_ai::types::Message::user_text(body.prompt)
@@ -1387,8 +1387,8 @@ impl Backend for Engine {
     }
 
     /// `experimental.location.scratch` (2.6.4 `LocationHandler.scratch`): the request's location must turn on
-    /// `no_project`, else a 403. Scratch folders come with S20 of the 2.6.4 catch-up; until then the route answers as
-    /// an operation not yet ported does when the flag is on.
+    /// `no_project`, else a 403. Makes `<data>/scratch/<uuid>` (0700) and answers its location; a session made there
+    /// gets the folder's own `scratch-<uuid>` project, which project lists leave out.
     async fn experimental_location_scratch(
         &self,
         ctx: &RequestContext,
@@ -1398,7 +1398,9 @@ impl Backend for Engine {
         if !oc_config::flag::enabled(&loc.location.entries, "no_project") {
             return Err(ApiError::forbidden("No project is disabled"));
         }
-        Err(ApiError::not_implemented("experimental.location.scratch"))
+        let directory = oc_core::project::scratch(&self.app.global.data)
+            .map_err(|e| ApiError::service_unavailable(e.to_string(), Some("location".into())))?;
+        Ok(LocationPublicRef { directory: directory.display().to_string() })
     }
 
     // ---- environment secrets ------------------------------------------------------------------
@@ -1529,7 +1531,8 @@ impl Backend for Engine {
         sets.push("time_updated = ?".into());
         args.push(Sql::Integer(now));
         args.push(Sql::Text(id.clone()));
-        let sql = format!("UPDATE project SET {} WHERE id = ?", sets.join(", "));
+        // A scratch folder's project is no user-managed project (`visibleProject`): not found here.
+        let sql = format!("UPDATE project SET {} WHERE id NOT LIKE 'scratch-%' AND id = ?", sets.join(", "));
         let n = self.app.db.with(|c| c.execute(&sql, rusqlite::params_from_iter(args.iter()))).map_err(|_| not_found())?;
         if n == 0 {
             return Err(not_found());

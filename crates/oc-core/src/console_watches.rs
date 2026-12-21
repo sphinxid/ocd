@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use oc_tools::tool::{DefinitionContext, ErrorCause, Namespace, ToolOptions};
@@ -361,14 +362,14 @@ pub fn shell_completed(location: &str, session_id: &str, input: &Value, output: 
 async fn run(key: String) {
     let mut failures: u32 = 0;
     loop {
-        let Some(outcome) = stream(&key).await else { return };
+        let Some(outcome) = recover(stream(&key), Outcome::Failed).await else { return };
         match outcome {
             Outcome::Lease => {
                 failures = 0;
                 continue;
             }
             Outcome::Closed => failures = 0,
-            Outcome::Refused => match poll(&key).await {
+            Outcome::Refused => match recover(poll(&key), Polled::Failed).await {
                 None => return,
                 Some(Polled::Websocket) => {
                     failures = 0;
@@ -383,6 +384,25 @@ async fn run(key: String) {
         let first = BACKOFF.lock().get(&key).copied().unwrap_or(Duration::from_secs(1));
         let delay = first.saturating_mul(2u32.saturating_pow(failures - 1)).min(Duration::from_secs(60).max(first));
         tokio::time::sleep(delay).await;
+    }
+}
+
+/// `recover(broken)` (2.6.4, #69572): a panic in one connection or poll, such as a wake that dies, is logged and counts
+/// as a failure, so the connection outlives it; a task being aborted still ends it.
+async fn recover<T>(attempt: impl std::future::Future<Output = Option<T>>, failed: T) -> Option<T> {
+    match std::panic::AssertUnwindSafe(attempt).catch_unwind().await {
+        Ok(outcome) => outcome,
+        Err(cause) => {
+            tracing::warn!(cause = %panic_text(&cause), "the event connection failed");
+            Some(failed)
+        }
+    }
+}
+
+fn panic_text(cause: &Box<dyn std::any::Any + Send>) -> String {
+    match cause.downcast_ref::<&str>() {
+        Some(text) => text.to_string(),
+        None => cause.downcast_ref::<String>().cloned().unwrap_or_else(|| "a panic".into()),
     }
 }
 
@@ -681,7 +701,8 @@ async fn wait(
         waiting.remove(&session_id).map(|held| held.events).unwrap_or_default()
     };
     tokio::spawn(async move {
-        if let Err(cause) = send(&key, events, &ack).await {
+        let sent = std::panic::AssertUnwindSafe(send(&key, events, &ack)).catch_unwind().await;
+        if let Err(cause) = sent.unwrap_or_else(|cause| Err(panic_text(&cause))) {
             tracing::warn!(session_id = %session_id, cause = %cause, "failed to deliver settled watch events");
         }
     });
@@ -764,7 +785,9 @@ fn decode_poll(value: &Value) -> Option<(String, Vec<WatchEvent>)> {
 async fn deliver(member: &Member, events: &[WatchEvent]) -> Vec<String> {
     let mut acked = Vec::new();
     for (session_id, batch) in by_session(events) {
-        match wake(member, &session_id, &batch).await {
+        // Left unacknowledged when it fails or dies (2.6.4, #69572), so Console delivers it again.
+        let woken = std::panic::AssertUnwindSafe(wake(member, &session_id, &batch)).catch_unwind().await;
+        match woken.unwrap_or_else(|cause| Err(panic_text(&cause))) {
             Ok(ids) => acked.extend(ids),
             Err(cause) => tracing::warn!(session_id = %session_id, cause = %cause, "failed to wake a session for watched events"),
         }
@@ -1288,7 +1311,7 @@ impl Kind {
     fn description(self) -> &'static str {
         match self {
             Kind::Watch => {
-                "Wake this session when a Slack thread or a GitHub pull request, issue, commit or Actions run gets a reply or changes status, or one of the workspace's MCP servers sends an event `events` lists. Slack and GitHub writes through OpenCode Console, `gh pr create` and `git push` are already watched, a pull request's checks included, so don't watch what you just made (the session is told if Console refuses). Use it for anything else, such as a deploy's Actions run, `gh workflow run` or a link the user shared. People often answer a Slack post in the channel rather than its thread, so after each top-level post the channel's new top-level messages are watched for 15 minutes too. The session wakes with the update, so don't poll."
+                "Wake this session when a Slack thread or a GitHub pull request, issue, commit or Actions run gets a reply or changes status, or one of the workspace's MCP servers sends an event `events` lists. Slack and GitHub writes through OpenCode Console, `gh pr create` and `git push` are already watched, a pull request's checks included, so don't watch what you just made (the session is told if Console refuses). Use it for anything else, such as a deploy's Actions run, `gh workflow run` or a link the user shared. People often answer a Slack post in the channel rather than its thread, so after each top-level post the channel's new top-level messages are watched for 15 minutes too. The session wakes with the update, so don't poll. Calling `watch` again for the same target, or the same server, event and arguments, updates the existing watch and returns its ID with a renewed expiry instead of creating another. `unattended: true` on an existing watch applies immediately; the flag belongs to that watch ID, so omitting it or passing false on a later call leaves it unchanged."
             }
             Kind::Unwatch => {
                 "Stop a watch this session keeps, by the ID `watches` lists, when the user asks. Watches end on their own and finished pull requests wind down by themselves, so don't unwatch to tidy up or quiet updates."

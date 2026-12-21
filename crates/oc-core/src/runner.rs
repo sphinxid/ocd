@@ -68,6 +68,8 @@ pub struct Engine {
     pub goals: crate::goal::Goals,
     /// Background summaries held per session (`compaction.background`).
     pub(crate) precomputed: Mutex<HashMap<String, crate::compaction::Precomputed>>,
+    /// Idle compaction's timers and clock (`idle_compaction`, 2.6.4).
+    pub idle: crate::compaction::Idle,
     /// Automations (the top-level `automations` setting).
     pub automations: Arc<crate::automation::Automations>,
     /// Durable video jobs (`VideoGeneration`); its check loop starts with the server.
@@ -109,6 +111,8 @@ pub struct Loaded {
     pub websearch_disabled: bool,
     /// The model the session selected before any hook routed it (`id`, `modelID`): what the tool policy reads.
     pub policy_model: (String, String),
+    /// Where pasted attachments are stored, for the request to name (2.6.4); see [`Engine::attachment_paths`].
+    pub attachment_paths: Option<Arc<crate::lower::AttachmentPaths>>,
 }
 
 /// `modelTools({model, websearch, fullCodeMode})` (`tool/model-policy.ts`, 2.4.1 #64515, 2.4.5): the built-in tools
@@ -179,6 +183,7 @@ impl Engine {
             console_skill_downloads: Mutex::new(HashMap::new()),
             goals: Default::default(),
             precomputed: Mutex::new(HashMap::new()),
+            idle: Default::default(),
             automations: {
                 automations.set_engine(me.clone());
                 automations
@@ -1255,7 +1260,34 @@ impl Engine {
             sel.snapshot.direct.retain(|(name, _)| !hidden.contains(&name.as_str()));
             sel.snapshot.codemode.retain(|(name, _)| !hidden.contains(&name.as_str()));
         }
-        Ok(Loaded { sel, resolved, messages, initial, rendered, websearch_disabled, policy_model })
+        let attachment_paths = self.attachment_paths(&sel.location.entries, &messages);
+        Ok(Loaded { sel, resolved, messages, initial, rendered, websearch_disabled, policy_model, attachment_paths })
+    }
+
+    /// `SessionContext.attachmentPaths` (2.6.4): while `media_blob` is on, where the stored file of each pasted
+    /// attachment in `messages` is, by message and file. Every request built from the same history names the same
+    /// files, so the runner, compaction and generate share a cacheable prefix. Inline attachments never stored as
+    /// blobs, and text and folder listings, are skipped.
+    pub fn attachment_paths(&self, entries: &[oc_config::Entry], messages: &[Message]) -> Option<Arc<crate::lower::AttachmentPaths>> {
+        let files = self.app.db.blob_files()?;
+        if !oc_config::flag::enabled(entries, "media_blob") {
+            return None;
+        }
+        let mut paths = crate::lower::AttachmentPaths::new();
+        for message in messages {
+            let Message::User { id, files: Some(attached), .. } = message else { continue };
+            for (index, file) in attached.iter().enumerate() {
+                if !matches!(file.source, oc_schema::types::AttachmentSource::Inline) || oc_storage::stored::kept_inline(&file.mime) {
+                    continue;
+                }
+                let Some(hash) = oc_storage::stored::stored_hash(id, index) else { continue };
+                let path = files.path(&hash);
+                if path.exists() {
+                    paths.insert((id.clone(), index), path.display().to_string());
+                }
+            }
+        }
+        Some(Arc::new(paths))
     }
 
     /// `opencode.tool.websearch`'s hook: `websearch.default()` fails with `WebSearch.Disabled`, or there are no
@@ -1361,7 +1393,13 @@ impl Engine {
             &loaded.initial,
         );
         let key = model.language_model.route.provider_metadata_key.clone().unwrap_or_else(|| model.language_model.provider.clone());
-        let mut messages = crate::lower::to_request_messages(&loaded.messages, &model_ref, Some(&key), model.credential_id.as_deref());
+        let mut messages = crate::lower::to_request_messages(
+            &loaded.messages,
+            &model_ref,
+            Some(&key),
+            model.credential_id.as_deref(),
+            loaded.attachment_paths.as_deref(),
+        );
         // The last step keeps its tools, so the provider's cached prefix holds; only the turn-ending tool runs
         // (2.6.4, #70023).
         if step_limit {
@@ -1673,6 +1711,15 @@ impl Engine {
                     continue;
                 }
                 let selected = self.prepare_context(session_id).await?;
+                // A summary prepared while the session was idle is swapped in before a cold prompt, which keeps new
+                // input (especially attachments) out of the checkpoint's text-only recent history (2.6.4).
+                if pending.is_some() && !continuing && self.idle_ready(session_id) {
+                    let loaded = self.load(selected.clone()).await?;
+                    if self.resume_idle(&loaded).await.map_err(DrainError::Failed)? {
+                        crate::media_limit::clear_session(session_id);
+                        continue;
+                    }
+                }
                 // Before the prompt this step delivers, so taking back an interrupted prompt still finds it
                 // unanswered. The first step is a fresh drain's, or a new turn's that no steer started.
                 let steered = pending.as_ref().is_some_and(|p| p.delivery == oc_schema::event::Delivery::Steer);
@@ -1959,10 +2006,12 @@ impl Engine {
             })
             .await;
             match outcome {
-                Ok(Outcome::Completed { needs_continuation }) => {
-                    // The session is about to go idle, which leaves the background summary time to finish.
+                Ok(Outcome::Completed { needs_continuation, cache }) => {
+                    // The session is about to go idle, which leaves the background summary time to finish. Only the
+                    // final response of a turn can arm idle compaction.
                     if !needs_continuation {
-                        self.precompute(&loaded, true).await.map_err(DrainError::Failed)?;
+                        let cache = cache.map(|c| crate::step::CacheWindow { started: self.idle.on_clock(c.started), ..c });
+                        self.precompute_with(&loaded, true, cache).await.map_err(DrainError::Failed)?;
                     }
                     return Ok(needs_continuation);
                 }

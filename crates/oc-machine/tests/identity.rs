@@ -45,3 +45,44 @@ fn the_home_key_is_made_once_kept_and_refused_when_others_can_read_it() {
     let error = Identity::new(dir.path()).public_key().unwrap_err().to_string();
     assert!(error.contains("expected a 32-byte key, found 5 bytes") && error.ends_with("so it is never replaced."), "{error}");
 }
+
+/// 2.6.4 `kv.test.ts` "treats invalid JSON as a miss without replacing a damaged machine key" (#70271): a KV home key
+/// is made only when the row is absent; a damaged one is refused and left as it was.
+#[test]
+fn a_kv_home_key_is_made_only_when_absent_and_a_damaged_one_is_kept() {
+    let db = oc_storage::Database::memory().unwrap();
+    db.with(|c| c.execute("INSERT INTO kv VALUES ('machine.home-key', '{', 0, 0)", [])).unwrap();
+    assert_eq!(db.kv_get(identity::KV_KEY).unwrap(), None);
+    let error = Identity::kv(db.clone()).public_key().unwrap_err().to_string();
+    assert!(error.contains("machine.home-key: stored home key is not a string"), "{error}");
+    let raw = |db: &oc_storage::Database| -> String {
+        db.with(|c| c.query_row("SELECT value FROM kv WHERE key = 'machine.home-key'", [], |r| r.get(0))).unwrap()
+    };
+    assert_eq!(raw(&db), "{");
+
+    // Not a string, not base64url, the wrong length, or not the exact round trip: refused, never replaced.
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let padded = format!("{}=", b64.encode([3u8; 32]));
+    for (value, reason) in [
+        (json!(7), "stored home key is not a string"),
+        (json!("not base64url!"), "expected a 32-byte base64url key"),
+        (json!(b64.encode([1u8; 31])), "expected a 32-byte base64url key"),
+        (json!(padded), "expected a 32-byte base64url key"),
+    ] {
+        db.kv_set(identity::KV_KEY, &value).unwrap();
+        let error = Identity::kv(db.clone()).public_key().unwrap_err().to_string();
+        assert!(error.contains(reason) && error.ends_with("so it is never replaced."), "{value}: {error}");
+        assert_eq!(db.kv_get(identity::KV_KEY).unwrap(), Some(value));
+    }
+
+    // An absent key is made once and kept.
+    db.kv_remove(identity::KV_KEY).unwrap();
+    let first = Identity::kv(db.clone()).public_key().unwrap();
+    let stored = db.kv_get(identity::KV_KEY).unwrap().unwrap();
+    assert_eq!(b64.decode(stored.as_str().unwrap()).unwrap().len(), 32);
+    assert_eq!(Identity::kv(db.clone()).public_key().unwrap(), first);
+    let seeded = oc_storage::Database::memory().unwrap();
+    seeded.kv_set(identity::KV_KEY, &json!(b64.encode([9u8; 32]))).unwrap();
+    assert_eq!(Identity::kv(seeded).public_key().unwrap(), identity::Key::from_seed(&[9u8; 32]).public);
+}

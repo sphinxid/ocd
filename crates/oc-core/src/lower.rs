@@ -97,7 +97,49 @@ fn media_label(f: &FileAttachment, label_all_inline: bool) -> Option<String> {
     None
 }
 
-fn attachment_content(f: &FileAttachment, label_all_inline: bool) -> Vec<ContentPart> {
+/// Where a pasted attachment's stored file is, by user message ID and file index (`AttachmentPaths`, 2.6.4); see
+/// [`crate::runner::Engine::attachment_paths`].
+pub type AttachmentPaths = HashMap<(String, usize), String>;
+
+/// `path.extname(name)` when it is a plain extension of 1 to 8 letters and digits, else the type's first extension.
+fn file_extension(f: &FileAttachment) -> Option<String> {
+    let from_name = f.name.as_deref().map(|name| {
+        let base = file_name(name);
+        match base.rfind('.') {
+            Some(at) if at > 0 => &base[at..],
+            _ => "",
+        }
+    });
+    if let Some(ext) = from_name.filter(|e| e.len() >= 2 && e.len() <= 9 && e[1..].bytes().all(|b| b.is_ascii_alphanumeric())) {
+        return Some(ext.to_string());
+    }
+    oc_tools::mime::extension(&f.mime).map(|ext| format!(".{ext}"))
+}
+
+/// `storedFile`: names the stored file, which is read-only and has no extension. Says nothing about the media being
+/// visible: a model without image or PDF input gets an error in its place. A copy of a read-only file is read-only
+/// too, hence the last step.
+fn stored_file(f: &FileAttachment, saved: &str, viewable: bool) -> ContentPart {
+    let mut label = vec![if viewable { "The attached file".to_string() } else { "File".to_string() }];
+    if let Some(name) = &f.name {
+        label.push(format!("\"{name}\""));
+    }
+    if let Some(mention) = f.mention.as_ref().map(|m| m.text.as_str()).filter(|t| !t.is_empty()) {
+        label.push(format!("({mention})"));
+    }
+    let copy_hint = match file_extension(f) {
+        Some(ext) => format!("copy it to a path ending in {ext}"),
+        None => "copy it".to_string(),
+    };
+    let mut lines = vec![format!("{} {} saved, read-only, at \"{saved}\" ({}).", label.join(" "), if viewable { "is also" } else { "is" }, f.mime)];
+    if !viewable {
+        lines.push("Read it with your file tools when you need its contents.".to_string());
+    }
+    lines.push(format!("To edit or move it, {copy_hint} and make the copy writable."));
+    ContentPart::text(lines.join(" "))
+}
+
+fn attachment_content(f: &FileAttachment, label_all_inline: bool, saved: Option<&str>) -> Vec<ContentPart> {
     if f.mime == "text/plain" {
         let mut lines = vec![format!("Attached file: {}", f.name.clone().or_else(|| uri_of(f).map(str::to_string)).unwrap_or_else(|| "inline attachment".into()))];
         if let Some(d) = &f.description {
@@ -121,7 +163,11 @@ fn attachment_content(f: &FileAttachment, label_all_inline: bool) -> Vec<Content
     }
     if is_media_attachment(f) {
         let mut out = Vec::new();
-        if let Some(label) = media_label(f, label_all_inline) {
+        if let Some(location) = location(f) {
+            out.push(ContentPart::text(format!("Attached file: {location}")));
+        } else if let Some(saved) = saved {
+            out.push(stored_file(f, saved, true));
+        } else if let Some(label) = media_label(f, label_all_inline) {
             out.push(ContentPart::text(label));
         }
         out.push(ContentPart::Media(MediaPart {
@@ -137,6 +183,10 @@ fn attachment_content(f: &FileAttachment, label_all_inline: bool) -> Vec<Content
         }));
         return out;
     }
+    // A type the model can't take as media is still a file its tools can open.
+    if let Some(saved) = saved {
+        return vec![stored_file(f, saved, false)];
+    }
     vec![]
 }
 
@@ -150,37 +200,44 @@ pub fn can_inline(f: &FileAttachment) -> bool {
     f.mime == "text/plain" || f.mime == "application/x-directory" || is_media_attachment(f)
 }
 
-/// `userContent`: a user message's parts, its skills' texts first, then its text, then its attachments.
-pub fn user_content(text: &str, files: &[FileAttachment], skills: &[oc_schema::types::SkillAttachment]) -> Vec<ContentPart> {
+/// `userContent`: a user message's parts, its skills' texts first, then its text, then its attachments; `saved`
+/// gives the stored file of an attachment (by index) while `media_blob` is on (2.6.4 `AttachmentPaths`).
+pub fn user_content(
+    text: &str,
+    files: &[FileAttachment],
+    skills: &[oc_schema::types::SkillAttachment],
+    saved: impl Fn(usize) -> Option<String>,
+) -> Vec<ContentPart> {
     let mut content: Vec<ContentPart> = skills.iter().filter_map(|s| s.text.as_ref().map(|t| ContentPart::text(t.clone()))).collect();
     if !text.is_empty() {
         content.push(ContentPart::text(text.to_string()));
     }
-    content.extend(user_attachment_content(files));
+    content.extend(user_attachment_content(files, saved));
     content
 }
 
-fn user_attachment_content(files: &[FileAttachment]) -> Vec<ContentPart> {
+fn user_attachment_content(files: &[FileAttachment], saved: impl Fn(usize) -> Option<String>) -> Vec<ContentPart> {
     let label_all_inline = files.iter().any(|f| {
         is_media_attachment(f) && matches!(f.source, AttachmentSource::Inline) && f.mention.as_ref().is_some_and(|m| m.text.starts_with('@'))
     });
-    let attachment_content = |f: &FileAttachment| attachment_content(f, label_all_inline);
+    let attachment_content = |(i, f): (usize, &FileAttachment)| attachment_content(f, label_all_inline, saved(i).as_deref());
     if files.iter().filter(|f| eligible(f)).count() < 2 {
-        return files.iter().flat_map(attachment_content).collect();
+        return files.iter().enumerate().flat_map(attachment_content).collect();
     }
     let mut seen: HashMap<String, HashSet<String>> = HashMap::new();
     files
         .iter()
-        .flat_map(|f| {
+        .enumerate()
+        .flat_map(|(i, f)| {
             if !eligible(f) {
-                return attachment_content(f);
+                return attachment_content((i, f));
             }
             let key = serde_json::to_string(&json!([f.mime, f.name, f.description, f.mention.as_ref().unwrap().text])).unwrap();
             let payloads = seen.entry(key).or_default();
             if !payloads.insert(f.data.clone()) {
                 return vec![];
             }
-            attachment_content(f)
+            attachment_content((i, f))
         })
         .collect()
 }
@@ -390,12 +447,20 @@ fn msg(id: &str, role: Role, text: String) -> Message {
 }
 
 pub fn to_llm_message(message: &SessionMessage, model: &ModelRef, key: &str) -> Vec<Message> {
-    to_llm_message_with(message, model, key, None)
+    to_llm_message_with(message, model, key, None, None)
 }
 
 /// [`to_llm_message`] for a request served by `credential`, the stored credential (2.6.4): provider state recorded
 /// under another one is not replayed.
-fn to_llm_message_with(message: &SessionMessage, model: &ModelRef, key: &str, credential: Option<&str>) -> Vec<Message> {
+///
+/// `paths` names the stored file of each pasted attachment (2.6.4).
+fn to_llm_message_with(
+    message: &SessionMessage,
+    model: &ModelRef,
+    key: &str,
+    credential: Option<&str>,
+    paths: Option<&AttachmentPaths>,
+) -> Vec<Message> {
     match message {
         SessionMessage::AgentSwitched { .. } | SessionMessage::Idle { .. } => vec![],
         SessionMessage::ModelSwitched { model: to, previous, .. } => {
@@ -413,7 +478,8 @@ fn to_llm_message_with(message: &SessionMessage, model: &ModelRef, key: &str, cr
             vec![msg(id, Role::User, format!("The working directory has been changed to {}.", location.directory))]
         }
         SessionMessage::User { id, text, files, skills, .. } => {
-            let content = user_content(text, files.as_deref().unwrap_or(&[]), skills.as_deref().unwrap_or(&[]));
+            let saved = |index: usize| paths.and_then(|p| p.get(&(id.clone(), index))).cloned();
+            let content = user_content(text, files.as_deref().unwrap_or(&[]), skills.as_deref().unwrap_or(&[]), saved);
             if content.is_empty() {
                 return vec![];
             }
@@ -566,12 +632,20 @@ pub fn to_llm_messages(messages: &[SessionMessage], model: &ModelRef, key: Optio
 /// the request is sent ([`strip_metadata`]).
 ///
 /// `credential` is the stored credential serving the request; see [`crate::history::same_credential`].
-pub fn to_request_messages(messages: &[SessionMessage], model: &ModelRef, key: Option<&str>, credential: Option<&str>) -> Vec<Message> {
+///
+/// `paths` names where pasted attachments are stored while `media_blob` is on (2.6.4).
+pub fn to_request_messages(
+    messages: &[SessionMessage],
+    model: &ModelRef,
+    key: Option<&str>,
+    credential: Option<&str>,
+    paths: Option<&AttachmentPaths>,
+) -> Vec<Message> {
     let key = key.unwrap_or(&model.provider_id).to_string();
     messages
         .iter()
         .flat_map(|m| {
-            let mut items = to_llm_message_with(m, model, &key, credential);
+            let mut items = to_llm_message_with(m, model, &key, credential, paths);
             if let Some(metadata) = m.metadata() {
                 for item in items.iter_mut().filter(|item| item.id.as_deref() == Some(m.id())) {
                     item.metadata = Some(metadata.clone().into_iter().collect());
@@ -669,7 +743,7 @@ mod credential_replay {
                 assistant["credentialID"] = json!(recorded);
             }
             let message: SessionMessage = serde_json::from_value(assistant).unwrap();
-            let lowered = to_request_messages(&[message], &model, None, current);
+            let lowered = to_request_messages(&[message], &model, None, current, None);
             serde_json::to_value(&lowered[0].content).unwrap()
         };
         let native = json!([{ "type": "reasoning", "text": "Visible thought", "providerMetadata": { "provider": { "signature": "sig" } } }]);

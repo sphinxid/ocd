@@ -157,6 +157,15 @@ impl PermissionContext for PermCtx {
     }
 }
 
+/// `RECLAIM_INTERVAL`: how often released blob files are removed.
+const RECLAIM_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.reclaim_blobs();
+    }
+}
+
 impl App {
     /// The machines service: known names read from the `machine` table on first use, and the home key under the
     /// state directory, made only when a link or an invite first needs it.
@@ -172,6 +181,11 @@ impl App {
     pub fn new(global: Global, db: Database, version: impl Into<String>) -> Arc<App> {
         let version = version.into();
         let bus = Bus::new(db.clone());
+        crate::project::register_scratch_root(&global.data);
+        // The blob store keeps its files in the app's data folder whatever database it uses (2.6.4: session media).
+        if db.blob_files().is_none_or(|files| files.dir() != global.data.join(oc_storage::blob_files::DIRECTORY)) {
+            db.set_blob_dir(&global.data);
+        }
         let agents = Arc::new(RwLock::new(Agents::builtin(&global.home)));
         let global = Arc::new(global);
         let plugins = crate::plugins::Plugins::new(global.clone(), db.clone(), bus.clone(), &version);
@@ -213,7 +227,7 @@ impl App {
             updates.publish("experimental.job.updated", serde_json::json!({ "info": listed.to_value() }), location);
         }));
         let search_build = crate::session_search::build::SearchBuild::new(db.clone());
-        Arc::new(App {
+        let app = Arc::new(App {
             search_build,
             home_memory: Default::default(),
             plugins,
@@ -236,7 +250,33 @@ impl App {
             mcp_pool: oc_mcp::McpPool::new(),
             server_handoff: Arc::default(),
             machines: OnceLock::new(),
-        })
+        });
+        app.reclaim_blobs_every(RECLAIM_INTERVAL);
+        app
+    }
+
+    /// The blob store's `reclaim` loop (2.6.4): files of session media whose last row went are removed every few
+    /// seconds, and once more when the app goes away.
+    fn reclaim_blobs_every(self: &Arc<Self>, interval: std::time::Duration) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        if self.db.blob_files().is_none() {
+            return;
+        }
+        let app = Arc::downgrade(self);
+        runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                let Some(app) = app.upgrade() else { return };
+                app.reclaim_blobs();
+            }
+        });
+    }
+
+    /// Removes the files of released session media no `blob_v2` row names anymore.
+    pub fn reclaim_blobs(&self) {
+        if let Some(files) = self.db.blob_files() {
+            files.reclaim(&self.db);
+        }
     }
 
     pub fn coordinator(&self) -> &Coordinator {

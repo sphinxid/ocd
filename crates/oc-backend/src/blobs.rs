@@ -64,9 +64,13 @@ impl Engine {
         info(&self.blobs().update(id, body.name, metadata).map_err(missing)?)
     }
 
-    /// `remove`: the file goes with the last row that names its hash.
+    /// `remove`: the file goes with the last row that names its hash. A blob a session still references answers
+    /// `409 ConflictError` naming it (2.6.4).
     pub async fn blob_remove(&self, id: &str) -> Result<(), ApiError> {
-        self.blobs().remove(id).map_err(missing)
+        self.blobs().remove(id).map_err(|error| match error {
+            oc_core::blob::RemoveError::NotFound(error) => missing(error),
+            oc_core::blob::RemoveError::InUse { id } => ApiError::conflict(format!("Blob {id} is still referenced by a session"), Some(id)),
+        })
     }
 
     /// `content`: the file and what the response needs to serve it (validators, ranges).

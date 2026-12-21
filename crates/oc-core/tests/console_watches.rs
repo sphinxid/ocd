@@ -261,6 +261,8 @@ struct TestHost {
     now: AtomicI64,
     wakes: Mutex<Vec<Synthetic>>,
     replays: Mutex<Vec<Synthetic>>,
+    /// Wakes left to die, as a locked database would make them.
+    dying: AtomicUsize,
     deleted: Mutex<Vec<mpsc::UnboundedSender<String>>>,
 }
 
@@ -304,6 +306,9 @@ impl Host for TestHost {
 
     /// Admitted, but never resumed: the test has no model to run.
     async fn synthetic(&self, input: Synthetic) -> Result<(), SyntheticError> {
+        if self.dying.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            panic!("database is locked");
+        }
         if self.wakes.lock().iter().any(|w| w.id == input.id) {
             self.replays.lock().push(input);
             return Err(SyntheticError::Conflict);
@@ -679,6 +684,11 @@ async fn reconnects_at_once_when_console_ends_the_sockets_lease_and_replays_what
     let _watching = start(&console, &host);
     let session = host.session("ses_lease");
     wait_until("the socket opens", || console.opens() == 1).await;
+    // A wake that dies leaves its event for the next connection, and later events still wake (2.6.4, #69572).
+    host.dying.store(1, Ordering::SeqCst);
+    console.push(vec![watch_event(&session, "evt_died", json!({"body": ""}))]);
+    deliver(&console, watch_event(&session, "evt_after", json!({"body": ""}))).await;
+    assert!(console.state.lock().inbox.iter().any(|(id, _)| id == "evt_died"));
     // Arrives while the lease ends; the next connection's snapshot carries it, in two frames (more than a page).
     {
         let mut state = console.state.lock();
@@ -690,10 +700,11 @@ async fn reconnects_at_once_when_console_ends_the_sockets_lease_and_replays_what
     console_watches::set_backoff(&console_of(&console).key, Duration::from_secs(3600));
     console.close_sockets(console_watches::LEASE_CLOSE_CODE);
     wait_until("the reconnect", || console.opens() == 2).await;
-    wait_until("all are acknowledged", || console.acked().len() == PAGE + 1).await;
+    wait_until("all are acknowledged", || console.acked().len() == PAGE + 3).await;
     assert_eq!(console.opens(), 2);
-    assert_eq!(console.state.lock().acks.iter().map(Vec::len).collect::<Vec<_>>(), [PAGE, 1]);
-    assert_eq!(host.wakes().iter().map(|w| w.session_id.clone()).collect::<Vec<_>>(), [session.clone(), session]);
+    assert_eq!(console.state.lock().acks.iter().map(Vec::len).collect::<Vec<_>>(), [1, PAGE, 2]);
+    assert!(console.state.lock().acks[1].contains(&"evt_died".to_string()));
+    assert_eq!(host.wakes().iter().map(|w| w.session_id.clone()).collect::<Vec<_>>(), [session.clone(), session.clone(), session]);
 }
 
 #[tokio::test]

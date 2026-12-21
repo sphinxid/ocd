@@ -84,3 +84,86 @@ async fn scratch_locations_are_forbidden_while_no_project_is_off() {
     let r = h.req_in(Some(&on), "POST", "/api/experimental/location/scratch", None).await;
     assert_ne!(r.status.as_u16(), 403);
 }
+
+/// 2.6.4 `server/test/scratch.test.ts` "projectless sessions have independent roots and can move to a listed project"
+/// (S20): each scratch location is a new `<data>/scratch/<uuid>` folder with its own hidden `scratch-<uuid>` project;
+/// a session made there can move to a real folder, whose project is listed.
+#[tokio::test]
+async fn projectless_sessions_have_independent_roots_and_can_move_to_a_listed_project() {
+    let h = harness();
+    let on = sub(&h, "on", json!({ "no_project": true }));
+    let target = h.cwd.parent().unwrap().join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let create = || async {
+        let r = h.req_in(Some(&on), "POST", "/api/experimental/location/scratch", None).await;
+        assert_eq!(r.status.as_u16(), 200, "{:?}", String::from_utf8_lossy(&r.body));
+        let location = r.json();
+        let directory = std::path::PathBuf::from(location["directory"].as_str().unwrap());
+        assert_eq!(directory.parent().unwrap(), h.cwd.parent().unwrap().join("data").join("scratch"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&directory).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        let session = h.post("/api/session", json!({ "location": location })).await.json()["data"].clone();
+        assert_eq!(session["location"], location);
+        assert!(session["projectID"].as_str().unwrap().starts_with("scratch-"), "{session}");
+        session
+    };
+    let first = create().await;
+    let second = create().await;
+    assert_ne!(first["location"]["directory"], second["location"]["directory"]);
+    assert_ne!(first["projectID"], second["projectID"]);
+    let ids = |r: Res| r.json().as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let listed = ids(h.get("/api/project?archived=true").await);
+    assert!(!listed.iter().any(|id| id.starts_with("scratch-")), "{listed:?}");
+    // Not a user-managed project: updating one is not found, as an unknown project is.
+    let pid = first["projectID"].as_str().unwrap();
+    let r = h.req("PATCH", &format!("/api/project/{pid}"), Some(json!({ "name": "x" }))).await;
+    assert_eq!(r.status.as_u16(), 404);
+
+    let id = first["id"].as_str().unwrap();
+    let r = h.post(&format!("/api/session/{id}/move"), json!({ "directory": target.display().to_string() })).await;
+    assert_eq!(r.status.as_u16(), 204, "{:?}", String::from_utf8_lossy(&r.body));
+    let mut moved = Value::Null;
+    for _ in 0..250 {
+        moved = h.get(&format!("/api/session/{id}")).await.json()["data"].clone();
+        if moved["location"]["directory"] == json!(target.display().to_string()) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(moved["location"]["directory"], json!(target.display().to_string()));
+    assert!(!moved["projectID"].as_str().unwrap().starts_with("scratch-"), "{moved}");
+    let sid = second["id"].as_str().unwrap();
+    assert_eq!(h.get(&format!("/api/session/{sid}")).await.json()["data"]["location"], second["location"]);
+    let projects = h.get("/api/project").await.json();
+    assert!(projects.as_array().unwrap().iter().any(|p| p["canonical"] == json!(target.display().to_string())), "{projects}");
+}
+
+/// A scratch folder keeps resolving to its own project with `no_project` off, so sessions made while it was on still
+/// work (2.6.4 `Project.resolve`); one that isn't a UUID v4 folder right under `<data>/scratch` is an ordinary folder.
+#[tokio::test]
+async fn scratch_folders_resolve_to_their_own_project_whatever_the_flag() {
+    let h = harness();
+    let data = h.cwd.parent().unwrap().join("data");
+    let directory = oc_core::project::scratch(&data).unwrap();
+    let name = directory.file_name().unwrap().to_str().unwrap().to_string();
+    let resolved = oc_core::project::resolve(&directory).await;
+    assert_eq!(resolved.id, format!("scratch-{name}"));
+    let session = h.post("/api/session", json!({ "location": { "directory": directory.display().to_string() } })).await.json();
+    assert_eq!(session["data"]["projectID"], json!(format!("scratch-{name}")));
+    let row: (String, Option<String>) = h
+        .app
+        .db
+        .with(|c| c.query_row("SELECT worktree, vcs FROM project WHERE id = ?", [format!("scratch-{name}")], |r| Ok((r.get(0)?, r.get(1)?))))
+        .unwrap();
+    assert_eq!(row, (directory.display().to_string(), None));
+    for other in [data.join("scratch").join("not-a-uuid"), data.join("scratch").join("1b4e28ba-2fa1-11d2-883f-0016d3cca427")] {
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(!oc_core::project::resolve(&other).await.id.starts_with("scratch-"));
+    }
+    let nested = directory.join("inner");
+    std::fs::create_dir_all(&nested).unwrap();
+    assert!(!oc_core::project::resolve(&nested).await.id.starts_with("scratch-"));
+}
