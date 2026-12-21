@@ -198,6 +198,7 @@ impl App {
             Some((id, expanded)) if plan.filler && plan.last.as_deref() == Some(id.as_str()) => {
                 let v = self.view(sid);
                 v.nav_slack = 0;
+                v.nav_message = false;
                 v.scroll_from_bottom = 0;
                 self.dirty = true;
                 self.redraw = true;

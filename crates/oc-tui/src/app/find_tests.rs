@@ -307,3 +307,32 @@ fn a_short_transcript_gets_navigation_slack() {
     a.on_key(Stroke::key("escape"));
     assert!(text(&frame(&mut a)).contains("Jump to latest ↓"));
 }
+
+/// `alignMessage` sets `navigationMessage`, which `isAwayFromBottom` counts on its own: a match at the very bottom of a
+/// long transcript needs no scroll and no slack, yet "Jump to latest" shows (as the 2.6.4 binary does in a pty), also
+/// after Find closes and after the wheel; a scroll key (`moveTranscript`) or the jump itself ends it.
+#[test]
+fn a_match_at_the_very_bottom_shows_jump_to_latest() {
+    let mut a = fixture(true);
+    let screen = text(&frame(&mut a));
+    assert!(screen.contains("Last needle here") && !screen.contains("Jump to latest"), "{screen}");
+    a.run_command("session.find", None);
+    typ(&mut a, "last needle");
+    let screen = text(&frame(&mut a));
+    assert!(screen.contains("Find · 1 of 1") && screen.contains("Jump to latest ↓"), "{screen}");
+    let view = a.views.get(SID).unwrap();
+    assert_eq!((view.scroll_from_bottom, view.nav_slack), (0, 0), "the match was already in view at the bottom");
+    a.on_key(Stroke::key("escape"));
+    assert!(text(&frame(&mut a)).contains("Jump to latest ↓"));
+    a.wheel_scroll(false);
+    assert!(text(&frame(&mut a)).contains("Jump to latest ↓"), "the wheel at the bottom leaves it");
+    a.scroll(false, 1);
+    assert!(!text(&frame(&mut a)).contains("Jump to latest"), "a scroll key ends it");
+    // Again, ended by the jump.
+    a.run_command("session.find", None);
+    typ(&mut a, "last needle");
+    assert!(text(&frame(&mut a)).contains("Jump to latest ↓"));
+    a.on_key(Stroke::key("escape"));
+    a.on_click(Click::JumpBottom);
+    assert!(!text(&frame(&mut a)).contains("Jump to latest"), "the jump ends it");
+}

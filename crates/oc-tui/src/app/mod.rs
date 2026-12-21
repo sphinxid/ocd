@@ -181,6 +181,9 @@ pub struct SessionView {
     pub loaded: bool,
     /// Invisible lines appended so a jump target can reach the viewport top.
     pub nav_slack: usize,
+    /// A Find or message jump placed the view (`navigationMessage`): the reader counts as away from the latest, so
+    /// "Jump to latest" shows even when the target sits at the very bottom, until a scroll or a jump to the bottom.
+    pub nav_message: bool,
     /// The `compaction_fold` experiment: the compactions folded as last drawn, where the viewport's top line was
     /// then, and a fold the reader asked for (message ID, open) not drawn yet.
     pub folded: Option<Vec<String>>,

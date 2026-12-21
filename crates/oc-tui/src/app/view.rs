@@ -835,8 +835,9 @@ impl App {
         let dock_h = (dock.len() + prompt_h).min(max_dock) as u16;
         // Status strip: the busy rows (ocd addition) between blank rows, so they never touch the transcript or the
         // prompt box, or (idle) one row for "Jump to latest".
-        // Navigation slack below a short transcript also counts as away (`isAwayFromBottom`).
-        let away = self.views.get(sid).is_some_and(|v| v.scroll_from_bottom > 0 || v.nav_slack > 0);
+        // Navigation slack below a short transcript, and a Find or message jump's target even at the very bottom, also
+        // count as away (`isAwayFromBottom`).
+        let away = self.views.get(sid).is_some_and(|v| v.scroll_from_bottom > 0 || v.nav_slack > 0 || v.nav_message);
         let jump = "Jump to latest ↓";
         let busy_w = if away { width.saturating_sub(sw(jump) + 1) } else { width };
         let busy = self.busy_lines(t, busy_w, self.highlight(t));

@@ -202,10 +202,11 @@ fn a_summary_opens_and_closes_in_place_and_the_last_one_opens_from_its_start() {
         assert_eq!(row_of(&lines, &format!("{sign} Compaction")), Some(row), "{}", screen(&lines));
         assert_eq!(screen(&lines).contains("Jump to latest"), sign == "−", "{}", screen(&lines));
     }
-    // Find ends at a match without moving a reader at the bottom.
+    // Find ends at a match without moving a reader at the bottom, though the jump counts as away (2.6.4 shows "Jump to
+    // latest" there too) until the toggle below ends it.
     find(&mut a, "b1");
     close_find(&mut a, "b1");
-    assert!(!screen(&frame(&mut a)).contains("Jump to latest"));
+    assert!(screen(&frame(&mut a)).contains("Jump to latest"));
     let toggle = a.commands().into_iter().find(|c| c.id == "session.compaction.toggle").expect("the toggle is offered");
     assert_eq!(toggle.title, "Toggle compaction summary");
     assert!(a.run_command("session.compaction.toggle", None));

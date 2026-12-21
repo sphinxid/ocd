@@ -193,6 +193,7 @@ impl App {
         let slack = (top + h).saturating_sub(lines);
         let v = self.view(sid);
         v.nav_slack = slack;
+        v.nav_message = true;
         v.scroll_from_bottom = (lines + slack - h) - top;
         self.dirty = true;
         self.redraw = true;

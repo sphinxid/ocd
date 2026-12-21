@@ -597,6 +597,7 @@ impl App {
         let max = self.transcript_lines.saturating_sub(self.transcript_rect.height as usize + slack);
         let v = self.view(&sid);
         v.nav_slack = 0;
+        v.nav_message = false;
         if up {
             v.scroll_from_bottom = (v.scroll_from_bottom.saturating_add(amount)).min(max);
         } else {
@@ -617,9 +618,13 @@ impl App {
         let slack = self.views.get(&sid).map(|v| v.nav_slack).unwrap_or(0);
         let max = self.transcript_lines.saturating_sub(self.transcript_rect.height as usize + slack);
         let position = self.views.get(&sid).map(|v| v.scroll_from_bottom).unwrap_or(0);
+        // The wheel leaves a Find or message jump's place standing (only `firstJump` ends there), so "Jump to latest"
+        // stays even back at the bottom.
+        let jumped = self.views.get(&sid).is_some_and(|v| v.nav_message);
         if (up && position >= max) || (!up && position == 0) {
             // At the edge: nothing to scroll (the top still asks for older messages).
             self.scroll(up, 0);
+            self.view(&sid).nav_message = jumped;
             return;
         }
         let sign = if up { 1.0 } else { -1.0 };
@@ -631,6 +636,7 @@ impl App {
         remainder += sign * speed;
         let step = remainder.trunc();
         self.scroll(up, step.abs() as usize);
+        self.view(&sid).nav_message = jumped;
         let moved = self.views.get(&sid).map(|v| v.scroll_from_bottom.abs_diff(position)).unwrap_or(0);
         // An edge clamp keeps no remainder toward the edge it hit.
         self.wheel.remainder = if moved as f64 == step.abs() { remainder - step } else { 0.0 };
@@ -647,6 +653,7 @@ impl App {
         let total = lines + slack;
         let v = self.view(&sid);
         v.nav_slack = slack;
+        v.nav_message = true;
         v.scroll_from_bottom = total.saturating_sub(h).saturating_sub(top);
         self.dirty = true;
     }
@@ -666,6 +673,7 @@ impl App {
         let slack = h.saturating_sub(d);
         let v = self.view(&sid);
         v.nav_slack = slack;
+        v.nav_message = true;
         v.scroll_from_bottom = d + slack - h;
         self.dirty = true;
     }
@@ -696,6 +704,7 @@ impl App {
                 Some(None) => {
                     let v = self.view(&sid);
                     v.nav_slack = 0;
+                    v.nav_message = false;
                     v.scroll_from_bottom = 0;
                     return false;
                 }
@@ -720,6 +729,7 @@ impl App {
                     if let Some(sid) = self.session_id().map(|s| s.to_string()) {
                         let v = self.view(&sid);
                         v.nav_slack = 0;
+                        v.nav_message = false;
                         v.scroll_from_bottom = 0;
                     }
                 }
@@ -1325,6 +1335,7 @@ impl App {
             let v = self.view(&s);
             v.scroll_from_bottom = 0;
             v.nav_slack = 0;
+            v.nav_message = false;
         }
         let variant = self.current_variant();
         let model_ref = model.map(|mut m| {
@@ -2734,6 +2745,7 @@ impl App {
                 let v = self.view(&sid);
                 v.scroll_from_bottom = 0;
                 v.nav_slack = 0;
+                v.nav_message = false;
             }
             Click::QueuedDialog => {
                 self.run_command("session.queued_prompts", None);
