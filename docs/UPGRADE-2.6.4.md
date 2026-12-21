@@ -1081,3 +1081,20 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   version; before the failed-turn fix the quota scenarios differed in the CLI's wire after the failed turn.   - **Left
   for later:** Persistent-mode reminders and their instruction sync     (`OpenAIPersistentRemindersPlugin`,
   `openai.persistent-mode`, S3's leftover) did not fit and stay open.
+- **S19** (done): 2.6.4's `subagent_join` in Code Mode (#71470; off unless `subagent_join` is on, with
+  `codemode_agents`). An `agent()` wait joins the work its child owns before reading anything: background jobs other
+  than persistent shells (each awaited until acknowledged), notices pending in its subtree (a descendant its notice
+  doesn't wake is resumed; one stopping, closed, reverted or that can't be resumed is skipped, without spinning) and
+  active descendants, with no round cap. The answer is the final text of every turn since the attempt's task (a retry
+  reads only its own attempt; a structured child is checked only after the join, and its reminder turn is joined too);
+  a failed turn rejects at once, also one a background notice woke, and an interrupted child fails only its call ("The
+  agent was interrupted (session X)"). A worker's `ask()` joins the same way and answers with every turn since the ask
+  (read by sequence; shell and Code Mode notices with `resume: false` are taken as the worker's next turn); its
+  `stop()` stops everything the worker owns, persistent shells included. The child's task drops the line telling it to
+  wait for its background work. After a restart, a full Code Mode script resumed in a `subagent_join` session starts
+  once held subagents are taken back, so its first live call sees their jobs; its call is still settled first. New
+  `Coordinator::join` waits on a running execution without starting one. Ported: `codemode-agents-e2e`'s join cases
+  (one test covering both flags, its 105-round case running beside the rest), and `subagent-join-restart`'s "registers
+  its job before the resumed script waits" in ocd's terms. Not applicable: upstream adopting a kept `agent()` child's
+  subagents across a restart (`durable-tool-restart`), since ocd saves no script while an `agent()` call runs. Side by
+  side: `cmjoin264`, 3 of 3 identical. Nothing left for later batches (the `wait` tool's subagent wording was S24's).
