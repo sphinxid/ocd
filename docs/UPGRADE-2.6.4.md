@@ -790,3 +790,48 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   announcement test, the TUI frame-cost perf test and the two ACP child-follow tests pass, and   `e2e`'s
   `run_stopped_by_a_signal_cancels_and_exits_at_once` (the background-shell case, untouched here) failed   again at a
   load of 94.   After rebasing onto S15: the core image and video generation tests pass (8 of 8).
+- **S20** (done): core opt-ins, each off unless its flag is on, as in a release build. `media_blob` on the blob store
+  (#67909): session media are now staged as read-only files `<data>/blobs/<sha256>` (the same folder and `publish`
+  rule as the blob catalog: a file already there is kept, a new one is made read-only before it is renamed into place)
+  and linked per session through a `blob_v2` row of the session's own (`blobFor`: reuse a row a message of the session
+  already links, never a row no ref links, such as a generated video with the same bytes; no row when the file is
+  gone) and `blob_ref_v2`; reads take bytes from the files (a 64 MiB base64 LRU) and fall back to the legacy `blob`
+  table, which is still linked, forked and released for media stored before 2.6.4; release deletes the refs, then the
+  unreferenced `blob_v2` rows, and hands the hashes to the store, which removes each file in its own transaction once
+  no row names it (every 5 s and when the app goes away); text and folder listings stay inline (`keptInline`); imports
+  stage their bytes before the transaction; context usage reads `loadMeta(referencedOnly: false)`; a database with no
+  blob folder keeps media inline (`supported`), and the app gives its database the data folder's. The request names
+  each pasted attachment's stored file (`noteStored` while hydrating, `attachmentPaths` on `Loaded`, used by the
+  runner and compaction; S15's `userContent` takes them too, one-shot answers pass none): "The attached file "name"
+  (mention) is also saved, read-only, at "<path>" (<mime>). To edit or move it, copy it to a path ending in .ext and
+  make the copy writable." for viewable media and "File … is saved, read-only, at … Read it with your file tools when
+  you need its contents. …" otherwise. `DELETE /api/experimental/blob/{id}` on a blob a session still references
+  answers `409 ConflictError` ("Blob <id> is still referenced by a session", `resource` the ID). `no_project`
+  (#71430): `experimental.location.scratch` answers 403 unless the request's location turns `no_project` on, then
+  makes `<data>/scratch/<uuid v4>` (0700, realpath) or answers `503` with `service: "location"`; a folder right under
+  the scratch root named by a UUID v4 resolves to `scratch-<uuid>` whatever the flag and is only upserted (no
+  activation, never listed, updated (404) or swept); scratch roots are registered per app data folder.
+  `idle_compaction` (#71266 #71282 #71375; with S5's `cacheTTL` and S3's anchor and window): AI SDK and local agent
+  CLI usage keep the provider's raw usage (`cache_creation`, `cache_write_tokens_details`) so a step reports the cache
+  lifetime it wrote (1h, 5m, 30m, 12h); after a final step a root session whose last response measured ≥200k input
+  tokens on the session's model, with automatic and background compaction on, non-native compaction, the flag on and
+  nothing outstanding (descendants included), arms a per-session timer for 90% of the lifetime (reported, else the
+  model's `cache.ttl`, else an hour from now; under 30 minutes none); the timer reloads the session and summarizes in
+  the background keeping recent context, and the first prompt after expiry swaps the summary in before it is promoted
+  (`resume`: never waits, the held summary must have succeeded and still match the latest response); activity,
+  `compact` and a closed location cancel the timer. `console_watches` (#69572 #72000): a wake that dies is not
+  acknowledged and stays for the next delivery, a stream or poll that dies is logged and retried with backoff, and the
+  watch tool descriptions say a repeated `watch` leaves `unattended` unchanged unless set. `machines` home key check
+  (#70271): `KV.get` with `onInvalid` (`kv_get_or_invalid`), and `Identity::kv` loads `machine.home-key` from the KV
+  store: an absent key is made and stored base64url, a damaged, non-string, padded or wrong-length one fails instead
+  of being replaced; ocd itself keeps the file key; machines stay on protocol 3 and nothing here enables `machines`.
+  Tests: oc-storage `stored` (blob_v2 rows and read-only files, reclaim only once no row names the bytes, a video row
+  never taken over, text inline, noteStored, legacy fork/delete) and `part_rows` updated; oc-core `idle_compaction`
+  (new: 11 compaction cases and the runner's four provider scenarios, with a movable compaction clock),
+  `media_attachments` (stored-file lines), `console_watches` (a dying wake), `blob` unit (409 in use),
+  `usage`/aisdk/local agent CLI cache lifetimes; oc-backend `v2_6_4` (scratch folders, scratch projects),
+  `artifacts_media` (text inline); oc-machine `identity` (KV key). Side by side: new `optin264` group, 3 of 3
+  IDENTICAL against 2.6.4; the old `media` group (2.2.7's `blob` table) now differs by design. Left: pre-staging a
+  prompt attachment before the prompt's transaction (`SessionBlob.stage` in `materializeAttachment`; the transaction
+  writes the file itself, so only lock time differs) is not ported; `session_asset` (S21) builds on these blob files
+  and scratch folders.
