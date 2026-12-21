@@ -1098,3 +1098,33 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   its job before the resumed script waits" in ocd's terms. Not applicable: upstream adopting a kept `agent()` child's
   subagents across a restart (`durable-tool-restart`), since ocd saves no script while an `agent()` call runs. Side by
   side: `cmjoin264`, 3 of 3 identical. Nothing left for later batches (the `wait` tool's subagent wording was S24's).
+- **S25** (done): the opt-in gateways and `identity_status`, each off unless its flag is on, as in a release. Portkey
+  (#69096, #70161, #71237): `opencode.provider.portkey` after poe, "Portkey" in `/connect` by an API key (an optional
+  self-hosted gateway URL in its form unless config or `PORTKEY_BASE_URL` names one) or `PORTKEY_API_KEY`; with a key,
+  a gateway of its own or an authorization header among the provider's headers it lists the Model Catalog at
+  `<gateway>/v1/models` (Portkey Cloud by default, paged by `offset` until `total`, 50 pages at most) with the key as
+  a bearer token and in `x-portkey-api-key`, leaves out embedding, image, audio and video models, and fills the rest
+  from the models.dev entry they route to (the maker's own first, `CATALOG_ALIASES`), named "<model> (@<slug>)"; a
+  Claude model takes Anthropic cache breakpoints and no effort variants, others models.dev's efforts. Its request hook
+  copies the bearer token into `x-portkey-api-key` unless a header sets it. Bifrost (#70178, #71229):
+  `opencode.provider.bifrost` after azure, "Bifrost" in `/connect` by a virtual key with the gateway URL (required
+  unless config or `BIFROST_BASE_URL` names it) or `BIFROST_API_KEY`; with a URL it lists `<gateway>/v1/models` (paged
+  by `next_page_token`, 20 pages at most) with the key in `x-bf-vk` (a keyless gateway works too), fills
+  capabilities from models.dev by provider (`gemini` as `google`, `bedrock` as `amazon-bedrock` and the like) then
+  maker, and applies Bifrost's limits (input included) and per-token prices over models.dev's; configured models stay
+  on Bifrost's package before discovery and after a refused key, so their requests show why. Its request hook moves
+  a saved, environment or configured key from `Authorization` to `x-bf-vk` and leaves other bearer tokens (an
+  identity's) alone; its response hook rewrites Bifrost's own 401/403 refusals ("Bifrost requires a virtual key.
+  ...", "Bifrost refused the request: ... Check the virtual key in /connect, ...", "Bifrost denied the request:
+  ..."). Both run on the gateway refresher (`provider_refresh.rs`) like Kong: identity headers as chat sends them, a
+  sign-out dropping the discovered models, a refused key marking the connection `needs_auth` ("Portkey rejected the
+  API key (HTTP n): ...", "Bifrost rejected the virtual key (HTTP n): ..."), the list kept while the gateway is down,
+  rediscovery when the key, headers or URL change; `gateway::register_integration` now registers Kong, Portkey and
+  Bifrost alike. `identity_status` (#71027): a provider that signs in through an OpenID Connect identity nobody has
+  signed in to reports `experimental.status` `needs_auth` "Sign in with <name>" on its integration (none for a
+  command identity, none with the flag off), and the TUI's `/connect` already shows it as "Sign in required →"
+  (S17's fallback). Built-ins: 116, `POST_START` 94. Tests: `tests/portkey.rs` (20) and `tests/bifrost.rs` (21) are
+  new, with unit tests in both gateways' catalog and core halves; `tests/identity.rs` gains 2 cases and replaces one
+  with 2.6.4's; the TUI gains one. Side by side, the new `gatewayopt264` group is 3 of 3 identical, and
+  `plugin_inventory` now lists both plugins where 2.6.4 does. Not ported: nothing of the   three; upstream's Portkey
+  Cloud default is never contacted by the tests (a 127.0.0.1 stand-in throughout).
