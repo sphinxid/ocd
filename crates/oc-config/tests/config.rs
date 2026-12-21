@@ -1020,17 +1020,18 @@ fn a_nested_git_worktree_plugin_shadows_the_canonical_copy() {
         Entry::Directory { path: worktree.join(".opencode") },
         Entry::Directory { path: sub.join(".opencode") },
     ];
+    // By component, so the expected paths written with `/` match Windows' `\` (a target's own separators too).
+    let at = |p: PathBuf| p.components().collect::<PathBuf>().to_string_lossy().to_string();
     let targets = |worktree: Option<sources::GitWorktree>| -> Vec<String> {
         sources::plugin_operations_in(&entries, &sub, worktree)
             .unwrap()
             .into_iter()
             .map(|op| match op {
-                sources::PluginOperation::Add { target, .. } => target,
-                sources::PluginOperation::Remove { target } => format!("-{target}"),
+                sources::PluginOperation::Add { target, .. } => at(PathBuf::from(target)),
+                sources::PluginOperation::Remove { target } => format!("-{}", at(PathBuf::from(target))),
             })
             .collect()
     };
-    let at = |p: PathBuf| p.to_string_lossy().to_string();
     let all = targets(None);
     assert!(all.contains(&at(repo.join(".opencode/plugin/demo.ts"))));
     let nested = targets(Some(sources::GitWorktree { canonical: &repo, directory: &worktree }));
