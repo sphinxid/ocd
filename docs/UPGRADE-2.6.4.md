@@ -835,3 +835,30 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   prompt attachment before the prompt's transaction (`SessionBlob.stage` in `materializeAttachment`; the transaction
   writes the file itself, so only lock time differs) is not ported; `session_asset` (S21) builds on these blob files
   and scratch folders.
+- **S17** (done): sign-in, Go and CLI. Core: OpenCode Console's free-limit refusal naming the workspace's Go is
+  `provider.go-active` ("OpenCode Go is active. Switch to an OpenCode Go model to keep going.") and never retried,
+  whatever its retry hints say (#69823); `GoRefusal` decodes 2.6.4's full metadata (`resumesAt`, `limitName`,
+  `product`, `source`, and `action`/`secondary` kept only as HTTPS links to opencode.ai or a subdomain, without
+  credentials) and is shared by core and the TUI (`oc_util::go_refusal`); the local agent CLI's sign-in method is
+  labelled "Claude Agent" (#70136). TUI: Go refusals, usage limits and empty balances say what happened, when Go
+  comes back and link Console's steps ("Renew Go:", "Pay for next month:", "Turn on Use balance:", "Upgrade to Go
+  Plus:", "Add balance:"), or name who can take them; a 402 counts as Go's only from a Console provider; a Go-active
+  refusal points at the model picker (#68523, #69619, #69629, #70456, #69828); the free-tier notice and the Go offer
+  lose the reset time (#70967); the Go offer picks the first Go model the default regions allow (#70524); `/connect`
+  lists the local agent CLI's sign-in (ahead of the API key) and account under Anthropic, each member's active
+  account marked and searchable by its name (#70136); OAuth dialogs show the attempt's notice, keep the link to two
+  rows and rise to fit (#69536, #69539, #70034); a status check that finds no integration yet asks again until the
+  attempt expires, a failed check leaves the attempt to be cancelled on close, and an attempt that starts after its
+  dialog closed is cancelled (#70997); "Connected X as <label>" names a new account (#69657); a missing model whose
+  provider uses an identity still sends (#69657); the model picker after a sign-in waits up to 10 s with "Loading
+  models…", refreshes as models and providers arrive, and drops the integration filter when it still has no provider
+  (#70165, #71258); the TUI keeps the last good `cli.json` when a save is caught half written. CLI: `auth login`
+  prints the sign-in notice (#69536); `auth logout` waits for the global location's plugins (#70935); `plugin add`
+  replaces another version of the same registry package in place, options and comments kept (#70872), and warns
+  about a legacy CommonJS `./gui-experimental` bundle (#70591); the CLI config keeps its last good copy and an update
+  over an invalid file fails with "Invalid CLI config" (#70336); `service stop` waits out the 10 s shutdown and 1.5 s
+  log flush (#69720); a service killed by an illegal instruction gets the old-CPU hint (#70027); `serve` names the
+  port's owner on Windows (`netstat`, `tasklist`) and a port in a Windows-reserved range (#72318); `run` wakes only
+  for its tracked sessions (#71402); `stats` was already done by S4. Side by side: new `cli264` group (Go-active,
+  extended Go-access and empty-balance errors). Not ported: the dialog's tight mode when even a raised dialog
+  doesn't fit, and the spinner beside "Loading models…" (static text).
