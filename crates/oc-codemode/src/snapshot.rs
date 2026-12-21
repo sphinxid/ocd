@@ -40,10 +40,12 @@ use crate::value::{JsStr, PropKey, Sym, Value};
 /// The snapshot format. Bump it, with the `session-N` revision of [`BUILD`], whenever what a snapshot or an island
 /// holds changes: a record's fields, how a value is written, or what restoring one depends on (the interpreter's
 /// built-ins and how a cell's source is parsed). `tests/repl_snapshot.rs` pins the encoder's shape to this revision.
-const FORMAT: u32 = 2;
-/// Like psychoscript 0.16.0's build id it leaves out the crate version, so a release that changes none of the above
-/// reads the last one's snapshots.
-const BUILD: &str = concat!("ocd-codemode session-", "2");
+/// Revision 3 (2.6.4) adds TypeScript sources, the session's global object and every typed array kind, so the
+/// snapshots of revision 2 (2.5.1) are refused, as 2.6.4 resets every 2.5.1 REPL row.
+const FORMAT: u32 = 3;
+/// Like psychoscript's build id it leaves out the crate version, so a release that changes none of the above reads
+/// the last one's snapshots.
+const BUILD: &str = concat!("ocd-codemode session-", "3");
 
 /// The build snapshots are tagged with: a snapshot or island another build wrote is refused, so a host keeping
 /// saved sessions can discard those whose build differs. It names the snapshot format, not the ocd release.
@@ -88,7 +90,8 @@ fn nodes(shared: &crate::session::Shared, id: u32) -> Option<Rc<Nodes>> {
         return Some(found.clone());
     }
     let source = shared.sources.borrow().get(&id).cloned()?;
-    let (_, parsed) = crate::parser::collect_nodes(|| crate::codemode::parse_program(&source.code, false));
+    let typescript = source.program.typescript;
+    let (_, parsed) = crate::parser::collect_nodes(|| crate::codemode::parse_program(&source.code, typescript));
     let mut out = Nodes::default();
     for node in parsed {
         match node {
@@ -666,8 +669,13 @@ impl<'a> Enc<'a> {
             .collect();
         let summaries: Vec<Json> = island.summaries.iter().map(|s| json!([s.type_, s.size_hint, s.preview])).collect();
         let names: Vec<String> = island.names.iter().map(|n| n.to_string()).collect();
-        self.island_json[index] =
-            json!({ "key": island.key, "names": names, "cells": cells, "summaries": summaries, "externs": externs });
+        let mut record = json!({ "key": island.key, "names": names, "cells": cells, "summaries": summaries, "externs": externs });
+        if let Some(keys) = &island.global_keys {
+            let mut keys: Vec<&String> = keys.iter().collect();
+            keys.sort();
+            record["globalKeys"] = json!(keys);
+        }
+        self.island_json[index] = record;
         index
     }
 
@@ -1445,11 +1453,16 @@ pub(crate) fn save(d: &mut Driver, max_bytes: Option<usize>) -> Result<SavedSess
         .collect();
     let heap = enc.heap();
     let store_keys: Vec<String> = enc.island_json.iter().map(|i| i["key"].as_str().unwrap_or_default().to_string()).collect();
-    let sources: Vec<Json> =
-        enc.sources.iter().filter_map(|id| d.shared.sources.borrow().get(id).map(|s| json!([id, s.code]))).collect();
+    // A TypeScript cell's source is parsed as TypeScript again on restore.
+    let sources: Vec<Json> = enc
+        .sources
+        .iter()
+        .filter_map(|id| d.shared.sources.borrow().get(id).map(|s| json!([id, s.code, s.program.typescript])))
+        .collect();
     let doc = json!({
         "format": FORMAT,
         "build": BUILD,
+        "globalObject": d.shared.global.borrow().is_some(),
         "counter": d.shared.counter.get(),
         "sources": sources,
         "bindings": bindings,
@@ -1472,15 +1485,18 @@ pub(crate) fn save(d: &mut Driver, max_bytes: Option<usize>) -> Result<SavedSess
     Ok(SavedSession { bytes, store_keys })
 }
 
-pub(crate) fn restore(d: &mut Driver, snapshot: Snapshot) -> Result<(), SessionError> {
+/// Restores a saved session into `d`; whether it was saved with its global object.
+pub(crate) fn restore(d: &mut Driver, snapshot: Snapshot) -> Result<bool, SessionError> {
     let doc = snapshot.doc;
     let rt = d.rt.clone();
     let shared = d.shared.clone();
+    let with_global = doc["globalObject"].as_bool() == Some(true);
     shared.counter.set(doc["counter"].as_u64().unwrap_or(0) as u32);
     for source in array(&doc["sources"], "sources")? {
         let id = source[0].as_u64().ok_or_else(damaged)? as u32;
         let code = source[1].as_str().ok_or_else(damaged)?.to_string();
-        let program = crate::codemode::parse_program(&code, false)
+        let typescript = source[2].as_bool() == Some(true);
+        let program = crate::codemode::parse_program(&code, typescript)
             .map_err(|e| invalid(format!("a cell's source no longer parses ({}).", e.message)))?;
         let source = CellSource { id, text: code.encode_utf16().collect(), code, program: Rc::new(program) };
         shared.sources.borrow_mut().insert(id, Rc::new(source));
@@ -1513,12 +1529,18 @@ pub(crate) fn restore(d: &mut Driver, snapshot: Snapshot) -> Result<(), SessionE
             .collect();
         let names =
             array(&island["names"], "an island's names")?.iter().filter_map(|n| n.as_str().map(Rc::from)).collect();
+        // Keys a state saved without the global object recorded aren't kept up to date: loading the object tells.
+        let global_keys = island["globalKeys"]
+            .as_array()
+            .filter(|_| with_global)
+            .map(|keys| keys.iter().filter_map(|k| k.as_str().map(String::from)).collect());
         islands.push(Rc::new(Island {
             key: island["key"].as_str().unwrap_or_default().to_string(),
             names,
             cells,
             summaries,
             externs,
+            global_keys,
         }));
     }
     for (i, json) in array(&heap["cells"], "cells")?.iter().enumerate() {
@@ -1580,7 +1602,7 @@ pub(crate) fn restore(d: &mut Driver, snapshot: Snapshot) -> Result<(), SessionE
         }
     }
     *rt.console.borrow_mut() = crate::stdlib::console::ConsoleState::restore(&doc["console"]);
-    Ok(())
+    Ok(with_global)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1781,12 +1803,31 @@ fn store_island(d: &Driver, loaded: &[Loaded], members: &[usize]) -> Result<(Str
     if key.is_empty() {
         return Err(SessionError("SessionStore.put() must return a non-empty string key.".into()));
     }
+    // The global object's own keys, so a name it doesn't have resolves without loading it. Nothing can change it
+    // until it's loaded again.
+    let global = d.shared.global.borrow().clone();
+    let global_keys = members
+        .iter()
+        .find(|&&i| global.as_ref().is_some_and(|g| Rc::ptr_eq(g, &loaded[i].1)))
+        .and_then(|&i| match &loaded[i].2 {
+            Value::Object(o) => Some(
+                crate::object::own_keys(o)
+                    .into_iter()
+                    .filter_map(|k| match k {
+                        PropKey::Str(s) => Some(s.to_rust()),
+                        PropKey::Sym(_) => None,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        });
     let island = Rc::new(Island {
         key: key.clone(),
         names: members.iter().map(|&i| loaded[i].0.clone()).collect(),
         cells: members.iter().map(|&i| loaded[i].1.clone()).collect(),
         summaries: members.iter().map(|&i| crate::session::summarize(&loaded[i].2)).collect(),
         externs: std::mem::take(&mut enc.externs),
+        global_keys,
     });
     for &i in members {
         *loaded[i].1.value.borrow_mut() = CellValue::Unloaded(island.clone());
@@ -1909,15 +1950,32 @@ pub fn fault(rt: &Rt, island: &Rc<Island>) -> JsResult<()> {
     fault_at(rt, island, crate::interp::runner::tag())
 }
 
-/// [`fault`] for cell `current` (0 outside a cell), which becomes the bindings' last cell when later.
+/// Why loading an island failed: its store's read (with the store's message), or anything else.
+pub(crate) enum Fault {
+    Store(String),
+    Thrown(Thrown),
+}
+
+impl From<Thrown> for Fault {
+    fn from(thrown: Thrown) -> Fault {
+        Fault::Thrown(thrown)
+    }
+}
+
+/// [`fault`] for cell `current` (0 outside a cell), which becomes the bindings' last cell when later. A failed store
+/// read is an `Error` with the store's message, located where the program read the binding.
 pub(crate) fn fault_at(rt: &Rt, island: &Rc<Island>, current: u32) -> JsResult<()> {
+    fault_with(rt, island, current).map_err(|fault| match fault {
+        Fault::Store(message) => crate::interp::errors::error_at(ErrorType::Error, message, None),
+        Fault::Thrown(thrown) => thrown,
+    })
+}
+
+pub(crate) fn fault_with(rt: &Rt, island: &Rc<Island>, current: u32) -> Result<(), Fault> {
     let missing = || type_error("Unloaded session binding cannot be read without a store.");
     let shared = rt.session.clone().ok_or_else(missing)?;
     let store = shared.store.clone().ok_or_else(missing)?;
-    let bytes = rt
-        .runner
-        .block_on(rt, store.get(&island.key))?
-        .map_err(|e| type_error(format!("Failed to load session bindings: {e}")))?;
+    let bytes = rt.runner.block_on(rt, store.get(&island.key))?.map_err(Fault::Store)?;
     // A concurrent cell may have loaded it meanwhile.
     let unloaded = |cell: &Rc<SessionCell>| matches!(&*cell.value.borrow(), CellValue::Unloaded(i) if Rc::ptr_eq(i, island));
     if !island.cells.iter().any(unloaded) {
@@ -1926,10 +1984,10 @@ pub(crate) fn fault_at(rt: &Rt, island: &Rc<Island>, current: u32) -> JsResult<(
     let doc: Json = serde_json::from_slice(&bytes)
         .map_err(|_| type_error(format!("SessionStore.get({:?}) did not return a Uint8Array.", island.key)))?;
     if doc["build"].as_str() != Some(BUILD) {
-        return Err(type_error(format!(
+        return Err(Fault::Thrown(type_error(format!(
             "Island was saved by another ocd build ({}).",
             doc["build"].as_str().unwrap_or_default()
-        )));
+        ))));
     }
     let externs: Vec<Extern> = island
         .externs
@@ -1945,6 +2003,14 @@ pub(crate) fn fault_at(rt: &Rt, island: &Rc<Island>, current: u32) -> JsResult<(
     let mut values = Vec::new();
     for v in doc["values"].as_array().into_iter().flatten() {
         values.push(dec.value(v).ok_or_else(|| type_error(damaged().0))?);
+    }
+    // The global object must still be one (an adopted binding unloaded before it was checked).
+    let global = shared.global.borrow().clone();
+    if let Some(global) = &global
+        && let Some(index) = island.cells.iter().position(|cell| Rc::ptr_eq(cell, global))
+        && !values.get(index).is_some_and(crate::session::plain_object)
+    {
+        return Err(Fault::Thrown(type_error(crate::session::not_plain_global())));
     }
     shared.reloads.set(shared.reloads.get() + 1);
     let mut bindings = shared.bindings.borrow_mut();

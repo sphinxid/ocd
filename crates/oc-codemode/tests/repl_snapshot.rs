@@ -185,14 +185,14 @@ fn shape(doc: &serde_json::Value) -> String {
 /// format alone keeps every saved session (as psychoscript 0.16.0's build id does).
 #[tokio::test(flavor = "current_thread")]
 async fn the_snapshot_shape_is_pinned_to_its_revision() {
-    const BUILD: &str = "ocd-codemode session-2";
+    const BUILD: &str = "ocd-codemode session-3";
     const SHAPE: &str = "\
         binding [6]\n\
         cell h\n\
         cell u\n\
         cell v\n\
         changed path,props,proto,x,items\n\
-        doc format,build,counter,sources,bindings,orphans,islands,changed,console,heap\n\
+        doc format,build,globalObject,counter,sources,bindings,orphans,islands,changed,console,heap\n\
         env p,src,v\n\
         island key,names,cells,summaries,externs\n\
         obj A p,x,props,k\n\

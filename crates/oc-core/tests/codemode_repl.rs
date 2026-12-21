@@ -1,4 +1,4 @@
-//! The Code Mode REPL host (`codemode_repl`), ported from upstream 2.5.1 `test/codemode/repl.test.ts`. Its suspend
+//! The Code Mode REPL host (`codemode_repl`), ported from upstream 2.6.4 `test/codemode/repl.test.ts`. Its suspend
 //! and resume cases (a cell suspended across a handoff, multi-cell siblings dropped on resume, `globalThis` across a
 //! suspend, a failed flush after a suspend, two suspended cells handed off) belong to resume by replay: ocd refuses
 //! every suspend (see `oc_core::codemode_runs`).
@@ -416,11 +416,11 @@ async fn gives_each_session_an_empty_global_this_that_persists_across_cells_and_
     assert_eq!(run(b, "b1", "globalThis.x = 42; globalThis.fn = (n) => n * 2; return globalThis.x").await, ok(json!(42)));
     assert!(row(&db, b).is_some());
 
-    // Each session has its own, and it doesn't leak bare identifiers.
-    assert_eq!(run(a, "a2", "Object.keys(globalThis)").await, ok(json!([])));
+    // Each session has its own, and bare names reach its properties in later cells (2.6.4).
+    assert_eq!(run(a, "a2", "[Object.keys(globalThis), typeof x]").await, ok(json!([[], "undefined"])));
     assert_eq!(
-        run(b, "b2", "[globalThis.x, globalThis.fn(21), Object.keys(globalThis), typeof x]").await,
-        ok(json!([42, 42, ["x", "fn"], "undefined"]))
+        run(b, "b2", "[globalThis.x, globalThis.fn(21), Object.keys(globalThis), typeof x, fn(x)]").await,
+        ok(json!([42, 42, ["x", "fn"], "number", 84]))
     );
 
     // Evicted and restored from SQLite, it keeps its data and its closures.
@@ -442,29 +442,71 @@ async fn gives_each_session_an_empty_global_this_that_persists_across_cells_and_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn seeds_global_this_when_restoring_a_snapshot_saved_without_it() {
+async fn restores_a_trimmed_global_this_on_the_first_cell_of_a_cold_process_and_keeps_working_warm() {
+    let db = setup();
+    let (repl, _) = new_repl();
+    let sid = "ses_gt_cold";
+    insert_session(&db, sid);
+    let at = Run::new(&db, sid);
+    let first = format!("globalThis.n = 1; globalThis.pages = \"p\".repeat({BIG})");
+    assert_eq!(result(&repl.run(at.cell("w1", &first, runtime(Vec::new()))).await)["ok"], json!(true));
+    assert_eq!(result(&repl.run(at.cell("w2", "n += 1; [n, typeof missing]", runtime(Vec::new()))).await), ok(json!([2, "undefined"])));
+    // A cell that leaves the big globalThis idle unloads it to a blob before the session is saved.
+    assert_eq!(result(&repl.run(at.cell("w3", "1", runtime(Vec::new()))).await), ok(json!(1)));
+    assert_eq!(refs(&db, sid).len(), 1);
+
+    // A new process restores the session, and its first cell misses, reads and writes the unloaded globalThis.
+    let (cold, _) = new_repl();
+    let code = "[typeof missing, globalThis.n += 1, n, pages.length, Object.keys(globalThis)]";
+    assert_eq!(result(&cold.run(at.cell("c1", code, runtime(Vec::new()))).await), ok(json!(["undefined", 3, 3, BIG, ["n", "pages"]])));
+    cold.forget(sid);
+
+    // The cold cell's write was saved: this process restores it.
+    repl.forget(sid);
+    assert_eq!(result(&repl.run(at.cell("w4", "[n, globalThis.n]", runtime(Vec::new()))).await), ok(json!([3, 3])));
+    repl.forget(sid);
+}
+
+fn insert_row(db: &Database, sid: &str, raw: &[u8], build: &str) {
+    db.with(|c| {
+        c.execute(
+            "INSERT INTO codemode_repl_session (session_id, visible_seq, root_blob, bytes, metadata, time_updated) VALUES (?, 1, ?, ?, ?, ?)",
+            rusqlite::params![sid, zstd::bulk::compress(raw, 1).unwrap(), raw.len() as i64, oc_storage::codemode_repl::metadata_json("full:plain", build), NOW],
+        )
+    })
+    .unwrap();
+}
+
+fn interpreter() -> oc_codemode::codemode::CodeMode {
+    oc_codemode::codemode::CodeMode::new(Vec::new(), Arc::new(Tools { gate: None }), Vec::new(), ExecutionLimits::default()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restores_a_snapshot_saved_outside_the_repl_with_its_global_this() {
     let db = setup();
     let (repl, _) = new_repl();
     let sid = "ses_gt_legacy";
     insert_session(&db, sid);
-    let legacy = oc_codemode::codemode::CodeMode::new(Vec::new(), Arc::new(Tools { gate: None }), Vec::new(), ExecutionLimits::default())
-        .unwrap()
-        .session(Default::default());
-    legacy.eval("const prior = 9", Default::default()).await;
-    let raw = legacy.save(None).await.unwrap();
-    let compressed = zstd::bulk::compress(&raw, 1).unwrap();
-    db.with(|c| {
-        c.execute(
-            "INSERT INTO codemode_repl_session (session_id, visible_seq, root_blob, bytes, metadata, time_updated) VALUES (?, 1, ?, ?, ?, ?)",
-            rusqlite::params![sid, compressed, raw.len() as i64, oc_storage::codemode_repl::metadata_json("full:plain", repl_mod::build_id()), NOW],
-        )
-    })
-    .unwrap();
+    let outside = interpreter().session(Default::default());
+    outside.eval("const prior = 9", Default::default()).await;
+    insert_row(&db, sid, &outside.save(None).await.unwrap(), repl_mod::build_id());
     let outcome = repl
-        .run(Run::new(&db, sid).cell("legacy_1", "globalThis.added = prior + 1; [prior, globalThis.added, Object.keys(globalThis)]", runtime(Vec::new())))
+        .run(Run::new(&db, sid).cell("legacy_1", "globalThis.added = prior + 1; [prior, added, Object.keys(globalThis)]", runtime(Vec::new())))
         .await;
     assert_eq!(result(&outcome), ok(json!([9, 10, ["added"]])));
     repl.forget(sid);
+
+    // A session 2.5.1's host seeded with `const globalThis = {}` (a plain one, without a global object of its own)
+    // adopts that binding as its global object.
+    let seeded = "ses_gt_seeded";
+    insert_session(&db, seeded);
+    let plain = interpreter().session(oc_codemode::session::SessionOptions { plain: true, ..Default::default() });
+    plain.eval("const globalThis = {}", Default::default()).await;
+    plain.eval("globalThis.kept = 1; const other = 2", Default::default()).await;
+    insert_row(&db, seeded, &plain.save(None).await.unwrap(), repl_mod::build_id());
+    let outcome = repl.run(Run::new(&db, seeded).cell("s1", "[kept, other, Object.keys(globalThis)]", runtime(Vec::new()))).await;
+    assert_eq!(result(&outcome), ok(json!([1, 2, ["kept"]])));
+    repl.forget(seeded);
 }
 
 // Beyond upstream's file: what the host adds around the engine.
@@ -492,28 +534,42 @@ async fn a_row_another_build_wrote_reads_as_empty_and_is_replaced() {
     repl.forget(sid);
 }
 
+/// A blob that is undecodable, decodes to other bytes or is missing fails the cell that loads it, in words that
+/// tell the model to store what it needs under a new name, and keeps the rest of the saved state (2.6.4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_missing_blob_resets_the_repl() {
-    let db = setup();
-    let (repl, _) = new_repl();
-    let sid = "ses_missing_blob";
-    insert_session(&db, sid);
-    let code = format!("const big = 'y'.repeat({BIG}); const small = 1; small");
-    repl.run(Run::new(&db, sid).cell("m1", &code, runtime(Vec::new()))).await;
-    repl.run(Run::new(&db, sid).cell("m_idle", "small", runtime(Vec::new()))).await;
-    assert_eq!(count(&db, "SELECT count(*) FROM codemode_repl_blob"), 1);
-    db.with(|c| c.execute("DELETE FROM codemode_repl_blob", [])).unwrap();
-    repl.forget(sid);
-    let failed = repl.run(Run::new(&db, sid).cell("m2", "big.length", runtime(Vec::new()))).await;
-    let hash = &refs(&db, sid);
-    assert!(hash.is_empty(), "the saved state is dropped");
-    let message = result(&failed)["error"].as_str().unwrap().to_string();
-    assert!(message.starts_with("Missing REPL blob "), "{message}");
-    assert!(row(&db, sid).is_none());
-    // The next cell starts afresh.
-    let next = repl.run(Run::new(&db, sid).cell("m3", "typeof small", runtime(Vec::new()))).await;
-    assert_eq!(result(&next), ok(json!("undefined")));
-    repl.forget(sid);
+async fn keeps_the_saved_state_when_a_blob_is_bad() {
+    let junk = zstd::bulk::compress(b"junk", 1).unwrap();
+    let cases: [(&str, &str, Option<&[u8]>); 3] = [
+        ("undecodable", "Unreadable REPL blob", Some(b"not zstd")),
+        ("other_bytes", "Unreadable REPL blob", Some(&junk)),
+        ("missing", "Missing REPL blob", None),
+    ];
+    for (name, error, data) in cases {
+        let db = setup();
+        let (repl, _) = new_repl();
+        let sid = format!("ses_repl_bad_blob_{name}");
+        insert_session(&db, &sid);
+        let at = Run::new(&db, &sid);
+        let seed = format!("const big = \"x\".repeat({BIG}); const keep = 99; keep");
+        repl.run(at.cell("seed", &seed, runtime(Vec::new()))).await;
+        repl.run(at.cell("idle", "keep", runtime(Vec::new()))).await;
+        repl.forget(&sid);
+        let hashes = refs(&db, &sid);
+        assert_eq!(hashes.len(), 1, "{name}");
+        let hash = &hashes[0];
+        match data {
+            None => db.with(|c| c.execute("DELETE FROM codemode_repl_blob WHERE hash = ?", [hash])).unwrap(),
+            Some(data) => db.with(|c| c.execute("UPDATE codemode_repl_blob SET data = ? WHERE hash = ?", rusqlite::params![data, hash])).unwrap(),
+        };
+        let failed = result(&repl.run(at.cell("fault", "big.length", runtime(Vec::new()))).await);
+        assert_eq!(failed["ok"], json!(false), "{name}");
+        let message = failed["error"].as_str().unwrap();
+        assert!(message.contains(&format!("{error} {hash}")), "{name}: {message}");
+        assert!(message.contains("under a new name"), "{name}: {message}");
+        assert_eq!(result(&repl.run(at.cell("after", "keep", runtime(Vec::new()))).await), ok(json!(99)), "{name}");
+        assert!(row(&db, &sid).is_some(), "{name}");
+        repl.forget(&sid);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -709,7 +765,7 @@ async fn keeps_its_changes_dirty_when_a_save_fails_and_saves_them_with_the_next_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fork_onto_a_session_drops_its_old_refs_and_a_warm_session_without_bindings_is_empty() {
+async fn a_fork_onto_a_session_drops_its_old_refs_and_a_warm_session_whose_cells_declared_nothing_is_not_empty() {
     let db = setup();
     let (repl, _) = new_repl();
     let (src, dst, empty) = ("ses_fork_a", "ses_fork_b", "ses_empty");
@@ -728,12 +784,10 @@ async fn a_fork_onto_a_session_drops_its_old_refs_and_a_warm_session_without_bin
     assert_eq!(result(&repl.run(Run::new(&db, dst).cell("d3", "[s.length, typeof d]", runtime(Vec::new()))).await), ok(json!([BIG, "undefined"])));
     assert_eq!(result(&repl.run(Run::new(&db, src).cell("s3", "s.length", runtime(Vec::new()))).await), ok(json!(BIG)));
 
-    // A warm interpreter that only ran a cell declaring nothing holds nothing: the REPL reads as empty.
+    // A live interpreter ran every cell since it started, so a cell that declared nothing lost nothing (2.6.4; 2.5.1
+    // read such a REPL as empty).
     repl.run(Run::new(&db, empty).cell("e1", "1 + 1", runtime(Vec::new()))).await;
     assert!(repl.is_warm(empty));
-    assert!(repl.is_empty(&db, empty, "full:plain"));
-    // Once a cell declares something, it isn't.
-    repl.run(Run::new(&db, empty).cell("e2", "const kept = 1", runtime(Vec::new()))).await;
     assert!(!repl.is_empty(&db, empty, "full:plain"));
     for id in [src, dst, empty] {
         repl.forget(id);
@@ -779,10 +833,23 @@ async fn starts_empty_once_over_a_row_an_earlier_release_saved() {
     })
     .unwrap();
     assert!(repl.is_empty(&db, sid, "full:plain"));
+    // The step before this cell already reported the old row, so a cell that declares nothing reports nothing more.
+    assert_eq!(result(&repl.run(Run::new(&db, sid).cell("first", "1 + 1", runtime(Vec::new()))).await), ok(json!(2)));
+    assert!(!repl.is_empty(&db, sid, "full:plain"));
     let fresh = repl.run(Run::new(&db, sid).cell("fresh", "const fresh = 1; typeof prior", runtime(Vec::new()))).await;
     assert_eq!(result(&fresh), ok(json!("undefined")));
     repl.forget(sid);
     assert!(!repl.is_empty(&db, sid, "full:plain"));
+
+    // A current row looks restorable before the cell, so the fresh REPL that replaces it when the restore fails
+    // reports it.
+    let broken = "ses_repl_unrestorable";
+    insert_session(&db, broken);
+    insert_row(&db, broken, b"{}", repl_mod::build_id());
+    assert!(!repl.is_empty(&db, broken, "full:plain"));
+    assert_eq!(result(&repl.run(Run::new(&db, broken).cell("after", "1 + 1", runtime(Vec::new()))).await), ok(json!(2)));
+    assert!(repl.is_empty(&db, broken, "full:plain"));
+    repl.forget(broken);
 }
 
 // The saved refs are the store keys the snapshot names (2.5.1, #69309): a redeclared binding that was unloaded is
@@ -803,5 +870,125 @@ async fn a_redeclared_unloaded_binding_survives_its_pruned_blob() {
     let keys = refs(&db, sid);
     let blobs: i64 = count(&db, "SELECT count(*) FROM codemode_repl_blob");
     assert_eq!(blobs as usize, keys.len());
+    repl.forget(sid);
+}
+
+// 2.6.4 (#70216): compression runs off the async runtime, and a revert, fork or removal landing while saved state
+// loads or a snapshot compresses wins.
+
+use oc_core::codemode_repl::zstd_hold::{self, Op};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keeps_a_committing_repl_warm_while_its_snapshot_is_compressing() {
+    let db = setup();
+    let (repl, _) = new_repl();
+    let sid = "ses_repl_slow_compress";
+    insert_session(&db, sid);
+    repl.run(Run::new(&db, sid).cell("seed", "const x = 1; x", runtime(Vec::new()))).await;
+    let mut held = zstd_hold::hold(sid, Op::Compress);
+    let running = {
+        let (repl, cell) = (repl.clone(), Run::new(&db, sid).cell("slow", "const y = 2; y", runtime(Vec::new())));
+        tokio::spawn(async move { repl.run(cell).await })
+    };
+    held.entered().await;
+    assert_eq!(repl.sweep_idle(Some(u64::MAX)), 0);
+    assert!(repl.is_warm(sid));
+    held.release();
+    assert_eq!(result(&running.await.unwrap()), ok(json!(2)));
+    repl.forget(sid);
+    assert_eq!(result(&repl.run(Run::new(&db, sid).cell("cold", "[x, y]", runtime(Vec::new()))).await), ok(json!([1, 2])));
+    repl.forget(sid);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn doesnt_recreate_a_repl_row_released_while_its_snapshot_was_compressing() {
+    let db = setup();
+    let (repl, _) = new_repl();
+    let sid = "ses_repl_release_compress";
+    insert_session(&db, sid);
+    repl.run(Run::new(&db, sid).cell("seed", "const x = 1; x", runtime(Vec::new()))).await;
+    let mut held = zstd_hold::hold(sid, Op::Compress);
+    let running = {
+        let (repl, cell) = (repl.clone(), Run::new(&db, sid).cell("slow", "const y = 2; y", runtime(Vec::new())));
+        tokio::spawn(async move { repl.run(cell).await })
+    };
+    held.entered().await;
+    db.immediate(|c| Ok(repl.release_from(c, sid, 0)?)).unwrap();
+    held.release();
+    assert_eq!(result(&running.await.unwrap()), ok(json!(2)));
+    assert!(row(&db, sid).is_none());
+    repl.forget(sid);
+}
+
+const RESET: &str = "was reset while its saved state was loading";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn doesnt_revive_a_repl_released_while_its_saved_state_was_decompressing() {
+    let db = setup();
+    let (repl, _) = new_repl();
+    let sid = "ses_repl_release_restore";
+    insert_session(&db, sid);
+    repl.run(Run::new(&db, sid).cell("seed", "const x = 1; x", runtime(Vec::new()))).await;
+    repl.forget(sid);
+    let mut held = zstd_hold::hold(sid, Op::Decompress);
+    let running = {
+        let (repl, cell) = (repl.clone(), Run::new(&db, sid).cell("cold", "x", runtime(Vec::new())));
+        tokio::spawn(async move { repl.run(cell).await })
+    };
+    held.entered().await;
+    db.immediate(|c| Ok(repl.release_from(c, sid, 0)?)).unwrap();
+    held.release();
+    let failed = result(&running.await.unwrap());
+    assert!(failed["error"].as_str().is_some_and(|m| m.contains(RESET)), "{failed}");
+    assert_eq!(result(&repl.run(Run::new(&db, sid).cell("after", "typeof x", runtime(Vec::new()))).await), ok(json!("undefined")));
+    repl.forget(sid);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn doesnt_revive_a_repl_released_while_a_runtime_swap_was_unloading_it() {
+    let db = setup();
+    let (repl, _) = new_repl();
+    let sid = "ses_repl_release_swap";
+    insert_session(&db, sid);
+    repl.run(Run::new(&db, sid).cell("seed", "const s = \"x\".repeat(4096); s.length", runtime(Vec::new()))).await;
+    let mut held = zstd_hold::hold(sid, Op::Compress);
+    let running = {
+        // Another tool inventory: the state moves onto a new interpreter, unloading what it can first.
+        let (repl, cell) = (repl.clone(), Run::new(&db, sid).cell("swap", "s.length", runtime(vec![ping()])));
+        tokio::spawn(async move { repl.run(cell).await })
+    };
+    held.entered().await;
+    db.immediate(|c| Ok(repl.release_from(c, sid, 0)?)).unwrap();
+    held.release();
+    let failed = result(&running.await.unwrap());
+    assert!(failed["error"].as_str().is_some_and(|m| m.contains(RESET)), "{failed}");
+    assert_eq!(result(&repl.run(Run::new(&db, sid).cell("after", "typeof s", runtime(Vec::new()))).await), ok(json!("undefined")));
+    repl.forget(sid);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keeps_a_repl_row_that_replaced_an_unreadable_one_while_it_was_decompressing() {
+    let db = setup();
+    let (repl, _) = new_repl();
+    let (sid, source) = ("ses_repl_replace_restore", "ses_repl_replace_source");
+    insert_session(&db, sid);
+    insert_session(&db, source);
+    repl.run(Run::new(&db, sid).cell("seed", "const x = 1; x", runtime(Vec::new()))).await;
+    repl.run(Run::new(&db, source).cell("seed", "const x = 2; x", runtime(Vec::new()))).await;
+    repl.forget(sid);
+    repl.forget(source);
+    db.with(|c| c.execute("UPDATE codemode_repl_session SET root_blob = ? WHERE session_id = ?", rusqlite::params![b"not zstd".to_vec(), sid]))
+        .unwrap();
+    let mut held = zstd_hold::hold(sid, Op::Decompress);
+    let running = {
+        let (repl, cell) = (repl.clone(), Run::new(&db, sid).cell("cold", "x", runtime(Vec::new())));
+        tokio::spawn(async move { repl.run(cell).await })
+    };
+    held.entered().await;
+    db.immediate(|c| Ok(repl.fork(c, source, sid, Some(i64::MAX))?)).unwrap();
+    held.release();
+    let failed = result(&running.await.unwrap());
+    assert!(failed["error"].as_str().is_some_and(|m| m.contains(RESET)), "{failed}");
+    assert_eq!(result(&repl.run(Run::new(&db, sid).cell("after", "x", runtime(Vec::new()))).await), ok(json!(2)));
     repl.forget(sid);
 }

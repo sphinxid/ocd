@@ -346,11 +346,16 @@ execution is interrupted.
   copies of each kind, an ArrayBuffer crossing as itself, the result and tool refusals), more TypeScript and parse
   errors with their code frames. `tests/typed_arrays.rs` ports upstream's own typed array tests
   (`extensions.test.ts`, `codemode.test.ts`).
-- `tests/repl_0_16_0.rs` — persistent sessions (`codemode_repl`) as 2.5.1 runs them (`tests/fixtures/repl-0.16.0.json`,
-  182 multi-cell scripts recorded with `tests/recorder/repl-cases.ts`): cells, concurrent cells, `bindings()` with
-  `lastUsedCell` and the bounded `sizeHint`, saves with their store keys, restores, `unload` and `trim`. Only save
-  sizes and the bytes a trimmed group took differ (ocd's snapshot format is its own); `tests/repl_snapshot.rs` covers
-  what a restore can't carry over and pins the snapshot's shape to its build id.
+- `tests/repl_0_20_0.rs` — persistent sessions (`codemode_repl`) as 2.6.4 runs them (`tests/fixtures/repl-0.20.0.json`,
+  227 multi-cell scripts recorded with `tests/recorder/repl-cases.ts`; it replaces 2.5.1's `repl-0.16.0.json`, whose
+  182 scripts it re-records): cells, concurrent cells, `bindings()` with `lastUsedCell` and the bounded `sizeHint`,
+  saves with their store keys, restores, `unload` and `trim`; the session's own `globalThis` (bare reads, `typeof` and
+  writes of its data properties, accessors and missing names refused, misses of an unloaded one answered without
+  loading it, a 2.5.1-style seeded `globalThis` adopted on restore), TypeScript cells, typed arrays of every kind
+  across saves and unloads, and the grouped loads of a redeclaring cell (more than 16 groups, a failed read, the
+  timeout, an abort). Only save sizes and the bytes a trimmed group took differ (ocd's snapshot format is its own),
+  and one script, where upstream's cell rejects with a `SnapshotError` and ocd's fails with its words;
+  `tests/repl_snapshot.rs` covers what a restore can't carry over and pins the snapshot's shape to its build id.
 - `tests/upstream_2_2.rs` — the cases upstream added in 2.2: promise jobs in V8 order (29 cases), stalled awaits,
   tool results settling like I/O, located parse errors, the nesting-depth failure, timeouts inside built-in work,
   promise-like `search` results, `for...in` over inherited keys, generator receiver checks, and extension `before`
@@ -680,7 +685,7 @@ code frame: `enum`, namespaces with values, parameter properties, decorators, `i
 assertions. The parser backtracks where TypeScript is ambiguous (`a < b > (c)`, `(a): b => c` in a conditional),
 saving and restoring its whole state, scopes included, and remembers failed attempts by position so nested ones are
 never retried exponentially. `codemode::compile` and the scans (`scan::scan_tools`, `scan::scan_program`) read
-TypeScript too; REPL cells stay JavaScript for now. A method's source text (`toString`) leaves its modifiers out.
+TypeScript too, and so do REPL cells (a saved cell's source is parsed again as it was). A method's source text (`toString`) leaves its modifiers out.
 
 Parse errors follow 2.6.4: acorn's bare "Unexpected token" names the token as V8 does (`Unexpected identifier 'x'`,
 `Unexpected token ':'`, `Unexpected number`, `Unexpected string`, `Unexpected template string`, `Unexpected end of

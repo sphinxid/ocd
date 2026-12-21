@@ -500,10 +500,14 @@ impl Frame {
 
     fn lookup(&self, env: &Env, name: &str, node: Loc) -> JsResult<Value> {
         let Some(scope) = env.lookup(name) else {
-            if self.rt.session.is_some()
-                && let Some(value) = crate::session::late_read(&self.rt, name, node)?
-            {
-                return Ok(value);
+            if self.rt.session.is_some() {
+                if let Some(value) = crate::session::late_read(&self.rt, name, node)? {
+                    return Ok(value);
+                }
+                // A name nothing declares: an own property of the session's global object (2.6.4).
+                if let Some(value) = crate::session::global_read(&self.rt, name, node)? {
+                    return Ok(value);
+                }
             }
             return Err(reference_error_at(format!("Unknown identifier '{name}'."), node));
         };
@@ -524,6 +528,13 @@ impl Frame {
 
     fn assign_var(&self, env: &Env, name: &str, value: Value, node: Loc) -> JsResult<Value> {
         let Some(scope) = env.lookup(name) else {
+            // Only an own data property of the session's global object takes it; nothing creates one (2.6.4).
+            if self.rt.session.is_some()
+                && let Some(target) = crate::session::global_write_target(&self.rt, name, node)?
+            {
+                self.assign_to_reference(&target, &PropKey::str(name), value.clone(), node)?;
+                return Ok(value);
+            }
             return Err(reference_error_at(format!("Unknown identifier '{name}'."), node));
         };
         let mut vars = scope.vars.borrow_mut();
@@ -2477,7 +2488,8 @@ impl Frame {
             && env.lookup(&i.name).is_none()
             && !crate::session::late_declared(&self.rt, &i.name)
         {
-            return Ok(Value::str("undefined"));
+            let found = if self.rt.session.is_some() { crate::session::global_read(&self.rt, &i.name, i.loc)? } else { None };
+            return Ok(Value::str(found.map_or("undefined", |v| v.js_typeof())));
         }
         let value = self.eval(env, argument).await?;
         match op {

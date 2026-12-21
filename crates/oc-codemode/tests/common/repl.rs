@@ -2,7 +2,8 @@
 //! a persistent session (`codemode_repl`): the language corpus's tools and extension `host` (without `open`), and the
 //! extension `repl` with `wait(name)` (resolves with the name once a cell calls `open(name)`), `open(name)`, `hang()`
 //! (never settles), `adder(n)` (a host function adding `n`) and `count()` (how many times it was called). Hooks
-//! record each call's key; the store keeps blobs in memory under `k1`, `k2`, ...
+//! record each call's key; the store keeps blobs in memory under `k1`, `k2`, ... (a `drop` step loses one, and a
+//! `storeMode` step makes its reads hang).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,6 +35,8 @@ pub struct World {
     puts: Mutex<Vec<String>>,
     gets: Mutex<Vec<String>>,
     blobs: Mutex<HashMap<String, Vec<u8>>>,
+    added: AtomicU64,
+    hang: std::sync::atomic::AtomicBool,
 }
 
 impl World {
@@ -223,13 +226,22 @@ struct Store {
 impl SessionStore for Store {
     fn put(&self, bytes: Vec<u8>) -> BoxFuture<'static, Result<String, String>> {
         let mut blobs = self.world.blobs.lock().unwrap();
-        let key = format!("k{}", blobs.len() + 1);
+        let key = format!("k{}", self.world.added.fetch_add(1, Ordering::SeqCst) + 1);
         blobs.insert(key.clone(), bytes);
         self.world.puts.lock().unwrap().push(key.clone());
         Box::pin(async move { Ok(key) })
     }
     fn get(&self, key: &str) -> BoxFuture<'static, Result<Vec<u8>, String>> {
         self.world.gets.lock().unwrap().push(key.to_string());
+        if self.world.hang.load(Ordering::SeqCst) {
+            // It waits on the gate "get", so a `start` step's `until: "get"` waits for it.
+            let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+            self.world.gates.lock().unwrap().entry("get".into()).or_default().waiters.push(tx);
+            return Box::pin(async move {
+                let _ = rx.await;
+                futures::future::pending::<Result<Vec<u8>, String>>().await
+            });
+        }
         let found = self.world.blobs.lock().unwrap().get(key).cloned();
         let key = key.to_string();
         Box::pin(async move { found.ok_or(format!("no blob {key}")) })
@@ -263,6 +275,7 @@ pub async fn run_script(script: &Json) -> Vec<Json> {
         bindings: pairs(options.get("bindings")),
         run_id: Some(options["runId"].as_str().unwrap_or("session").to_string()),
         store,
+        plain: false,
     };
     let mut session: Session = runtime.session(session_options.clone());
     let mut saved: Option<Vec<u8>> = None;
@@ -358,6 +371,36 @@ pub async fn run_script(script: &Json) -> Vec<Json> {
                     all: options["all"].as_bool() == Some(true),
                 };
                 attempt(session.trim(options).await, true)
+            }
+            "session" => {
+                let options = SessionOptions { bindings: pairs(step.get("bindings")), ..session_options.clone() };
+                match runtime.try_session(options) {
+                    Ok(fresh) => {
+                        session = fresh;
+                        json!({ "ok": true })
+                    }
+                    Err(e) => json!({ "ok": false, "error": e.0 }),
+                }
+            }
+            "legacy" => {
+                // A session without a global object of its own, as 2.5.1's were.
+                let plain = runtime.session(SessionOptions { bindings: Vec::new(), plain: true, ..session_options.clone() });
+                for code in step["cells"].as_array().unwrap() {
+                    plain.eval(code.as_str().unwrap(), CellOptions::default()).await;
+                }
+                if step["unload"].as_bool() == Some(true) {
+                    plain.unload(None).await.unwrap();
+                }
+                saved = Some(plain.save(None).await.unwrap());
+                Json::Null
+            }
+            "drop" => {
+                world.blobs.lock().unwrap().remove(step["key"].as_str().unwrap());
+                Json::Null
+            }
+            "storeMode" => {
+                world.hang.store(step["mode"].as_str() == Some("hang"), Ordering::SeqCst);
+                Json::Null
             }
             "hooks" => json!(std::mem::take(&mut *world.hooks.lock().unwrap())),
             "store" => json!({

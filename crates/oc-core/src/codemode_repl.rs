@@ -1,7 +1,8 @@
 //! The Code Mode REPL host (`codemode_repl`, opt-in, with `full_codemode`; upstream 2.4.6 `codemode/repl.ts`). With
 //! the REPL, a session's `execute` calls run as cells of one persistent interpreter session (`oc_codemode::session`):
-//! top-level `let`/`const`/functions/classes persist across calls and can be redeclared, and each session gets an
-//! empty `globalThis` of its own.
+//! top-level `let`/`const`/functions/classes persist across calls and can be redeclared, and each session has a
+//! `globalThis` of its own (the interpreter's global object, 2.6.4: bare names reach its properties; a row 2.5.1's
+//! host seeded with `const globalThis = {}` adopts that binding when restored by the same build).
 //!
 //! Up to [`MAX_WARM_SESSIONS`] interpreters stay warm in memory (within [`MAX_WARM_BYTES`]); one idle for
 //! [`IDLE_TTL_MS`] ([`SUBAGENT_IDLE_TTL_MS`] for a subagent) is evicted, as are the idle ones of a location that
@@ -11,6 +12,11 @@
 //! session restores from SQLite and loads unloaded bindings back as a cell reads them. A row whose mode or build
 //! differs reads as empty: ocd saves its own format, so a row upstream wrote starts the REPL afresh. A fork shares the
 //! parent's state, a revert past its latest cell drops it, and removing the session forgets it.
+//!
+//! Blobs are keyed by the SHA-256 of their uncompressed bytes, checked on every read from SQLite (2.6.4): a blob that's
+//! gone or corrupt fails the cell that needed it and keeps the saved state. Compression runs off the async runtime,
+//! and a revert, fork or removal landing while saved state loads or a snapshot compresses wins: the cell fails with
+//! [`RESET`] rather than revive what it dropped.
 //!
 //! A session's interpreter is built over a [`Router`]: each cell registers its own host and extensions (the execute
 //! call's permissions, progress rows and files) under its run ID, and the interpreter's tool calls, hooks and
@@ -59,6 +65,9 @@ pub const EMPTY_NOTICE: &str = "The Code Mode REPL is empty: variables, function
 pub const NOTICE_DESCRIPTION: &str = "Code Mode REPL reset";
 
 const GLOBAL_THIS: &str = "globalThis";
+
+/// A cell whose saved state a revert, fork or removal replaced while it loaded (2.6.4).
+pub const RESET: &str = "The REPL was reset while its saved state was loading. Run the cell again.";
 
 /// `modeKey(agents)`: the Code Mode REPL's extension profile; a row saved under another one reads as empty.
 pub fn mode_key(agents: bool) -> String {
@@ -134,28 +143,117 @@ fn decompress(bytes: &[u8]) -> Option<Vec<u8>> {
     zstd::stream::decode_all(bytes).ok()
 }
 
+/// [`compress`] for `session`, off the async runtime.
+async fn compress_async(session: &str, bytes: Vec<u8>) -> Vec<u8> {
+    zstd_hold::wait(session, zstd_hold::Op::Compress).await;
+    tokio::task::spawn_blocking(move || compress(&bytes)).await.unwrap_or_default()
+}
+
+/// [`decompress`] for `session`, off the async runtime.
+async fn decompress_async(session: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
+    zstd_hold::wait(session, zstd_hold::Op::Decompress).await;
+    tokio::task::spawn_blocking(move || decompress(&bytes)).await.ok().flatten()
+}
+
+/// A blob that's gone or corrupt won't come back, so the binding it held can only be replaced under another name:
+/// redeclaring it loads the old value first (2.6.4).
+fn lost_blob(state: &str, hash: &str) -> String {
+    format!(
+        "{state} REPL blob {hash}: a saved variable can't be loaded anymore. Store what you need under a new name instead of reading or redeclaring it."
+    )
+}
+
+/// Holds a session's next zstd call until released, so a test can act while a snapshot compresses or saved state
+/// decompresses (upstream's tests spy on `Bun.zstdCompress` and `Bun.zstdDecompress`).
+#[doc(hidden)]
+pub mod zstd_hold {
+    use std::sync::LazyLock;
+
+    use parking_lot::Mutex;
+    use tokio::sync::oneshot;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Op {
+        Compress,
+        Decompress,
+    }
+
+    struct Slot {
+        session: String,
+        op: Op,
+        entered: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    }
+
+    static HOLDS: LazyLock<Mutex<Vec<Slot>>> = LazyLock::new(Default::default);
+
+    /// A held call: [`Hold::entered`] waits for it to start, and releasing (or dropping) the hold lets it go on.
+    pub struct Hold {
+        entered: Option<oneshot::Receiver<()>>,
+        release: Option<oneshot::Sender<()>>,
+    }
+
+    impl Hold {
+        pub async fn entered(&mut self) {
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.await;
+            }
+        }
+        pub fn release(&mut self) {
+            if let Some(release) = self.release.take() {
+                let _ = release.send(());
+            }
+        }
+    }
+
+    /// Holds `session`'s next `op`.
+    pub fn hold(session: &str, op: Op) -> Hold {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        HOLDS.lock().push(Slot { session: session.into(), op, entered: entered_tx, release: release_rx });
+        Hold { entered: Some(entered_rx), release: Some(release_tx) }
+    }
+
+    pub(super) async fn wait(session: &str, op: Op) {
+        let slot = {
+            let mut holds = HOLDS.lock();
+            if holds.is_empty() {
+                return;
+            }
+            let Some(at) = holds.iter().position(|slot| slot.session == session && slot.op == op) else { return };
+            holds.remove(at)
+        };
+        let _ = slot.entered.send(());
+        let _ = slot.release.await;
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The blob store
 
 /// The session's `SessionStore`: blobs are staged in memory and written with the next saved row, so a cancelled cell
 /// never strands one; without a database they stay in memory.
 struct Store {
+    /// The REPL's session, which [`zstd_hold`] keys on.
+    session: String,
     db: Option<Database>,
     memory: Mutex<HashMap<String, Vec<u8>>>,
     /// Staged blobs: hash → (uncompressed size, compressed bytes).
     pending: Mutex<IndexMap<String, (i64, Vec<u8>)>>,
     /// The refs the session's row has, when known.
     committed: Mutex<Option<HashSet<String>>>,
-    /// A blob a cell needed is missing or unreadable: the REPL's state is gone.
+    /// A blob a cell needed is missing or unreadable: the interpreter's state is gone.
     failed: Mutex<Option<String>>,
-    /// Reading a blob from SQLite failed (`readError`, 2.5.1): unlike a missing blob, the saved state may still be
-    /// whole, so it is kept and the cell (or the restore) fails.
+    /// Reading a blob from SQLite failed (`readError`): it was missing, unreadable or the read itself failed (2.6.4;
+    /// 2.5.1 counted only the last). The rest of the saved state may still be whole, so it is kept and the cell (or
+    /// the restore) fails.
     read_error: Mutex<Option<String>>,
 }
 
 impl Store {
-    fn new(db: Option<Database>, committed: Option<HashSet<String>>) -> Arc<Store> {
+    fn new(session: &str, db: Option<Database>, committed: Option<HashSet<String>>) -> Arc<Store> {
         Arc::new(Store {
+            session: session.into(),
             db,
             memory: Default::default(),
             pending: Default::default(),
@@ -165,42 +263,40 @@ impl Store {
         })
     }
 
-    fn put_sync(&self, bytes: &[u8]) -> String {
-        let hash = sha256(bytes);
+    /// Whether the blob `hash` is held already (staged, saved with the row, or in memory).
+    fn holds(&self, hash: &str) -> bool {
         if self.db.is_none() {
-            self.memory.lock().entry(hash.clone()).or_insert_with(|| compress(bytes));
-            return hash;
+            return self.memory.lock().contains_key(hash);
         }
-        let committed = self.committed.lock().as_ref().is_some_and(|refs| refs.contains(&hash));
-        let mut pending = self.pending.lock();
-        if !committed && !pending.contains_key(&hash) {
-            pending.insert(hash.clone(), (bytes.len() as i64, compress(bytes)));
+        self.pending.lock().contains_key(hash) || self.committed.lock().as_ref().is_some_and(|refs| refs.contains(hash))
+    }
+
+    fn insert(&self, hash: &str, size: usize, data: Vec<u8>) {
+        if self.db.is_none() {
+            self.memory.lock().entry(hash.into()).or_insert(data);
+        } else {
+            self.pending.lock().entry(hash.into()).or_insert((size as i64, data));
         }
-        hash
     }
 
     fn get_sync(&self, hash: &str) -> Result<Vec<u8>, String> {
-        if let Some((_, data)) = self.pending.lock().get(hash) {
-            return decompress(data).ok_or_else(|| format!("Unreadable REPL blob {hash}."));
+        let staged = self.pending.lock().get(hash).map(|(_, data)| data.clone());
+        if let Some(data) = staged {
+            return decompress(&data).ok_or_else(|| lost_blob("Unreadable", hash));
         }
         let Some(db) = &self.db else {
-            return self
-                .memory
-                .lock()
-                .get(hash)
-                .and_then(|data| decompress(data))
-                .ok_or_else(|| format!("Missing REPL blob {hash}."));
+            let data = self.memory.lock().get(hash).cloned().ok_or_else(|| format!("Missing REPL blob {hash}."))?;
+            return decompress(&data).ok_or_else(|| lost_blob("Unreadable", hash));
         };
         let result = match db.with(|c| oc_storage::codemode_repl::blob(c, hash)) {
-            Err(error) => {
-                let message = format!("{error:#}");
-                self.read_error.lock().get_or_insert_with(|| message.clone());
-                Err(message)
-            }
-            Ok(None) => Err(format!("Missing REPL blob {hash}.")),
-            Ok(Some(data)) => decompress(&data).ok_or_else(|| format!("Unreadable REPL blob {hash}.")),
+            Err(error) => Err(format!("{error:#}")),
+            Ok(None) => Err(lost_blob("Missing", hash)),
+            // The hash also catches corruption zstd decodes.
+            Ok(Some(data)) => decompress(&data).filter(|bytes| sha256(bytes) == hash).ok_or_else(|| lost_blob("Unreadable", hash)),
         };
         if let Err(message) = &result {
+            // A failed read must not wipe the rest of the saved REPL along with the binding it couldn't load.
+            self.read_error.lock().get_or_insert_with(|| message.clone());
             self.failed.lock().get_or_insert_with(|| message.clone());
         }
         result
@@ -211,12 +307,25 @@ struct StoreHandle(Arc<Store>);
 
 impl SessionStore for StoreHandle {
     fn put(&self, bytes: Vec<u8>) -> BoxFuture<'static, Result<String, String>> {
-        let hash = self.0.put_sync(&bytes);
-        Box::pin(async move { Ok(hash) })
+        let store = self.0.clone();
+        Box::pin(async move {
+            let hash = sha256(&bytes);
+            if !store.holds(&hash) {
+                // The interpreter runs on a thread of its own, so this compresses off the async runtime.
+                zstd_hold::wait(&store.session, zstd_hold::Op::Compress).await;
+                let data = compress(&bytes);
+                store.insert(&hash, bytes.len(), data);
+            }
+            Ok(hash)
+        })
     }
     fn get(&self, key: &str) -> BoxFuture<'static, Result<Vec<u8>, String>> {
-        let result = self.0.get_sync(key);
-        Box::pin(async move { result })
+        let store = self.0.clone();
+        let key = key.to_string();
+        Box::pin(async move {
+            zstd_hold::wait(&store.session, zstd_hold::Op::Decompress).await;
+            store.get_sync(&key)
+        })
     }
 }
 
@@ -503,6 +612,9 @@ struct EntryState {
     cell_counter: u32,
     dirty: bool,
     persisted: bool,
+    /// The interpreter replaced state it couldn't restore (a failed runtime swap in the same mode, or a current row
+    /// that didn't restore): the REPL reads as empty until a cell saves (2.6.4).
+    replaced: bool,
     pending_cleanup: bool,
     max_visible_seq: i64,
     committing: usize,
@@ -584,11 +696,12 @@ pub fn global() -> &'static Arc<Repl> {
     &GLOBAL
 }
 
+/// The session's global object, never used by a cell (2.6.4; a 2.5.1 row's seeded one counts as used).
 fn is_untouched_global_this(item: &BindingInfo) -> bool {
-    item.name == GLOBAL_THIS && item.cell_id == "cell-1" && item.last_cell == 1 && item.size_hint == 0.0
+    item.name == GLOBAL_THIS && item.last_used_cell == 0
 }
 
-/// `hasNoUserBindings`: nothing but the seeded, untouched `globalThis`.
+/// `hasNoUserBindings`: nothing but the untouched `globalThis`.
 fn has_no_user_bindings(session: &Session) -> bool {
     let bindings = session.bindings();
     bindings.is_empty() || (bindings.len() == 1 && is_untouched_global_this(&bindings[0]))
@@ -596,13 +709,6 @@ fn has_no_user_bindings(session: &Session) -> bool {
 
 fn max_last_cell(bindings: &[BindingInfo]) -> u32 {
     bindings.iter().map(|b| b.last_cell).max().unwrap_or(0)
-}
-
-/// Seeds an empty per-session `globalThis` as a real binding, so cell-1 writes persist and cold values unload.
-async fn seed_global_this(session: &Session) {
-    if !session.bindings().iter().any(|b| b.name == GLOBAL_THIS) {
-        let _ = session.eval(&format!("const {GLOBAL_THIS} = {{}}"), CellOptions::default()).await;
-    }
 }
 
 fn failure(message: impl Into<String>) -> ExecResult {
@@ -957,7 +1063,7 @@ impl Repl {
     }
 
     /// `isEmpty`: read-only; whether `session` has no live or restorable REPL state for `mode_key`: no saved row in
-    /// that mode and build, or a warm interpreter that never saved and holds no bindings.
+    /// that mode and build, or a warm interpreter that replaced state it couldn't restore and has saved nothing since.
     pub fn is_empty(&self, db: &Database, session: &str, mode_key: &str) -> bool {
         {
             let inner = self.inner.lock();
@@ -971,11 +1077,14 @@ impl Repl {
                 if cached.busy() {
                     return false;
                 }
-                // A warm interpreter in this mode that never ran a cell worth saving and holds nothing is empty
-                // (2.5.1, #69186).
+                // A live interpreter ran every cell since it started, so a cell that declared nothing lost nothing,
+                // unless the interpreter itself replaced state it could not restore (2.6.4).
                 if cached.mode_key == mode_key {
                     let state = cached.state.lock();
-                    return state.cell_counter == 0 && !state.persisted && has_no_user_bindings(&cached.session);
+                    return state.replaced
+                        && state.cell_counter == 0
+                        && !state.persisted
+                        && has_no_user_bindings(&cached.session);
                 }
             }
         }
@@ -1278,6 +1387,7 @@ impl Repl {
             self.evict_if_needed(session);
             return;
         };
+        let compressed = compress_async(session, saved.bytes.clone()).await;
         let (mut visible, ids) = {
             let state = entry.state.lock();
             (state.max_visible_seq, state.pending_messages.iter().cloned().collect::<Vec<_>>())
@@ -1305,7 +1415,7 @@ impl Repl {
                 if !self.is_current(lock, session, entry) {
                     return;
                 }
-                self.save_row(db, session, entry, visible, &saved)
+                self.save_row(db, session, entry, visible, &saved, &compressed)
             }
         };
         match persisted {
@@ -1355,9 +1465,9 @@ impl Repl {
         entry: &Arc<Entry>,
         visible: i64,
         saved: &oc_codemode::session::SavedSession,
+        compressed: &[u8],
     ) -> anyhow::Result<()> {
         let raw = &saved.bytes;
-        let compressed = compress(raw);
         let metadata = oc_storage::codemode_repl::metadata_json(&entry.mode_key, build_id());
         let next: HashSet<String> = saved.store_keys.iter().cloned().collect();
         let staged: Vec<oc_storage::codemode_repl::Staged> = entry
@@ -1376,7 +1486,7 @@ impl Repl {
                 &oc_storage::codemode_repl::Save {
                     session,
                     visible_seq: visible,
-                    root_blob: &compressed,
+                    root_blob: compressed,
                     bytes: raw.len() as i64,
                     metadata: &metadata,
                     now,
@@ -1412,6 +1522,7 @@ impl Repl {
                 cell_counter: init.cell_counter,
                 dirty: init.dirty,
                 persisted: init.persisted,
+                replaced: init.replaced,
                 pending_cleanup: false,
                 max_visible_seq: init.max_visible_seq,
                 committing: 0,
@@ -1438,6 +1549,7 @@ impl Repl {
         let session_id = &cell.session_id;
         let mut epoch = lock.epoch();
         let location = cell.location.as_deref().map(crate::location::canonical_directory);
+        let mut replaced = false;
         let cached = self.inner.lock().warm.get(session_id).cloned();
         if let Some(cached) = cached.filter(|cached| cached.epoch == epoch) {
             {
@@ -1476,6 +1588,11 @@ impl Repl {
                         return Err(error);
                     }
                     if let Ok(restored) = restored {
+                        // The trim and save yield, so a revert or forget can land meanwhile: don't revive what it
+                        // dropped.
+                        if lock.epoch() != epoch {
+                            return Err(RESET.into());
+                        }
                         let state = cached.state.lock();
                         let next = self.make_entry(EntryInit {
                             session: restored,
@@ -1491,6 +1608,7 @@ impl Repl {
                             epoch,
                             dirty: state.dirty,
                             persisted: state.persisted,
+                            replaced: false,
                             max_visible_seq: state.max_visible_seq,
                             pending_messages: state.pending_messages.clone(),
                         });
@@ -1503,6 +1621,7 @@ impl Repl {
             }
             self.inner.lock().warm.shift_remove(session_id);
             lock.detach_if_idle(&cached);
+            replaced = cached.mode_key == cell.mode_key;
             epoch = {
                 let mut state = lock.state.lock();
                 state.epoch += 1;
@@ -1517,21 +1636,22 @@ impl Repl {
             // A row SQLite failed to read fails the cell: starting empty would overwrite it at the next save.
             let row = db.with(|c| oc_storage::codemode_repl::row(c, session_id)).map_err(|error| format!("{error:#}"))?;
             if let Some(row) = row {
-                let store = Store::new(Some(db.clone()), None);
+                let store = Store::new(session_id, Some(db.clone()), None);
                 let (mode, build) = row.mode_and_build();
-                let raw = decompress(&row.root_blob);
+                let current = mode.as_deref() == Some(cell.mode_key.as_str()) && build.as_deref() == Some(build_id());
+                // Rows from another mode or build are discarded below, so they aren't decompressed (2.6.4).
+                let raw = if current { decompress_async(session_id, row.root_blob.clone()).await } else { None };
                 let router = Arc::new(Router::default());
-                let restored = match raw {
-                    Some(raw) if mode.as_deref() == Some(cell.mode_key.as_str()) && build.as_deref() == Some(build_id()) => cell
-                        .runtime
-                        .interpreter(&router)
-                        .ok()
-                        .and_then(|interpreter| {
-                            let options = SessionOptions { store: Some(Arc::new(StoreHandle(store.clone()))), ..Default::default() };
-                            interpreter.restore_session(&raw, options).ok()
-                        }),
-                    _ => None,
-                };
+                let restored = raw.and_then(|raw| {
+                    cell.runtime.interpreter(&router).ok().and_then(|interpreter| {
+                        let options = SessionOptions { store: Some(Arc::new(StoreHandle(store.clone()))), ..Default::default() };
+                        interpreter.restore_session(&raw, options).ok()
+                    })
+                });
+                // Even a row that failed to load must not be cleared below once a reset may have replaced it.
+                if lock.epoch() != epoch {
+                    return Err(RESET.into());
+                }
                 if restored.is_none()
                     && let Some(error) = store.read_error.lock().clone()
                 {
@@ -1539,7 +1659,6 @@ impl Repl {
                     return Err(error);
                 }
                 if let Some(session) = restored {
-                    seed_global_this(&session).await;
                     let cell_counter = max_last_cell(&session.bindings());
                     let entry = self.make_entry(EntryInit {
                         session,
@@ -1555,6 +1674,7 @@ impl Repl {
                         epoch,
                         dirty: false,
                         persisted: true,
+                        replaced: false,
                         max_visible_seq: row.visible_seq,
                         pending_messages: HashSet::new(),
                     });
@@ -1562,20 +1682,24 @@ impl Repl {
                     self.evict_if_needed(session_id);
                     return Ok(entry);
                 }
+                // A current row looks restorable before the cell, so the fresh REPL replacing it reads as empty.
+                replaced |= current;
                 cleared = self.clear_persisted_if_idle(Some(db), lock, session_id);
             }
         }
 
         // With rows from an older interpreter possibly left, the next save reads and prunes the refs.
-        let store = Store::new(cell.db.clone(), cleared.then(HashSet::new));
+        let store = Store::new(session_id, cell.db.clone(), cleared.then(HashSet::new));
         let router = Arc::new(Router::default());
         let interpreter = cell.runtime.interpreter(&router)?;
-        let session = interpreter.session(SessionOptions {
-            run_id: Some(cell.run_id.clone()),
-            store: Some(Arc::new(StoreHandle(store.clone()))),
-            ..Default::default()
-        });
-        seed_global_this(&session).await;
+        // A session refuses an extension global named `globalThis` (2.6.4).
+        let session = interpreter
+            .try_session(SessionOptions {
+                run_id: Some(cell.run_id.clone()),
+                store: Some(Arc::new(StoreHandle(store.clone()))),
+                ..Default::default()
+            })
+            .map_err(|error| error.0)?;
         let entry = self.make_entry(EntryInit {
             session,
             router,
@@ -1590,6 +1714,7 @@ impl Repl {
             epoch,
             dirty: false,
             persisted: false,
+            replaced,
             max_visible_seq: 0,
             pending_messages: HashSet::new(),
         });
@@ -1613,6 +1738,7 @@ struct EntryInit {
     epoch: u64,
     dirty: bool,
     persisted: bool,
+    replaced: bool,
     max_visible_seq: i64,
     pending_messages: HashSet<String>,
 }

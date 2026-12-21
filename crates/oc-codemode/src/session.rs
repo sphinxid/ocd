@@ -1,6 +1,8 @@
-//! Persistent sessions (`codemode_repl`, upstream 2.5.1 `runtime.experimental.session`, psychoscript 0.16.0's
+//! Persistent sessions (`codemode_repl`, upstream 2.6.4 `runtime.experimental.session`, psychoscript 0.20.0's
 //! `CellSession`): programs run as cells of one session, and what a cell declares at its top level persists for the
-//! cells after it.
+//! cells after it. Cells are TypeScript, as every 2.6.4 program is. Each session has a global object of its own, the
+//! `const` binding `globalThis` made before its first cell: a name nothing declares reads, `typeof`s and assigns that
+//! object's own data properties.
 //!
 //! A session owns one interpreter thread and its heap. Each top-level binding lives in a [`SessionCell`] that every
 //! cell's scope links and every closure over it shares: `let`, `const` and `class` redeclared allocate a fresh cell (so
@@ -25,7 +27,9 @@ use serde_json::Value as Json;
 
 use crate::ast::{Program, Stmt, VarKind};
 use crate::codemode::{CodeMode, ExecResult, ToolCall};
-use crate::interp::errors::{reference_error_at, type_error_at, unlocated_error, Diagnostic, DiagnosticKind, ErrorType, JsResult, Thrown};
+use crate::interp::errors::{
+    locate, reference_error_at, type_error_at, unlocated_error, Diagnostic, DiagnosticKind, ErrorType, JsResult, Thrown,
+};
 use crate::interp::eval::Frame;
 use crate::interp::globals::normalize_error;
 use crate::interp::runner::{set_tag, tag, Cancel, External, Resolving};
@@ -52,6 +56,10 @@ pub struct SessionOptions {
     pub run_id: Option<String>,
     /// Where `unload` writes bindings.
     pub store: Option<Arc<dyn SessionStore>>,
+    /// A session without a global object of its own, as 2.5.1's were (psychoscript without `globalObject`): only for
+    /// making the snapshots older builds saved, which a restore adopts the `globalThis` of.
+    #[doc(hidden)]
+    pub plain: bool,
 }
 
 /// Options for one cell (`session.eval(code, bindings, { runId })`).
@@ -270,7 +278,13 @@ const STACK_SIZE: usize = 1 << 30;
 impl CodeMode {
     /// Starts a persistent session over this runtime (upstream `runtime.experimental.session`).
     pub fn session(&self, options: SessionOptions) -> Session {
-        start(self.clone(), options, None).unwrap_or_else(|e| panic!("{e}"))
+        self.try_session(options).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// [`CodeMode::session`], refusing to start when the session's global object can't be bound: an extension global
+    /// or a session binding is named `globalThis` (2.6.4).
+    pub fn try_session(&self, options: SessionOptions) -> Result<Session, SessionError> {
+        start(self.clone(), options, None)
     }
 
     /// A session from bytes [`Session::save`] gave (upstream `runtime.experimental.restore`): its bindings, cells
@@ -394,6 +408,9 @@ pub struct Island {
     pub summaries: Vec<Summary>,
     /// What the stored bytes refer to outside the island (session cells, cell scopes, built-ins), by index.
     pub externs: Vec<crate::snapshot::Extern>,
+    /// When the island holds the session's global object: its own string keys, so a bare name it doesn't have
+    /// resolves without loading it (psychoscript 0.20.0's `globalKeys`, `Vm.mayHaveGlobal`).
+    pub global_keys: Option<HashSet<String>>,
 }
 
 /// The session state the interpreter reads: the persistent bindings and which cells run.
@@ -414,6 +431,9 @@ pub struct Shared {
     pub nodes: RefCell<std::collections::HashMap<u32, Rc<crate::snapshot::Nodes>>>,
     /// Islands loaded back since the last `trim`.
     pub reloads: Cell<u32>,
+    /// The cell of the binding that holds the session's global object (`globalThis`, psychoscript 0.20.0's
+    /// `globalCell`): bare names nothing declares reach its own data properties. `None` in a plain session.
+    pub global: RefCell<Option<Rc<SessionCell>>>,
 }
 
 /// The rejection of a host call whose cell ended.
@@ -461,7 +481,7 @@ pub fn read(rt: &Rt, name: &str, cell: &Rc<SessionCell>, node: crate::ast::Loc) 
                 return Ok(v);
             }
             CellValue::Hole => return Err(tdz(rt, name, cell, node)),
-            CellValue::Unloaded(island) => crate::snapshot::fault(rt, &island)?,
+            CellValue::Unloaded(island) => crate::snapshot::fault(rt, &island).map_err(|e| locate(e, Some(node)))?,
         }
     }
 }
@@ -474,7 +494,9 @@ pub fn write(rt: &Rt, name: &str, cell: &Rc<SessionCell>, mutable: bool, value: 
         match current {
             CellValue::Hole => return Err(tdz(rt, name, cell, node)),
             _ if !mutable => return Err(type_error_at(format!("Cannot assign to constant '{name}'."), node)),
-            CellValue::Unloaded(island) if island.names.len() > 1 => crate::snapshot::fault(rt, &island)?,
+            CellValue::Unloaded(island) if island.names.len() > 1 => {
+                crate::snapshot::fault(rt, &island).map_err(|e| locate(e, Some(node)))?
+            }
             _ => {
                 stamp(rt, cell);
                 *cell.value.borrow_mut() = CellValue::Value(value.clone());
@@ -518,6 +540,87 @@ pub fn late_read(rt: &Rt, name: &str, node: crate::ast::Loc) -> JsResult<Option<
 /// Whether `name` is a persistent binding (for `typeof` of a name the scope lacks).
 pub fn late_declared(rt: &Rt, name: &str) -> bool {
     rt.session.as_ref().is_some_and(|s| s.bindings.borrow().contains_key(name))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The global object
+
+/// The name of a session's global object (2.6.4's `globalObject: { name: "globalThis" }`).
+pub const GLOBAL_OBJECT: &str = "globalThis";
+
+/// Whether `value` can be a global object: an ordinary object (psychoscript's `isPlainObject`).
+pub fn plain_object(value: &Value) -> bool {
+    matches!(value, Value::Object(o) if matches!(o.kind(), ObjKind::Ordinary))
+}
+
+/// The refusal of a binding that can't hold the global object.
+pub fn not_plain_global() -> String {
+    format!("The session's '{GLOBAL_OBJECT}' binding can't be the global object: it isn't a plain object.")
+}
+
+fn global_accessor(name: &str, node: crate::ast::Loc) -> Thrown {
+    type_error_at(
+        format!("'{name}' is an accessor property of {GLOBAL_OBJECT}; use {GLOBAL_OBJECT}.{name} to reach it."),
+        node,
+    )
+}
+
+/// Whether the global object may have own property `name`, so a miss never loads it: an unloaded one answers from the
+/// keys recorded when it was unloaded (`Vm.mayHaveGlobal`).
+fn may_have_global(cell: &SessionCell, name: &str) -> bool {
+    match &*cell.value.borrow() {
+        CellValue::Unloaded(island) => island.global_keys.as_ref().is_none_or(|keys| keys.contains(name)),
+        _ => true,
+    }
+}
+
+/// The global object, loaded back first when unloaded (`Vm.globalTarget`). Looking in it isn't a use of its binding.
+fn global_target(rt: &Rt, cell: &SessionCell, node: crate::ast::Loc) -> JsResult<crate::object::Obj> {
+    loop {
+        let current = cell.value.borrow().clone();
+        match current {
+            CellValue::Value(Value::Object(o)) if matches!(o.kind(), ObjKind::Ordinary) => return Ok(o),
+            CellValue::Unloaded(island) => crate::snapshot::fault(rt, &island).map_err(|e| locate(e, Some(node)))?,
+            _ => return Err(type_error_at(format!("The global object '{GLOBAL_OBJECT}' isn't a plain object."), node)),
+        }
+    }
+}
+
+/// The session's global object's cell, when a bare `name` may be one of its properties.
+fn global_cell(rt: &Rt, name: &str) -> Option<Rc<SessionCell>> {
+    let shared = rt.session.as_ref()?;
+    let cell = shared.global.borrow().clone()?;
+    may_have_global(&cell, name).then_some(cell)
+}
+
+/// A read (or `typeof`) of a name no scope declares: an own data property of the session's global object (`None` when
+/// it has none). Finding it is a use of the global object's binding; an accessor is refused, as running it would run
+/// program code in the middle of a name lookup.
+pub fn global_read(rt: &Rt, name: &str, node: crate::ast::Loc) -> JsResult<Option<Value>> {
+    let Some(cell) = global_cell(rt, name) else { return Ok(None) };
+    let target = global_target(rt, &cell, node)?;
+    let Some(slot) = crate::object::own(&target, &crate::value::PropKey::str(name)) else { return Ok(None) };
+    stamp(rt, &cell);
+    match slot {
+        crate::object::Slot::Data { value, .. } => Ok(Some(value)),
+        crate::object::Slot::Accessor { .. } => Err(global_accessor(name, node)),
+    }
+}
+
+/// An assignment to a name no scope declares: the session's global object, when it has that own property (`None`
+/// otherwise; nothing creates one). An accessor is refused; `Some(target)` is the object to assign the data property on.
+pub fn global_write_target(rt: &Rt, name: &str, node: crate::ast::Loc) -> JsResult<Option<crate::object::Obj>> {
+    if late_declared(rt, name) {
+        return Ok(None);
+    }
+    let Some(cell) = global_cell(rt, name) else { return Ok(None) };
+    let target = global_target(rt, &cell, node)?;
+    let Some(slot) = crate::object::own(&target, &crate::value::PropKey::str(name)) else { return Ok(None) };
+    stamp(rt, &cell);
+    match slot {
+        crate::object::Slot::Data { .. } => Ok(Some(target)),
+        crate::object::Slot::Accessor { .. } => Err(global_accessor(name, node)),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -773,6 +876,7 @@ impl Driver {
             sources: RefCell::new(BTreeMap::new()),
             nodes: RefCell::new(Default::default()),
             reloads: Cell::new(0),
+            global: RefCell::new(None),
         });
         let rt = codemode.session_runtime(external, shared.clone());
         crate::interp::set_rt(Some(rt.clone()));
@@ -796,11 +900,55 @@ impl Driver {
             trimmed: HashMap::new(),
             trim_pinners: HashSet::new(),
         };
-        if let Some(snapshot) = snapshot {
-            crate::snapshot::restore(&mut driver, snapshot)?;
+        match snapshot {
+            Some(snapshot) => {
+                let saved = crate::snapshot::restore(&mut driver, snapshot)?;
+                driver.bind_global_object(Some(saved))?;
+            }
+            None => driver.bind_global_object(None)?,
         }
         driver.publish();
         Ok(driver)
+    }
+
+    /// Makes the session's global object its `const` binding `globalThis`, saved with the session (psychoscript
+    /// 0.20.0's `bindGlobalObject`). A new session gets an empty one, made before any cell (`cell-0`). A restored
+    /// session's binding of that name becomes it when it holds a plain object (2.5.1's seeded `const globalThis = {}`
+    /// is adopted); one saved with the global object (`saved`) must have that binding, and only one saved without it
+    /// gets a new object.
+    fn bind_global_object(&mut self, saved: Option<bool>) -> Result<(), SessionError> {
+        if self.options.plain {
+            return Ok(());
+        }
+        let taken = self.host_names().iter().any(|name| name == GLOBAL_OBJECT)
+            || self.options.bindings.iter().any(|(name, _)| name == GLOBAL_OBJECT);
+        if taken {
+            let message = format!("globalObject.name '{GLOBAL_OBJECT}' is already a global: a host global or a binding.");
+            return Err(SessionError(if saved.is_some() { format!("RangeError: {message}") } else { message }));
+        }
+        let existing = self.shared.bindings.borrow().get(GLOBAL_OBJECT).cloned();
+        let Some(existing) = existing else {
+            if saved == Some(true) {
+                return Err(SessionError(format!(
+                    "This state was saved with the global object '{GLOBAL_OBJECT}', but has no binding of that name."
+                )));
+            }
+            let object = crate::object::Obj::ordinary(&self.rt.builtins.object);
+            let cell = SessionCell::new(CellValue::Value(Value::Object(object)), 0);
+            let entry = Entry { kind: Kind::Const, cell: cell.clone(), cell_id: 0, last_cell: 0, last_used: 0 };
+            self.shared.bindings.borrow_mut().insert(Rc::from(GLOBAL_OBJECT), entry);
+            *self.shared.global.borrow_mut() = Some(cell);
+            return Ok(());
+        };
+        let loaded = existing.cell.loaded();
+        if loaded.is_some_and(|value| !plain_object(&value)) {
+            return Err(SessionError(not_plain_global()));
+        }
+        if let Some(entry) = self.shared.bindings.borrow_mut().get_mut(GLOBAL_OBJECT) {
+            entry.kind = Kind::Const;
+        }
+        *self.shared.global.borrow_mut() = Some(existing.cell);
+        Ok(())
     }
 
     fn teardown(&mut self) {
@@ -1052,7 +1200,10 @@ impl Driver {
         cancelled: Arc<AtomicBool>,
         reply: tokio::sync::oneshot::Sender<ExecResult>,
     ) {
-        let program = match crate::codemode::parse_program(&code, false) {
+        // The cell's time starts now: loading the bindings it redeclares counts toward its `timeoutMs` (2.6.4).
+        let deadline = self.codemode.timeout_ms().map(|ms| Instant::now() + Duration::from_millis(ms));
+        // Cells are TypeScript as every 2.6.4 program is, unless the runtime runs plain JavaScript.
+        let program = match crate::codemode::parse_program(&code, self.codemode.typescript()) {
             Ok(p) => Rc::new(p),
             Err(error) => {
                 let _ = reply.send(ExecResult::Failure { error, logs: None, truncated: false, tool_calls: Vec::new() });
@@ -1061,9 +1212,12 @@ impl Driver {
         };
         let declared = declarations(&program);
         let host = self.host_names();
+        let global = self.shared.global.borrow().is_some();
         for (name, _) in &declared {
             let reason = if host.iter().any(|h| **h == **name) {
                 "a host global"
+            } else if global && &**name == GLOBAL_OBJECT {
+                "the global object"
             } else if options.bindings.iter().any(|(b, _)| **b == **name) {
                 "a cell binding"
             } else {
@@ -1072,6 +1226,31 @@ impl Driver {
             let message = format!("Cannot declare top-level '{name}' because it is {reason}.");
             let _ = reply.send(failure(DiagnosticKind::ParseError, message));
             return;
+        }
+        // Bindings it redeclares are loaded back before a declaration replaces them, so live closures never hold an
+        // unloaded cell: in groups of 16, within the cell's time and until it is stopped; a failed load fails it.
+        let unloaded = self.unloaded_redeclared(&declared);
+        if !unloaded.is_empty() {
+            let stopped = match self.load_groups(&unloaded, self.shared.counter.get() + 1, deadline, &cancelled) {
+                Ok(()) if cancelled.load(Ordering::Relaxed) => Some(Load::Interrupted),
+                Ok(()) if deadline.is_some_and(|d| Instant::now() >= d) => Some(Load::TimedOut),
+                Ok(()) => None,
+                Err(stop) => Some(stop),
+            };
+            match stopped {
+                None => {}
+                Some(Load::Interrupted) => return,
+                Some(Load::TimedOut) => {
+                    let message = format!("Execution timed out after {}ms.", self.codemode.timeout_ms().unwrap_or(0));
+                    let _ = reply.send(self.codemode.bound(failure(DiagnosticKind::TimeoutExceeded, message)));
+                    return;
+                }
+                Some(Load::Failed(error)) => {
+                    let result = ExecResult::Failure { error, logs: None, truncated: false, tool_calls: Vec::new() };
+                    let _ = reply.send(self.codemode.bound(result));
+                    return;
+                }
+            }
         }
         let n = self.shared.counter.get() + 1;
         self.shared.counter.set(n);
@@ -1094,7 +1273,6 @@ impl Driver {
             }
         }
         let run_id: Rc<str> = Rc::from(options.run_id.clone().or_else(|| self.options.run_id.clone()).unwrap_or_else(uuid));
-        let deadline = self.codemode.timeout_ms().map(|ms| Instant::now() + Duration::from_millis(ms));
         let bindings =
             options.bindings.iter().map(|(name, json)| (Rc::from(name.as_str()), crate::data::from_json_value(&self.rt, json))).collect();
         let exit: CellExit = Rc::new(RefCell::new(None));
@@ -1143,19 +1321,6 @@ impl Driver {
         }
         let mut decls = Vec::new();
         for (name, kind) in declared {
-            // A binding unloaded is loaded back before a declaration replaces it, so live closures never hold an
-            // unloaded cell; a `var` or `function` sharing the live cell leaves it as it is.
-            let hoisted = |k: Kind| matches!(k, Kind::Var | Kind::Function);
-            let unloaded = match self.shared.bindings.borrow().get(name) {
-                Some(p) if !(hoisted(p.kind) && hoisted(*kind)) => match &*p.cell.value.borrow() {
-                    CellValue::Unloaded(island) => Some(island.clone()),
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some(island) = unloaded {
-                let _ = crate::snapshot::fault_at(&self.rt, &island, n);
-            }
             let prev = self.shared.bindings.borrow().get(name).cloned();
             let shares = !kind.lexical() && prev.as_ref().is_some_and(|p| matches!(p.kind, Kind::Var | Kind::Function));
             let (cell, shared_value) = if shares {
@@ -1191,6 +1356,66 @@ impl Driver {
             decls.push(Decl { name: name.clone(), kind: *kind, cell, prev, shared_value });
         }
         (decls, env)
+    }
+
+    /// The islands of the bindings `declared` replaces that are unloaded (a `var` or `function` sharing the live cell
+    /// leaves it as it is), each once, in declaration order.
+    fn unloaded_redeclared(&self, declared: &[(Rc<str>, Kind)]) -> Vec<Rc<Island>> {
+        let hoisted = |k: Kind| matches!(k, Kind::Var | Kind::Function);
+        let bindings = self.shared.bindings.borrow();
+        let mut out: Vec<Rc<Island>> = Vec::new();
+        for (name, kind) in declared {
+            let Some(existing) = bindings.get(name) else { continue };
+            if hoisted(existing.kind) && hoisted(*kind) {
+                continue;
+            }
+            if let CellValue::Unloaded(island) = &*existing.cell.value.borrow()
+                && !out.iter().any(|seen| Rc::ptr_eq(seen, island))
+            {
+                out.push(island.clone());
+            }
+        }
+        out
+    }
+
+    /// Loads `islands` back for the cell numbered `current`, [`LOAD_BATCH`] at a time (psychoscript 0.20.0's
+    /// `loadGroups`): before each batch the cell's abort and deadline are checked, and the store's reads honour both.
+    /// Every read of a batch runs; the first failure fails the cell.
+    fn load_groups(&mut self, islands: &[Rc<Island>], current: u32, deadline: Option<Instant>, cancelled: &Arc<AtomicBool>) -> Result<(), Load> {
+        self.deactivate();
+        let rt = self.rt.clone();
+        let previous_deadline = rt.interrupt.deadline.replace(deadline);
+        let previous_cancel = std::mem::replace(&mut *rt.interrupt.cancelled.borrow_mut(), cancelled.clone());
+        let stop = || if cancelled.load(Ordering::Relaxed) { Load::Interrupted } else { Load::TimedOut };
+        let mut result = Ok(());
+        'batches: for batch in islands.chunks(LOAD_BATCH) {
+            if cancelled.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() >= d) {
+                result = Err(stop());
+                break;
+            }
+            for island in batch {
+                let failed = match crate::snapshot::fault_with(&rt, island, current) {
+                    Ok(()) => continue,
+                    Err(crate::snapshot::Fault::Thrown(Thrown::Interrupt)) => {
+                        result = Err(stop());
+                        break 'batches;
+                    }
+                    // A store's failure is the cell's, in the store's words.
+                    Err(crate::snapshot::Fault::Store(message)) => Diagnostic::new(DiagnosticKind::ExecutionFailure, message),
+                    Err(crate::snapshot::Fault::Thrown(error)) => normalize_error(&error),
+                };
+                if result.is_ok() {
+                    result = Err(Load::Failed(failed));
+                }
+            }
+            if result.is_err() {
+                break;
+            }
+        }
+        rt.interrupt.deadline.set(previous_deadline);
+        *rt.interrupt.cancelled.borrow_mut() = previous_cancel;
+        rt.interrupt.fired.set(false);
+        result
     }
 
     fn take_orphan(&mut self, name: &str, kind: Kind) -> Option<Rc<SessionCell>> {
@@ -1324,6 +1549,19 @@ impl Driver {
     pub(crate) fn block_on<T>(&self, work: impl std::future::Future<Output = T>) -> Option<T> {
         self.rt.runner.block_on(&self.rt, work).ok()
     }
+}
+
+/// How many unloaded groups a cell that redeclares them loads at a time (psychoscript 0.20.0's `LOAD_BATCH`).
+const LOAD_BATCH: usize = 16;
+
+/// Why loading a cell's redeclared bindings stopped it.
+enum Load {
+    /// The cell was aborted.
+    Interrupted,
+    /// Its `timeoutMs` passed.
+    TimedOut,
+    /// A store read failed.
+    Failed(Diagnostic),
 }
 
 /// A cell's top-level declarations in the order they are added: `let`/`const`, then classes, functions, `var`s.

@@ -1,8 +1,10 @@
-// Re-runs the REPL scripts of tests/fixtures/repl-0.16.0.json through upstream's Code Mode package (psychoscript 0.16.0's
-// persistent sessions, `runtime.experimental.session`, as opencode 2.5.1 has it) and rewrites each step's result. Run it
-// with the dependencies of the package installed:
+// Re-runs the REPL scripts of tests/fixtures/repl-0.20.0.json through upstream's Code Mode package (psychoscript 0.20.0's
+// persistent sessions, `runtime.experimental.session`, as opencode 2.6.4 has it: TypeScript cells and a `globalThis` of
+// their own) and rewrites each step's result. Run it with the dependencies of the package installed:
 //
-//   TZ=UTC bun run repl-cases.ts <opencode>/packages/codemode crates/oc-codemode/tests/fixtures/repl-0.16.0.json
+//   TZ=UTC bun run repl-cases.ts <opencode>/packages/codemode crates/oc-codemode/tests/fixtures/repl-0.20.0.json
+//
+// (repl-0.16.0.json was recorded the same way from 2.5.1's package, psychoscript 0.16.0.)
 //
 // Each script runs in a runtime of its own, made as tests/common/repl.rs rebuilds it: the language corpus's tools
 // (`echo`, `shop.show`, `fail`) and extension `host`, plus the extension `repl`: `wait(name)` resolves with the name once
@@ -23,9 +25,17 @@
 //   replaces the session with the last saved one. A save's result also lists the store keys its snapshot refers to
 //   (`header.session.storeKeys`, sorted): `{ ok: true, storeKeys }`.
 // - `hooks`: the keys the hooks saw since the last `hooks` step. `store`: the keys put and read since the last `store`.
+// - `session` (`bindings?`): replaces the session with a new one: `{ ok: true }`, or `{ ok: false, error }` when it
+//   can't start.
+// - `legacy` (`cells`, `unload?`): runs `cells` in a session of a plain psychoscript runtime, without a global object (as
+//   2.5.1's sessions were, whose host seeded `const globalThis = {}`), unloads every binding it can when `unload` is
+//   set, and keeps its save for the next `restore`.
+// - `drop` (`key`): the store loses that blob. `storeMode` (`mode`: "hang" | "normal"): an async store's reads never
+//   settle (each waits on the gate "get"), or do again.
 const [pkg, file] = process.argv.slice(2)
 const { CodeMode, Extension, Tool, toolError } = await import(`${pkg}/src/index.ts`)
 const { Effect, Fiber, Exit, Cause } = await import(Bun.resolveSync("effect", `${pkg}/src`))
+const { Runtime: Language } = await import(Bun.resolveSync("psychoscript/effect", `${pkg}/src`))
 
 type Step = { op: string; [key: string]: unknown }
 type Script = { name: string; options?: Record<string, any>; steps: Array<Step> }
@@ -54,18 +64,22 @@ const runScript = async (script: Script) => {
   let storeLog: { put: Array<string>; get: Array<string> } = { put: [], get: [] }
   const blobs = new Map<string, Uint8Array>()
   const asyncStore = options.store === "async"
+  let hang = false
+  let added = 0
   const store =
     options.store === undefined
       ? undefined
       : {
           put: (bytes: Uint8Array) => {
-            const key = `k${blobs.size + 1}`
+            const key = `k${++added}`
             blobs.set(key, bytes.slice())
             storeLog.put.push(key)
             return asyncStore ? Promise.resolve(key) : key
           },
           get: (key: string) => {
             storeLog.get.push(key)
+            // A hanging read waits on the gate "get", so a `start` step's `until: "get"` waits for it.
+            if (hang) return new Promise<Uint8Array>(() => void gate("get").waiters.push(() => {}))
             const bytes = blobs.get(key)
             if (bytes === undefined) throw new Error(`no blob ${key}`)
             return asyncStore ? Promise.resolve(bytes) : bytes
@@ -121,7 +135,8 @@ const runScript = async (script: Script) => {
       },
     })
   const runtime = make(extensions)
-  let session = runtime.experimental.session(options.bindings, { runId: options.runId ?? "session", store })
+  const open = (bindings: unknown) => runtime.experimental.session(bindings, { runId: options.runId ?? "session", store })
+  let session = open(options.bindings)
   let saved: unknown = undefined
   const started = new Map<string, any>()
 
@@ -209,6 +224,27 @@ const runScript = async (script: Script) => {
         break
       case "trim":
         step.result = await attempt(session.trim(step.options as any), (value) => value)
+        break
+      case "session":
+        try {
+          session = open(step.bindings)
+          step.result = { ok: true }
+        } catch (error) {
+          step.result = { ok: false, error: error instanceof Error ? error.message : String(error) }
+        }
+        break
+      case "legacy": {
+        const plain = Language.make({ typescript: true }).experimental.session({ store })
+        for (const code of step.cells as Array<string>) await Effect.runPromise(plain.eval(code))
+        if (step.unload === true) await Effect.runPromise(plain.unload())
+        saved = await Effect.runPromise(plain.save())
+        break
+      }
+      case "drop":
+        blobs.delete(step.key as string)
+        break
+      case "storeMode":
+        hang = step.mode === "hang"
         break
       case "hooks":
         step.result = hookKeys

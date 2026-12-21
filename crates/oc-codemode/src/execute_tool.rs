@@ -46,7 +46,8 @@ pub const FULL_DESCRIPTION: &str = concat!(
 );
 
 /// The line `codemode_repl` puts in place of "Each call is a fresh program; ..." when the REPL applies.
-pub const REPL_LINE: &str = "Persistent REPL: top-level variables, functions and classes persist across calls (redeclarable); keep reused data in variables instead of re-reading files or re-running commands.";
+/// (2.6.4's text; the second line is part of it.)
+pub const REPL_LINE: &str = "Persistent REPL: top-level variables, functions and classes persist across calls (redeclarable, no `globalThis` needed).\nReturned values and logs enter conversation context; variables stay in the REPL. Keep intermediate results in variables, process them programmatically, and return only what you need for the next decision. Inspect stored results in subsequent calls instead of repeating work.";
 
 const FRESH_LINE: &str = "Each call is a fresh program; nothing carries over from earlier calls.";
 

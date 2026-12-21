@@ -440,6 +440,11 @@ impl CodeMode {
         self.build_global(rt, bindings)
     }
 
+    /// Whether programs (and session cells) are parsed as TypeScript.
+    pub(crate) fn typescript(&self) -> bool {
+        self.typescript
+    }
+
     pub(crate) fn timeout_ms(&self) -> Option<u64> {
         self.limits.timeout_ms
     }
