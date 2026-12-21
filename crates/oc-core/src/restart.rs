@@ -14,7 +14,8 @@
 //! resumed (nothing saved, another build's, or the flag off) is reported interrupted, its saved run discarded and its
 //! running call failed with "Interrupted by server restart."; the commands such a call started are stopped. With
 //! `full_codemode`, the interruption notice of a script that was still running wakes its idle owner unless the owner
-//! is a Code Mode worker.
+//! is a Code Mode worker. Under `subagent_join` a resumed script's job starts only once surviving subagent jobs are
+//! restored and rehydrated (2.6.4, #71470), its call still settled before any session continues its turn.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -510,32 +511,39 @@ impl Engine {
     /// `CodeModeJob.resume`: starts a resumed script as a background job under its run's ID and settles its call as
     /// still running (`backgrounded`) before its result can be delivered, so the session's continued turn sees it
     /// moved on rather than finding it still running and settling it interrupted.
-    fn start_resumed(self: &Arc<Self>, script: ResumedScript) {
+    fn start_resumed(self: &Arc<Self>, script: ResumedScript, settled: bool) {
         let ResumedScript { session_id, call, notification_id, execute, output, worker } = script;
         let this = self.clone();
         let (run_id, session) = (call.run_id.clone(), session_id.clone());
         let started = move || {
-            if !call.running {
-                return;
-            }
-            let mut metadata = oc_schema::Metadata::new();
-            metadata.insert("jobID".into(), json!(call.run_id));
-            let settled = crate::bus::without_location(|| {
-                this.app.bus.commit_one(SessionEvent::ToolSuccess {
-                    session_id: session_id.clone(),
-                    assistant_message_id: call.message_id.clone(),
-                    id: call.call_id.clone(),
-                    content: vec![oc_schema::ToolContent::Text { text: crate::codemode_job::backgrounded(&call.run_id) }],
-                    metadata: Some(metadata),
-                    executed: call.executed,
-                    native: None,
-                })
-            });
-            if let Err(error) = settled {
-                tracing::warn!(sessionID = %session_id, callID = %call.call_id, error = %error, "failed to settle a resumed Code Mode call");
+            if !settled {
+                this.settle_resumed_call(&session_id, &call);
             }
         };
         crate::codemode_job::resume(self.app.clone(), run_id, session, notification_id, output, execute, worker, started);
+    }
+
+    /// Settles a resumed script's running call as moved to the background job of its run.
+    fn settle_resumed_call(&self, session_id: &str, call: &CodeModeCall) {
+        if !call.running {
+            return;
+        }
+        let mut metadata = oc_schema::Metadata::new();
+        metadata.insert("jobID".into(), json!(call.run_id));
+        let settled = crate::bus::without_location(|| {
+            self.app.bus.commit_one(SessionEvent::ToolSuccess {
+                session_id: session_id.to_string(),
+                assistant_message_id: call.message_id.clone(),
+                id: call.call_id.clone(),
+                content: vec![oc_schema::ToolContent::Text { text: crate::codemode_job::backgrounded(&call.run_id) }],
+                metadata: Some(metadata),
+                executed: call.executed,
+                native: None,
+            })
+        });
+        if let Err(error) = settled {
+            tracing::warn!(sessionID = %session_id, callID = %call.call_id, error = %error, "failed to settle a resumed Code Mode call");
+        }
     }
 
     /// `codeModeCallForRun`: the execute call of a run, by the run its running part saved or the job its completed
@@ -966,9 +974,26 @@ impl Engine {
             }
         }
         // Resumed scripts start after the shell sweeps and before subagents and direct resumes: a session's continued
-        // turn then finds its execute call settled as still running.
+        // turn then finds its execute call settled as still running. Under `subagent_join` a resumed script's waits
+        // read the surviving subagent jobs, so its job starts only once those are restored and rehydrated (2.6.4,
+        // #71470); its call is settled here all the same.
+        // Started when dropped, so a sweep that fails part way still runs the scripts whose calls it settled.
+        struct StartLater(Arc<Engine>, Vec<ResumedScript>);
+        impl Drop for StartLater {
+            fn drop(&mut self) {
+                for script in std::mem::take(&mut self.1) {
+                    self.0.start_resumed(script, true);
+                }
+            }
+        }
+        let mut join_scripts = StartLater(self.clone(), Vec::new());
         for script in scripts {
-            self.start_resumed(script);
+            if self.subagent_join_of(&script.session_id).await {
+                self.settle_resumed_call(&script.session_id, &script.call);
+                join_scripts.1.push(script);
+            } else {
+                self.start_resumed(script, false);
+            }
         }
         let mut resumable = Vec::new();
         let mut held = Vec::new();
@@ -1034,6 +1059,7 @@ impl Engine {
             self.app.subagent_report.restore_held(child_session_id, *after_seq);
             crate::job::rehydrate_subagent(&self.app, bg.recovery.clone(), bg.notification_id.clone());
         }
+        drop(join_scripts);
         let (suspended, deferred, app) = (notices.suspended.clone(), notices.wakes.clone(), Arc::downgrade(&self.app));
         let wake_held: crate::subagent_report::Wake = Arc::new(move |id: &str| {
             if suspended.lock().contains(id) {

@@ -11,6 +11,11 @@
 //! - After a usage or rate limit no new call starts in that script.
 //! - With `full_codemode` too, an `agent()` wait lets its child take its own background scripts' notices before it
 //!   reads the reply (2.4.6).
+//! - With `subagent_join` (2.6.4, #71470) an `agent()` wait and a worker's `ask()` join the work the child owns
+//!   (unacknowledged background jobs other than persistent shells, pending prompts and active descendants in its
+//!   subtree) before reading anything, with no round cap; the reply is the final text of every turn since the
+//!   attempt's own task prompt (or since the ask); the task no longer tells the child to wait for its background work;
+//!   and a worker's `stop()` stops everything the worker owns.
 //!
 //! ocd keeps no interpreter snapshots, so a script never resumes after a restart: an `agent()` child whose script
 //! is gone is released and closed at boot, like a worker.
@@ -289,23 +294,23 @@ fn follow_up_structured(message: &str) -> String {
     )
 }
 
-/// The task an `agent()` child or a worker's first turn gets.
-pub fn frame(prompt: &str, structured: bool) -> String {
+/// The task an `agent()` child or a worker's first turn gets. With `subagent_join` (2.6.4, #71470) the script itself
+/// waits for the child's owned work, so the line telling the child to wait for its background work goes.
+pub fn frame(prompt: &str, structured: bool, subagent_join: bool) -> String {
     let last = if structured {
         format!("- When you are done, call the `{OUTPUT_TOOL}` tool once with your result. Its input schema is the shape the script needs; your turn ends as soon as it is accepted. Do not put the result in a text reply.")
     } else {
         "- End with the result itself as your final message: no greetings, confirmations or summary of what you did. If asked for JSON, reply with only the JSON, with no code fence.".to_string()
     };
-    [
+    let mut lines = vec![
         "You are a subagent started by a Code Mode script. The script reads your response as data as soon as you stop; no person reads it.",
         "- Do the task below, and only that task.",
-        "- If a background script or shell command is running and your answer depends on it, wait for it before finishing instead of ending your turn early. Anything still running when the worker closes is stopped.",
-        &last,
-        "",
-        "Task:",
-        prompt,
-    ]
-    .join("\n")
+    ];
+    if !subagent_join {
+        lines.push("- If a background script or shell command is running and your answer depends on it, wait for it before finishing instead of ending your turn early. Anything still running when the worker closes is stopped.");
+    }
+    lines.extend([last.as_str(), "", "Task:", prompt]);
+    lines.join("\n")
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -533,6 +538,187 @@ async fn await_scripts(app: &Arc<App>, child: &str) -> Option<CallError> {
         }
     }
     None
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// `subagent_join` (2.6.4, #71470): an `agent()` child or a worker's ask waits for the work it owns.
+
+/// Where an attempt's or an ask's turns start: the sequence of its task prompt (or of the child's history before the
+/// ask) and the assistant message before it.
+#[derive(Debug, Clone, Default)]
+struct Cursor {
+    after_id: Option<String>,
+    after_seq: Option<i64>,
+}
+
+/// `lastAssistantAfter`: the child's newest assistant message, unless it is `after_id` itself.
+fn last_assistant_after(app: &App, session_id: &str, after_id: Option<&str>) -> Option<oc_schema::message::Assistant> {
+    let last = last_assistant(app, session_id)?;
+    if after_id == Some(last.id.as_str()) {
+        return None;
+    }
+    Some(last)
+}
+
+/// `Bus.latestSequence`: the newest event sequence of a session.
+fn latest_sequence(app: &App, session_id: &str) -> Option<i64> {
+    app.db.session_seq(session_id).ok().filter(|seq| *seq >= 0)
+}
+
+/// `joinedText`: the final text of every turn after the cursor, joined (`SubagentCompletion.texts`): read by
+/// sequence when the cursor has one, otherwise from the messages after its assistant message.
+fn joined_text(app: &App, session_id: &str, cursor: Option<&Cursor>) -> Value {
+    if cursor.is_none_or(|c| c.after_seq.is_some()) {
+        let after_seq = cursor.and_then(|c| c.after_seq);
+        let finals = app
+            .db
+            .with(|c| crate::subagent_report::turn_final_assistants_after(c, session_id, after_seq).map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string())))
+            .unwrap_or_default();
+        return Value::String(crate::job::subagent_texts(&finals));
+    }
+    let after_id = cursor.and_then(|c| c.after_id.as_deref());
+    let all = messages(app, session_id);
+    let start = match after_id {
+        None => 0,
+        Some(id) => match all.iter().position(|m| m.id() == id) {
+            Some(index) => index + 1,
+            None => return Value::String(crate::job::NO_TEXT.into()),
+        },
+    };
+    let complete = |m: &Option<Message>| matches!(m, Some(Message::Assistant(a)) if a.time.completed.is_some() && a.error.is_none());
+    let mut finals = Vec::new();
+    let mut last: Option<Message> = None;
+    for message in all.into_iter().skip(start) {
+        match message {
+            Message::Assistant(_) => last = Some(message),
+            Message::Idle { .. } => {
+                if complete(&last) {
+                    finals.extend(last.take());
+                }
+                last = None;
+            }
+            _ => {}
+        }
+    }
+    if complete(&last) {
+        finals.extend(last);
+    }
+    Value::String(crate::job::subagent_texts(&finals))
+}
+
+/// Joins the session's execution in progress, if any, without starting one: an interrupted run fails only this
+/// call (`resumeSession` on an active session).
+async fn join_run(app: &Arc<App>, session_id: &str) -> Result<(), CallError> {
+    match app.coordinator().join(session_id).await {
+        Some(crate::coordinator::Exit::Failure(error)) => Err(fail(error.to_string())),
+        Some(crate::coordinator::Exit::Interrupted) => Err(fail(format!("The agent was interrupted (session {session_id})"))),
+        _ => Ok(()),
+    }
+}
+
+/// `awaitQuiescence`: holds an `agent()` child or a worker until every non-persistent job, pending prompt and active
+/// descendant in its subtree has settled (`SessionBackground.blocking`), waiting on each job's acknowledgement rather
+/// than polling, with no round cap: a forgotten owned loop waits until it is cancelled. Persistent shells never block.
+/// A failed turn after the cursor ends the wait (the caller reads it).
+async fn await_quiescence(app: &Arc<App>, session_id: &str, cursor: Option<&Cursor>) -> Result<(), CallError> {
+    use crate::subagent_report::BlockingItem;
+    let coordinator = app.coordinator();
+    let mut skipped: HashSet<String> = HashSet::new();
+    loop {
+        if let Some(cursor) = cursor
+            && last_assistant_after(app, session_id, cursor.after_id.as_deref()).is_some_and(|a| a.error.is_some())
+        {
+            return Ok(());
+        }
+        if coordinator.is_active(session_id) && !is_stopping(session_id) {
+            join_run(app, session_id).await?;
+            continue;
+        }
+        let items = crate::subagent_report::blocking(app, session_id);
+        if items.is_empty() {
+            return Ok(());
+        }
+        let jobs: Vec<&str> = items.iter().filter_map(|item| if let BlockingItem::Job { id, .. } = item { Some(id.as_str()) } else { None }).collect();
+        if !jobs.is_empty() {
+            let mut waits: Vec<BoxFuture<'_, Result<(), CallError>>> = Vec::new();
+            let mut pending = false;
+            for id in jobs {
+                let Some(acknowledged) = app.jobs.acknowledged(id) else { continue };
+                pending |= !acknowledged.is_cancelled();
+                waits.push(Box::pin(async move {
+                    acknowledged.cancelled_owned().await;
+                    Ok(())
+                }));
+            }
+            if coordinator.is_active(session_id) && !is_stopping(session_id) {
+                pending = true;
+                waits.push(Box::pin(join_run(app, session_id)));
+            }
+            if !waits.is_empty() {
+                let (first, _, _) = futures::future::select_all(waits).await;
+                first?;
+            }
+            // A job whose notice is acknowledged but not yet off the list (a cancel settling) is not spun on.
+            if !pending {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            continue;
+        }
+        let mut inbox: Vec<String> = Vec::new();
+        for item in &items {
+            if let BlockingItem::Inbox { session_id: id, .. } = item
+                && !inbox.contains(id)
+            {
+                inbox.push(id.clone());
+            }
+        }
+        let mut actionable = 0;
+        for id in inbox {
+            if is_stopping(&id) {
+                continue;
+            }
+            if id != session_id {
+                if skipped.contains(&id) {
+                    continue;
+                }
+                let Ok(info) = app.sessions.get(&id) else { continue };
+                if is_closed_worker(&info.id, info.metadata.as_ref()) || is_open_worker(&info.id) || info.revert.is_some() {
+                    continue;
+                }
+                if coordinator.is_active(&id) {
+                    actionable += 1;
+                    coordinator.await_idle(&id).await;
+                    continue;
+                }
+                if !matches!(coordinator.run(&id).await, crate::coordinator::Exit::Success) {
+                    skipped.insert(id);
+                    continue;
+                }
+                actionable += 1;
+                continue;
+            }
+            actionable += 1;
+            if coordinator.is_active(session_id) {
+                join_run(app, session_id).await?;
+                continue;
+            }
+            let pending = crate::inbox::list(&app.bus, session_id).unwrap_or_default();
+            if !pending.iter().any(|item| item.kind == "user" || item.kind == "synthetic") {
+                continue;
+            }
+            resume_child(app, session_id).await?;
+        }
+        if actionable > 0 {
+            continue;
+        }
+        let active: Vec<String> =
+            items.iter().filter_map(|item| if let BlockingItem::Active { session_id } = item { Some(session_id.clone()) } else { None }).collect();
+        if !active.is_empty() {
+            futures::future::join_all(active.iter().map(|id| coordinator.await_idle(id))).await;
+            continue;
+        }
+        return Ok(());
+    }
 }
 
 /// `closeAgent`: marks the child durably closed and stops everything it owns.
@@ -900,16 +1086,24 @@ impl Run {
             })
             .await
             .map_err(|e| fail(e.to_string()))?;
-        admit(app, &id, &frame(&input.prompt, input.output.is_some()), true).await?;
+        admit(app, &id, &frame(&input.prompt, input.output.is_some(), self.join()), true).await?;
         Ok(id)
+    }
+
+    /// `subagent_join` at the script's location.
+    fn join(&self) -> bool {
+        self.ctx.config.subagent_join
     }
 
     /// `agent.wait`: reads the child's result from its history, retrying the task in the same child while retries
     /// remain. Every attempt sends exactly one task prompt, so their count is the attempt budget for errors and schema
     /// misses alike.
     async fn wait_agent(&self, child: &str, input: &AgentInput) -> Result<Value, CallError> {
+        if self.join() {
+            return self.wait_agent_joined(child, input).await;
+        }
         let app = &self.setup.app;
-        let task = frame(&input.prompt, input.output.is_some());
+        let task = frame(&input.prompt, input.output.is_some(), false);
         let retries = input.retries as usize;
         let task_prompts = || user_texts(app, child).iter().filter(|t| **t == task).count();
         loop {
@@ -960,6 +1154,94 @@ impl Run {
         }
     }
 
+    /// `agent.wait` under `subagent_join` (2.6.4, #71470): each attempt reads after its own task prompt, waits for the
+    /// work the child owns before reading anything (only a succeeded turn waits: a failed one rejects at once), and
+    /// answers with the final text of every turn since its task, or the value recorded since then.
+    async fn wait_agent_joined(&self, child: &str, input: &AgentInput) -> Result<Value, CallError> {
+        let app = &self.setup.app;
+        let structured = input.output.is_some();
+        let task = frame(&input.prompt, structured, true);
+        // A task sent before the flag changed still counts as one.
+        let variants = [frame(&input.prompt, structured, false), task.clone()];
+        let is_task = |text: &str| variants.iter().any(|v| v == text);
+        let retries = input.retries as usize;
+        let task_prompts = || user_texts(app, child).iter().filter(|t| is_task(t)).count();
+        // `failed`: retry in the same child while attempts remain; a schema miss is a failed attempt too.
+        let failed = |error: CallError| -> Result<(), CallError> {
+            if error.limit || task_prompts() > retries { Err(error) } else { Ok(()) }
+        };
+        // `failedTurn`: an aborted turn was stopped on purpose and is not retried.
+        let failed_turn = |a: &oc_schema::message::Assistant| -> Result<(), CallError> {
+            let error = assistant_error(child, a).unwrap_or_else(|| fail("The agent failed"));
+            if aborted(a) { Err(error) } else { failed(error) }
+        };
+        let errored = |after: Option<&str>| last_assistant_after(app, child, after).filter(|a| a.error.is_some());
+        loop {
+            let resumed = resume_child(app, child).await;
+            let cursor = self.attempt_cursor(child, &is_task);
+            let after_id = cursor.after_id.as_deref();
+            if let Some(last) = errored(after_id) {
+                failed_turn(&last)?;
+                admit(app, child, &task, true).await?;
+                continue;
+            }
+            resumed?;
+            let background = await_quiescence(app, child, Some(&cursor)).await;
+            // A fast background-woken failure may have settled before the wait saw the child active.
+            if let Some(last) = errored(after_id) {
+                failed_turn(&last)?;
+                admit(app, child, &task, true).await?;
+                continue;
+            }
+            background?;
+            let Some(output) = &input.output else {
+                return Ok(joined_text(app, child, Some(&cursor)));
+            };
+            if let Some(value) = recorded_output(app, child, output, after_id) {
+                return Ok(value);
+            }
+            // One reminder per attempt; a resumed wait finds it as the latest user turn already.
+            if last_user_text(app, child).as_deref() != Some(REMINDER) {
+                let before_reminder = last_assistant(app, child).map(|a| a.id).or_else(|| cursor.after_id.clone());
+                admit(app, child, REMINDER, true).await?;
+                let reminder = resume_child(app, child).await;
+                if let Some(last) = errored(before_reminder.as_deref()) {
+                    failed_turn(&last)?;
+                    admit(app, child, &task, true).await?;
+                    continue;
+                }
+                reminder?;
+                let joined = await_quiescence(app, child, Some(&Cursor { after_id: before_reminder.clone(), after_seq: None })).await;
+                if let Some(last) = errored(before_reminder.as_deref()) {
+                    failed_turn(&last)?;
+                    admit(app, child, &task, true).await?;
+                    continue;
+                }
+                if let Some(value) = recorded_output(app, child, output, after_id) {
+                    return Ok(value);
+                }
+                joined?;
+            }
+            failed(fail(format!("The agent finished without returning a result that matches the schema (session {child}).")))?;
+            admit(app, child, &task, true).await?;
+        }
+    }
+
+    /// `attemptCursor`: the child's latest task prompt anchors the attempt, so a retry never reads an earlier
+    /// attempt's turns or structured output; it lives in the child's history, so a resumed wait finds it too.
+    fn attempt_cursor(&self, child: &str, is_task: &dyn Fn(&str) -> bool) -> Cursor {
+        let app = &self.setup.app;
+        let all = app.db.session_messages(child).unwrap_or_default();
+        let Some(index) = all.iter().rposition(|(_, m)| matches!(m, Message::User { text, .. } if is_task(text))) else {
+            return Cursor::default();
+        };
+        let prior = all[..index].iter().rev().find_map(|(_, m)| match m {
+            Message::Assistant(a) => Some(a.id.clone()),
+            _ => None,
+        });
+        Cursor { after_id: prior, after_seq: Some(all[index].0) }
+    }
+
     async fn start_worker(&self, agent: Option<&str>, model: Option<&str>, label: Option<&str>) -> Result<Arc<Worker>, CallError> {
         let app = self.setup.app.clone();
         let (parent, info, model) = self.prepare_child(agent, model).await?;
@@ -980,7 +1262,7 @@ impl Run {
             .await
             .map_err(|e| fail(e.to_string()))?;
         open_worker(&id);
-        let worker = Worker::spawn(app, id, self.limits.clone());
+        let worker = Worker::spawn(app, id, self.limits.clone(), self.join());
         // Closed with the script from here on.
         self.workers.lock().push(worker.clone());
         Ok(worker)
@@ -1105,13 +1387,15 @@ pub struct Worker {
     tx: mpsc::UnboundedSender<Command>,
     exited: watch::Receiver<bool>,
     limits: Arc<Limits>,
+    /// `subagent_join` at the script's location: an ask waits for the work the worker owns.
+    join: bool,
 }
 
 impl Worker {
-    fn spawn(app: Arc<App>, id: String, limits: Arc<Limits>) -> Arc<Worker> {
+    fn spawn(app: Arc<App>, id: String, limits: Arc<Limits>, join: bool) -> Arc<Worker> {
         let (tx, rx) = mpsc::unbounded_channel();
         let (exited_tx, exited) = watch::channel(false);
-        let worker = Arc::new(Worker { id, app, state: Mutex::new(WorkerState::default()), tx, exited, limits });
+        let worker = Arc::new(Worker { id, app, state: Mutex::new(WorkerState::default()), tx, exited, limits, join });
         let looped = worker.clone();
         tokio::spawn(async move {
             looped.run(rx).await;
@@ -1178,6 +1462,12 @@ impl Worker {
     }
 
     async fn on_stop(&self) {
+        // Under `subagent_join` a stop also stops the work earlier asks left running, persistent shells included, so
+        // the next ask starts clean.
+        if self.join {
+            stop_tree(&self.app, &self.id).await;
+            return;
+        }
         cancel_pending_inbox(&self.app, &self.id).await;
         self.app.stop_execution(&self.id, crate::coordinator::Reason::User).await;
         self.app.coordinator().await_idle(&self.id).await;
@@ -1212,11 +1502,30 @@ impl Worker {
         Ok(Some(last))
     }
 
+    /// `joinQuiescence`: waits for what the worker owns once its turn ended; a failed turn after `after_id`, or a
+    /// failed wait, fails the ask.
+    async fn join_quiescence(&self, cursor: &Cursor, ask_after: Option<&str>) -> Result<(), CallError> {
+        let background = await_quiescence(&self.app, &self.id, Some(cursor)).await;
+        if let Some(error) = last_assistant_after(&self.app, &self.id, cursor.after_id.as_deref()).and_then(|a| assistant_error(&self.id, &a)) {
+            return Err(error);
+        }
+        if let Err(failure) = background {
+            if let Some(error) = last_assistant_after(&self.app, &self.id, ask_after).and_then(|a| assistant_error(&self.id, &a)) {
+                return Err(error);
+            }
+            return Err(failure);
+        }
+        Ok(())
+    }
+
     async fn run_ask(&self, input: Arc<AskInput>) -> Result<Value, CallError> {
+        // Under `subagent_join` the ask's turns are read after the worker's history as it stood before the ask.
+        let join_seq = if self.join { latest_sequence(&self.app, &self.id) } else { None };
         let ask_after = last_assistant(&self.app, &self.id).map(|a| a.id);
+        let cursor = Cursor { after_id: ask_after.clone(), after_seq: join_seq };
         let first_turn = user_texts(&self.app, &self.id).is_empty();
         let text = if first_turn {
-            frame(&input.message, input.output.is_some())
+            frame(&input.message, input.output.is_some(), self.join)
         } else if input.output.is_none() {
             input.message.clone()
         } else {
@@ -1224,6 +1533,10 @@ impl Worker {
         };
         let Some(output) = &input.output else {
             let last = self.drain_turn(&text).await?;
+            if self.join {
+                self.join_quiescence(&cursor, ask_after.as_deref()).await?;
+                return Ok(joined_text(&self.app, &self.id, Some(&cursor)));
+            }
             return Ok(Value::String(match last {
                 Some(last) if Some(&last.id) != ask_after.as_ref() => assistant_text(&last),
                 _ => String::new(),
@@ -1235,10 +1548,16 @@ impl Worker {
         self.set_marker(Some(output), false);
         let result = async {
             self.drain_turn(&text).await?;
+            if self.join {
+                self.join_quiescence(&cursor, ask_after.as_deref()).await?;
+            }
             if let Some(value) = recorded_output(&self.app, &self.id, output, ask_after.as_deref()) {
                 return Ok(value);
             }
             self.drain_turn(REMINDER).await?;
+            if self.join {
+                self.join_quiescence(&cursor, ask_after.as_deref()).await?;
+            }
             recorded_output(&self.app, &self.id, output, ask_after.as_deref()).ok_or_else(|| {
                 fail(format!("The agent finished without returning a result that matches the schema (session {}).", self.id))
             })
@@ -1695,8 +2014,15 @@ mod tests {
         assert_eq!(title("  first line\nsecond"), "first line");
         let long = "y".repeat(61);
         assert_eq!(title(&long), format!("{}…", "y".repeat(59)));
-        assert!(frame("do it", true).ends_with("Task:\ndo it"));
-        assert!(frame("do it", false).contains("If asked for JSON, reply with only the JSON"));
+        assert!(frame("do it", true, false).ends_with("Task:\ndo it"));
+        assert!(frame("do it", false, false).contains("If asked for JSON, reply with only the JSON"));
+        // codemode-agents-e2e.test.ts (2.6.4, #71470) "frame() wording keeps flag-off guidance and drops wait guidance".
+        let wait = "- If a background script or shell command is running and your answer depends on it, wait for it before finishing instead of ending your turn early. Anything still running when the worker closes is stopped.\n";
+        assert!(frame("do it", false, false).contains(wait));
+        let joined = frame("do it", false, true);
+        assert!(!joined.contains("wait for it before finishing") && !joined.contains("Anything still running when the worker closes is stopped"));
+        assert_eq!(joined, frame("do it", false, false).replace(wait, ""));
+        assert_eq!(frame("do it", true, true), frame("do it", true, false).replace(wait, ""));
     }
 
     /// `readInitial` (no `previous`) or `readUpdate`: the values stored after reading `source`, and the text rendered.
