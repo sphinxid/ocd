@@ -891,3 +891,45 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   catalog package reaches and are covered by the request counter), and the routes and plugin call   (`oc-backend`
   `audio_routes`). Side by side: the new `speech264` group is 3 of 3 identical against 2.6.4. Voice   (live/realtime)
   stays 500 by decision. Full fenced suite on the branch: 5075 passed, 0 failed, 14 ignored.
+- **S23** (done): the Code Mode REPL's 2.6.4 changes, behind the `codemode_repl` opt-in. Engine (#69834, #70002,
+  #70294): a REPL session has a real `globalThis` of its own, psychoscript 0.20.0's `globalObject` binding (`cell-0`,
+  listed first, `lastUsedCell` 0 until a cell uses it): bare names read, `typeof` and write its own data properties
+  once built-ins, host globals and the session's bindings miss; an accessor property is refused ("'x' is an accessor
+  property of globalThis; use globalThis.x to reach it."), a write to a missing name stays "Unknown identifier", and
+  `globalThis` can't be declared ("Cannot declare top-level 'globalThis' because it is the global object.") or
+  reassigned; an unloaded `globalThis` answers a miss from the keys saved with it without loading; a session refuses a
+  host global or binding named `globalThis`; a snapshot from a session without one (2.5.1's host seeded   `const
+  globalThis = {}`) adopts a plain-object binding of that name, and refuses one that isn't a plain object.   Cells are
+  TypeScript (a saved cell's source is parsed again as it was). A redeclaring cell loads the unloaded groups   it
+  replaces first, 16 store reads at a time, inside its timeout ("Execution timed out after Nms.") and abort; a
+  failed read fails the cell with the store's message. The snapshot's build id is `session-3` (its header says
+  whether it has the global object; sources carry their TypeScript flag; islands their global keys), so rows saved by
+  earlier ocd builds start the REPL empty. Host (#69721, #70216, #70217, #70218, #70513): no more seeded   `const
+  globalThis = {}`; "untouched" means `lastUsedCell` 0; a warm REPL whose cells declared nothing is no longer   empty
+  unless it replaced state it couldn't restore (a failed runtime swap in the same mode, or a current row that   didn't
+  restore), which also drops the warm-empty reset notice (`fcm231_all_flags` loses it, as in 2.6.4); a blob read
+  from SQLite checks the SHA-256 of what it decompresses, and a missing or corrupt blob fails the cell ("Missing|
+  Unreadable REPL blob H: a saved variable can't be loaded anymore. Store what you need under a new name instead of
+  reading or redeclaring it.") and keeps the saved state; zstd runs off the async runtime (`spawn_blocking`, the
+  store's on the interpreter's thread); a revert, fork or removal landing while saved state decompresses or a runtime
+  swap unloads fails the cell ("The REPL was reset while its saved state was loading. Run the cell again."), and one
+  landing while a snapshot compresses keeps the row from coming back; rows from another mode or build aren't
+  decompressed; a fresh session refuses an extension global named `globalThis`. The execute description's REPL line
+  is 2.6.4's (#69821, #71719: "(redeclarable, no `globalThis` needed)" and "Returned values and logs enter
+  conversation context; ..."). Corpus: `repl-0.20.0.json` (227 scripts recorded from 2.6.4 with
+  `tests/recorder/repl-cases.ts`: 2.5.1's 182 re-recorded plus 45 new on `globalThis`, legacy adoption, TypeScript
+  cells, typed arrays across saves and unloads, and grouped loads with a failing, hanging and aborted store; new ops
+  `session`, `legacy`, `drop`, `storeMode`) passes with one skip (a 2.5.1-style `globalThis` that isn't a plain
+  object, loaded lazily: upstream's cell rejects with the SnapshotError, ocd's fails with its words);
+  `repl-0.16.0.json` and `tests/repl_0_16_0.rs` are retired as upstream retires them. Upstream's `repl.test.ts`
+  ported: the bare-name `globalThis` test, the cold restore of a trimmed `globalThis`, a snapshot saved outside the
+  REPL (plus a seeded 2.5.1-style one), the four race tests and the compressing-warm test (a test hook holds a
+  session's next zstd call), the three bad-blob cases, the fork and unrestorable-row `isEmpty` changes. New
+  side-by-side group `repl264` (4 of 4 identical against the 2.6.4 binary: bare-name `globalThis` across cells and a
+  restart, TypeScript cells, no reset notice for a warm REPL that declared nothing, a corrupt blob failing only its
+  cell); `repl246` and `repl251` are identical against 2.6.4 too, and `fcm231_all_flags` no longer differs in the
+  warm-empty notice. Full fenced suite: 5013 passed, 2 failed, 14 ignored; the 2 (oc-ai `catalog_models_dev`:
+  `a_read_spanning_a_refresh_is_not_memoized`,
+  `serves_the_bundled_catalog_and_repairs_a_malformed_row_despite_fresh_metadata`)   pass alone (load-sensitive,
+  untouched by this batch). Left: nothing of the REPL; `codemode_wait` (S24) and   `subagent_join` in Code Mode (S19)
+  come later.
