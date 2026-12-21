@@ -76,6 +76,7 @@ pub(crate) async fn special(
             if let Ok(v) = HeaderValue::from_str(&audio.mime) {
                 res.headers_mut().insert(header::CONTENT_TYPE, v);
             }
+            res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             Ok(res)
         }
         Op::ExperimentalBlobCreate => {

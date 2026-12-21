@@ -200,6 +200,8 @@ fn applies_provider_timeouts_to_resolved_image_video_and_decision_models() {
         (MediaType::Image, "@opencode/ai/providers/openai/images", "gpt-image-2"),
         (MediaType::Video, "@opencode/ai/providers/xai/videos", "grok-imagine-video-1.5"),
         (MediaType::Decision, "@opencode/ai/providers/google/decisions", "gemini-2.5-flash"),
+        (MediaType::Speech, "@opencode/ai/providers/openai/speech", "gpt-4o-mini-tts"),
+        (MediaType::Transcription, "@opencode/ai/providers/deepgram/transcriptions", "nova-3"),
     ] {
         let mut model = ModelInfo::default_for("timed", id);
         model.kind = Some(kind.as_str().into());
@@ -208,6 +210,8 @@ fn applies_provider_timeouts_to_resolved_image_video_and_decision_models() {
             MediaModel::Image(m) => m.http,
             MediaModel::Video(m) => m.http,
             MediaModel::Decision(m) => m.http,
+            MediaModel::Speech(m) => m.http,
+            MediaModel::Transcription(m) => m.http,
         };
         let http = http.unwrap();
         assert_eq!((http.timeout, http.header_timeout, http.chunk_timeout), expected, "{package}");

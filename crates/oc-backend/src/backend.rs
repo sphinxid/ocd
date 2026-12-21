@@ -730,6 +730,35 @@ impl Backend for Engine {
         }
     }
 
+    async fn experimental_generate_speech(
+        &self,
+        _ctx: &RequestContext,
+        req: ExperimentalGenerateSpeechRequest,
+    ) -> Result<oc_server::backend::SpeechAudio, ApiError> {
+        let directory = self.app.global.config.display().to_string();
+        self.locations.get(&directory).await?;
+        let Some(runner) = &self.runner else { return Err(unavailable("generate")) };
+        let body = serde_json::to_value(&req.body).map_err(|e| defect(e.to_string()))?;
+        let audio = runner.generate_speech(&directory, &body).await.map_err(generate_error)?;
+        let body = audio.stream.map(|chunk| chunk.map_err(|e| e.to_string())).boxed();
+        Ok(oc_server::backend::SpeechAudio { mime: audio.mime, body })
+    }
+
+    async fn experimental_generate_transcription(
+        &self,
+        _ctx: &RequestContext,
+        req: ExperimentalGenerateTranscriptionRequest,
+    ) -> Result<GenerateTranscriptionResponse, ApiError> {
+        let directory = self.app.global.config.display().to_string();
+        self.locations.get(&directory).await?;
+        let Some(runner) = &self.runner else { return Err(unavailable("generate")) };
+        let body = serde_json::to_value(&req.body).map_err(|e| defect(e.to_string()))?;
+        match runner.generate_transcription(&directory, &body).await {
+            Ok(data) => from_json(json!({ "data": data })),
+            Err(e) => Err(generate_error(e)),
+        }
+    }
+
     async fn experimental_media_get(
         &self,
         _ctx: &RequestContext,

@@ -16,6 +16,9 @@ pub mod image;
 pub mod video;
 pub mod interactions_job;
 pub mod decision;
+pub mod audio;
+pub mod speech;
+pub mod transcription;
 
 pub use client::{Client, Compiled, LLMStream, StreamDriver, StreamOptions};
 pub use error::{AIError, ErrorKind, HttpContext, ProviderConfigurationError, ProviderError};

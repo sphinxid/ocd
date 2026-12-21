@@ -324,7 +324,7 @@ async fn wait(
 }
 
 /// `Duration.format`: `"10m"`, `"1m 30s"`, `"250ms"`.
-fn format_duration(duration: Duration) -> String {
+pub(crate) fn format_duration(duration: Duration) -> String {
     let millis = duration.as_millis();
     if millis == 0 && duration.subsec_nanos() == 0 {
         return "0".into();

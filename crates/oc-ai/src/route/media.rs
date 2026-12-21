@@ -462,6 +462,107 @@ pub async fn execute(client: &reqwest::Client, call: &MediaCall) -> Result<Media
     Ok(MediaResponse { http, body })
 }
 
+/// A response whose body is read as it arrives (`RequestExecutor.responseStream`): the streamed media routes (speech,
+/// transcription) parse it frame by frame.
+pub struct StreamedResponse {
+    pub http: HttpContext,
+    pub body: futures::stream::BoxStream<'static, Result<Bytes, AIError>>,
+}
+
+/// [`execute`] for a streamed route: a status of 400 or more is read and classified, anything else hands back the body
+/// as a stream behind the chunk and whole-request limits.
+pub async fn execute_stream(client: &reqwest::Client, call: &MediaCall) -> Result<StreamedResponse, AIError> {
+    use futures::StreamExt;
+    let method = reqwest::Method::from_bytes(call.method.as_bytes()).unwrap_or(reqwest::Method::POST);
+    let (client, certified) = super::transport::certified(client, call.tls.as_ref(), &call.url)?;
+    let mut builder = client.request(method, &call.url);
+    for (k, v) in &call.headers {
+        builder = builder.header(k, v);
+    }
+    for (k, v) in oc_util::trace::headers() {
+        builder = builder.header(k, v);
+    }
+    if let Some((body, _)) = &call.body {
+        builder = builder.body(body.clone());
+    }
+    let started = tokio::time::Instant::now();
+    let send = builder.send();
+    let response = match call.timeouts.header {
+        Some(limit) => match tokio::time::timeout(limit, send).await {
+            Ok(response) => response,
+            Err(_) => {
+                return Err(AIError::transport(TransportOperation::Request, "Timed out waiting for response headers", Some("Timeout"), Some(&call.url)));
+            }
+        },
+        None => send.await,
+    };
+    let response = response.map_err(|e| {
+        let mut error = super::transport::send_error(&e, &call.url);
+        error.cause = None;
+        error
+    })?;
+    if certified && oc_util::http::is_redirect(response.status().as_u16(), response.headers()) {
+        return Err(super::transport::redirect_error(&call.url));
+    }
+    let status = response.status().as_u16();
+    let url = response.url().to_string();
+    let mut headers = IndexMap::new();
+    for (name, value) in response.headers() {
+        headers.insert(name.as_str().to_lowercase(), String::from_utf8_lossy(value.as_bytes()).into_owned());
+    }
+    let http = HttpContext { url: url.clone(), status, headers: headers.clone() };
+    if status >= 400 {
+        let text = read_body(response, &call.timeouts, started, &http).await.ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+        let message = http_status_message(&call.method, &call.url, status, text.as_deref());
+        return Err(http_failure(message, Some(&url), Some(status), &headers, text));
+    }
+    let timeouts = call.timeouts;
+    let deadline = timeouts.total.map(|t| started + t);
+    let read_http = http.clone();
+    let state = (response, false);
+    let body = futures::stream::unfold(state, move |(mut response, done)| {
+        let http = read_http.clone();
+        async move {
+            if done {
+                return None;
+            }
+            let timeout = |message: &str| {
+                AIError::transport(TransportOperation::Read, message, Some("Timeout"), Some(&http.url)).with_http(Some(http.clone()))
+            };
+            let next = async {
+                match timeouts.chunk {
+                    Some(limit) => tokio::time::timeout(limit, response.chunk()).await.map_err(|_| timeout("Timed out waiting for response data")),
+                    None => Ok(response.chunk().await),
+                }
+            };
+            let item = match deadline {
+                Some(deadline) => tokio::select! {
+                    _ = tokio::time::sleep_until(deadline) => Err(timeout("Timed out waiting for the response to complete")),
+                    item = next => item,
+                },
+                None => next.await,
+            };
+            match item {
+                Err(error) => Some((Err(error), (response, true))),
+                Ok(Ok(Some(chunk))) => Some((Ok(chunk), (response, false))),
+                Ok(Ok(None)) => None,
+                Ok(Err(e)) => Some((
+                    Err(AIError::transport(
+                        TransportOperation::Read,
+                        format!("Connection lost while reading the response: {}", reqwest_message(&e)),
+                        Some("TransportError"),
+                        Some(&http.url),
+                    )
+                    .with_http(Some(http.clone()))),
+                    (response, true),
+                )),
+            }
+        }
+    })
+    .boxed();
+    Ok(StreamedResponse { http, body })
+}
+
 /// Reads a whole response body behind the chunk and whole-request limits (`withBodyTimeouts`), so a body that stalls
 /// fails cleanly.
 async fn read_body(
@@ -633,4 +734,79 @@ pub fn total_tokens(input: Option<f64>, output: Option<f64>, total: Option<f64>)
         return None;
     }
     Some(input.unwrap_or(0.0) + output.unwrap_or(0.0))
+}
+
+/// How a streamed media route frames its response body (`Framing.sse`, `lines`, `document`, or the raw chunks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameKind {
+    /// Chunked binary bodies need no framing: every chunk is a frame.
+    Raw,
+    Sse,
+    Lines,
+    Document,
+}
+
+/// One frame of a streamed media response: a text record, or a raw chunk of bytes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MediaFrame {
+    Text(String),
+    Bytes(Bytes),
+}
+
+/// The frames of a streamed body.
+pub fn frames(
+    body: futures::stream::BoxStream<'static, Result<Bytes, AIError>>,
+    kind: FrameKind,
+) -> futures::stream::BoxStream<'static, Result<MediaFrame, AIError>> {
+    use super::framing::{Frame, Framer, Framing};
+    use futures::StreamExt;
+    if kind == FrameKind::Raw {
+        return body.map(|chunk| chunk.map(MediaFrame::Bytes)).boxed();
+    }
+    let framing = match kind {
+        FrameKind::Sse => Framing::Sse,
+        FrameKind::Lines => Framing::Lines,
+        _ => Framing::Document,
+    };
+    let text = |frames: Vec<Frame>| -> Vec<Result<MediaFrame, AIError>> {
+        frames
+            .into_iter()
+            .map(|frame| match frame {
+                Frame::Text(text) => Ok(MediaFrame::Text(text)),
+                other => Ok(MediaFrame::Text(other.raw())),
+            })
+            .collect()
+    };
+    let stream = async_stream::stream! {
+        let mut framer = Framer::new(&framing);
+        let mut body = body;
+        while let Some(chunk) = body.next().await {
+            match chunk {
+                Ok(bytes) => match framer.push(&bytes) {
+                    Ok(frames) => {
+                        for frame in text(frames) {
+                            yield frame;
+                        }
+                    }
+                    Err(error) => {
+                        yield Err(error);
+                        return;
+                    }
+                },
+                Err(error) => {
+                    yield Err(error);
+                    return;
+                }
+            }
+        }
+        match framer.finish() {
+            Ok(frames) => {
+                for frame in text(frames) {
+                    yield frame;
+                }
+            }
+            Err(error) => yield Err(error),
+        }
+    };
+    stream.boxed()
 }

@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "metadata": {
+    "tags": [
+      "prefix:openai-speech",
+      "provider:openai",
+      "protocol:openai-speech"
+    ],
+    "name": "openai-speech/generates-speech",
+    "recordedAt": "2026-09-23T08:37:56.001Z"
+  },
+  "interactions": [
+    {
+      "transport": "http",
+      "request": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/audio/speech",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"model\":\"gpt-4o-mini-tts\",\"input\":\"Hello from OpenCode.\",\"voice\":\"coral\"}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "audio/mpeg"
+        },
+        "body": "//PExABbTDlAAN4e3DPj01EsA2Sa6Ag6AAzMaALm1iRyQUc0OG/mpohUYuGiwoHEQQikzmaIHGdCBkoeCgRqSg==",
+        "bodyEncoding": "base64"
+      }
+    }
+  ]
+}

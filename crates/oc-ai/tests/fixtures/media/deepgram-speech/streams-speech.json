@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "metadata": {
+    "tags": [
+      "prefix:deepgram-speech",
+      "provider:deepgram",
+      "protocol:deepgram-speech"
+    ],
+    "name": "deepgram-speech/streams-speech",
+    "recordedAt": "2026-09-23T10:10:12.852Z"
+  },
+  "interactions": [
+    {
+      "transport": "http",
+      "request": {
+        "method": "POST",
+        "url": "https://api.deepgram.com/v1/speak?model=aura-2-thalia-en&encoding=linear16&container=none",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"text\":\"Hello from OpenCode.\"}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "audio/l16;rate=24000",
+          "dg-char-count": "20",
+          "dg-model-name": "aura-2-thalia-en",
+          "dg-request-id": "01a0cdbe-877b-7af0-a530-9455bf13f161"
+        },
+        "body": "EwECAfUA8QDoAN8A4QDXAMwAzADIAL0AtwCqAKcAogCaAI4AhQB+AHUAcgBvAGUAXABSAFQAUQBKAEQARgA5AA==",
+        "bodyEncoding": "base64"
+      }
+    }
+  ]
+}

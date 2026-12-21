@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "metadata": {
+    "tags": [
+      "prefix:cartesia-speech",
+      "provider:cartesia",
+      "protocol:cartesia-speech"
+    ],
+    "name": "cartesia-speech/generates-speech",
+    "recordedAt": "2026-09-23T09:59:12.457Z"
+  },
+  "interactions": [
+    {
+      "transport": "http",
+      "request": {
+        "method": "POST",
+        "url": "https://api.cartesia.ai/tts/bytes",
+        "headers": {
+          "cartesia-version": "2026-08-14",
+          "content-type": "application/json"
+        },
+        "body": "{\"model_id\":\"sonic-3\",\"transcript\":\"Hello from OpenCode.\",\"voice\":\"f786b574-daa5-4673-aa0c-cbe3e8534c02\",\"output_format\":{\"container\":\"mp3\",\"sample_rate\":44100,\"bit_rate\":128000}}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "audio/mpeg"
+        },
+        "body": "SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjYyLjEyLjEwMgAAAAAAAAAAAAAA//uQxAAAFR29FgYN68rIwKLlAQ==",
+        "bodyEncoding": "base64"
+      }
+    }
+  ]
+}

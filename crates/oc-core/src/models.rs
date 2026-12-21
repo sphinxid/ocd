@@ -540,6 +540,11 @@ impl Models {
         }
     }
 
+    /// `App.useragent(app)`: what ocd's own requests (speech, Copilot) identify as.
+    pub fn app_user_agent(&self) -> &str {
+        &self.app_user_agent
+    }
+
     /// Runs `observer` after every credential event, before the credential operation continues
     /// ([`DbCredentials::observe`]).
     pub fn observe_credentials(&self, observer: CredentialObserver) {

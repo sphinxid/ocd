@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "metadata": {
+    "tags": [
+      "prefix:openai-speech",
+      "provider:openai",
+      "protocol:openai-speech"
+    ],
+    "name": "openai-speech/streams-speech",
+    "recordedAt": "2026-09-23T08:37:58.638Z"
+  },
+  "interactions": [
+    {
+      "transport": "http",
+      "request": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/audio/speech",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"model\":\"gpt-4o-mini-tts\",\"input\":\"Hello from OpenCode.\",\"voice\":\"coral\",\"response_format\":\"pcm\",\"stream_format\":\"sse\"}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/event-stream; charset=utf-8"
+        },
+        "body": "data: {\"type\":\"speech.audio.delta\",\"audio\":\"//8AAAAAAAAAAAAAAAD//wEAAQACAAQAAwACAAEAAQABAAIAAAABAAQAAgADAAMA\"}\r\n\r\ndata: {\"type\":\"speech.audio.delta\",\"audio\":\"i/xT/QL+XP4f/8b/YgDQAJ4BNQLqAnwDJgRYBJIE9gSrBYUF0AU0BvYFsgUWBtkF\"}\r\n\r\ndata: {\"type\":\"speech.audio.delta\",\"audio\":\"yPwnAaj+GP+pANX+zwDt/uEB9v4sAFUBmf+2/4kAxf+v/psBgP6b//AAsP4mAZT/\"}\r\n\r\ndata: {\"type\":\"speech.audio.delta\",\"audio\":\"CwALAAsADAAKAAsACwAKAAsADAALAAsADAAKAAsACwAJAAsACQAIAAkABwAHAAcA\"}\r\n\r\ndata: {\"type\":\"speech.audio.delta\",\"audio\":\"OwJLA9oDjwNgBE0EmARCBIAEIATSA5sDTAORA9ICyAPtA0cE8gSABVsGwgZrB48H\"}\r\n\r\ndata: {\"type\":\"speech.audio.delta\",\"audio\":\"FgAWABYAFgAWABcAFwAXABcAFwAXABcAFwAXABcAFwAXABgAGAAXABgAGAAYABgA\"}\r\n\r\ndata: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":5,\"output_tokens\":58,\"total_tokens\":63}}\r\n\r\ndata: [DONE]\r\n\r\n"
+      }
+    }
+  ]
+}

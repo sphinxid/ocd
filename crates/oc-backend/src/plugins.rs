@@ -162,7 +162,7 @@ impl BackendApi {
         })
     }
 
-    /// `ctx.experimental.generate.image` / `.decisions` (core/src/plugin/host.ts): the `Generate` service of the
+    /// `ctx.experimental.generate.image` / `.decisions` / `.transcription` (core/src/plugin/host.ts): the `Generate` service of the
     /// plugin's own location, called in process (no HTTP validation, unlike the routes), so failures carry the
     /// service's `Generate.*` tags.
     async fn generate(&self, request: &ApiRequest) -> Result<Value, ApiError> {
@@ -170,10 +170,10 @@ impl BackendApi {
         let engine = self.engine()?;
         let runner = engine.runner.clone().ok_or_else(|| ApiError::new("generation is unavailable"))?;
         let directory = &request.location.directory;
-        let result = if request.method == "generate.image" {
-            runner.generate_image(directory, &request.input).await
-        } else {
-            runner.generate_decisions(directory, &request.input).await
+        let result = match request.method.as_str() {
+            "generate.image" => runner.generate_image(directory, &request.input).await,
+            "generate.transcription" => runner.generate_transcription(directory, &request.input).await,
+            _ => runner.generate_decisions(directory, &request.input).await,
         };
         result.map_err(|error| {
             let (tag, mut data) = match &error {
@@ -302,7 +302,7 @@ impl PluginApi for BackendApi {
         if request.method == "permission.assert" {
             return self.permission_assert(&request).await;
         }
-        if matches!(request.method.as_str(), "generate.image" | "generate.decisions") {
+        if matches!(request.method.as_str(), "generate.image" | "generate.decisions" | "generate.transcription") {
             return self.generate(&request).await;
         }
         if matches!(request.method.as_str(), "push.send" | "push.clear") {

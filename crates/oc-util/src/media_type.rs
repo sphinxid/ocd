@@ -126,6 +126,28 @@ pub fn extension_media_type(path: &str) -> Option<&'static str> {
     })
 }
 
+/// `mediaTypeExtension`: the file extension a media type is uploaded under (aliases first, then the first extension
+/// of `EXTENSIONS` naming the type); `None` for a type no extension names.
+pub fn media_type_extension(media_type: &str) -> Option<&'static str> {
+    let kind = media_type.split(';').next().unwrap_or_default().trim().to_lowercase();
+    let alias = match kind.as_str() {
+        "audio/mp3" => Some("mp3"),
+        "audio/m4a" | "audio/x-m4a" => Some("m4a"),
+        "audio/webm" => Some("webm"),
+        "audio/wave" | "audio/x-wav" => Some("wav"),
+        "audio/x-flac" => Some("flac"),
+        _ => None,
+    };
+    if alias.is_some() {
+        return alias;
+    }
+    const ORDER: &[&str] = &[
+        "png", "jpg", "jpeg", "gif", "webp", "avif", "heic", "heif", "pdf", "mp4", "mov", "webm", "mkv", "avi", "mp3",
+        "m4a", "wav", "ogg", "flac", "aac", "aif", "aiff", "txt", "md", "csv",
+    ];
+    ORDER.iter().copied().find(|ext| extension_media_type(&format!("x.{ext}")) == Some(kind.as_str()))
+}
+
 /// `fileMediaType`: sniffed magic bytes, then the path's extension.
 pub fn file_media_type(bytes: &[u8], path: &str) -> Option<&'static str> {
     detect_media_type(bytes).or_else(|| extension_media_type(path))
@@ -134,6 +156,15 @@ pub fn file_media_type(bytes: &[u8], path: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_type_extensions() {
+        assert_eq!(media_type_extension("audio/mpeg"), Some("mp3"));
+        assert_eq!(media_type_extension("audio/x-wav; codecs=1"), Some("wav"));
+        assert_eq!(media_type_extension("audio/webm"), Some("webm"));
+        assert_eq!(media_type_extension("image/jpeg"), Some("jpg"));
+        assert_eq!(media_type_extension("audio/pcm"), None);
+    }
 
     fn hex(source: &str) -> Vec<u8> {
         (0..source.len()).step_by(2).map(|i| u8::from_str_radix(&source[i..i + 2], 16).unwrap()).collect()

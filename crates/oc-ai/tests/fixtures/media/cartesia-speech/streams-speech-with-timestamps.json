@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "metadata": {
+    "tags": [
+      "prefix:cartesia-speech",
+      "provider:cartesia",
+      "protocol:cartesia-speech"
+    ],
+    "name": "cartesia-speech/streams-speech-with-timestamps",
+    "recordedAt": "2026-09-23T09:59:12.928Z"
+  },
+  "interactions": [
+    {
+      "transport": "http",
+      "request": {
+        "method": "POST",
+        "url": "https://api.cartesia.ai/tts/sse",
+        "headers": {
+          "cartesia-version": "2026-08-14",
+          "content-type": "application/json"
+        },
+        "body": "{\"model_id\":\"sonic-3\",\"transcript\":\"Hello from OpenCode.\",\"voice\":\"f786b574-daa5-4673-aa0c-cbe3e8534c02\",\"output_format\":{\"container\":\"raw\",\"encoding\":\"pcm_s16le\",\"sample_rate\":24000},\"add_timestamps\":true}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/event-stream"
+        },
+        "body": "event: chunk\ndata: {\"type\":\"chunk\",\"status_code\":206,\"done\":false,\"data\":\"LQEOAL/+3P8nAToA0f60/wkBXQD3/pP/3ABvACn/gv+qAHEAXf+C/3UAZACO/5H/\",\"step_time\":88.17378}\n\nevent: chunk\ndata: {\"type\":\"chunk\",\"status_code\":206,\"done\":false,\"data\":\"DwASAA8AEQAPABAAEQAQABAADwASABAAEQAPABEAEAAQABAAEQARABAAEAAPABEA\",\"step_time\":37.35315}\n\nevent: chunk\ndata: {\"type\":\"chunk\",\"status_code\":206,\"done\":false,\"data\":\"zP8k/Or7j/3w/pYA9AHOAi8B4/+HAdsAaP5yAN4Bjf++/sT+9/+tAfQA8v9V/pv6\",\"step_time\":67.60521}\n\nevent: chunk\ndata: {\"type\":\"chunk\",\"status_code\":206,\"done\":false,\"data\":\"FvOU8dvwq++I7JLmdOPo4pzlbuZq5QfjreE34g7hQuYb7Rj6GQpoD5MQ0BAmFV8c\",\"step_time\":0}\n\nevent: timestamps\ndata: {\"type\":\"timestamps\",\"status_code\":206,\"done\":false,\"word_timestamps\":{\"words\":[\"Hello\",\"from\"],\"start\":[0.23219955,0.52631897],\"end\":[0.52631897,0.71207863]}}\n\nevent: chunk\ndata: {\"type\":\"chunk\",\"status_code\":206,\"done\":false,\"data\":\"/AbyBS4FBwSCA7YDoQSmBXYG5QbsBgQHqQYEBiEF3QNnAtQAfv+7/oD+F/6O/en8\",\"step_time\":105.38398}\n\nevent: chunk\ndata: {\"type\":\"chunk\",\"status_code\":206,\"done\":false,\"data\":\"RQA9ADEAJwAeABcACwAEAPb/6//d/9D/xf/C/7P/qv+j/5f/kf+B/33/dv93/3j/\",\"step_time\":0}\n\nevent: chunk\ndata: {\"type\":\"chunk\",\"status_code\":206,\"done\":false,\"data\":\"ev04/Vj91P2t/gT/gP9pAOEBiAOxA9gCswFZAAD/jP2U/Bz93v6bAGEB3wFyAU0A\",\"step_time\":0}\n\nevent: chunk\ndata: {\"type\":\"chunk\",\"status_code\":206,\"done\":false,\"data\":\"sgDYAAYBOQF1AakByAHdAdUB0gHeAd0B7QEFAh0CNQJgAm8ChwKFAnQCWAI/AiIC\",\"step_time\":0}\n\nevent: timestamps\ndata: {\"type\":\"timestamps\",\"status_code\":206,\"done\":false,\"word_timestamps\":{\"words\":[\"OpenCode.\"],\"start\":[0.71207863],\"end\":[1.3157974]}}\n\nevent: chunk\ndata: {\"type\":\"chunk\",\"status_code\":206,\"done\":false,\"data\":\"Sf9Q/2f/m//P/+X/5P/V/83/1/8IAC4ANAAqAAIA8f/x////EwA9AF0AWgBbADoA\",\"step_time\":21.688826}\n\nevent: done\ndata: {\"type\":\"done\",\"status_code\":200,\"done\":true}\n\n"
+      }
+    }
+  ]
+}

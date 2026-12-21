@@ -654,6 +654,8 @@ pub enum MediaType {
     Image,
     Decision,
     Video,
+    Speech,
+    Transcription,
 }
 
 impl MediaType {
@@ -662,16 +664,20 @@ impl MediaType {
             Self::Image => "image",
             Self::Decision => "decision",
             Self::Video => "video",
+            Self::Speech => "speech",
+            Self::Transcription => "transcription",
         }
     }
 }
 
-/// A resolved image, decision or video model.
+/// A resolved image, decision, video, speech or transcription model.
 #[derive(Debug, Clone)]
 pub enum MediaModel {
     Image(crate::image::ImageModel),
     Decision(crate::decision::DecisionModel),
     Video(crate::video::VideoModel),
+    Speech(crate::speech::SpeechModel),
+    Transcription(crate::transcription::TranscriptionModel),
 }
 
 /// `loadCatalogPackage` + `fromCatalogMedia`: build an image or decision model from its catalog package. The
@@ -778,6 +784,22 @@ pub fn from_catalog_media(
                 let mut model = built.map_err(construction)?;
                 model.http = with_tls(model.http.take());
                 Ok(MediaModel::Video(model))
+            }
+            None => Err(unsupported()),
+        },
+        MediaType::Speech => match crate::providers::media::speech_model(&specifier, &resolved.model_id, &settings) {
+            Some(built) => {
+                let mut model = built.map_err(construction)?;
+                model.http = with_tls(model.http.take());
+                Ok(MediaModel::Speech(model))
+            }
+            None => Err(unsupported()),
+        },
+        MediaType::Transcription => match crate::providers::media::transcription_model(&specifier, &resolved.model_id, &settings) {
+            Some(built) => {
+                let mut model = built.map_err(construction)?;
+                model.http = with_tls(model.http.take());
+                Ok(MediaModel::Transcription(model))
             }
             None => Err(unsupported()),
         },

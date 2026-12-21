@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "metadata": {
+    "tags": [
+      "prefix:elevenlabs-speech",
+      "provider:elevenlabs",
+      "protocol:elevenlabs-speech"
+    ],
+    "name": "elevenlabs-speech/generates-speech",
+    "recordedAt": "2026-09-23T08:38:05.062Z"
+  },
+  "interactions": [
+    {
+      "transport": "http",
+      "request": {
+        "method": "POST",
+        "url": "https://api.elevenlabs.io/v1/text-to-speech/JBFqnCBsd6RMkjVDRZzb?output_format=mp3_44100_128",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"text\":\"Hello from OpenCode.\",\"model_id\":\"eleven_flash_v2_5\"}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "character-cost": "3",
+          "content-type": "audio/mpeg",
+          "request-id": "3VA7Rae6BWVHcIm6xWbQ"
+        },
+        "body": "SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjYwLjE2LjEwMQAAAAAAAAAAAAAA//uQwAAAAAAAAAAAAAAAAAAAAA==",
+        "bodyEncoding": "base64"
+      }
+    }
+  ]
+}

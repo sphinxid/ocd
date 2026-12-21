@@ -714,3 +714,218 @@ fn cloudflare_gateway_decision(model_id: &str, s: &mut Settings) -> Result<Decis
         .with_http(http_body(body));
     Ok(route.model(model_id, None, Some(take_rest(s))))
 }
+
+// ---------------------------------------------------------------------------------------------
+// Speech and transcription
+// ---------------------------------------------------------------------------------------------
+
+/// `bind`'s provider options: every setting the provider doesn't read, with `providerOptions` (the earlier name)
+/// and `native` spread over them.
+fn native_options(s: &mut Settings) -> Option<Object> {
+    let earlier = s.take("providerOptions");
+    let named = s.take("native");
+    let mut out = take_rest(s);
+    for extra in [earlier, named].into_iter().flatten() {
+        if let Value::Object(o) = extra {
+            out.extend(o);
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// The deployment an audio entrypoint binds: `apiKey: false` sends no key.
+fn audio_deployment(s: &mut Settings, auth: impl FnOnce(Option<String>) -> std::sync::Arc<dyn crate::route::Auth>) -> Deployment {
+    video_deployment(s, auth)
+}
+
+/// OpenAI's provider settings: `organization` and `project` become headers, `queryParams` rides on every request.
+fn openai_audio(s: &mut Settings) -> Deployment {
+    let organization = s.string("organization");
+    let project = s.string("project");
+    let query = query_params(s.take("queryParams"));
+    let mut deployment = audio_deployment(s, |key| bearer(key, &["OPENAI_API_KEY"]));
+    let mut headers = IndexMap::new();
+    if let Some(o) = organization {
+        headers.insert("OpenAI-Organization".to_string(), o);
+    }
+    if let Some(p) = project {
+        headers.insert("OpenAI-Project".to_string(), p);
+    }
+    for (k, v) in deployment.headers.take().unwrap_or_default() {
+        headers.insert(k, v);
+    }
+    deployment.headers = if headers.is_empty() { None } else { Some(headers) };
+    deployment.http = HttpOptions::merge(&[deployment.http.as_ref(), query.map(|q| HttpOptions { query: Some(q), ..Default::default() }).as_ref()]);
+    deployment
+}
+
+/// `openaiCompatible`: a required `baseURL`, a key only when one is set, and the provider from settings.
+fn compatible_audio(s: &mut Settings) -> Result<(Deployment, String)> {
+    let provider = s.provider_id("openai-compatible");
+    if s.peek("baseURL").and_then(Value::as_str).is_none_or(str::is_empty) {
+        return Err(super::compatible_needs_base_url(&provider));
+    }
+    Ok((audio_deployment(s, |key| bearer(key, &[])), provider))
+}
+
+/// OpenCode's inference: OpenAI's formats under `opencode.ai/inference/openai/v1`.
+fn opencode_audio(s: &mut Settings) -> Deployment {
+    let mut deployment = audio_deployment(s, |key| bearer(key, &["OPENCODE_API_KEY"]));
+    deployment.base_url = deployment.base_url.or(Some("https://opencode.ai/inference/openai/v1".into()));
+    deployment
+}
+
+fn google_audio(s: &mut Settings) -> Deployment {
+    audio_deployment(s, |key| auth::header("x-goog-api-key", super::google_credential(key)))
+}
+
+/// Google Vertex's publisher URL and credentials, as its Gemini models take them.
+fn vertex_audio(model_id: &str, s: &mut Settings) -> Result<Deployment> {
+    let access_token = s.string("accessToken");
+    let keyless = key_disabled(s);
+    let api_key = s.string("apiKey");
+    let base = s.string("baseURL");
+    let body = s.body();
+    let headers = s.headers();
+    let location = s.string("location");
+    let project = s.string("project");
+    if api_key.is_some() && access_token.is_some() {
+        return Err(ProviderConfigurationError::new("google-vertex", "Google Vertex apiKey cannot be combined with accessToken or auth"));
+    }
+    let key = gemini::vertex_api_key(api_key.as_deref(), access_token.as_deref(), keyless, project.as_deref(), location.as_deref())?;
+    if key.is_some() && model_id.starts_with("endpoints/") {
+        return Err(ProviderConfigurationError::new("google-vertex", "Google Vertex tuned models do not support Express Mode API keys"));
+    }
+    let location = gemini::vertex_location(location.as_deref());
+    let project = gemini::vertex_project(project.as_deref());
+    let base = gemini::vertex_gemini_base_url(base.as_deref(), key.is_some(), &location, project.clone(), model_id)?;
+    let auth = match key {
+        Some(k) => auth::header("x-goog-api-key", Credential::value(k)),
+        None if keyless => auth::none(),
+        None => gemini::vertex_oauth(access_token.as_deref(), project),
+    };
+    Ok(Deployment::new(auth, Some(base), headers, body))
+}
+
+/// Build a speech model for a native `.../speech` entrypoint (`None`: not a speech package).
+pub fn speech_model(package: &str, model_id: &str, settings: &Object) -> Option<Result<crate::speech::SpeechModel>> {
+    use crate::speech::{google as gs, openai as os, xai as xs, SpeechModel};
+    use std::sync::Arc;
+    let name = package.strip_prefix(PREFIX)?;
+    let mut s = Settings::new(settings);
+    let build = |protocol: Arc<dyn crate::speech::SpeechProtocol>, provider: Option<&str>, base: &str, deployment: Deployment, s: &mut Settings| {
+        SpeechModel::from_route(protocol, provider, Some(base), model_id, &deployment, native_options(s))
+    };
+    Some(match name {
+        "openai/speech" => {
+            let deployment = openai_audio(&mut s);
+            Ok(build(Arc::new(os::protocol()), None, os::DEFAULT_BASE_URL, deployment, &mut s))
+        }
+        "openai-compatible/speech" => compatible_audio(&mut s)
+            .map(|(deployment, provider)| build(Arc::new(os::protocol()), Some(&provider), os::DEFAULT_BASE_URL, deployment, &mut s)),
+        // Every speech model, whoever makes it, speaks OpenAI's speech API at OpenCode's inference, which also takes a
+        // `language` that OpenAI's own rejects.
+        "opencode/speech" => {
+            let deployment = opencode_audio(&mut s);
+            Ok(build(Arc::new(os::opencode_protocol()), Some("opencode"), os::DEFAULT_BASE_URL, deployment, &mut s))
+        }
+        "google/speech" => {
+            let deployment = google_audio(&mut s);
+            Ok(build(Arc::new(gs::protocol()), None, gs::DEFAULT_BASE_URL, deployment, &mut s))
+        }
+        "google-vertex/speech" => vertex_audio(model_id, &mut s)
+            .map(|deployment| build(Arc::new(gs::protocol()), Some("google-vertex"), gs::DEFAULT_BASE_URL, deployment, &mut s)),
+        "xai/speech" => {
+            let deployment = audio_deployment(&mut s, |key| bearer(key, &["XAI_API_KEY"]));
+            Ok(build(Arc::new(xs::protocol()), None, xs::DEFAULT_BASE_URL, deployment, &mut s))
+        }
+        _ => return None,
+    })
+}
+
+/// Build a transcription model for a native `.../transcriptions` entrypoint (`None`: not a transcription package).
+pub fn transcription_model(package: &str, model_id: &str, settings: &Object) -> Option<Result<crate::transcription::TranscriptionModel>> {
+    use crate::transcription::{deepgram as dt, google as gt, openai as ot, TranscriptionModel};
+    use std::sync::Arc;
+    let name = package.strip_prefix(PREFIX)?;
+    let mut s = Settings::new(settings);
+    let build = |protocol: Arc<dyn crate::transcription::TranscriptionProtocol>,
+                 provider: Option<&str>,
+                 base: &str,
+                 deployment: Deployment,
+                 s: &mut Settings| {
+        TranscriptionModel::from_route(protocol, provider, Some(base), model_id, &deployment, native_options(s))
+    };
+    Some(match name {
+        "openai/transcriptions" => {
+            let deployment = openai_audio(&mut s);
+            Ok(build(Arc::new(ot::protocol()), None, ot::DEFAULT_BASE_URL, deployment, &mut s))
+        }
+        "openai-compatible/transcriptions" => compatible_audio(&mut s)
+            .map(|(deployment, provider)| build(Arc::new(ot::protocol()), Some(&provider), ot::DEFAULT_BASE_URL, deployment, &mut s)),
+        "opencode/transcriptions" => {
+            let deployment = opencode_audio(&mut s);
+            Ok(build(Arc::new(ot::protocol()), Some("opencode"), ot::DEFAULT_BASE_URL, deployment, &mut s))
+        }
+        "google/transcriptions" => {
+            let deployment = google_audio(&mut s);
+            Ok(build(Arc::new(gt::protocol()), None, gt::DEFAULT_BASE_URL, deployment, &mut s))
+        }
+        "google-vertex/transcriptions" => vertex_audio(model_id, &mut s)
+            .map(|deployment| build(Arc::new(gt::protocol()), Some("google-vertex"), gt::DEFAULT_BASE_URL, deployment, &mut s)),
+        "deepgram/transcriptions" => {
+            let deployment = audio_deployment(&mut s, |key| auth::scheme("Token", auth::key_credential(key, &["DEEPGRAM_API_KEY"])));
+            Ok(build(Arc::new(dt::protocol()), None, dt::DEFAULT_BASE_URL, deployment, &mut s))
+        }
+        _ => return None,
+    })
+}
+
+/// The audio providers `@opencode/ai` exposes as library factories without a package entrypoint (`ElevenLabs`,
+/// `Cartesia`, `Deepgram` speech): `provider.speech(id)` with the factory's settings. Catalog models can't name them.
+pub fn library_speech_model(provider: &str, model_id: &str, settings: &Object) -> Option<Result<crate::speech::SpeechModel>> {
+    use crate::speech::{cartesia, deepgram, elevenlabs, SpeechModel, SpeechProtocol};
+    use std::sync::Arc;
+    let mut s = Settings::new(settings);
+    let (protocol, base, deployment): (Arc<dyn SpeechProtocol>, &str, Deployment) = match provider {
+        "elevenlabs" => (
+            Arc::new(elevenlabs::protocol()),
+            elevenlabs::DEFAULT_BASE_URL,
+            audio_deployment(&mut s, |key| auth::header("xi-api-key", auth::key_credential(key, &["ELEVENLABS_API_KEY"]))),
+        ),
+        "cartesia" => (Arc::new(cartesia::protocol()), cartesia::DEFAULT_BASE_URL, audio_deployment(&mut s, |key| bearer(key, &["CARTESIA_API_KEY"]))),
+        "deepgram" => (
+            Arc::new(deepgram::protocol()),
+            deepgram::DEFAULT_BASE_URL,
+            audio_deployment(&mut s, |key| auth::scheme("Token", auth::key_credential(key, &["DEEPGRAM_API_KEY"]))),
+        ),
+        _ => return None,
+    };
+    Some(Ok(SpeechModel::from_route(protocol, None, Some(base), model_id, &deployment, native_options(&mut s))))
+}
+
+/// [`library_speech_model`] for transcription: `ElevenLabs`, `AssemblyAI` and `Deepgram`'s `transcription(id)`.
+pub fn library_transcription_model(provider: &str, model_id: &str, settings: &Object) -> Option<Result<crate::transcription::TranscriptionModel>> {
+    use crate::transcription::{assemblyai, deepgram, elevenlabs, TranscriptionModel, TranscriptionProtocol};
+    use std::sync::Arc;
+    let mut s = Settings::new(settings);
+    let (protocol, base, deployment): (Arc<dyn TranscriptionProtocol>, &str, Deployment) = match provider {
+        "elevenlabs" => (
+            Arc::new(elevenlabs::protocol()),
+            elevenlabs::DEFAULT_BASE_URL,
+            audio_deployment(&mut s, |key| auth::header("xi-api-key", auth::key_credential(key, &["ELEVENLABS_API_KEY"]))),
+        ),
+        "assemblyai" => (
+            Arc::new(assemblyai::protocol()),
+            assemblyai::DEFAULT_BASE_URL,
+            audio_deployment(&mut s, |key| auth::header("authorization", auth::key_credential(key, &["ASSEMBLYAI_API_KEY"]))),
+        ),
+        "deepgram" => (
+            Arc::new(deepgram::protocol()),
+            deepgram::DEFAULT_BASE_URL,
+            audio_deployment(&mut s, |key| auth::scheme("Token", auth::key_credential(key, &["DEEPGRAM_API_KEY"]))),
+        ),
+        _ => return None,
+    };
+    Some(Ok(TranscriptionModel::from_route(protocol, None, Some(base), model_id, &deployment, native_options(&mut s))))
+}
