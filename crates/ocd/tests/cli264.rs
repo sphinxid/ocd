@@ -59,7 +59,7 @@ fn located(data: Value) -> Value {
 #[test]
 fn logout_waits_for_the_global_locations_plugins() {
     let env = common::Env::new();
-    let config = env.path("config/opencode").display().to_string();
+    let config = env.path("config").join("opencode").display().to_string();
     let steps = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen = steps.clone();
     let global = config.clone();
