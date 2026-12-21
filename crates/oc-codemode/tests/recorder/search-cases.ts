@@ -4,7 +4,7 @@
 // and Thai words from ICU's dictionaries, accents and other non-ASCII letters, NFC). Writes the catalogs and every
 // program's result for tests/search_ranking.rs.
 //
-//   bun run search-cases.ts <opencode>/packages/codemode crates/oc-codemode/tests/fixtures/search-2.5.1.json
+//   bun run search-cases.ts <opencode>/packages/codemode crates/oc-codemode/tests/fixtures/search-2.6.4.json
 const [pkg, file] = process.argv.slice(2)
 const { CodeMode, Namespace, Tool } = await import(`${pkg}/src/index.ts`)
 const { Effect, Schema } = await import(Bun.resolveSync("effect", `${pkg}/src`))

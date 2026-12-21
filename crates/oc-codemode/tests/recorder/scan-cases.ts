@@ -1,7 +1,8 @@
 // Re-runs the programs of tests/fixtures/scan_tools.jsonl through an upstream Code Mode package's `CodeMode.scanTools`,
 // and those of tests/fixtures/scan_program.jsonl through `CodeMode.scanProgram(program, ["fetch", "Bun"], ["slice"])`
-// as core's automations call it (each `Map` written as its entries), and rewrites their results. Run from anywhere with
-// the package's dependencies installed:
+// as core's automations call it (each `Map` written as its entries), and rewrites their results. Since 2.6.4 both parse
+// TypeScript, as `scanTools` and the automations' compiled program do. Run from anywhere with the package's
+// dependencies installed:
 //
 //   bun run scan-cases.ts <opencode>/packages/codemode crates/oc-codemode/tests/fixtures
 const [pkg, dir] = process.argv.slice(2)
@@ -31,7 +32,7 @@ const rewrite = async (name: string, nulls: boolean, scan: (code: string) => unk
 }
 await rewrite("scan_tools.jsonl", false, (code) => CodeMode.scanTools(code))
 await rewrite("scan_program.jsonl", true, (code) => {
-  const parsed = parseProgram(code)
+  const parsed = parseProgram(code, { typescript: true })
   if (!parsed.ok) return { error: parsed.error }
   const scanned = CodeMode.scanProgram(parsed.program, ["fetch", "Bun"], ["slice"])
   return scanned._tag === "Success" ? scanned.success : { error: scanned.failure }

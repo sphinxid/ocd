@@ -1,8 +1,8 @@
 //! `search(...)` ranking (name-weighted BM25) and the "Did you mean" suggestions of unknown tools and namespace calls,
-//! over a generated catalog of 400 tools, against opencode 2.5.1 (first recorded from 2.3.0; 2.4.5 changed only the
-//! unknown-tool diagnostics, 2.5.1 none of these), and over a second catalog of tools described in other scripts,
-//! whose words 2.5.1 splits with ICU's word segmenter (#69020). `tests/fixtures/search-2.5.1.json` holds the catalogs
-//! and upstream's result for every program (`tests/recorder/search-cases.ts` regenerates it).
+//! over a generated catalog of 400 tools, against opencode 2.6.4 (first recorded from 2.3.0; 2.4.5 changed only the
+//! unknown-tool diagnostics, 2.5.1 and 2.6.4 none of these), and over a second catalog of tools described in other
+//! scripts, whose words 2.5.1 splits with ICU's word segmenter (#69020). `tests/fixtures/search-2.6.4.json` holds the
+//! catalogs and upstream's result for every program (`tests/recorder/search-cases.ts` regenerates it).
 
 mod common;
 
@@ -15,7 +15,7 @@ use oc_codemode::tool_runtime::{ToolDef, ToolEntry};
 use serde_json::{json, Value as Json};
 
 fn fixture() -> Json {
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/search-2.5.1.json");
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/search-2.6.4.json");
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 

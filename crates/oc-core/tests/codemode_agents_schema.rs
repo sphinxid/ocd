@@ -1,6 +1,7 @@
-//! `CodeModeAgents.output` / `check` (2.4.5, #67874) against what 2.4.5 itself answers: the fixture was recorded by
+//! `CodeModeAgents.output` / `check` (2.4.5, #67874) against what upstream itself answers: the fixture was recorded by
 //! running upstream's `codemode/agents.ts` under Bun over each schema and value (schemas a script passes to `agent()`,
 //! `w.ask()` or `llm()`), and holds the normalized schema, the compile failure, or each check's value or lines.
+//! Recorded from 2.4.5; 2.6.4 gives the same results (`tests/recorder/agents-schemas.ts` re-runs them).
 
 use oc_core::codemode_schema::{check, output};
 use serde_json::Value;

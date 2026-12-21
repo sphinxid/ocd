@@ -31,8 +31,9 @@ async fn binds_outer_globals_that_programs_can_read_or_shadow() {
 }
 
 /// Every case of `fixtures/scan_tools.jsonl` (captured from upstream 2.3.1's `CodeMode.scanTools`, re-recorded on
-/// 2.4.1, where an import's bindings shadow `tools`, and on 2.4.5, whose diagnostics end in a stack line; see
-/// `tests/recorder/scan-cases.ts`) gives the same paths or diagnostic, class bodies included.
+/// 2.4.1, where an import's bindings shadow `tools`, on 2.4.5, whose diagnostics end in a stack line, and on 2.6.4,
+/// which parses TypeScript and names the token with a code frame; see `tests/recorder/scan-cases.ts`) gives the same
+/// paths or diagnostic, class bodies included.
 #[test]
 fn scan_tools_matches_upstream() {
     for line in include_str!("fixtures/scan_tools.jsonl").lines() {
@@ -63,7 +64,8 @@ fn scan_tools_reads_type_annotations() {
 }
 
 /// `fixtures/scan_program.jsonl`: 2.4.1's `CodeMode.scanProgram(code, ["fetch", "Bun"], ["slice"])`, which automations
-/// read to authorize `fetch` and Bun's file APIs (#65236). 2.4.5 gives the same results.
+/// read to authorize `fetch` and Bun's file APIs (#65236). 2.4.5 and 2.6.4 (parsing TypeScript) give the same
+/// results.
 #[test]
 fn scan_program_matches_upstream() {
     for line in include_str!("fixtures/scan_program.jsonl").lines() {
