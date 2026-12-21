@@ -975,3 +975,27 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   `join264` group, 3 of 3 IDENTICAL against 2.6.4. Left: Code Mode's side of the join (`agent()` children and workers
   joining owned work, join scripts after a restart, #71470's Code Mode parts) for S19; the `wait` tool's subagent
   wording (`waitOffered`) for S24.
+- **S24** (done): the opt-in `codemode_wait` (opt-in only: `all` and `all_flags` leave it off; offered only with
+  `full_codemode` and without `subagent_join`, upstream's `waitOffered`). New built-in plugin `opencode.tool.wait`
+  (after `opencode.tool.cancel`; the built-in list is now 114) registers the top-level `wait` tool
+  (`oc-core/src/wait_tool.rs`, a port of `tool/plugin/wait.ts`): no input; it returns the `<background-result>`
+  messages already queued in the session's inbox (cancelling those rows; synthetic messages without a job stay), else
+  holds the session's jobs with `Job.collect` until one ends, a steering user message or automation arrives (a queued
+  prompt counts once promoted to steer; a pending automation steer ends it at once), or 4.5 minutes pass, and lists
+  what is still running; Code Mode scripts, shells, images and videos come back inline (capped at 150 lines or 8,000
+  UTF-16 units with the full output saved, keeping a shell's exit or kill notice after the preview via the job's
+  `outputLength`), subagents stay unclaimed ("its result arrives as a <background-result> message.").
+  `Job.collect`/`Job.deliver` (`oc-core/src/job.rs`): a claimed job's notifier sends nothing and only acknowledges its
+  row (Code Mode report, shell notifier and restart reattach, image and video notifiers), a notice waits while a wait
+  holds its job and goes out if the wait ends without claiming it, and concurrent waits claim a result once; the shell
+  job's metadata gets `outputLength` when it settles. The wait-aware texts from S1, S2, S3, S18 and S22: shell
+  `backgroundInstruction(wait)`/`backgroundParameter` (also on restart-settled calls), subagent description and launch
+  text, image and video start hints (`startedHint`), the script receipts ("Do other work meanwhile, or call `wait`
+  when you have nothing else to do; don't poll, sleep, or run it again.") and the execute description's background
+  line; nothing changes without the flag. Tests: `oc-core/tests/tool_wait.rs` ports `tool-wait.test.ts` (registration
+  under each flag mix, inline result and still-running list with no notice, a child session's own job, file results,
+  queued results consumed, shell previews and exit codes, queued vs steered prompts, automation, the cap, concurrent
+  claims, an interrupted wait letting the notice through); unit tests for the wait helpers, the shell, subagent,
+  execute-description, receipt and image wordings. Side by side: new group `wait264` (catalog, nothing running, a
+  background script returned inline, a subagent waited on). Left for later: the `wait` tool's interaction with
+  `subagent_join` inside Code Mode (S19), since `wait` is never offered with `subagent_join`.
