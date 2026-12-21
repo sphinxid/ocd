@@ -252,7 +252,7 @@ fn method_has_body(m: &Method) -> bool {
 }
 
 /// JS `Number(string)` for the usual decimal forms (`""`/whitespace → `0`).
-pub(crate) fn parse_js_number(v: &str) -> Option<f64> {
+pub fn parse_js_number(v: &str) -> Option<f64> {
     let t = v.trim();
     if t.is_empty() {
         return Some(0.0);

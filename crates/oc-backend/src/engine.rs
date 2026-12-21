@@ -44,6 +44,9 @@ pub struct Engine {
     pub spaces: crate::spaces::SpaceStore,
     /// Push notifications for the mobile apps: the phones, the relay sender and the bus watcher.
     pub push: Arc<oc_core::push::Push>,
+    /// The session asset index (2.6.4 `session_asset`), started by the first list while the flag is on: until a client
+    /// lists a session it follows none, so starting it then misses nothing.
+    pub(crate) session_assets: tokio::sync::OnceCell<Arc<oc_core::session_asset::SessionAssets>>,
 }
 
 /// `KvStore` over the `kv` table.
@@ -95,6 +98,7 @@ impl Engine {
             pty_owner: Mutex::new(HashMap::new()),
             file_watch: Arc::new(crate::file_watch::FileWatch::new(app_ref.bus.clone())),
             persistent: tokio::sync::OnceCell::new(),
+            session_assets: tokio::sync::OnceCell::new(),
             persistent_options: Mutex::new(None),
             pty_handoff: crate::pty_handoff::Endpoint::with_signal(app_ref.server_handoff.clone(), crate::pty_handoff::TTL),
             spaces: crate::spaces::SpaceStore::new(app_ref.db.clone()),
@@ -131,6 +135,7 @@ impl Engine {
             pty_owner: Mutex::new(HashMap::new()),
             file_watch: Arc::new(crate::file_watch::FileWatch::new(app_ref.bus.clone())),
             persistent: tokio::sync::OnceCell::new(),
+            session_assets: tokio::sync::OnceCell::new(),
             persistent_options: Mutex::new(None),
             pty_handoff: crate::pty_handoff::Endpoint::with_signal(app_ref.server_handoff.clone(), crate::pty_handoff::TTL),
             spaces: crate::spaces::SpaceStore::new(app_ref.db.clone()),

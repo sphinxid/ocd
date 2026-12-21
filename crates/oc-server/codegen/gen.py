@@ -188,9 +188,13 @@ DOUBLE_OPTION = {
 # (2.6.4) replaces the saved state, and `null` resets it.
 PRESENT_NULL = {("Automation.UpdatePayload", "state")}
 
-# Optional + nullable properties upstream's encoder writes as `null` when there is no value: a blob page's
-# `cursor.previous` and `cursor.next` (2.4.5) on an empty page.
-ALWAYS_NULL = {("BlobListResponseCursor", "previous"), ("BlobListResponseCursor", "next")}
+# Optional properties upstream's encoder writes as `null` when there is no value: a blob page's `cursor.previous` and
+# `cursor.next` (2.4.5) on an empty page, and a session asset list's `counts` when none were asked for (2.6.4).
+ALWAYS_NULL = {
+    ("BlobListResponseCursor", "previous"),
+    ("BlobListResponseCursor", "next"),
+    ("SessionAsset.ListResponse", "counts"),
+}
 
 # Numeric / boolean query parameters (OpenAPI shows them as strings; upstream decodes
 # NumberFromString + checks). (op, name) -> (rust kind, min, max)
@@ -582,7 +586,10 @@ class Gen:
                 attrs.append('skip_serializing_if = "Option::is_none"')
                 attrs.append('deserialize_with = "crate::support::de_present"')
             elif not is_req and (ctx, pname) in ALWAYS_NULL:
-                assert ty.startswith("Option<"), (ctx, pname, ty)
+                if not ty.startswith("Option<"):
+                    ty = f"Option<{ty}>"
+                    if "f64" in fl:
+                        fl = fl | {"opt"}
                 attrs.append("default")
             elif not is_req:
                 if not ty.startswith("Option<"):

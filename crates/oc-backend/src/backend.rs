@@ -1398,21 +1398,79 @@ impl Backend for Engine {
 
     // ---- 2.6.4 routes whose features come with later batches of the 2.6.4 catch-up ----------------
 
-    /// `experimental.session.asset` (2.6.4 `session.asset`): while `session_asset` is off in the server's base
-    /// configuration, a 503 before the session is looked up (nothing is indexed). The index comes with S21 of the 2.6.4
-    /// catch-up; until then the route answers as an operation not yet ported does when the flag is on.
+    /// `experimental.session.asset` (2.6.4 `session.asset`): `limit` and `cursor` decode last (the generated decoder
+    /// only reads them as strings), then while `session_asset` is off in the server's base configuration a 503 before
+    /// the session is looked up (nothing is indexed: the index only follows sessions this route listed). With it on,
+    /// the session's assets from the index, brought up to date first.
     async fn experimental_session_asset(
         &self,
         _ctx: &RequestContext,
-        _req: ExperimentalSessionAssetRequest,
+        req: ExperimentalSessionAssetRequest,
     ) -> Result<SessionAssetListResponse, ApiError> {
+        let query = |name: &str, detail: &str| ApiError::schema("Query", format!("{detail}\n  at [\"{name}\"]"));
+        // `Schema.NumberFromString` then `PositiveInt`.
+        let limit = match &req.limit {
+            None => None,
+            Some(raw) => {
+                let n = oc_server::parse_js_number(raw).unwrap_or(f64::NAN);
+                if !n.is_finite() || n.fract() != 0.0 || n.abs() > 9_007_199_254_740_991.0 {
+                    return Err(query("limit", "Expected an integer"));
+                }
+                if n <= 0.0 {
+                    return Err(query("limit", "Expected a value greater than 0"));
+                }
+                Some(n as usize)
+            }
+        };
+        // `SessionAsset.ListCursor`: `^\d+\.\d+$`.
+        if let Some(cursor) = &req.cursor {
+            let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+            if !cursor.split_once('.').is_some_and(|(seq, position)| digits(seq) && digits(position)) {
+                return Err(query("cursor", "Expected a string matching the RegExp ^\\d+\\.\\d+$"));
+            }
+        }
         if !self.session_assets_on().await {
             return Err(ApiError::service_unavailable(
                 "Session assets are off. Turn on the session_asset flag.",
                 Some("session_asset".into()),
             ));
         }
-        Err(ApiError::not_implemented("experimental.session.asset"))
+        if self.app.sessions.get(&req.session_id).is_err() {
+            return Err(ApiError::session_not_found(req.session_id));
+        }
+        let assets = self
+            .session_assets
+            .get_or_init(|| async {
+                let home = self.app.global.home.display().to_string();
+                oc_core::session_asset::SessionAssets::start(
+                    self.app.bus.clone(),
+                    Arc::new(oc_core::session_asset::ServerEnvironments { home }),
+                )
+            })
+            .await;
+        let input = oc_core::session_asset::ListInput {
+            types: req.r#type.map(|types| {
+                types.iter().filter_map(|t| oc_core::asset_media::AssetType::parse(serde_json::to_value(t).ok()?.as_str()?)).collect()
+            }),
+            desc: matches!(req.order, Some(SessionAssetOrder::Desc)),
+            counts: req.counts.unwrap_or(false),
+            source: req.source.and_then(|source| serde_json::to_value(source).ok()?.as_str().map(str::to_string)),
+            message_id: req.message_id,
+            distinct: req.distinct.unwrap_or(false),
+            limit,
+            cursor: req.cursor,
+        };
+        let listed = assets.list(&req.session_id, &input).await.map_err(defect)?;
+        let mut out = json!({
+            "data": listed.data.iter().map(|row| row.info()).collect::<Vec<_>>(),
+            "cursor": listed.next.map(|next| json!({ "next": next })).unwrap_or_else(|| json!({})),
+        });
+        if let Some(counts) = listed.counts {
+            out["counts"] = json!({
+                "image": counts.image, "video": counts.video, "audio": counts.audio, "document": counts.document
+            });
+        }
+        from_json(out)
     }
 
     /// `experimental.location.scratch` (2.6.4 `LocationHandler.scratch`): the request's location must turn on

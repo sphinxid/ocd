@@ -2687,6 +2687,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "dashmap",
+ "fancy-regex 0.14.0",
  "futures",
  "globset",
  "hex",

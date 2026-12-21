@@ -9036,7 +9036,7 @@ pub type SessionAssetListCursor = String;
 pub struct SessionAssetListResponse {
     pub data: Vec<SessionAssetInfo>,
     pub cursor: SessionAssetListResponseCursor,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub counts: Option<SessionAssetCounts>,
 }
 

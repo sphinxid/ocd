@@ -34,6 +34,7 @@ pub use app::Status;
 pub use backend::*;
 pub use context::{LocationRef, RequestContext, ServerMeta};
 pub use error::ApiError;
+pub use router::parse_js_number;
 pub use generated::{Backend, OPS, Op, OpMeta, Scope, Envelope};
 pub use server::{RouterHandle, RunningServer, ServerOptions, router, serve};
 

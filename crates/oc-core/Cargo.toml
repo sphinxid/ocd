@@ -32,6 +32,7 @@ ignore.workspace = true
 globset.workspace = true
 similar.workspace = true
 regex.workspace = true
+fancy-regex = "0.14"
 unicode-normalization = "0.1"
 chrono.workspace = true
 base64.workspace = true
