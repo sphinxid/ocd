@@ -362,43 +362,45 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   reasoning default becomes `experimental.defaultVariant` when its API offers that variant, on speeds too: `none` for
   a toggle, nothing for a default it doesn't offer. The catalog request asks for `speech` models, which are routed to
   `/speech` entrypoints. Transcription models keep a loadable `transcriptions` entrypoint, or else a Chat Completions
-  one. Image models that name or only offer Google's `interactions-images` packages use them. `Model.realtime` is
-  read from models.dev and config. A v1 provider in a v2 catalog is kept. A catalog row that isn't JSON (the KV cache
-  reads it as null, #70271), beside fresh check metadata, is evicted with that metadata: the bundled catalog serves
-  first, then a forced refresh fetches without `If-None-Match` (#71455). The bundled catalog is the compiled one the
-  2.6.4 binary embeds: 332 providers and 11,014 models (was 10,639), 49 dated prices (was 39); `compiled.json` grows
-  by 34,863 bytes (+4.5%, 807,793), and decoded by 345 KB. It is still decoded once under its lock and shared as
+  one. Image models that name or only offer Google's `interactions-images` packages use them. `Model.realtime` is read
+  from models.dev and config. A v1 provider in a v2 catalog is kept. A catalog row that isn't JSON (the KV cache reads
+  it as null, #70271), beside fresh check metadata, is evicted with that metadata: the bundled catalog serves first,
+  then a forced refresh fetches without `If-None-Match` (#71455). The bundled catalog is the compiled one the 2.6.4
+  binary embeds: 332 providers and 11,014 models (was 10,639), 49 dated prices (was 39); `compiled.json` grows by
+  34,863 bytes (+4.5%, 807,793), and decoded by 345 KB. It is still decoded once under its lock and shared as
   `Arc<Vec<…>>`. `snapshot.txt` is 2.6.4's raw catalog. The package registry is 2.6.4's 131 generated entrypoints plus
-  the `openai-compatible-responses` alias (`PACKAGE_ALIASES`). Provider plugins:   - The OpenAI context caps cover
-  every provider. ChatGPT sign-ins, and direct API keys for newer Sol and Terra, get     Codex's 272k, or 500k from
-  GPT-6.1 on (Astra stays at 272k). Elsewhere a GPT model gets its first priced context     tier.   - A second
-  context-caps plugin gives any provider's 1M-window models of that family a 432k context.   - GPT-6.3 Astra offers
-  the Persistent variant, with effort off. Its reminders wait for the step hook (S3).   - Copilot lists the account's
-  image models (`capabilities.type: "image"`) on OpenAI Images under `/v1`, with     editing when `/v1/images/edits`
-  is listed. They are enabled, carry Copilot's User-Agent and API-version headers     (configured headers win), and
-  Auto and the title model never pick one. A thinking budget is sent only on     Messages.   - Zen/Go: a free-limit
-  refusal naming Go (429 `FreeLimitGoActiveError`) fetches the Console config again at once,     at most every 30 s,
-  bounded to 8 s, and reloads the location if it changed. Usage limits that report Go reload a     config that doesn't
-  list `opencode-go`, at most once a minute per workspace. Removing a Console sign-in revokes     its refresh token.
+  the `openai-compatible-responses` alias (`PACKAGE_ALIASES`). Provider plugins:
+  - The OpenAI context caps cover every provider. ChatGPT sign-ins, and direct API keys for newer Sol and Terra, get
+    Codex's 272k, or 500k from GPT-6.1 on (Astra stays at 272k). Elsewhere a GPT model gets its first priced context
+    tier.
+  - A second context-caps plugin gives any provider's 1M-window models of that family a 432k context.
+  - GPT-6.3 Astra offers the Persistent variant, with effort off. Its reminders wait for the step hook (S3).
+  - Copilot lists the account's image models (`capabilities.type: "image"`) on OpenAI Images under `/v1`, with editing
+    when `/v1/images/edits` is listed. They are enabled, carry Copilot's User-Agent and API-version headers
+    (configured headers win), and Auto and the title model never pick one. A thinking budget is sent only on Messages.
+  - Zen/Go: a free-limit refusal naming Go (429 `FreeLimitGoActiveError`) fetches the Console config again at once, at
+    most every 30 s, bounded to 8 s, and reloads the location if it changed. Usage limits that report Go reload a
+    config that doesn't list `opencode-go`, at most once a minute per workspace. Removing a Console sign-in revokes
+    its refresh token.
   - Perplexity is a web search provider (`X-Pplx-Integration: opencode/<version>`). It is listed only while a key
-  resolves. Web search providers now read their integration's environment variable when no credential is saved.
-  MCP SSE answers are read as complete events.   - The Google AI Ultra plan's sign-in carries 2.6.4's Unpaid Services
-  `notice`, as a plugin's OAuth sign-in may.   - An Azure provider that names an identity is left alone by the Azure
-  CLI hooks.    BUILTIN_PLUGINS has 110 entries (the second caps plugin and `opencode.websearch.perplexity`).
-  Tests: the v9 decode cases cross-checked with upstream's `decodeSnapshot` under Bun (defaults and toggles, embed,
-  transcription and speech, promotions, a v1 provider, interactions-images, the plan lists with modalities); the
-  declared default, transcription entrypoints and malformed-row repair ports; the bundled counts; the context caps of
-  both plugins; Copilot image models; the Console revoke; the Azure identity; Perplexity listing and request; SSE
-  events.    Updated: the bundled counts, the plan list type, the API-key caps (GPT-6.1 Sol 500k), Copilot's no-list
-  packages,   the plugin counts (110 built in, 109 listed without the browser) and the web search registrations.
-  Workspace suite (before rebasing onto S1): 4,708 passed, 14 ignored and 2 failed. The backend plugin count still
-  said 107; updated, it passes. The TUI's `perf_frame_cost_independent_of_transcript_length` is a frame-time budget
-  that fails under this machine's load (it fails alone too); S8 doesn't touch oc-tui.    Side by side: the new
-  `catalog264` group is 3 of 3 identical against the 2.6.4 binary on its first run, and   again after rebasing onto
-  S1, where S1's `tools264` is 6 of 6 identical. With 2.6.4's catalog, the `opencode`   provider's newest image model
-  is `muse-image-2.0`, the default 2.6.4 picks.    Left for later: Persistent reminders (S3's step hook); the provider
-  taking its integration's name (#71024) and   gateway discovery (S9); `catalog251` keeps checking the `v7` row
-  against 2.5.1 until S28.
+    resolves. Web search providers now read their integration's environment variable when no credential is saved. MCP
+    SSE answers are read as complete events.
+  - The Google AI Ultra plan's sign-in carries 2.6.4's Unpaid Services `notice`, as a plugin's OAuth sign-in may.
+  - An Azure provider that names an identity is left alone by the Azure CLI hooks. BUILTIN_PLUGINS has 110 entries
+    (the second caps plugin and `opencode.websearch.perplexity`). Tests: the v9 decode cases cross-checked with
+    upstream's `decodeSnapshot` under Bun (defaults and toggles, embed, transcription and speech, promotions, a v1
+    provider, interactions-images, the plan lists with modalities); the declared default, transcription entrypoints
+    and malformed-row repair ports; the bundled counts; the context caps of both plugins; Copilot image models; the
+    Console revoke; the Azure identity; Perplexity listing and request; SSE events. Updated: the bundled counts, the
+    plan list type, the API-key caps (GPT-6.1 Sol 500k), Copilot's no-list packages, the plugin counts (110 built in,
+    109 listed without the browser) and the web search registrations. Workspace suite (before rebasing onto S1): 4,708
+    passed, 14 ignored and 2 failed. The backend plugin count still said 107; updated, it passes. The TUI's
+    `perf_frame_cost_independent_of_transcript_length` is a frame-time budget that fails under this machine's load (it
+    fails alone too); S8 doesn't touch oc-tui. Side by side: the new `catalog264` group is 3 of 3 identical against
+    the 2.6.4 binary on its first run, and again after rebasing onto S1, where S1's `tools264` is 6 of 6 identical.
+    With 2.6.4's catalog, the `opencode` provider's newest image model is `muse-image-2.0`, the default 2.6.4 picks.
+    Left for later: Persistent reminders (S3's step hook); the provider taking its integration's name (#71024) and
+    gateway discovery (S9); `catalog251` keeps checking the `v7` row against 2.5.1 until S28.
 - **S14** (done): ocd builds and serves 2.6.4's web UI, Rune Web (`packages/desktop/apps/web`, Rust compiled to
   wasm32). `scripts/build-web-ui.sh` picks the UI by checkout: `packages/app` when it exists (2.5.1 has both trees),
   otherwise Rune Web. For Rune Web it runs upstream's `pwsh scripts/web.ps1 -NoServe -Out <dir>` in
@@ -425,60 +427,84 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   glibc2.17 instead of a second   multi-hour build. `config251_pairing` now differs from 2.5.1 by design. CORS
   `access-control-expose-headers` and   Keep-Alive are S15's. The Rune Web build itself was not run to the end locally
   (it takes hours; the reboot lost the   toolchain).
-- **S5** (done): the AI wire follows 2.6.4.   - **Defaults and Responses:**     - GPT-5's default provider options are
-  the effort and summary alone (#70203). The `include` is gone from them,       while the Responses routes' stateless
-  default still sends `store: false` and the encrypted reasoning       `include`.     - A model the bundled OpenAI
-  catalog marks `reasoning.supported: false` (`gpt-5-search-api`, `gpt-4o`, `gpt-4.1`,       …) gets no default
-  reasoning options.     - The Responses routes (OpenAI, Azure, Open Responses and its variants) send no `tool_choice`
-  without tools, and       images carry `detail: "auto"`.     - Raw reasoning (`response.reasoning_text.delta/done`)
-  streams as deltas, and the finals correct the saved text       (the per-route `reasoning_text_delta` switch is
-  gone).   - **Chat Completions:**     - A reasoning-only assistant message is left out of the request (#68985).     -
-  Hoisted tool media carry their file names as a text part before them (#72418's AI half; PDFs keep
-  `file.filename`).     - A model with `supportsSystemUpdates` gets a mid-conversation system message as its own
-  `role: "system"`       message, after any pending tool results.   - **Provider fixes:**     - OpenRouter replays
-  `reasoning_details` for models that read `reasoning_content`, and sends `promptCacheKey`.     - Venice keeps
-  `disableParallelToolUse` and sends `promptCacheKey`.     - Mistral and Cohere send a missing tool input as `{}`, and
-  Cohere fails a stream that finishes with `ERROR` or       `TIMEOUT`.     - Azure's Anthropic Messages route
-  (`azure-anthropic-messages`) gets cache markers.     - Bedrock puts cache points on tool calls and media and drops
-  blank text; Anthropic marks `tool_use`.     - Array-wrapped Google errors are read.   - **Settings mapping (#68623,
-  #69839):**     - Every protocol declares its typed option keys (`Protocol::native_keys`, with Gemini's
-  `generationConfig` and       Bedrock's `additionalModelRequestFields` as the field untyped keys go under). Provider
-  options no API types       are merged into the body as written (`protocols::with_native`/`lower`), the body winning.
-  - Core's `AISDKNative.nativeOptions` table (`catalog/native_options.rs`) maps AI SDK option names onto the typed
-  keys and drops the null-mapped ones.     - The model resolver drops the AI SDK-only settings, another package's
-  connection keys (Azure, Vertex, Workers       AI) and, for a stored credential, the credential keys. It merges
-  `extraBody` under the resolver's `body` and       turns `includeUsage: false` into `streamUsage: false`.     -
-  `authToken` is never a provider option.     - These are minimal edits in oc-ai's catalog (resolve.rs, the new
-  native_options.rs), where the wire change needs       them. S8 should keep them when it reworks the catalog.   -
-  **Retry policy:**     - A content-filter refusal is never one-shot retried, whatever `x-should-retry` says (#69774).
-  - A TLS certificate failure is not retried, and its message says how to give the background service the CA
-  (`ocd service set env NODE_EXTRA_CA_CERTS <pem>`).   - **Credential-bound replay, both halves (#69851):**     - The
-  model resolver keeps the stored credential's ID (`ResolvedModel::credential_id`, set only for a credential
-  connection; an env key or identity leaves it unset).     - The step and compaction events carry it as
-  `credentialID`, and the projector keeps it on the assistant message       (a restarted step takes the new one) and
-  on the completed compaction.     - Replay uses `sameCredential`: item IDs, encrypted reasoning, signatures and
-  hosted tool state replay only when       the model matches and the credentials don't both exist and differ. Native
-  compaction windows bound history       only for the credential that recorded them (`Boundary::Model(ref,
-  credential)`).   - **Not ported (library-only; core doesn't use the AI cost estimate):** TTL pricing (#70202), and
-  #69889's cost     clamp and tool-history change.   - **Tests (32 new):**     - `ai_wire_2_6_4.rs` (23, from
-  upstream's openai-chat, openai-responses, open-responses, openrouter, venice,       mistral, cohere, bedrock,
-  anthropic, azure and google tests);     - native_options (3);     - lower's credential replay (1), the history
-  credential boundary (1) and the projector's `credentialID` (1);     - retry's content filter and certificate cases
-  (2) and the certificate hint (1).   - **Existing tests updated to 2.6.4:**     - wire_2_2_5: `detail: "auto"`, and
-  OpenRouter Responses sending untyped Chat options as written;     - provider_fixes: the OpenRouter reasoning rides
-  with text;     - wire_2_4_6: its tool-loop helper passes only the settings each provider reads (Azure's
-  `resourceName`,       Alibaba's `region`), since an unread setting is now sent;     - `credential_id` added to event
-  and step literals.   - **Recorded corpora:** none re-recorded. The 2.4.6 tool-loop recordings still match byte for
-  byte.   - **Workspace suite:** 4,729 passed, 14 ignored and 3 failed, all timing tests under a load of about 17:
-  - `codemode_225`'s progress throttle passes alone, 3 of 3;     - the two TUI perf tests pass alone.   - **After
-  rebasing onto S1, S13 and S16:** oc-core and oc-storage are 1,064 passed and 1 failed (`goal_plugin` timed out under
-  load and passes alone; after S1 alone, `trace_roots` did the same).     `credential_id` was added to the stop test
-  S1 added.   - **Side by side:** the new `ai264` group is 3 of 3 identical against the 2.6.4 binary (see PARITY.md).
-  Its first     run also differed in `session.created`'s version, the instruction hashes, the system prompt and the
-  title     request's usage race, which the group now leaves out or avoids.   - **Left for later:**     - audio parts
-  and the hoisted audio label (S6);     - Azure and Vertex `apiKey: false` bearer and #69891's auth `withKey` (S9);
-  - the AI corpus re-record (S10);     - the compaction anchor's `providerID` (S3);     - idle compaction's `cacheTTL`
-  (S20).
+- **S5** (done): the AI wire follows 2.6.4.
+  - **Defaults and Responses:**
+    - GPT-5's default provider options are the effort and summary alone (#70203). The `include` is gone from them,
+      while the Responses routes' stateless default still sends `store: false` and the encrypted reasoning `include`.
+    - A model the bundled OpenAI catalog marks `reasoning.supported: false` (`gpt-5-search-api`, `gpt-4o`, `gpt-4.1`,
+      …) gets no default reasoning options.
+    - The Responses routes (OpenAI, Azure, Open Responses and its variants) send no `tool_choice` without tools, and
+      images carry `detail: "auto"`.
+    - Raw reasoning (`response.reasoning_text.delta/done`) streams as deltas, and the finals correct the saved text
+      (the per-route `reasoning_text_delta` switch is gone).
+  - **Chat Completions:**
+    - A reasoning-only assistant message is left out of the request (#68985).
+    - Hoisted tool media carry their file names as a text part before them (#72418's AI half; PDFs keep
+      `file.filename`).
+    - A model with `supportsSystemUpdates` gets a mid-conversation system message as its own `role: "system"` message,
+      after any pending tool results.
+  - **Provider fixes:**
+    - OpenRouter replays `reasoning_details` for models that read `reasoning_content`, and sends `promptCacheKey`.
+    - Venice keeps `disableParallelToolUse` and sends `promptCacheKey`.
+    - Mistral and Cohere send a missing tool input as `{}`, and Cohere fails a stream that finishes with `ERROR` or
+      `TIMEOUT`.
+    - Azure's Anthropic Messages route (`azure-anthropic-messages`) gets cache markers.
+    - Bedrock puts cache points on tool calls and media and drops blank text; Anthropic marks `tool_use`.
+    - Array-wrapped Google errors are read.
+  - **Settings mapping (#68623, #69839):**
+    - Every protocol declares its typed option keys (`Protocol::native_keys`, with Gemini's `generationConfig` and
+      Bedrock's `additionalModelRequestFields` as the field untyped keys go under). Provider options no API types are
+      merged into the body as written (`protocols::with_native`/`lower`), the body winning.
+    - Core's `AISDKNative.nativeOptions` table (`catalog/native_options.rs`) maps AI SDK option names onto the typed
+      keys and drops the null-mapped ones.
+    - The model resolver drops the AI SDK-only settings, another package's connection keys (Azure, Vertex, Workers AI)
+      and, for a stored credential, the credential keys. It merges `extraBody` under the resolver's `body` and turns
+      `includeUsage: false` into `streamUsage: false`.
+    - `authToken` is never a provider option.
+    - These are minimal edits in oc-ai's catalog (resolve.rs, the new native_options.rs), where the wire change needs
+      them. S8 should keep them when it reworks the catalog.
+  - **Retry policy:**
+    - A content-filter refusal is never one-shot retried, whatever `x-should-retry` says (#69774).
+    - A TLS certificate failure is not retried, and its message says how to give the background service the CA (`ocd
+      service set env NODE_EXTRA_CA_CERTS <pem>`).
+  - **Credential-bound replay, both halves (#69851):**
+    - The model resolver keeps the stored credential's ID (`ResolvedModel::credential_id`, set only for a credential
+      connection; an env key or identity leaves it unset).
+    - The step and compaction events carry it as `credentialID`, and the projector keeps it on the assistant message
+      (a restarted step takes the new one) and on the completed compaction.
+    - Replay uses `sameCredential`: item IDs, encrypted reasoning, signatures and hosted tool state replay only when
+      the model matches and the credentials don't both exist and differ. Native compaction windows bound history only
+      for the credential that recorded them (`Boundary::Model(ref, credential)`).
+  - **Not ported (library-only; core doesn't use the AI cost estimate):** TTL pricing (#70202), and #69889's cost
+    clamp and tool-history change.
+  - **Tests (32 new):**
+    - `ai_wire_2_6_4.rs` (23, from upstream's openai-chat, openai-responses, open-responses, openrouter, venice,
+      mistral, cohere, bedrock, anthropic, azure and google tests);
+    - native_options (3);
+    - lower's credential replay (1), the history credential boundary (1) and the projector's `credentialID` (1);
+    - retry's content filter and certificate cases (2) and the certificate hint (1).
+  - **Existing tests updated to 2.6.4:**
+    - wire_2_2_5: `detail: "auto"`, and OpenRouter Responses sending untyped Chat options as written;
+    - provider_fixes: the OpenRouter reasoning rides with text;
+    - wire_2_4_6: its tool-loop helper passes only the settings each provider reads (Azure's `resourceName`, Alibaba's
+      `region`), since an unread setting is now sent;
+    - `credential_id` added to event and step literals.
+  - **Recorded corpora:** none re-recorded. The 2.4.6 tool-loop recordings still match byte for byte.
+  - **Workspace suite:** 4,729 passed, 14 ignored and 3 failed, all timing tests under a load of about 17:
+    - `codemode_225`'s progress throttle passes alone, 3 of 3;
+    - the two TUI perf tests pass alone.
+  - **After rebasing onto S1, S13 and S16:** oc-core and oc-storage are 1,064 passed and 1 failed (`goal_plugin` timed
+    out under load and passes alone; after S1 alone, `trace_roots` did the same). `credential_id` was added to the
+    stop test S1 added.
+  - **Side by side:** the new `ai264` group is 3 of 3 identical against the 2.6.4 binary (see PARITY.md). Its first
+    run also differed in `session.created`'s version, the instruction hashes, the system prompt and the title
+    request's usage race, which the group now leaves out or avoids.
+  - **Left for later:**
+    - audio parts and the hoisted audio label (S6);
+    - Azure and Vertex `apiKey: false` bearer and #69891's auth `withKey` (S9);
+    - the AI corpus re-record (S10);
+    - the compaction anchor's `providerID` (S3);
+    - idle compaction's `cacheTTL` (S20).
 - **S12** (done): **typed arrays of every kind**, as psychoscript 0.20.0's `typedArrayGlobal` builds them:
   `Int8Array`,   `Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array`, `Uint32Array`, `Float16Array`,
   `Float32Array`,   `Float64Array`, `BigInt64Array` and `BigUint64Array` join `Uint8Array`, which is now built the
@@ -623,74 +649,104 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   side, the new `gateway264` group is 3 of 3 identical.   Not ported: the TLS client-certificate discovery test, the
   "keeps Azure listed through the identity's sign-in"   cases, and `identity_status` (O1/O6); Bifrost and Portkey
   (S25) slot into the provider list beside Kong.
-- **S3** (done): the session and runner changes of 2.6.4.   - **`/goal` (#72057, #71584):**     - Every goal change
-  (command, idle review, reconcile) runs under a per-session lock, and a write checks the       revision it read (id,
-  status, `updatedAt`, which now always moves forward).     - A command admits its input before it writes the goal;
-  resume is delivered as a synthetic notice.     - The reviewer sees this round's user messages (since the last goal
-  message, each cut to share a 2,000-character       budget). It may pause only when one of them exists, and a pause
-  without one is an unusable verdict.       `judge.txt` is 2.6.4's.     - The idle review follows 2.6.4's order: boot,
-  background work, pending goal input, round, rounds limit, review,       queued input, revision.     - The
-  per-request goal reminder is gone. Instead, the `experimental.step` hook stores one hidden reminder       (`{source:
-  "goal", goalID, reminder: true}`) when a step follows a compaction and the replayed history no longer       shows
-  the objective.     - A committed revert or a cancelled inbox item that removes the goal's kickoff clears the goal.
-  - **`experimental.step` (#70824):**     - The runner runs the step hook before each model step (with `first` for a
-  fresh turn or an unsteered one) and       again after a compaction inside the turn.     - Each message it returns is
-  committed as a hidden synthetic message, and the context is reloaded.     - Plugins reach it as
-  `session.experimental.step`.   - **Cross-session tools (#71503):**     - New built-in plugin
-  `opencode.tool.cross-session`, between the machine tools and `opencode.session.interrupt`.     -
-  `opencode.session.create` is pinned in the Code Mode catalog. It takes a directory (relative, absolute or `~`),
-  agent, model, title and first prompt. It refuses a missing directory and a hidden or subagent agent, and keeps
-  the caller's permissions.     - `opencode.session.prompt` delivers a prompt at once or queued.     - Both are
-  refused at the subagent depth limit and hidden in workspace sessions.     - A prompt sent this way records
-  `metadata.sessionOrigin`, and the context, compaction and generate requests put       "[From session … — respond
-  normally here, do not reply back unless asked]" before it.   - **Depth and explore (#70264, #69570, #69846,
-  #69849):**     - `experimental.subagent_depth` defaults to 2, and general loses its `subagent` deny.     - A session
-  that can't delegate, by permission or depth, isn't offered `subagent`, and its Code Mode agent       instructions
-  say so.     - Explore has 2.6.4's description and prompt line, and gets `execute` only with full Code Mode (agents
-  reload       when the flag changes).     - A subagent doesn't inherit OpenAI's Persistent variant.   - **Permission
-  cancel on close (#71748):**     - Closing a location cancels its pending and new asks with
-  `Permission.CancelledError` ("Permission request       cancelled because the location shut down."). Allow and deny
-  rules still evaluate after the prompts close.     - In a step, a cancelled ask (or a question dismissed because the
-  location closed) is not the user's stop: the       step ends `needs_continuation` and continues after the reload. A
-  user decline next to it still wins.     - Code Mode programs see the cancel as an error. Plugins get it as a named
-  `Permission.CancelledError` failure,       because the sidecar only knows Permission and Question defects (a minor
-  difference).   - **Folder not found (#70244):**     - Creating a child of a local session whose folder was removed
-  gives `Session.FolderNotFoundError` ("Session       folder … no longer exists. Move this session to an existing
-  folder with session.move or recreate it, then       retry."), a 400 `InvalidRequestError` on the route.     - The
-  subagent tool keeps that message instead of "Parent session not found".   - **`wake_on_restart`:**     - A woken
-  synthetic notice (goal, Code Mode job, video, console watch, host and backend synthetic routes) marks       the
-  session `wake_on_restart`, unless the session is missing or reverted.     - A subagent's terminal report retries
-  once and then writes the child idle and settles it directly.   - **`latestSequence` (#70879):** a session's next
-  event sequence also counts its stored messages and inbox rows, so     a session whose event rows were lost doesn't
-  reuse a number. KV scans skip rows that aren't valid JSON, and the     push device check also reads the next cursor.
-  - **Snapshot guards (#69455, #72170):**     - No snapshots for the filesystem root, the home folder or a folder
-  holding the data folder.     - A `files: false` revert takes no snapshot and makes no diff.   - **Warming (#71285,
-  #70868):**     - A cache whose TTL is at least the warming window isn't warmed.     - Remote media counts toward the
-  image limits but not the inline bytes.   - **Already in place:** the compaction anchor's `providerID` check (S5's
-  note) is in background compaction.     S13's catalog leftovers for S3 are covered: the `opencode.session.create` pin
-  and the subagent tool's explore text.   - **Tests:**     - New:       - `tests/cross_session.rs`
-  (tool-cross-session.test.ts and session-create's folder case);       - the origin notice unit test;       -
-  `oc-backend/tests/session_2_6_4.rs` (the metadata-only revert and the folder route);       - cooperative_stop's "how
-  a step's interactions end it" (session-step.test.ts `failTools`, open and closed);       - permission's cancel and
-  after-close cases;       - goal's six 2.6.4 scenarios (pause rule, a user stop across a reviewer compaction retry,
-  no reminder for a         previous server's goal, the stored reminder and its place across steps, the revert clear);
-  - the subagent report fallback;       - the projector sequence, KV, snapshot, warming and prompt cases.     -
-  Updated:       - the subcommand scenario (a user "Stop for now" before the pause, as upstream);       - the
-  automation depth case (two generations, limit 2);       - stops case 3's message;       - the builtin plugin count
-  and order.     - `goal_plugin` passes (160 s, load about 11).     - ACP's goal test now matches the reviewer by
-  2.6.4's opening line.   - **Workspace suite:** 4,768 passed, 14 ignored and 1 failed (ACP's goal test, which was
-  matching the 2.4.6 judge     opening line). It is fixed and passes alone.   - **After rebasing onto S8, S14, S5 and
-  S12:**     - The plugin count is now 111; `credential_id` was added to two new test literals.     - Retested:
-  oc-core lib and the goal, cooperative_stop, stops, subagent_report, cross_session, automation,       cancel_tool,
-  openai_sign_in, todo and codemode_agents tests; oc-backend's session_2_6_4 and plugins tests; and       oc-storage.
-  All pass, `goal_plugin` included (161 s, load about 15).   - **Side by side:** the new `session264` group is 3 of 3
-  identical against the 2.6.4 binary.     - Rerun with this batch, `codemode264_catalog` and
-  `codemode264_catalog_full` no longer differ in what S13 left       to S3.     - What still differs there is the
-  harness prompt, `question` (S1), background wording (S22) and the user agent       (S28).   - **Left:**     -
-  Persistent-mode reminders (`OpenAIPersistentRemindersPlugin`) need the Persistent instruction sync
-  (`openai.persistent-mode`), which neither main nor S8 has. The step hook they need is now in place (S8 or a
-  follow-up).     - The `wait` tool's subagent wording (`waitOffered`) and `subagent_join`'s texts (S18).     - Idle
-  compaction's anchor and window (S20).
+- **S3** (done): the session and runner changes of 2.6.4.
+  - **`/goal` (#72057, #71584):**
+    - Every goal change (command, idle review, reconcile) runs under a per-session lock, and a write checks the
+      revision it read (id, status, `updatedAt`, which now always moves forward).
+    - A command admits its input before it writes the goal; resume is delivered as a synthetic notice.
+    - The reviewer sees this round's user messages (since the last goal message, each cut to share a 2,000-character
+      budget). It may pause only when one of them exists, and a pause without one is an unusable verdict. `judge.txt`
+      is 2.6.4's.
+    - The idle review follows 2.6.4's order: boot, background work, pending goal input, round, rounds limit, review,
+      queued input, revision.
+    - The per-request goal reminder is gone. Instead, the `experimental.step` hook stores one hidden reminder
+      (`{source: "goal", goalID, reminder: true}`) when a step follows a compaction and the replayed history no longer
+      shows the objective.
+    - A committed revert or a cancelled inbox item that removes the goal's kickoff clears the goal.
+  - **`experimental.step` (#70824):**
+    - The runner runs the step hook before each model step (with `first` for a fresh turn or an unsteered one) and
+      again after a compaction inside the turn.
+    - Each message it returns is committed as a hidden synthetic message, and the context is reloaded.
+    - Plugins reach it as `session.experimental.step`.
+  - **Cross-session tools (#71503):**
+    - New built-in plugin `opencode.tool.cross-session`, between the machine tools and `opencode.session.interrupt`.
+    - `opencode.session.create` is pinned in the Code Mode catalog. It takes a directory (relative, absolute or `~`),
+      agent, model, title and first prompt. It refuses a missing directory and a hidden or subagent agent, and keeps
+      the caller's permissions.
+    - `opencode.session.prompt` delivers a prompt at once or queued.
+    - Both are refused at the subagent depth limit and hidden in workspace sessions.
+    - A prompt sent this way records `metadata.sessionOrigin`, and the context, compaction and generate requests put
+      "[From session … — respond normally here, do not reply back unless asked]" before it.
+  - **Depth and explore (#70264, #69570, #69846, #69849):**
+    - `experimental.subagent_depth` defaults to 2, and general loses its `subagent` deny.
+    - A session that can't delegate, by permission or depth, isn't offered `subagent`, and its Code Mode agent
+      instructions say so.
+    - Explore has 2.6.4's description and prompt line, and gets `execute` only with full Code Mode (agents reload when
+      the flag changes).
+    - A subagent doesn't inherit OpenAI's Persistent variant.
+  - **Permission cancel on close (#71748):**
+    - Closing a location cancels its pending and new asks with `Permission.CancelledError` ("Permission request
+      cancelled because the location shut down."). Allow and deny rules still evaluate after the prompts close.
+    - In a step, a cancelled ask (or a question dismissed because the location closed) is not the user's stop: the
+      step ends `needs_continuation` and continues after the reload. A user decline next to it still wins.
+    - Code Mode programs see the cancel as an error. Plugins get it as a named `Permission.CancelledError` failure,
+      because the sidecar only knows Permission and Question defects (a minor difference).
+  - **Folder not found (#70244):**
+    - Creating a child of a local session whose folder was removed gives `Session.FolderNotFoundError` ("Session
+      folder … no longer exists. Move this session to an existing folder with session.move or recreate it, then
+      retry."), a 400 `InvalidRequestError` on the route.
+    - The subagent tool keeps that message instead of "Parent session not found".
+  - **`wake_on_restart`:**
+    - A woken synthetic notice (goal, Code Mode job, video, console watch, host and backend synthetic routes) marks
+      the session `wake_on_restart`, unless the session is missing or reverted.
+    - A subagent's terminal report retries once and then writes the child idle and settles it directly.
+  - **`latestSequence` (#70879):** a session's next event sequence also counts its stored messages and inbox rows, so
+    a session whose event rows were lost doesn't reuse a number. KV scans skip rows that aren't valid JSON, and the
+    push device check also reads the next cursor.
+  - **Snapshot guards (#69455, #72170):**
+    - No snapshots for the filesystem root, the home folder or a folder holding the data folder.
+    - A `files: false` revert takes no snapshot and makes no diff.
+  - **Warming (#71285, #70868):**
+    - A cache whose TTL is at least the warming window isn't warmed.
+    - Remote media counts toward the image limits but not the inline bytes.
+  - **Already in place:** the compaction anchor's `providerID` check (S5's note) is in background compaction. S13's
+    catalog leftovers for S3 are covered: the `opencode.session.create` pin and the subagent tool's explore text.
+  - **Tests:**
+    - New:
+      - `tests/cross_session.rs` (tool-cross-session.test.ts and session-create's folder case);
+      - the origin notice unit test;
+      - `oc-backend/tests/session_2_6_4.rs` (the metadata-only revert and the folder route);
+      - cooperative_stop's "how a step's interactions end it" (session-step.test.ts `failTools`, open and closed);
+      - permission's cancel and after-close cases;
+      - goal's six 2.6.4 scenarios (pause rule, a user stop across a reviewer compaction retry, no reminder for a
+        previous server's goal, the stored reminder and its place across steps, the revert clear);
+      - the subagent report fallback;
+      - the projector sequence, KV, snapshot, warming and prompt cases.
+    - Updated:
+      - the subcommand scenario (a user "Stop for now" before the pause, as upstream);
+      - the automation depth case (two generations, limit 2);
+      - stops case 3's message;
+      - the builtin plugin count and order.
+    - `goal_plugin` passes (160 s, load about 11).
+    - ACP's goal test now matches the reviewer by 2.6.4's opening line.
+  - **Workspace suite:** 4,768 passed, 14 ignored and 1 failed (ACP's goal test, which was matching the 2.4.6 judge
+    opening line). It is fixed and passes alone.
+  - **After rebasing onto S8, S14, S5 and S12:**
+    - The plugin count is now 111; `credential_id` was added to two new test literals.
+    - Retested: oc-core lib and the goal, cooperative_stop, stops, subagent_report, cross_session, automation,
+      cancel_tool, openai_sign_in, todo and codemode_agents tests; oc-backend's session_2_6_4 and plugins tests; and
+      oc-storage. All pass, `goal_plugin` included (161 s, load about 15).
+  - **Side by side:** the new `session264` group is 3 of 3 identical against the 2.6.4 binary.
+    - Rerun with this batch, `codemode264_catalog` and `codemode264_catalog_full` no longer differ in what S13 left to
+      S3.
+    - What still differs there is the harness prompt, `question` (S1), background wording (S22) and the user agent
+      (S28).
+  - **Left:**
+    - Persistent-mode reminders (`OpenAIPersistentRemindersPlugin`) need the Persistent instruction sync
+      (`openai.persistent-mode`), which neither main nor S8 has. The step hook they need is now in place (S8 or a
+      follow-up).
+    - The `wait` tool's subagent wording (`waitOffered`) and `subagent_join`'s texts (S18).
+    - Idle compaction's anchor and window (S20).
 - **S4** (done): config, instructions and project. The server's temporary directory is its own instruction source
   (`core/temp-dir`) after the environment block, removed (with 2.6.4's notice) while the session's cwd is on another
   machine (#72317); an agent switch no longer says the agent "no longer applies" when it is still selected (#69617);
@@ -1026,61 +1082,63 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   server/test/session-asset.test.ts and the query checks). Side by side: the new `asset264` group is 3 of 3 identical
   against the 2.6.4 binary (first run: `"counts": null`, fixed), and `foundation264` stays 5 of 5. Still left: S20's
   `SessionBlob.stage` in `materializeAttachment` (the asset index doesn't need it).
-- **S10** (done): MCP fixes, the local agent CLI and the provider corpus.   - **MCP:** a tool's `inputSchema` reaches
-  the model in schema order: `type`, `properties`, `required` (all strings),     then the rest as sent (#69692;
-  `tool_check::ordered_schema`), and a saved listing reads back in the same order,     the tool's own keys too (name,
-  title, description, inputSchema, outputSchema, annotations, execution, `_meta`).     `read_mcp_resource` gives the
-  model each text part as `[Resource <uri>]` and its text and each media part as a     `[Resource <uri> (<mime>)]`
-  line beside the file, keeps no content for a text-only resource (so the structured     result is what the model
-  reads), and a `skill://` URI of a server-hosted skill's file is refused with a pointer     to `read` at that path
-  (#69561). Resource reads are retried after transient failures like listings (#71473). A     remote server that
-  answers 404 or 410 after it was connected (a deploy) is restarted, not treated as gone; only a     first start's 404
-  still means gone (#70207). The OAuth issuer check accepts Entra's `{tenantid}` template on a     multi-tenant
-  authority (`<origin>/{tenantid}/...` for a `<origin>/<tenant>/...` authority, nothing else), at     discovery, at a
-  rediscovery after a 401 and when refreshing through a saved discovery. A response to a request     the client gave
-  up on is only logged at debug level and never becomes the next disconnect's cause, and closing a     connection on
-  purpose forgets an earlier transport error (#72293). A request whose caller stops waiting (an     interrupted tool
-  call) now sends `notifications/cancelled` and forgets the request, as the SDK's abort does; it     used to leave the
-  request pending and tell the server nothing. MCP App permission cancels already answered     2.6.4's text;
-  structured `isError` results (S13), SSE (S8), identity re-registration (S9) and the skills flag     (S0) were done
-  by their batches.   - **The local agent CLI:** a spent plan's quota error carries the rejected window as its
-  response body (the     session error's `response.body`, `{status, rateLimitType, resetsAt}`; none for the CLI's own
-  limit text without     a window). Tool descriptions go to the CLI whole: ocd's 2,048-character cut and its "subagent
-  list first"     reordering are gone (#71009). Models are named the way other providers name them ("Claude Opus 5.5"
-  from "Opus     5.5", #70093), carry a family (`claude-opus`, `claude-haiku`, ...; #70842), fall back to a
-  1,000,000-token window     when the CLI reports none (#71151), and only an API-key account is priced. Anthropic's
-  context-cap plugin now caps     the subscription's aliases and resolved IDs. A chat measures its model's window with
-  `get_context_usage` when its     process starts and when it switches models (#71135; logged in, CLI 2.1.257 or
-  later, sent before the prompt and     never holding it for more than a second); a changed window is saved to the
-  catalog and announced, in order, per     config folder. `max_tokens` goes to the CLI for chats and compactions only
-  when the model's config sets     `limit.output` (#71162). `CLAUDE_CODE_AUTO_COMPACT_WINDOW` is kept out of the CLI's
-  environment (S4's leftover).     A turn that ends in an error (a spent plan, a failed request) now settles instead
-  of ending interrupted: in     2.6.4 the turn completes on the failed result before the error part cancels the stream
-  (2.5.1's was cancelled     first, which ocd copied). So the next prompt, with no reply between its two inputs, no
-  longer matches the saved     history: the CLI is stopped and the chat so far is replayed into a fresh CLI session as
-  one message, where ocd     used to continue the same session with only the new input. The account rotation's hold
-  flag, which only existed     for that cancel, is gone.   - **Provider corpus:** the four recordings 2.6.4
-  re-recorded that ocd copies are replaced (Alibaba and Moonshot     image bytes and the GPT-5.5 image tool result
-  with `detail: "auto"`; Anthropic's cache lookback with plain string     tool results, #69902, which only the
-  library's untyped results change: core always types its tool results). The     new Interactions image recordings (4)
-  and Meta's video recording are copied with their media cut to 48 bytes and     replayed request by request
-  (`video_recorded.rs`, which gains `image::start`, 2.6.4's `ai.image.start`). The     async-tools and video-read
-  recordings are library-only and not copied. All other copied recordings still match     2.6.4.   - **Tests (24 new,
-  1 extended):** oc-mcp `oauth.rs` (4, Entra), `client.rs` (3, from upstream's new `client.test.ts`),
-  `resilience.rs` (2: the 404 restart and the resource read retry), the saved order (1); oc-tools     `mcp_resource`
-  (2); oc-core: whole descriptions (1), the output limit hook (2), names, caps and measured windows     (3), a chat
-  measuring its windows (`claude_agent.rs`, 1); oc-ai `video_recorded.rs` (5). Updated: the tool check     and
-  discovery unit tests, the resource read parts test, the quota test (its body), the text turn and rotation     tests
-  (their window reports) and the isolation test (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`); `failures_become_stream_errors`
-  now also checks the settled record and the next prompt's fresh CLI session with both inputs.   - **Workspace
-  suite:** 5,142 passed, 14 ignored and 1 failed: `goal_plugin` timed out under a load of about 11     and passes
-  alone (before the failed-turn fix; after it the oc-core tests were rerun: 1,143 passed and 1 failed,
-  `lmstudio_shares_discovery_requests_across_locations`, which timed out under load and passes alone).   - **Side by
-  side:** the new `mcp264` group is 2 of 2 identical against the 2.6.4 binary. The new `agentcli264`     group
-  (`agentcli264_windows`, `agentcli264_quota_body`) and `claude251_quota` differ only in `session.created`'s
-  version; before the failed-turn fix the quota scenarios differed in the CLI's wire after the failed turn.   - **Left
-  for later:** Persistent-mode reminders and their instruction sync     (`OpenAIPersistentRemindersPlugin`,
-  `openai.persistent-mode`, S3's leftover) did not fit and stay open.
+- **S10** (done): MCP fixes, the local agent CLI and the provider corpus.
+  - **MCP:** a tool's `inputSchema` reaches the model in schema order: `type`, `properties`, `required` (all strings),
+    then the rest as sent (#69692; `tool_check::ordered_schema`), and a saved listing reads back in the same order,
+    the tool's own keys too (name, title, description, inputSchema, outputSchema, annotations, execution, `_meta`).
+    `read_mcp_resource` gives the model each text part as `[Resource <uri>]` and its text and each media part as a
+    `[Resource <uri> (<mime>)]` line beside the file, keeps no content for a text-only resource (so the structured
+    result is what the model reads), and a `skill://` URI of a server-hosted skill's file is refused with a pointer to
+    `read` at that path (#69561). Resource reads are retried after transient failures like listings (#71473). A remote
+    server that answers 404 or 410 after it was connected (a deploy) is restarted, not treated as gone; only a first
+    start's 404 still means gone (#70207). The OAuth issuer check accepts Entra's `{tenantid}` template on a
+    multi-tenant authority (`<origin>/{tenantid}/...` for a `<origin>/<tenant>/...` authority, nothing else), at
+    discovery, at a rediscovery after a 401 and when refreshing through a saved discovery. A response to a request the
+    client gave up on is only logged at debug level and never becomes the next disconnect's cause, and closing a
+    connection on purpose forgets an earlier transport error (#72293). A request whose caller stops waiting (an
+    interrupted tool call) now sends `notifications/cancelled` and forgets the request, as the SDK's abort does; it
+    used to leave the request pending and tell the server nothing. MCP App permission cancels already answered 2.6.4's
+    text; structured `isError` results (S13), SSE (S8), identity re-registration (S9) and the skills flag (S0) were
+    done by their batches.
+  - **The local agent CLI:** a spent plan's quota error carries the rejected window as its response body (the session
+    error's `response.body`, `{status, rateLimitType, resetsAt}`; none for the CLI's own limit text without a window).
+    Tool descriptions go to the CLI whole: ocd's 2,048-character cut and its "subagent list first" reordering are gone
+    (#71009). Models are named the way other providers name them ("Claude Opus 5.5" from "Opus 5.5", #70093), carry a
+    family (`claude-opus`, `claude-haiku`, ...; #70842), fall back to a 1,000,000-token window when the CLI reports
+    none (#71151), and only an API-key account is priced. Anthropic's context-cap plugin now caps the subscription's
+    aliases and resolved IDs. A chat measures its model's window with `get_context_usage` when its process starts and
+    when it switches models (#71135; logged in, CLI 2.1.257 or later, sent before the prompt and never holding it for
+    more than a second); a changed window is saved to the catalog and announced, in order, per config folder.
+    `max_tokens` goes to the CLI for chats and compactions only when the model's config sets `limit.output` (#71162).
+    `CLAUDE_CODE_AUTO_COMPACT_WINDOW` is kept out of the CLI's environment (S4's leftover). A turn that ends in an
+    error (a spent plan, a failed request) now settles instead of ending interrupted: in 2.6.4 the turn completes on
+    the failed result before the error part cancels the stream (2.5.1's was cancelled first, which ocd copied). So the
+    next prompt, with no reply between its two inputs, no longer matches the saved history: the CLI is stopped and the
+    chat so far is replayed into a fresh CLI session as one message, where ocd used to continue the same session with
+    only the new input. The account rotation's hold flag, which only existed for that cancel, is gone.
+  - **Provider corpus:** the four recordings 2.6.4 re-recorded that ocd copies are replaced (Alibaba and Moonshot
+    image bytes and the GPT-5.5 image tool result with `detail: "auto"`; Anthropic's cache lookback with plain string
+    tool results, #69902, which only the library's untyped results change: core always types its tool results). The
+    new Interactions image recordings (4) and Meta's video recording are copied with their media cut to 48 bytes and
+    replayed request by request (`video_recorded.rs`, which gains `image::start`, 2.6.4's `ai.image.start`). The
+    async-tools and video-read recordings are library-only and not copied. All other copied recordings still match
+    2.6.4.
+  - **Tests (24 new, 1 extended):** oc-mcp `oauth.rs` (4, Entra), `client.rs` (3, from upstream's new
+    `client.test.ts`), `resilience.rs` (2: the 404 restart and the resource read retry), the saved order (1); oc-tools
+    `mcp_resource` (2); oc-core: whole descriptions (1), the output limit hook (2), names, caps and measured windows
+    (3), a chat measuring its windows (`claude_agent.rs`, 1); oc-ai `video_recorded.rs` (5). Updated: the tool check
+    and discovery unit tests, the resource read parts test, the quota test (its body), the text turn and rotation
+    tests (their window reports) and the isolation test (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`);
+    `failures_become_stream_errors` now also checks the settled record and the next prompt's fresh CLI session with
+    both inputs.
+  - **Workspace suite:** 5,142 passed, 14 ignored and 1 failed: `goal_plugin` timed out under a load of about 11 and
+    passes alone (before the failed-turn fix; after it the oc-core tests were rerun: 1,143 passed and 1 failed,
+    `lmstudio_shares_discovery_requests_across_locations`, which timed out under load and passes alone).
+  - **Side by side:** the new `mcp264` group is 2 of 2 identical against the 2.6.4 binary. The new `agentcli264` group
+    (`agentcli264_windows`, `agentcli264_quota_body`) and `claude251_quota` differ only in `session.created`'s
+    version; before the failed-turn fix the quota scenarios differed in the CLI's wire after the failed turn.
+  - **Left for later:** Persistent-mode reminders and their instruction sync (`OpenAIPersistentRemindersPlugin`,
+    `openai.persistent-mode`, S3's leftover) did not fit and stay open.
 - **S19** (done): 2.6.4's `subagent_join` in Code Mode (#71470; off unless `subagent_join` is on, with
   `codemode_agents`). An `agent()` wait joins the work its child owns before reading anything: background jobs other
   than persistent shells (each awaited until acknowledged), notices pending in its subtree (a descendant its notice
@@ -1158,43 +1216,50 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   when a frame falls between the events (docs/PARITY.md). Left: Find's navigation-message "away"   state at the very
   bottom (an older Find gap, no batch).
 - **S29** (done): OpenAI Persistent mode's session side (#70452, #70814, #70824), the follow-up for what S3 and S8
-  left   (no row in the plan table), and the Kimi prompt (#70123). Persistent mode is on, as in 2.6.4, whenever a
-  session   runs provider `openai` on variant `persistent` (S8's variant of `gpt-6.3-astra`, effort off).   -
-  **Instruction (#70814):**     - The OpenAI plugin's sync keeps the session's `openai.persistent-mode` instruction
-  entry in step: the       `<persistent_mode>` text while the session's model (else its agent's, the default agent
-  when it names none) is       Persistent, removed otherwise. Turning it off reaches the model as the "no longer
-  applies" update.     - It runs as a prompt is prepared (a new `Sessions` prompt hook the engine installs, after the
-  duplicate-ID       reconcile and before a staged revert commits, so every prompt path syncs and the first step sees
-  it) and on each       `session.model.selected` / `session.agent.selected` (a bus subscription, so a switch mid-turn
-  applies from the       next step).     - The entry reads and writes moved from the backend's store to
-  `oc_core::instruction_entry`.   - **Reminders (#70824):**     - New built-in plugin
-  `opencode.provider.openai.persistent-reminders` between `opencode.provider.openai` and
-  `opencode.provider.openai-context-caps`.     - Its step hook runs after the goal plugin's. Before each step of a
-  root session with the entry, it records a       24-hour deadline (renewed after 12 hours) and the time (at most once
-  a second) as hidden synthetic messages with       `openai.persistent-reminder` state `{clock, budget: {deadline,
-  renewed}}`.     - The state is read back from history, so a compacted window gets the whole budget and time again
-  and the       deadline carries on. Turned off, the model is told once "The previous reasoning budget and deadline no
-  longer       apply."     - Its `context`, `compaction` and `generate` hooks send those messages as system
-  (developer) text.   - **#70452's session parts:** a title never uses the `persistent` variant, and an OpenAI switch
-  to or from it is a     `disabled` effort update.   - **Kimi prompt (#70123, added to this batch by the lead):**
-  `opencode.prompt.kimi` is back after     `opencode.prompt.meta` (with the reminders plugin, two more built-ins and
-  `POST_START` two higher). It appends 2.6.4's short delegation note (`kimi.txt`) when the catalog family starts with
-  `kimi`, or, with no family, when "<id> <name>" contains `kimi`. The prompt plugins now see the model's family and
-  name (`ModelIdentity.family`; the context usage breakdown passes them too).   - **Tests:**     - New oc-core
-  `openai_persistent`: provider-openai.test.ts's four Persistent tests (a fixed clock instead of       `TestClock`), a
-  subagent getting no reminders, and session-runner-message.test.ts's effort update; unit tests       for the time
-  format and the state's decoding.     - New oc-backend `openai_persistent`: on and off end to end against a Responses
-  mock.     - optimize.test.ts's Kimi cases (by family, by id or name, kimiko and k3 ids left out) in oc-core's prompt
-  unit       tests, and Kimi in the Code Mode parallel-line test.     - Built-in counts updated in oc-backend
-  `plugins` and oc-core `openai_sign_in`.     - Not ported: the randomized prompt-cache tear harness's reminder checks
-  (`instructions/cache/`).   - **Side by side:** the new `persistent264` group is 1 of 1 IDENTICAL against the 2.6.4
-  binary (clock and deadline     times masked). It covers the requests with the variant on and then off, the
-  instruction entries, the session's     messages and the events (the reminders' `session.synthetic` left out, as
-  their state carries the clock). The new     `kimi264` group is 1 of 1 IDENTICAL: which of six configured models get
-  Kimi's note, and where it sits.   - **Suite:** full fenced workspace suite on the rebased branch: 5222 passed, 0
-  failed, 14 ignored (336 binaries).   - **Counts:** S29 adds two pre plugins: 116 built-ins and `POST_START` 94 on
-  main without S25 (oc-backend `plugins`     115, oc-core `openai_sign_in` 116). S25 adds two as well, so with both:
-  118 built-ins, `POST_START` 96, and 117 and     118 in those tests; whichever lands second recounts.
+  left (no row in the plan table), and the Kimi prompt (#70123). Persistent mode is on, as in 2.6.4, whenever a
+  session runs provider `openai` on variant `persistent` (S8's variant of `gpt-6.3-astra`, effort off).
+  - **Instruction (#70814):**
+    - The OpenAI plugin's sync keeps the session's `openai.persistent-mode` instruction entry in step: the
+      `<persistent_mode>` text while the session's model (else its agent's, the default agent when it names none) is
+      Persistent, removed otherwise. Turning it off reaches the model as the "no longer applies" update.
+    - It runs as a prompt is prepared (a new `Sessions` prompt hook the engine installs, after the duplicate-ID
+      reconcile and before a staged revert commits, so every prompt path syncs and the first step sees it) and on each
+      `session.model.selected` / `session.agent.selected` (a bus subscription, so a switch mid-turn applies from the
+      next step).
+    - The entry reads and writes moved from the backend's store to `oc_core::instruction_entry`.
+  - **Reminders (#70824):**
+    - New built-in plugin `opencode.provider.openai.persistent-reminders` between `opencode.provider.openai` and
+      `opencode.provider.openai-context-caps`.
+    - Its step hook runs after the goal plugin's. Before each step of a root session with the entry, it records a
+      24-hour deadline (renewed after 12 hours) and the time (at most once a second) as hidden synthetic messages with
+      `openai.persistent-reminder` state `{clock, budget: {deadline, renewed}}`.
+    - The state is read back from history, so a compacted window gets the whole budget and time again and the deadline
+      carries on. Turned off, the model is told once "The previous reasoning budget and deadline no longer apply."
+    - Its `context`, `compaction` and `generate` hooks send those messages as system (developer) text.
+  - **#70452's session parts:** a title never uses the `persistent` variant, and an OpenAI switch to or from it is a
+    `disabled` effort update.
+  - **Kimi prompt (#70123, added to this batch by the lead):** `opencode.prompt.kimi` is back after
+    `opencode.prompt.meta` (with the reminders plugin, two more built-ins and `POST_START` two higher). It appends
+    2.6.4's short delegation note (`kimi.txt`) when the catalog family starts with `kimi`, or, with no family, when
+    "<id> <name>" contains `kimi`. The prompt plugins now see the model's family and name (`ModelIdentity.family`; the
+    context usage breakdown passes them too).
+  - **Tests:**
+    - New oc-core `openai_persistent`: provider-openai.test.ts's four Persistent tests (a fixed clock instead of
+      `TestClock`), a subagent getting no reminders, and session-runner-message.test.ts's effort update; unit tests
+      for the time format and the state's decoding.
+    - New oc-backend `openai_persistent`: on and off end to end against a Responses mock.
+    - optimize.test.ts's Kimi cases (by family, by id or name, kimiko and k3 ids left out) in oc-core's prompt unit
+      tests, and Kimi in the Code Mode parallel-line test.
+    - Built-in counts updated in oc-backend `plugins` and oc-core `openai_sign_in`.
+    - Not ported: the randomized prompt-cache tear harness's reminder checks (`instructions/cache/`).
+  - **Side by side:** the new `persistent264` group is 1 of 1 IDENTICAL against the 2.6.4 binary (clock and deadline
+    times masked). It covers the requests with the variant on and then off, the instruction entries, the session's
+    messages and the events (the reminders' `session.synthetic` left out, as their state carries the clock). The new
+    `kimi264` group is 1 of 1 IDENTICAL: which of six configured models get Kimi's note, and where it sits.
+  - **Suite:** full fenced workspace suite on the rebased branch: 5222 passed, 0 failed, 14 ignored (336 binaries).
+  - **Counts:** S29 adds two pre plugins: 116 built-ins and `POST_START` 94 on main without S25 (oc-backend `plugins`
+    115, oc-core `openai_sign_in` 116). S25 adds two as well, so with both: 118 built-ins, `POST_START` 96, and 117
+    and 118 in those tests; whichever lands second recounts.
 - **S28** (done): the release batch. ocd reports opencode 2.6.4 (workspace version, `--version`'s `(opencode 2.6.4)`,
   the server's version, the CLI golden and e2e tests); the release workflows already pinned `a448ad5`, and the
   comments now say `v2.6.4`. The plugin helper rebuilt from the pin reproduces the committed bundle (no "Requires the
