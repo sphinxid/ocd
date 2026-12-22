@@ -1195,3 +1195,22 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   failed, 14 ignored (336 binaries).   - **Counts:** S29 adds two pre plugins: 116 built-ins and `POST_START` 94 on
   main without S25 (oc-backend `plugins`     115, oc-core `openai_sign_in` 116). S25 adds two as well, so with both:
   118 built-ins, `POST_START` 96, and 117 and     118 in those tests; whichever lands second recounts.
+- **S28** (done): the release batch. ocd reports opencode 2.6.4 (workspace version, `--version`'s `(opencode 2.6.4)`,
+  the server's version, the CLI golden and e2e tests); the release workflows already pinned `a448ad5`, and the
+  comments now say `v2.6.4`. The plugin helper rebuilt from the pin reproduces the committed bundle (no "Requires the
+  identities flag." texts); it changes only for the AI SDK fix below. The web UI archive packed from the 2.6.4
+  release's own files (202 files, 69 MB unpacked) is byte-identical to the release's (a Rune Web source build needs
+  the network); BUILDING.md and the ocd README say how. The harness masks versions up to 2.6.4. Side by side against
+  the official 2.6.4 binary: two loaded shards with a release build (543 of 596), then fixes, every difference rerun
+  alone with a debug build, the rest rerun on a quiet machine, and the 190 identical scenarios recording a failed tool
+  call or `skill.updated` rerun, then the differences again with a fixed release build: **569 of 596 identical**.
+  Fixed: a failed tool call keeps the failure's own message (2.6.4's step bounds `error.message`, #69535; webfetch,
+  MCP skill and Code Mode repair-note cases, and on machines "Unable to execute command"/"Unable to read"), the skill
+  State's baseline after the boot burst (no `skill.updated` when an MCP server connects without changing the skills),
+  the AI SDK route's `http` hook request without `content-length`, and two harness masks (`config251_pairing`,
+  `litellm251_flag_off`). Left (27): job/usage order, restart `seq`, parallel completion order (now also
+  `loop_tool_error`), `cma245_script_end`, timing (`stop_retry_exhausted`, `run227_archived`,
+  `fcm246_restart_background_script`), `readonly_fs`, `cli_help`, `push243_devices`. TUI: a Find (or message jump)
+  that lands at the very bottom shows "Jump to latest" until a scroll, the bottom button or a sent prompt ends it
+  (`navigationMessage`); checked in a pty side by side with 2.6.4. Docs: COMPATIBILITY.md, README, STATE.md,
+  PARITY.md, BUILDING.md and the crate READMEs.
