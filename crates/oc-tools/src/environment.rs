@@ -161,14 +161,27 @@ impl Failed {
     }
 }
 
-/// A tool failure `leaf` whose cause is `failed`: a machine's message reaches the model, any other cause leaves the
-/// leaf's message.
+/// A tool failure `leaf` whose cause is `failed`: a machine's failure says why after the leaf (see [`with_reason`]),
+/// any other cause leaves the leaf's message.
 pub fn machine_error(leaf: impl Into<String>, failed: Failed) -> crate::tool::ToolError {
     use crate::tool::{ErrorCause, ToolError};
     if failed.machine {
-        ToolError::with_cause(leaf, ErrorCause::Tool(Box::new(ToolError::new(failed.message))))
+        let message = with_reason(leaf, &failed.message);
+        ToolError::with_cause(message, ErrorCause::Tool(Box::new(ToolError::new(failed.message))))
     } else {
         ToolError::with_cause(leaf, ErrorCause::Error(String::new()))
+    }
+}
+
+/// The message of a tool that failed on a machine: the tool's own, then why (`Unable to read gpu:x: gpu is offline,
+/// command not sent`). A deliberate difference: 2.6.4's session keeps only the tool's message (#69535), which leaves
+/// a failure on a machine without its reason.
+pub fn with_reason(leaf: impl Into<String>, reason: &str) -> String {
+    let leaf = leaf.into();
+    match (leaf.is_empty(), reason.is_empty()) {
+        (_, true) => leaf,
+        (true, false) => reason.to_string(),
+        (false, false) => format!("{leaf}: {reason}"),
     }
 }
 

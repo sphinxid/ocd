@@ -438,6 +438,21 @@ mod tests {
         place_in(directory, Path::new("/home/me"), cross, envs, text, base, &working).map(|placed| placed.place)
     }
 
+    /// A deliberate difference from 2.6.4: a failure on a machine says why after the tool's own message, while the type
+    /// (and the model message of Code Mode, which unwraps the cause) is still the cause's. Any other failure keeps the
+    /// tool's message alone.
+    #[test]
+    fn a_machine_failure_says_why_after_the_tool_message() {
+        let error = Failed::machine("gpu is offline, command not sent").into_tool_error("Unable to read gpu:/x");
+        assert_eq!(error.message, "Unable to read gpu:/x: gpu is offline, command not sent");
+        let session = error.to_session_error();
+        assert_eq!((session.kind.as_str(), session.message.as_str()), ("tool.execution", "gpu is offline, command not sent"));
+        let refused = Failed { message: "EACCES".into(), machine: false }.into_tool_error("Unable to read gpu:/x");
+        assert_eq!(refused.message, "Unable to read gpu:/x");
+        assert_eq!(crate::environment::with_reason("", "why"), "why");
+        assert_eq!(crate::environment::with_reason("Unable to read x", ""), "Unable to read x");
+    }
+
     /// `machine-path.test.ts`: only text the model typed, on this server's own Location, can name an environment.
     #[cfg(unix)]
     #[tokio::test]

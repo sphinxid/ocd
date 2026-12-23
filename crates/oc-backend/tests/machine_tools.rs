@@ -206,6 +206,11 @@ impl Setup {
             .collect()
     }
 
+    /// Whether a tool result carries `message`: the results are JSON, so the message is compared as JSON text.
+    fn failed_with(result: &str, message: &str) -> bool {
+        result.contains(&format!("\"message\":{}", serde_json::to_string(message).unwrap()))
+    }
+
     /// The synthetic messages of a session.
     fn synthetics(&self, session: &str) -> Vec<Value> {
         self.h
@@ -253,9 +258,9 @@ async fn the_file_tools_work_on_a_machine_path() {
     // The machine has no rg: search says so.
     assert!(results[5].contains("Search is not available on gpu yet."), "{}", results[5]);
     assert!(results[6].contains("Search is not available on gpu yet."), "{}", results[6]);
-    // With the flag on, a prefix that names no machine fails the read. A session keeps the tool's own message (2.6.4's
-    // step stores `error.message`), so the machine's reason ("No machine named nowhere") stays with the cause.
-    assert!(results[7].contains("\"message\":\"Unable to read nowhere:/x\""), "{}", results[7]);
+    // With the flag on, a prefix that names no machine fails the read, and says why after the tool's own message. A
+    // deliberate difference: 2.6.4's session keeps only "Unable to read nowhere:/x".
+    assert!(Setup::failed_with(&results[7], "Unable to read nowhere:/x: No machine named \"nowhere\"."), "{}", results[7]);
 
     // Reading inside a machine folder with an AGENTS.md loads it, named by its machine path.
     let agents = s.on("sub/AGENTS.md");
@@ -289,12 +294,14 @@ async fn a_relative_or_offline_machine_path_says_why() {
     s.run(&session, "go").await;
     let results = s.results();
     assert_eq!(results.len(), 2, "{results:#?}");
-    // A relative machine path and an offline machine fail the read and the write. A session keeps each tool's own
-    // message (2.6.4's step stores `error.message`); why ("Machine paths are absolute or start with ~/…", "gpu is
-    // offline, command not sent") stays with the cause. The results are JSON, so the messages are compared as JSON.
-    let message = |text: String| format!("\"message\":{}", serde_json::to_string(&text).unwrap());
-    assert!(results[0].contains(&message("Unable to read gpu:relative.txt".into())), "{}", results[0]);
-    assert!(results[1].contains(&message(format!("Unable to write {}", s.on("x.txt")))), "{}", results[1]);
+    // A relative machine path and an offline machine fail the read and the write, and each says why after the tool's
+    // own message (2.6.4's session keeps only the tool's message). A prefixed path must be absolute on its machine (or
+    // start with ~/), as the machine's own rules write one: the stand-in worker runs on this host.
+    let example = if cfg!(windows) { "gpu:C:\\…" } else { "gpu:/…" };
+    let not_absolute = format!("Machine paths are absolute or start with ~/: write {example} or gpu:~/… (for a local folder with that name, start with ./)");
+    assert!(Setup::failed_with(&results[0], &format!("Unable to read gpu:relative.txt: {not_absolute}")), "{}", results[0]);
+    let offline = format!("Unable to write {}: gpu is offline, command not sent", s.on("x.txt"));
+    assert!(Setup::failed_with(&results[1], &offline), "{}", results[1]);
     assert!(!s.remote.join("x.txt").exists());
 }
 
@@ -315,11 +322,51 @@ async fn the_shell_runs_on_the_machine_its_workdir_names() {
     assert!(results[0].contains("from-the-machine"), "{}", results[0]);
     // The command sees the variables the tool sets, not this server's environment.
     assert!(results[0].contains("\n1"), "{}", results[0]);
-    // A missing working directory fails the command: the session keeps the shell's own message (2.6.4).
-    assert!(results[1].contains("\"message\":\"Unable to execute command: true\""), "{}", results[1]);
+    // A missing working directory fails the command, and says why after the shell's own message.
+    let missing = s.remote.join("missing").display().to_string();
+    let message = format!("Unable to execute command: true: Working directory does not exist on gpu: {missing}");
+    assert!(Setup::failed_with(&results[1], &message), "{}", results[1]);
     // The worker wrote the output under the machine's home cache.
     let cache = s.remote.join(".cache").join("opencode").join("shell");
     assert!(std::fs::read_dir(&cache).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".out")));
+}
+
+// A deliberate difference from 2.6.4, whose session keeps only the tool's own message: a tool that failed on a
+// machine says why after it, so the session shows the reason. The error's type still comes from the cause.
+#[tokio::test]
+async fn a_tool_that_failed_on_a_machine_says_why() {
+    let s = setup().await;
+    std::fs::write(s.remote.join("a.txt"), "hello\n").unwrap();
+    s.script(vec![
+        Turn::Tool("shell", json!({ "command": "echo hi", "workdir": "nowhere:/x" })),
+        Turn::Tool("shell", json!({ "command": "echo hi", "workdir": s.on("") })),
+        Turn::Tool("edit", json!({ "path": s.on("a.txt"), "oldString": "hello", "newString": "bye" })),
+        Turn::Tool("glob", json!({ "pattern": "*.txt", "path": s.on("") })),
+        Turn::Text("done"),
+    ]);
+    // The worker goes away: the machine is still paired, and offline.
+    s.worker.abort();
+    for _ in 0..2400 {
+        if s.h.app.machines().list().iter().any(|m| m["id"] == "gpu" && m["status"]["type"] == "offline") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let session = s.session().await;
+    s.run(&session, "go").await;
+    let results = s.results();
+    assert_eq!(results.len(), 4, "{results:#?}");
+    let unknown = "Unable to execute command: echo hi: No machine named \"nowhere\".";
+    assert!(Setup::failed_with(&results[0], unknown), "{}", results[0]);
+    let offline = "gpu is offline, command not sent";
+    assert!(Setup::failed_with(&results[1], &format!("Unable to execute command: echo hi: {offline}")), "{}", results[1]);
+    assert!(Setup::failed_with(&results[2], &format!("Unable to edit {}: {offline}", s.on("a.txt"))), "{}", results[2]);
+    assert!(Setup::failed_with(&results[3], &format!("Unable to find files matching *.txt: {offline}")), "{}", results[3]);
+    assert_eq!(std::fs::read_to_string(s.remote.join("a.txt")).unwrap(), "hello\n");
+    // The session stores the same message, and the type from the cause.
+    let parts = s.h.app.db.session_messages(&session).unwrap();
+    let stored = serde_json::to_string(&parts.iter().map(|(_, m)| serde_json::to_value(m).unwrap()).collect::<Vec<_>>()).unwrap();
+    assert!(stored.contains(&serde_json::to_string(unknown).unwrap()), "{stored}");
 }
 
 #[cfg(unix)]
@@ -570,12 +617,13 @@ async fn reports_a_non_directory_remote_working_directory_when_the_start_fails()
     s.run(&session, "run there").await;
     let results = s.results();
     assert_eq!(results.len(), 2, "{results:#?}");
-    // Both fail the command: the session keeps the shell's own message (2.6.4's step stores `error.message`).
+    // Both fail the command, and say why after the shell's own message.
     let file = s.remote.join("not-a-dir").display().to_string();
     let missing = s.remote.join("no").join("such").join("dir").display().to_string();
-    for result in &results {
-        assert!(result.contains("\"message\":\"Unable to execute command: pwd\""), "{result}");
-    }
+    let not_a_dir = format!("Unable to execute command: pwd: Working directory is not a directory: {file}");
+    assert!(Setup::failed_with(&results[0], &not_a_dir), "{}", results[0]);
+    let absent = format!("Unable to execute command: pwd: Working directory does not exist on gpu: {missing}");
+    assert!(Setup::failed_with(&results[1], &absent), "{}", results[1]);
     // Each start went out first, then the stat that explains it; nothing ran.
     let order: Vec<String> = s.received.lock()[before..]
         .iter()

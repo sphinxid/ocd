@@ -569,9 +569,9 @@ fn workdir_error(leaf: &str, failed: crate::environment::Failed) -> ToolError {
     ToolError::with_cause(leaf, ErrorCause::Error(failed.message))
 }
 
-/// A failure whose message is the tool's own, as [`working_directory`]'s is.
-fn plain(message: String) -> crate::environment::Failed {
-    crate::environment::Failed { message, machine: false }
+/// A command that failed on a machine: the tool's message says why, and the cause keeps the reason.
+fn on_machine(leaf: &str, reason: String) -> ToolError {
+    ToolError::with_cause(crate::environment::with_reason(leaf, &reason), ErrorCause::Error(reason))
 }
 
 /// Approval can outlive the directory, so validate it immediately before spawning.
@@ -907,14 +907,18 @@ impl Tool for ShellTool {
         }
         let metadata = meta(fields);
         let working_local = placed.as_ref().is_none_or(|(_, _, working)| working.is_local());
+        let local = |m: String| ToolError::with_cause(leaf.clone(), ErrorCause::Error(m));
         let created = match &machine {
             // On a paired machine, its worker writes the output file there. A start the machine refused may be the
             // working directory's fault: only then is the directory asked of the machine, to say what is wrong with
             // it. An offline machine, or one whose answer was lost, is asked nothing more (2.5.1, #69227).
+            // A start that failed on the machine says why (see `with_reason`); this server's own failure does not.
             Some(machine) => match self.service.start_remote(&invocation, metadata, &ctx.project_id, machine).await {
                 Ok(info) => Ok(info),
-                Err(RemoteStartError::Machine(error @ (MachineError::NotSent { .. } | MachineError::Unknown { .. }))) => Err(error.to_string()),
-                Err(RemoteStartError::Local(message)) => Err(message),
+                Err(RemoteStartError::Machine(error @ (MachineError::NotSent { .. } | MachineError::Unknown { .. }))) => {
+                    Err(on_machine(&leaf, error.to_string()))
+                }
+                Err(RemoteStartError::Local(message)) => Err(ToolError::with_cause(leaf.clone(), ErrorCause::Error(message))),
                 Err(RemoteStartError::Machine(error)) => {
                     let kind = tokio::select! {
                         biased;
@@ -924,17 +928,17 @@ impl Tool for ShellTool {
                     // A directory, or a stat that failed too, leaves the start's own error.
                     match kind {
                         Ok(kind) if kind != Some(oc_machine::wire::FileType::Directory) => {
-                            return Err(workdir_error(&leaf, plain(machine_working_directory(&machine.id, &invocation.cwd, kind))));
+                            return Err(on_machine(&leaf, machine_working_directory(&machine.id, &invocation.cwd, kind)));
                         }
-                        _ => Err(error.to_string()),
+                        _ => Err(on_machine(&leaf, error.to_string())),
                     }
                 }
             },
             // A local command while the session's cwd is on a machine: its output path says it is this server's.
-            None if !working_local => self.service.spawn_prefixed(&invocation, metadata, &ctx.project_id, crate::environment::LOCAL).await,
-            None => self.service.create(&invocation, metadata, &placement).await,
+            None if !working_local => self.service.spawn_prefixed(&invocation, metadata, &ctx.project_id, crate::environment::LOCAL).await.map_err(local),
+            None => self.service.create(&invocation, metadata, &placement).await.map_err(local),
         };
-        let info = created.map_err(|m| ToolError::with_cause(leaf.clone(), ErrorCause::Error(m)))?;
+        let info = created?;
         ctx.progress(meta(vec![("shellID", json!(info.id))]));
         // 2.4.6 (#68371): only `execute` saves durable data on its running part, so a direct call saves nothing here.
         // Settled or not, the call ends here unless it is dropped (interrupted) first.
