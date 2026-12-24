@@ -131,6 +131,12 @@ python3 -B scripts/parity.py -q              # side-by-side comparison with upst
 - **Upgrade tests:** `crates/ocd/tests/upgrade.rs` points copies of the binary at a local stand-in for GitHub with
   `OCD_TEST_RELEASES_API`. It sets the build they report with `OCD_TEST_BUILD_VERSION`, which is only honoured
   together with the first; both are for tests only.
+- **Prompt-cache model:** `crates/oc-core/tests/prompt_cache.rs` (a port of upstream's randomized prompt-cache
+  harness) drives the session runner through seeded random sequences of steps, tool, MCP, `AGENTS.md`, agent, clock,
+  Code Mode, compaction, fork, revert and restart changes, and checks after every step that no request changes bytes
+  the provider already cached. The default run is a fixed set of seeds. `OCD_TEAR_SEEDS=<n>` runs seeds 1 to n,
+  `OCD_TEAR_SECONDS=600` (or `cargo test -p oc-core --test prompt_cache -- --ignored`) runs ten minutes of seeds, and
+  `OCD_TEAR_SEED=<n>` replays the one seed a failure names, printing each action (add `-- --nocapture`).
 - **Replaying a real release:** with `$OCD_SCRATCH/releases/v0.1.1/` holding that release's `release.json` (the
   API's answer), `SHA256SUMS` and Linux x86_64 archive, the upgrade tests also replay it.
 
