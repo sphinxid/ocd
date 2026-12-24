@@ -258,6 +258,24 @@ async fn keeps_persistent_instructions_in_session_context_while_the_variant_or_t
     assert_eq!(env.keys(&session), vec![KEY]);
 }
 
+/// With `opencode.provider.openai` disabled, its prompt hook never runs: not even on the first prompt after a restart,
+/// before the location's plugins activated (the prompt-cache model found a fresh server removing a Persistent entry
+/// set through the API).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disabled_openai_plugin_leaves_the_persistent_entry_alone_before_activation() {
+    let env = env(json!({"plugins": ["-opencode.provider.openai"]}));
+    let services = oc_core::services::default_services(&env.app);
+    let engine = oc_core::runner::Engine::new(env.app.clone(), &services);
+    engine.install();
+    let session = env.session(None, None, None).await;
+    oc_core::instruction_entry::put(&env.app.db, &session, KEY, &json!("Persistent mode is active.")).unwrap();
+    env.app.sessions.prompt(&session, PromptInput { text: "start".into(), ..Default::default() }).await.unwrap();
+    assert_eq!(env.keys(&session), vec![KEY]);
+    env.app.sessions.switch_agent(&session, "plan").unwrap();
+    engine.persistent_sync(&session).await;
+    assert_eq!(env.keys(&session), vec![KEY]);
+}
+
 /// session-runner-message.test.ts "maps OpenAI persistent variant switches to disabled effort updates".
 #[test]
 fn maps_openai_persistent_variant_switches_to_disabled_effort_updates() {

@@ -231,15 +231,16 @@ impl crate::runner::Engine {
 
     async fn persistent_sync_inner(&self, session_id: &str) -> anyhow::Result<()> {
         let session = self.app.sessions.get(session_id)?;
-        let key = crate::location::canonical_directory(&session.location.directory);
-        if !self.app.plugins.builtin_enabled(&key, OPENAI_PLUGIN_ID) {
+        // Which built-in plugins run is known once the location's plugins activated: until then (as on the first
+        // prompt after a restart) a disabled plugin would still look enabled, and its hook would run.
+        let location = self.location(&session.location.directory).await?;
+        self.app.plugins.await_activation(&location.key).await;
+        if !self.app.plugins.builtin_enabled(&location.key, OPENAI_PLUGIN_ID) {
             return Ok(());
         }
         let model = match &session.model {
             Some(model) => Some(model.clone()),
             None => {
-                let location = self.location(&session.location.directory).await?;
-                self.app.plugins.await_activation(&location.key).await;
                 let agents = self.app.plugins.agents(&location, &self.app.global.home).await;
                 agents.select(session.agent.as_deref()).and_then(|agent| agent.model.clone())
             }
