@@ -1279,3 +1279,54 @@ extended `GoRefusal` in oc-core that S17's Go notices need (about 0.25, inside S
   that lands at the very bottom shows "Jump to latest" until a scroll, the bottom button or a sent prompt ends it
   (`navigationMessage`); checked in a pty side by side with 2.6.4. Docs: COMPATIBILITY.md, README, STATE.md,
   PARITY.md, BUILDING.md and the crate READMEs.
+- **S30** (done): a tool that fails on a paired machine shows why again, a deliberate difference from 2.6.4 (the
+  user's decision). S28 made a failed tool call keep the tool's own message, as 2.6.4's step does (#69535), which left
+  a machine failure as only "Unable to read <path>", "Unable to write <path>" or "Unable to execute command: <cmd>".
+  Now a machine's reason follows the tool's message: `Unable to read gpu:relative.txt: Machine paths are absolute or
+  start with ~/: …`, `Unable to write gpu:/…/x.txt: gpu is offline, command not sent`, `Unable to read nowhere:/x: No
+  machine named "nowhere".`, `Unable to execute command: true: Working directory does not exist on gpu: /…`. It covers
+  read, write, edit, patch, glob, grep, `cd`, `machine.copy` and `machine.move` (everything that goes through
+  `environment::machine_error`) and the shell's start on a machine (offline, lost connection, a start the worker
+  refused, a missing or non-directory working directory). The session stores and the model sees the same message; the
+  error's type still comes from the cause, and Code Mode, which reads the cause, is unchanged. Every other failure
+  keeps 2.6.4's message ("Unable to fetch <url>", "Unable to load skill <id>", the Code Mode repair note, a local
+  "Unable to read locked.txt"), and so does a machine's refusal of the path itself (a remote permission error), which
+  2.6.4 treats like a local one. No side-by-side scenario turns `machines` on, so PARITY.md is unchanged; the Machines
+  row of COMPATIBILITY.md records the difference. Tests: machine_tools.rs's four S28 assertions assert the reasons
+  again, a new `a_tool_that_failed_on_a_machine_says_why` covers the shell with an unknown machine and an offline one,
+  edit and glob offline, and the stored message; a unit test in file_access.rs checks the message and the kept type.
+- **S31** (done): ported upstream 2.6.4's randomized prompt-cache harness (`packages/core/test/instructions/cache`:
+  README.md, harness.ts, prompt-cache.tear.ts) as `crates/oc-core/tests/prompt_cache.rs`, with the README contract as
+  the file's doc comment and a Testing note in docs/BUILDING.md.
+  - What it drives: the real `Engine`, instruction sources and instruction state over one SQLite database, a mock
+    OpenAI-compatible provider that records each request body, and a fake legacy Streamable HTTP MCP server on
+    loopback. Seeded (SplitMix64) sequences of upstream's 23 actions with upstream's weights, 24 a run: steps (plus a
+    turn whose `note` tool edits AGENTS.md and one whose `wait` tool lets 13 hours pass), Code Mode tool
+    add/remove/pin/unpin/redescribe (top-level and namespaced), MCP attach/detach/instructions/flap, AGENTS.md, agent
+    switches, context entries, Persistent mode on/off, next day, hours passing, Code Mode off/on, compaction, fork,
+    revert, restart (a new `App` and `Engine` over the same database) and registration reorders.
+  - Invariants after every step: prefix-stable, view-equals-truth, no-op-silence, restart-determinism (forks and
+    reverted sessions held to the same), and reminders-bounded/-off/-visible/-renewed. Tool-definition and compaction
+    rebuilds are counted, not failed.
+  - Running: the default is four fixed seeds (25, 33, 47, 48) that between them take every action, about 35 s in a
+    debug build here; `OCD_TEAR_SEEDS=<n>` runs seeds 1..n, `OCD_TEAR_SECONDS=600` or the `#[ignore]`d
+    `prompt_cache_long` runs ten minutes, and `OCD_TEAR_SEED=<n>` replays one seed, printing each action, its model
+    calls and the notices it sent. Seeds 1-170 pass.
+  - Adapted: time is the engine's clock (`Idle::advance`), which `core/date` and the Persistent reminders now read, as
+    upstream reads both from the runtime `Clock` (no change outside tests: nothing moves it there); it starts at the
+    next local noon and also follows the wall clock, so a step that finds the date changed counts `core/date` as
+    changed. Code Mode tools and `note`/`wait` are `Engine::extra_tools`. MCP attach/detach rewrite the location's
+    config and `reload_location`; an instruction change reconnects the server. Code Mode off denies `execute` to the
+    three agents in config and restarts. The OpenAI provider plugin is disabled, as upstream's harness doesn't load
+    it. Compaction succeeds here (upstream's fake provider answers "ok" and every compaction there fails its
+    template), so the port also meets a fork from before the parent's last compaction and a revert past one; both
+    render a fresh baseline in 2.6.4 too (`projectFork`, `InstructionState.rewind`) and count as the compaction
+    rebuild.
+  - Left out: the `reviewer` agent's own instructions (agent instructions come only from plugins, and the test runs no
+    plugin host; `reviewer` is a configured agent without them); "Plan plugin before or after the built-ins" (ocd's
+    built-in plugins are native and run in a fixed order), so the reorder only rotates tool and MCP registration
+    order; tear's shrinking and replay tokens (a failure prints its seed and the actions instead).
+  - Fixed: on the first prompt after a restart, before the location's plugins activated, a disabled
+    `opencode.provider.openai` still ran its Persistent sync and removed an entry set through the API; it now waits
+    for activation (regression test in `tests/openai_persistent.rs`). Permission wildcard patterns are compiled once
+    (`oc_tools::util::wildcard`), which made each request's tool selection about 0.5 s faster in a debug build.
