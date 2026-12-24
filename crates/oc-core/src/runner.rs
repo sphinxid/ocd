@@ -68,7 +68,8 @@ pub struct Engine {
     pub goals: crate::goal::Goals,
     /// Background summaries held per session (`compaction.background`).
     pub(crate) precomputed: Mutex<HashMap<String, crate::compaction::Precomputed>>,
-    /// Idle compaction's timers and clock (`idle_compaction`, 2.6.4).
+    /// Idle compaction's timers (`idle_compaction`, 2.6.4) and the session clock (`Clock`), which the `core/date`
+    /// source and Persistent mode's reminders read too.
     pub idle: crate::compaction::Idle,
     /// Automations (the top-level `automations` setting).
     pub automations: Arc<crate::automation::Automations>,
@@ -1182,7 +1183,8 @@ impl Engine {
             instructions::skill_source(skills),
             instructions::machine_source(machines),
             instructions::discovery_source(discovery),
-            instructions::date_source(),
+            // On the session clock, as the reminders and idle compaction are.
+            instructions::date_source_at(self.idle.now()),
             instructions::environment_source_at(
                 cwd,
                 &session.location.directory,

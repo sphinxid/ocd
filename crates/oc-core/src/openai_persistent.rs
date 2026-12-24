@@ -283,7 +283,7 @@ impl crate::runner::Engine {
         if !self.app.plugins.builtin_enabled(&sel.location.key, PLUGIN_ID) {
             return Vec::new();
         }
-        step(&self.app.db, &sel.session, first, oc_schema::id::now_ms() as i64).unwrap_or_else(|error| {
+        step(&self.app.db, &sel.session, first, self.idle.now()).unwrap_or_else(|error| {
             tracing::warn!(sessionID = %sel.session.id, %error, "failed to remind Persistent mode");
             Vec::new()
         })

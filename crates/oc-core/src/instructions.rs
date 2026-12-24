@@ -193,9 +193,16 @@ pub fn js_date_string(now: chrono::DateTime<chrono::Local>) -> String {
 }
 
 pub fn date_source() -> Source {
+    date_source_at(oc_schema::id::now_ms() as i64)
+}
+
+/// `core/date` read on the session clock at `now` (epoch milliseconds): `DateTime.nowAsDate` reads the runtime's
+/// `Clock`, which tests move ([`crate::compaction::Idle::advance`]).
+pub fn date_source_at(now: i64) -> Source {
+    let date = chrono::DateTime::from_timestamp_millis(now).map(|t| t.with_timezone(&chrono::Local)).unwrap_or_else(chrono::Local::now);
     Source::new(
         "core/date",
-        Read::Value(Value::String(js_date_string(chrono::Local::now()))),
+        Read::Value(Value::String(js_date_string(date))),
         |v| Some(format!("Today's date: {}", v.as_str()?)),
         |_, v| Some(format!("Today's date is now: {}", v.as_str()?)),
         None,
