@@ -127,7 +127,7 @@ impl Setup {
     /// `message.loadMore`, one page or (`all`) pages of 200 to the start, published once.
     async fn load_more(&mut self, all: bool) {
         let Some(cursor) = self.store.take_older_cursor(SID) else { return };
-        let (older, next) = page_from(&self.client, cursor.clone(), all).await;
+        let (older, next) = page_from(&self.client, cursor.cursor.clone(), all).await;
         self.store.prepend_page(SID, &cursor, older, next);
     }
 
@@ -182,7 +182,7 @@ async fn a_newest_page_too_far_ahead_replaces_the_history_and_the_older_page_tha
     setup.server.lock().unwrap().hold = Some(("message?limit=20&cursor=msg_021".into(), older.clone()));
     let cursor = setup.store.take_older_cursor(SID).unwrap();
     let client = setup.client.clone();
-    let from = cursor.clone();
+    let from = cursor.cursor.clone();
     let paging = tokio::spawn(async move { page_from(&client, from, false).await });
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     while setup.requests().len() < 2 {

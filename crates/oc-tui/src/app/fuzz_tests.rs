@@ -428,7 +428,7 @@ fn event(r: &mut Rng) -> Event {
         _ => {}
     }
     let location = if r.chance(20) { Some(LocationRef { directory: r.pick(&["/work/proj", "/other"]).to_string(), workspace_id: None }) } else { None };
-    Event { id: format!("evt_{}", r.pick(&["a", "b", "c", "d", "e"])), created: time(r), kind, location, metadata: if r.chance(10) { Some(metadata(r)) } else { None }, data: d }
+    Event { id: format!("evt_{}", r.pick(&["a", "b", "c", "d", "e"])), created: time(r), kind, location, metadata: if r.chance(10) { Some(metadata(r)) } else { None }, durable: if r.chance(50) { Some(crate::api::types::Durable { aggregate_id: String::new(), seq: time(r), version: 1 }) } else { None }, data: d }
 }
 
 /// A coherent burst: a step with a streamed text/reasoning part and a tool call that runs and

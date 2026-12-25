@@ -9,6 +9,8 @@ use std::collections::{HashMap, HashSet};
 pub mod live;
 pub mod reread;
 #[cfg(test)]
+mod live_tests;
+#[cfg(test)]
 mod reread_tests;
 
 use live::{FormRead, MessageRead, Move, PartChange, RowChange, Stream};
@@ -2190,7 +2192,10 @@ mod tests {
         // 2.3.0: the first output token is recorded on the message, and cleared when the step restarts.
         s.apply(&Event { created: 1500, ..ev("session.step.first-token", json!({"sessionID":"ses_1","assistantMessageID":"msg_a"})) });
         assert_eq!(s.messages("ses_1")[0].time.first_token, Some(1500));
+        // A replayed start changes nothing (2.6.7); a later one restarts the step.
         s.apply(&ev("session.step.started", json!({"sessionID":"ses_1","assistantMessageID":"msg_a","agent":"build","model":{"id":"m","providerID":"p"},"started":5})));
+        assert_eq!(s.messages("ses_1")[0].time.first_token, Some(1500));
+        s.apply(&ev("session.step.started", json!({"sessionID":"ses_1","assistantMessageID":"msg_a","agent":"build","model":{"id":"m","providerID":"p"},"started":6})));
         assert_eq!(s.messages("ses_1")[0].time.first_token, None);
         s.apply(&ev("session.text.started", json!({"sessionID":"ses_1","assistantMessageID":"msg_a","ordinal":0})));
         s.apply(&ev("session.text.delta", json!({"sessionID":"ses_1","assistantMessageID":"msg_a","ordinal":0,"delta":"Hel"})));
