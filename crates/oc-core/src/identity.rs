@@ -159,20 +159,7 @@ pub fn owns(identity: &IdentityOidc, credential: &OAuthValue) -> bool {
 }
 
 fn rejected(credential: &OAuthValue) -> bool {
-    credential.metadata.as_ref().and_then(|m| m.get("rejected")) == Some(&Value::Bool(true))
-}
-
-/// The credential a refused refresh leaves: still selected, so no other account takes over, but unusable.
-pub fn invalidated(credential: &OAuthValue) -> OAuthValue {
-    let mut metadata = credential.metadata.clone().unwrap_or_default();
-    metadata.insert("rejected".into(), Value::Bool(true));
-    OAuthValue {
-        method_id: credential.method_id.clone(),
-        access: String::new(),
-        refresh: String::new(),
-        expires: 0,
-        metadata: Some(metadata),
-    }
+    credential.is_invalidated()
 }
 
 /// The claims an identity reads from a JWT (not verified).
@@ -343,7 +330,7 @@ impl OAuthMethod for Renewal {
             Ok(value) => Ok(value),
             Err(oidc::RefreshError::Rejected(_)) => {
                 tracing::warn!(identity = %self.id, "identity sign-in expired");
-                Ok(invalidated(&value))
+                Ok(value.invalidated())
             }
             Err(error) => Err(FlowError::new(error.message())),
         }

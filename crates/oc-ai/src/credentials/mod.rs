@@ -156,6 +156,29 @@ impl OAuthValue {
     pub fn meta_str(&self, key: &str) -> Option<&str> {
         self.metadata.as_ref().and_then(|m| m.get(key)).and_then(Value::as_str)
     }
+
+    /// `Credential.invalidated` (2.6.7): the credential a refused refresh leaves. It stays selected, so no other
+    /// account takes over, but is unusable until a new sign-in replaces it.
+    pub fn invalidated(&self) -> OAuthValue {
+        let mut metadata = self.metadata.clone().unwrap_or_default();
+        metadata.insert("rejected".into(), Value::Bool(true));
+        OAuthValue {
+            method_id: self.method_id.clone(),
+            access: String::new(),
+            refresh: String::new(),
+            expires: 0,
+            metadata: Some(metadata),
+        }
+    }
+
+    /// Whether a refused refresh left this credential unusable; see [`OAuthValue::invalidated`].
+    pub fn is_invalidated(&self) -> bool {
+        rejected(self.metadata.as_ref())
+    }
+}
+
+fn rejected(metadata: Option<&Metadata>) -> bool {
+    metadata.and_then(|m| m.get("rejected")) == Some(&Value::Bool(true))
 }
 
 impl From<OAuthValue> for CredentialValue {
@@ -206,6 +229,12 @@ impl CredentialValue {
 
     pub fn key(key: impl Into<String>) -> Self {
         Self::Key { key: key.into(), metadata: None }
+    }
+
+    /// `Credential.isInvalidated` (2.6.7): whether a refused refresh left this credential unusable; see
+    /// [`OAuthValue::invalidated`].
+    pub fn is_invalidated(&self) -> bool {
+        matches!(self, Self::Oauth { metadata, .. } if rejected(metadata.as_ref()))
     }
 }
 

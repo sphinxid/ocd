@@ -1357,14 +1357,24 @@ impl Integrations {
         let value = result.expect("checked above");
         let implementation = self.implementation(&integration_id, &method_id);
         let label = label.or_else(|| implementation.as_ref().and_then(|i| i.label(&value)));
-        // A shared sign-in has one account: signing in again replaces it.
         let shared = implementation.and_then(|i| i.shared()).map(|s| s.integration_id);
         let persistence = async {
-            let previous = match &shared {
-                Some(shared) => self.store.list(shared).await.map_err(defect)?,
-                None => vec![],
-            };
-            let mut input = CreateCredential::new(shared.as_deref().unwrap_or(&integration_id), value.into_value());
+            let target = shared.as_deref().unwrap_or(&integration_id);
+            // A shared sign-in has one account: signing in again replaces it. Any sign-in replaces the accounts a
+            // refused refresh left unusable (`Credential.invalidated`, 2.6.7), and takes the name of the one it
+            // replaces.
+            let previous: Vec<_> = self
+                .store
+                .list(target)
+                .await
+                .map_err(defect)?
+                .into_iter()
+                .filter(|credential| shared.is_some() || credential.value.is_invalidated())
+                .collect();
+            let label = label.or_else(|| {
+                previous.iter().find(|credential| credential.value.is_invalidated()).map(|c| c.label.clone())
+            });
+            let mut input = CreateCredential::new(target, value.into_value());
             input.label = label;
             let created = self.create_credential(input).await?;
             for credential in previous.into_iter().filter(|c| c.id != created.id) {

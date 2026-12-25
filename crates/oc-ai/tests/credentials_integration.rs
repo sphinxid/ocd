@@ -649,3 +649,34 @@ async fn revokes_an_oauth_credential_before_removing_it_even_when_revocation_fai
     // A credential that no longer exists is no error.
     integrations.remove_connection(&working.id).await.unwrap();
 }
+
+/// `replaces a credential a refused refresh invalidated with the next sign-in, keeping its name` (2.6.7 #74368).
+#[tokio::test]
+async fn a_sign_in_replaces_a_credential_a_refused_refresh_invalidated_and_keeps_its_name() {
+    let (_, clock) = Manual::new(5_000);
+    let (store, integrations) = service(&[], clock);
+    let signed_in = oauth("access", 1);
+    let mut production = CreateCredential::new("acme", signed_in.clone().into_value());
+    production.label = Some("Production".into());
+    let other = store.create(production).await.unwrap();
+    let mut personal = CreateCredential::new("acme", signed_in.invalidated().into_value());
+    personal.label = Some("Personal".into());
+    let refused = store.create(personal).await.unwrap();
+    assert!(refused.value.is_invalidated());
+    assert!(!other.value.is_invalidated());
+
+    let (method, tx) = auto_method(false);
+    integrations.register_oauth(method);
+    let attempt = integrations
+        .connect_oauth(OAuthConnect { integration_id: "acme".into(), method_id: "m".into(), ..Default::default() })
+        .await
+        .unwrap();
+    tx.send(Ok(signed_in)).unwrap();
+    assert!(matches!(wait_status(&integrations, &attempt.attempt_id).await, AttemptStatus::Complete { .. }));
+
+    let saved = store.list("acme").await.unwrap();
+    assert_eq!(saved.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Production", "Personal"]);
+    assert!(saved.iter().all(|c| c.id != refused.id));
+    assert_eq!(saved[0].id, other.id);
+    assert!(saved.iter().all(|c| !c.value.is_invalidated()));
+}
