@@ -81,7 +81,8 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
 }
 
 /// `connectProvider`: the provider for the credential the caller selected, or an anonymous one. `fetch` is the
-/// server's logged fetch for the OAuth requests a refresh makes.
+/// server's logged fetch for the OAuth requests a refresh makes; the server's configured headers go only with the
+/// ones to its own origin.
 pub fn connect_provider(
     config: &RemoteConfig,
     credential: Option<StoredCredential>,
@@ -95,7 +96,7 @@ pub fn connect_provider(
             config: config.clone(),
             credentials,
             id: found.id,
-            fetch: fetch.failing_server_errors(),
+            fetch: fetch.for_server(config).failing_server_errors(),
             presented: Mutex::new(None),
             spent: Mutex::new(None),
         }),

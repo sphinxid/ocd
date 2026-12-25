@@ -1314,3 +1314,98 @@ async fn sends_the_configured_scope_with_a_refresh_when_none_was_saved() {
     setup.provider().await.token().await.unwrap();
     assert_eq!(token_requests(&server)[0]["scope"], "configured");
 }
+
+// ---- configured headers only to the server's origin (2.6.5 #72662) -------------------------------------------
+
+const GATEWAY_HEADER: &str = "cf-access-client-secret";
+
+fn with_gateway_header(mut config: RemoteConfig) -> RemoteConfig {
+    config.headers = Some([("CF-Access-Client-Secret".to_string(), "gateway-secret".to_string())].into_iter().collect());
+    config
+}
+
+fn carries_gateway_header(req: &Req) -> bool {
+    req.headers.get(GATEWAY_HEADER).is_some()
+}
+
+/// An authorization server on its own origin (another loopback port), which takes any refresh or code.
+async fn foreign_authorization_server() -> Server {
+    serve(Arc::new(|req, origin| match (req.method.as_str(), req.path.as_str()) {
+        (_, "/.well-known/oauth-authorization-server") => json(200, as_metadata(origin)),
+        ("POST", "/token") => {
+            json(200, json!({"access_token": "a2", "token_type": "Bearer", "refresh_token": "r2", "expires_in": 3600}))
+        }
+        _ => status(404),
+    }))
+    .await
+}
+
+/// An MCP server that names `issuer` as its authorization server and accepts only `Bearer a2`.
+async fn gated_resource(issuer: String) -> Server {
+    serve(Arc::new(move |req, origin| match (req.method.as_str(), req.path.as_str()) {
+        (_, "/.well-known/oauth-protected-resource/mcp") => {
+            json(200, json!({"resource": format!("{origin}/mcp"), "authorization_servers": [issuer.clone()]}))
+        }
+        (_, "/mcp") if req.headers.get("authorization").and_then(|v| v.to_str().ok()) == Some("Bearer a2") => mcp(req),
+        (_, "/mcp") => Some(
+            Response::builder()
+                .status(401)
+                .header(
+                    "www-authenticate",
+                    format!(r#"Bearer resource_metadata="{origin}/.well-known/oauth-protected-resource/mcp""#),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        ),
+        _ => status(404),
+    }))
+    .await
+}
+
+/// `sends the server's configured headers only to its own origin`: a refresh after a 401 discovers through the
+/// server (its origin, so the gateway header goes along) and refreshes at an authorization server on another origin,
+/// which never sees the header.
+#[tokio::test]
+async fn a_refresh_sends_the_configured_headers_only_to_the_servers_own_origin() {
+    let issuer = foreign_authorization_server().await;
+    let resource = gated_resource(issuer.origin.clone()).await;
+    let url = resource.url("/mcp");
+    let setup = Setup::new(&url, None, json!({}), Some(with_gateway_header(remote(&url)))).await;
+    let connection = connect(setup.provider().await, &setup.config).await.unwrap();
+    connection.close().await;
+    assert_eq!(setup.stored().await, pair("a2", "r2"));
+    let issuer_requests = issuer.requests.lock().clone();
+    assert!(issuer_requests.iter().any(|r| r.path == "/token"), "{:?}", issuer.paths());
+    assert!(issuer_requests.iter().all(|r| !carries_gateway_header(r)), "the header left for another origin");
+    let discovered = resource.requests.lock().iter().find(|r| r.path.starts_with("/.well-known/")).cloned().unwrap();
+    assert_eq!(discovered.headers.get(GATEWAY_HEADER).and_then(|v| v.to_str().ok()), Some("gateway-secret"));
+}
+
+/// A login probes and discovers through the server with its configured headers, and registers nowhere else with
+/// them: discovery and the code exchange at the authorization server's origin go without.
+#[tokio::test]
+async fn a_login_sends_the_configured_headers_only_to_the_servers_own_origin() {
+    let issuer = foreign_authorization_server().await;
+    let resource = gated_resource(issuer.origin.clone()).await;
+    let config = with_gateway_header(remote(&resource.url("/mcp")));
+    let handle = oc_mcp::oauth::authorize(oc_mcp::oauth::AuthorizeOptions {
+        name: "test".into(),
+        config,
+        integration_id: "mcp_test".into(),
+        method_id: "oauth".into(),
+        credentials: None,
+    })
+    .await
+    .unwrap();
+    let url = url::Url::parse(&handle.url).unwrap();
+    let redirect = format!("{}?code=accepted&state={}", param(&url, "redirect_uri"), param(&url, "state"));
+    assert_eq!(reqwest::get(&redirect).await.unwrap().status(), 200);
+    let credential = handle.wait().await.unwrap();
+    assert_eq!(credential["access"], "a2");
+    let issuer_requests = issuer.requests.lock().clone();
+    assert!(issuer_requests.iter().any(|r| r.path == "/token"), "{:?}", issuer.paths());
+    assert!(issuer_requests.iter().all(|r| !carries_gateway_header(r)), "the header left for another origin");
+    let resource_requests = resource.requests.lock().clone();
+    assert!(!resource_requests.is_empty());
+    assert!(resource_requests.iter().all(carries_gateway_header), "{:?}", resource.paths());
+}

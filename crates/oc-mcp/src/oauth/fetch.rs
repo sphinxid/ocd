@@ -12,6 +12,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use crate::config::RemoteConfig;
 use crate::error::McpError;
 
 /// Request body.
@@ -136,13 +137,20 @@ pub(crate) async fn send_buffered(request: HttpRequest) -> Result<HttpResponse, 
     })
 }
 
-/// Fetch used for MCP traffic of one server: logging, refresh de-duplication, and optional base
-/// headers merged into every request (`createFetchWithInit` with the configured headers).
+/// The headers a server's config names and the origin they may go to.
+#[derive(Clone, Debug)]
+struct ServerHeaders {
+    origin: url::Origin,
+    headers: IndexMap<String, String>,
+}
+
+/// Fetch used for the MCP traffic of one server: logging, and the server's configured headers merged into requests
+/// to its own origin (`loggedFetch` with a target, 2.6.5 #72662).
 #[derive(Clone)]
 pub struct Fetcher {
     pub server: String,
     pub directory: Option<String>,
-    pub base_headers: Option<IndexMap<String, String>>,
+    server_headers: Option<ServerHeaders>,
     /// Extra structured fields for logs (e.g. the OAuth attempt id).
     pub fields: Vec<(String, String)>,
     /// A POST answered 429 or 5xx fails with `HTTP <status>` (the refresh's token endpoint: a failing endpoint says
@@ -152,7 +160,7 @@ pub struct Fetcher {
 
 impl Fetcher {
     pub fn new(server: impl Into<String>) -> Self {
-        Self { server: server.into(), directory: None, base_headers: None, fields: vec![], server_errors_fail: false }
+        Self { server: server.into(), directory: None, server_headers: None, fields: vec![], server_errors_fail: false }
     }
 
     /// A copy whose POSTs answered 429 or 5xx fail with `HTTP <status>`.
@@ -161,21 +169,30 @@ impl Fetcher {
         self
     }
 
-    pub fn with_base_headers(mut self, headers: Option<IndexMap<String, String>>) -> Self {
-        self.base_headers = headers;
+    /// A copy that sends `config`'s headers with requests to the server's own origin, which a gateway in front of
+    /// it (Cloudflare Access) may require. Requests to any other origin, such as an authorization server elsewhere,
+    /// never receive them: they are often secrets.
+    pub fn for_server(mut self, config: &RemoteConfig) -> Self {
+        self.server_headers = match (&config.headers, url::Url::parse(&config.url)) {
+            (Some(headers), Ok(url)) => Some(ServerHeaders { origin: url.origin(), headers: headers.clone() }),
+            _ => None,
+        };
         self
     }
 
-    fn merge_base(&self, mut request: HttpRequest) -> HttpRequest {
-        if let Some(base) = &self.base_headers {
-            // `createFetchWithInit`: `{...baseInit.headers, ...init.headers}`.
-            let mut headers: Vec<(String, String)> = base.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-            for (k, v) in request.headers.drain(..) {
-                headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(&k));
-                headers.push((k, v));
-            }
-            request.headers = headers;
+    fn merge_server_headers(&self, mut request: HttpRequest) -> HttpRequest {
+        let Some(configured) = &self.server_headers else { return request };
+        // An opaque origin never equals another, so only http(s) URLs of the same scheme, host and port match.
+        if request.url.origin() != configured.origin {
+            return request;
         }
+        // `new Headers(configured)`, then every header of the request set over it.
+        let mut headers: Vec<(String, String)> = configured.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        for (k, v) in request.headers.drain(..) {
+            headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(&k));
+            headers.push((k, v));
+        }
+        request.headers = headers;
         request
     }
 
@@ -191,7 +208,7 @@ impl Fetcher {
 
     /// Buffered fetch (OAuth discovery, registration and token requests, session termination).
     pub async fn fetch(&self, request: HttpRequest) -> Result<HttpResponse, McpError> {
-        let request = self.merge_base(request);
+        let request = self.merge_server_headers(request);
         let (request_id, operation) = self.log_context(&request);
         let origin = request.url.origin().ascii_serialization();
         let method = request.method.to_string();
@@ -248,7 +265,7 @@ impl Fetcher {
         request: HttpRequest,
         cancel: &CancellationToken,
     ) -> Result<reqwest::Response, McpError> {
-        let request = self.merge_base(request);
+        let request = self.merge_server_headers(request);
         let (request_id, _) = self.log_context(&request);
         let origin = request.url.origin().ascii_serialization();
         let method = request.method.to_string();
@@ -313,6 +330,43 @@ mod tests {
             encode_form(&[("a".into(), "x y".into()), ("b".into(), "1/2*~".into())]),
             "a=x+y&b=1%2F2*%7E"
         );
+    }
+
+    /// `sends the server's configured headers only to its own origin` (2.6.5 #72662), without sending anything.
+    #[test]
+    fn configured_headers_go_only_to_the_servers_origin() {
+        let config: RemoteConfig = serde_json::from_value(serde_json::json!({
+            "type": "remote",
+            "url": "https://mcp.example.com/mcp",
+            "headers": {"CF-Access-Client-Id": "id", "Accept": "*/*"}
+        }))
+        .unwrap();
+        let fetch = Fetcher::new("demo").for_server(&config);
+        let get = |url: &str| HttpRequest::get(url::Url::parse(url).unwrap());
+        let header = |request: &HttpRequest, name: &str| {
+            request.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
+        };
+
+        let own = fetch.merge_server_headers(
+            get("https://mcp.example.com/.well-known/oauth-protected-resource/mcp").header("accept", "application/json"),
+        );
+        assert_eq!(header(&own, "cf-access-client-id").as_deref(), Some("id"));
+        // The request's own headers win over the configured ones.
+        assert_eq!(header(&own, "accept").as_deref(), Some("application/json"));
+        assert_eq!(own.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("accept")).count(), 1);
+
+        for other in [
+            "https://auth.example.com/.well-known/oauth-authorization-server",
+            "http://mcp.example.com/token",
+            "https://mcp.example.com:8443/token",
+            "https://example.com/token",
+        ] {
+            let request = fetch.merge_server_headers(get(other));
+            assert_eq!(header(&request, "cf-access-client-id"), None, "{other}");
+        }
+        // Without configured headers nothing is added anywhere.
+        let bare = Fetcher::new("demo").merge_server_headers(get("https://mcp.example.com/mcp"));
+        assert!(bare.headers.is_empty());
     }
 
     #[test]

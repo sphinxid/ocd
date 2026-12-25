@@ -243,7 +243,7 @@ impl AuthorizeOptions {
 }
 
 async fn authorize_inner(input: AuthorizeOptions, fields: String) -> Result<AuthorizeHandle, McpError> {
-    let mut fetch = Fetcher::new(input.name.clone());
+    let mut fetch = Fetcher::new(input.name.clone()).for_server(&input.config);
     fetch.fields.push(("attempt".into(), fields.clone()));
     tracing::info!(fields = %fields, "mcp oauth authorization started");
     let oauth = input.config.oauth_config().cloned();
@@ -442,11 +442,11 @@ async fn authorize_inner(input: AuthorizeOptions, fields: String) -> Result<Auth
 /// failures ignored.
 async fn probe_challenge(fetch: &Fetcher, config: &RemoteConfig) -> WwwAuthenticate {
     let Ok(url) = Url::parse(&config.url) else { return WwwAuthenticate::default() };
-    let mut headers: Vec<(String, String)> =
-        config.headers.iter().flatten().map(|(k, v)| (k.clone(), v.clone())).collect();
-    headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type") && !k.eq_ignore_ascii_case("accept"));
-    headers.push(("content-type".into(), "application/json".into()));
-    headers.push(("accept".into(), "application/json, text/event-stream".into()));
+    // The fetch adds the server's configured headers, as it does to every OAuth request to the server's origin.
+    let headers = vec![
+        ("content-type".to_string(), "application/json".to_string()),
+        ("accept".to_string(), "application/json, text/event-stream".to_string()),
+    ];
     let body = json!({
         "jsonrpc": "2.0",
         "id": 0,

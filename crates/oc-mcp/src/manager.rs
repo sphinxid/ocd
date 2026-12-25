@@ -1083,7 +1083,7 @@ impl McpManager {
                     remote,
                     credential,
                     credentials.as_ref(),
-                    Fetcher::new(server.clone()).with_base_headers(remote.headers.clone()),
+                    Fetcher::new(server.clone()),
                 )))
             }
         };
