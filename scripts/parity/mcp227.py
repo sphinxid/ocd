@@ -249,8 +249,8 @@ def mcp227_oauth_refresh_unavailable(ctx):
         remote.valid.clear()
         remote.mode = 400
     ctx.call("connect.revoked", "POST", f"/api/experimental/mcp/{NAME}/connect?directory={ctx.project}")
-    # Dropping the login publishes `credential.switched`, which reconnects the server once more, without a login now.
-    # The refused attempt's own status can show for a moment first, so the settled one is recorded.
+    # Since 2.6.7 the refused refresh leaves the login invalidated in place (no tokens) rather than dropping it. The
+    # refused attempt's own status can show for a moment first, so the settled one is recorded.
     _wait_status(ctx, "needs_auth")
     time.sleep(2)
     ctx.rec("revoked", _statuses(ctx).get(NAME))

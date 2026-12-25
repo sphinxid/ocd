@@ -31,7 +31,7 @@ export PATH=$HOME/.cargo/bin:$PATH
 cargo build -p ocd                          # debug build is enough
 python3 scripts/parity.py --list            # scenarios and groups
 python3 scripts/parity.py -q                # everything (about 3 hours; split it with --group to run shards side by side)
-python3 scripts/parity.py --group session   # one group: loop session permission form readonly errors cli plugin websocket stop todo wire22 goal compaction tools22 tools227 hg browser shell225 api225 api227 claude session225 automation image artifact media wire227 run227 mcp227 acp session243 local api230 freeform230 auth230 subagent codemode230 codemode231 tls230 api231 providers231 daemon231 partrows mcpopt231 mcp241 warming231 console231 clientmcp231 fcm231 fcm245 wire241 session241 video claude241 api243 cli243 providers243 mcp243 space243 push243 session245 providers245 mcp245 tools245 opt245 optmcp245 cma245 stream245 automation246 codemode246 providers246 media246 fcm246 context246 artifact246 opt246 cma246 repl246 resume246 foundation251 instructions251 ai251 catalog251 config251 mcp251 copilot251 claude251 google251 codemode251 secrets251 speeds251 mcpapps251 repl251 artifact251 identities251 litellm251 foundation264 tools264 language264 codemode264 catalog264 web264 ai264 server264 automation264 gateway264 session264 project264 fcm264 media264 optin264 cli264 speech264 repl264 join264 wait264 asset264 mcp264 agentcli264 cmjoin264 gatewayopt264 persistent264 kimi264 foundation267
+python3 scripts/parity.py --group session   # one group: loop session permission form readonly errors cli plugin websocket stop todo wire22 goal compaction tools22 tools227 hg browser shell225 api225 api227 claude session225 automation image artifact media wire227 run227 mcp227 acp session243 local api230 freeform230 auth230 subagent codemode230 codemode231 tls230 api231 providers231 daemon231 partrows mcpopt231 mcp241 warming231 console231 clientmcp231 fcm231 fcm245 wire241 session241 video claude241 api243 cli243 providers243 mcp243 space243 push243 session245 providers245 mcp245 tools245 opt245 optmcp245 cma245 stream245 automation246 codemode246 providers246 media246 fcm246 context246 artifact246 opt246 cma246 repl246 resume246 foundation251 instructions251 ai251 catalog251 config251 mcp251 copilot251 claude251 google251 codemode251 secrets251 speeds251 mcpapps251 repl251 artifact251 identities251 litellm251 foundation264 tools264 language264 codemode264 catalog264 web264 ai264 server264 automation264 gateway264 session264 project264 fcm264 media264 optin264 cli264 speech264 repl264 join264 wait264 asset264 mcp264 agentcli264 cmjoin264 gatewayopt264 persistent264 kimi264 foundation267 mcpauth267
 python3 scripts/parity.py 'loop_*' cli_run  # by name or glob
 ```
 
@@ -133,7 +133,7 @@ are also 2.4.5's. The replay corpora above stay as recorded (2.2.2, 2.3.0, 2.3.1
 to theirs, and the records whose result a later version changed are in the skip lists, most of them naming the
 2.4.5 recording that holds the new result.
 
-## Scenarios (596)
+## Scenarios (604)
 
 | group | scenarios |
 |---|---|
@@ -266,6 +266,15 @@ to theirs, and the records whose result a later version changed are in the skip 
 | foundation267 | 2.6.7's foundation, against the 2.6.7 binary (`scripts/parity/foundation267.py`; ocd's `codemode_wait`, `idle_compaction` and `env_secrets` flags, `experimental.secret.*` routes and `env_secret.updated` event, which 2.6.7 removes, are left out of the records until the removals batch): `foundation267_openapi`, `/openapi.json`'s operations (214 without the secret routes), the `types` of `GET /api/event`, the `experimental` config keys in order with their descriptions (`litellm_gateways` after `sqlite_fts`, no `identity_status`), and `plugin.gui`'s query parameters (`include`, `revision`), description and answer (`files`, `filesError`), with schema references resolved; `foundation267_flags`, `GET /api/experimental/flag` by default, where a directory turns flags on (with `litellm_gateways` and `identity_status`), and under four `OPENCODE_FLAGS` values (each `all` naming `machines` off); `foundation267_config`, `litellm_gateways` kept after `sqlite_fts`, `identity_status` dropped like any unknown key, and a `litellm_gateways` that isn't a boolean rejected; `foundation267_plugin_gui`, `plugin.gui` for a plugin that doesn't exist with `include=files` and `revision` (404), a bad `include` and a missing `id` (400) |
 
 ## Results
+
+**2.6.7 MCP OAuth refresh (batch S13 of the 2.6.7 catch-up; debug build, 2026-12-25):** against the official 2.6.7
+binary, the new `mcpauth267` group is **4 of 4 identical**: a server's configured headers sent with its own resource
+metadata and MCP requests but not to an authorization server on another port (ocd sent them there on refresh before
+this batch), a refused refresh (`invalid_grant` in `error` or in `code`) leaving the login invalidated in place, and an
+`invalid_scope` refresh retried without `scope`. `mcp227` and `auth230` stay 10 of 10 identical against 2.6.7 (2.6.7
+keeps the revoked login of `mcp227_oauth_refresh_unavailable` in place too). The legacy DELETE reusing the last token
+(#71902) and the two hosts dialed without `?codemode=false` (#74439) are covered by ocd's own tests only: the first
+isn't observable through the API, and the second would need the real hosts.
 
 **Run after the 2.6.4 catch-up (batch S28, 2026-12-21):** all 596 scenarios against the official 2.6.4 binary
 (`a448ad5`), the reference for every group from now on: **569 of 596 identical**. The run was two parallel shards
