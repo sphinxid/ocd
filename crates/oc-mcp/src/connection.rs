@@ -103,6 +103,8 @@ pub struct Connection {
     listener: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// MCP Skills, when the connection declared them and the server offers them with resources.
     skills: bool,
+    /// The bearer tokens of a remote connection; closing marks it first, so no request closing makes starts a refresh.
+    auth: Option<Arc<crate::oauth::ConnectionAuth>>,
 }
 
 /// On a modern connection list changes arrive on the `subscriptions/listen` stream opened during connect, which the
@@ -472,6 +474,8 @@ impl Connection {
         let (server, config, directory) = (options.server, options.config, options.directory);
         let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let session = Arc::new(Mutex::new(SessionState::default()));
+        // One for the connection's every transport, so closing it reaches them all.
+        let auth = options.auth_provider.clone().map(crate::oauth::ConnectionAuth::new);
         let opened: Result<Opened, McpError> = match config {
             ServerConfig::Local(local) => {
                 let mut parts = local.command.iter();
@@ -524,22 +528,16 @@ impl Connection {
                 };
                 let fetch = Fetcher::new(server.to_string());
                 // Servers that bundle their own Code Mode expose raw tools with ?codemode=false.
-                let mut url = configured.clone();
-                let added_codemode = remote.codemode != Some(false)
-                    && !url.query_pairs().any(|(k, _)| k == "codemode")
-                    && !rejects_unknown_query(&url);
-                if added_codemode {
-                    let mut pairs: Vec<(String, String)> = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
-                    pairs.push(("codemode".into(), "false".into()));
-                    url.set_query(Some(&crate::oauth::fetch::encode_form(&pairs)));
-                }
+                let dialed = dial_url(&configured, remote.codemode);
+                let added_codemode = dialed.is_some();
+                let url = dialed.unwrap_or_else(|| configured.clone());
                 // Every attempt opens a fresh transport; no retry starts once the startup timeout has passed.
                 let startup = Duration::from_millis(config.startup_timeout_ms());
                 let deadline = Instant::now() + startup;
                 let protocol = config.negotiation();
                 let open = |url: Url, protocol: Protocol, startup: Duration| {
                     let fetch = fetch.clone();
-                    let auth_provider = options.auth_provider.clone();
+                    let auth_provider = auth.clone();
                     let last_error = last_error.clone();
                     let options = &options;
                     async move {
@@ -617,6 +615,7 @@ impl Connection {
             events,
             listener: Mutex::new(listener),
             skills,
+            auth,
         })
     }
 
@@ -664,6 +663,7 @@ impl Connection {
             events: None,
             listener: Mutex::new(None),
             skills: false,
+            auth: None,
         })
     }
 
@@ -961,6 +961,10 @@ impl Connection {
             }
             *closed = true;
         }
+        // First, so every request closing makes, listens included, reuses the token last sent (2.6.7 #71902).
+        if let Some(auth) = &self.auth {
+            auth.close();
+        }
         self.client.clear_on_error();
         // On disconnect the client detaches the transport, then calls on_close before failing pending requests.
         // Their errors still need the cause, so clear it only when we initiate shutdown (2.6.4 #72293).
@@ -988,6 +992,20 @@ impl Connection {
     }
 }
 
+/// `dialUrl`: the URL a remote server is dialed at when it differs from the configured one. Servers that bundle their
+/// own Code Mode expose raw tools with `?codemode=false`, so it is added unless the config turns Code Mode off, the URL
+/// already names `codemode`, or the host rejects unknown query parameters.
+pub fn dial_url(url: &Url, codemode: Option<bool>) -> Option<Url> {
+    if codemode == Some(false) || url.query_pairs().any(|(k, _)| k == "codemode") || rejects_unknown_query(url) {
+        return None;
+    }
+    let mut dialed = url.clone();
+    let mut pairs: Vec<(String, String)> = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    pairs.push(("codemode".into(), "false".into()));
+    dialed.set_query(Some(&crate::oauth::fetch::encode_form(&pairs)));
+    Some(dialed)
+}
+
 /// Hosts that reject any unknown query parameter and have no Code Mode of their own, so adding
 /// `?codemode=false` only costs a failed request before the retry at the configured URL
 /// (`rejectsUnknownQuery`).
@@ -1010,6 +1028,14 @@ pub fn rejects_unknown_query(url: &Url) -> bool {
     }
     // Dropbox MCP returns 429, which the configured-URL retry does not cover.
     if host == "mcp.dropbox.com" {
+        return true;
+    }
+    // Wolfram AgentTools MCP treats any query string as a separate resource and returns 401.
+    if host == "agenttools.wolfram.com" {
+        return true;
+    }
+    // LaunchDarkly's hosted MCP rejects unknown query parameters with 400.
+    if host == "mcp.launchdarkly.com" {
         return true;
     }
     // Loopback servers run on this machine (Figma Desktop's Dev Mode MCP returns 404), so they are not
@@ -1043,6 +1069,8 @@ mod query_tests {
             "https://mcp.zohomcp.com/x",
             "https://zohomcp.eu/x",
             "https://mcp.dropbox.com/mcp",
+            "https://agenttools.wolfram.com/mcp",
+            "https://mcp.launchdarkly.com/mcp",
             "http://localhost:3845/mcp",
             "http://127.0.0.1:3845/mcp",
             "http://[::1]:3845/mcp",
@@ -1051,6 +1079,32 @@ mod query_tests {
         }
         for url in ["https://mcp.example.com/mcp", "https://googleapis.com.evil.example/x", "http://10.0.0.1/mcp", "https://notzohomcp.com/x", "https://dropbox.com/mcp", "https://x.mcp.dropbox.com/mcp"] {
             assert!(!rejects_unknown_query(&Url::parse(url).unwrap()), "{url}");
+        }
+    }
+
+    /// `MCP config boundary`: `dials %s with codemode %s at %s` (quirks.test.ts, 2.6.7 #74439). Only URLs are built;
+    /// nothing is dialed.
+    #[test]
+    fn dials_the_url_with_codemode_false_unless_the_host_rejects_unknown_query_parameters() {
+        let cases: [(&str, Option<bool>, Option<&str>); 14] = [
+            ("https://mcp.example.com/mcp", None, Some("https://mcp.example.com/mcp?codemode=false")),
+            ("https://mcp.example.com/mcp", Some(false), None),
+            ("https://mcp.example.com/mcp?codemode=true", None, None),
+            ("https://gmailmcp.googleapis.com/mcp", None, None),
+            ("https://mcp.zohomcp.eu/mcp", None, None),
+            ("https://mcp.dropbox.com/mcp", None, None),
+            ("https://agenttools.wolfram.com/mcp", None, None),
+            ("https://mcp.launchdarkly.com/mcp", None, None),
+            ("https://agenttools.wolfram.com/mcp?team=1", None, None),
+            ("https://mcp.launchdarkly.com/mcp?toolsets=core", None, None),
+            ("https://wolfram.com/mcp", None, Some("https://wolfram.com/mcp?codemode=false")),
+            ("https://launchdarkly.com/mcp", None, Some("https://launchdarkly.com/mcp?codemode=false")),
+            ("https://mcp.example.com/mcp?team=1", None, Some("https://mcp.example.com/mcp?team=1&codemode=false")),
+            ("http://127.0.0.1:3845/mcp", None, None),
+        ];
+        for (url, codemode, dialed) in cases {
+            let got = dial_url(&Url::parse(url).unwrap(), codemode);
+            assert_eq!(got.as_ref().map(Url::as_str), dialed, "{url} {codemode:?}");
         }
     }
 }

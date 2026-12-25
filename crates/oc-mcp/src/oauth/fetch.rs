@@ -156,16 +156,27 @@ pub struct Fetcher {
     /// A POST answered 429 or 5xx fails with `HTTP <status>` (the refresh's token endpoint: a failing endpoint says
     /// nothing about the login, so report its status, not its body).
     pub server_errors_fail: bool,
+    /// A POST rejected with the OAuth error named in `code` instead of `error` reads as a standard error (the
+    /// refresh's token endpoint, 2.6.7 #71723).
+    pub code_errors: bool,
 }
 
 impl Fetcher {
     pub fn new(server: impl Into<String>) -> Self {
-        Self { server: server.into(), directory: None, server_headers: None, fields: vec![], server_errors_fail: false }
+        Self { server: server.into(), directory: None, server_headers: None, fields: vec![], server_errors_fail: false, code_errors: false }
     }
 
     /// A copy whose POSTs answered 429 or 5xx fail with `HTTP <status>`.
     pub fn failing_server_errors(mut self) -> Self {
         self.server_errors_fail = true;
+        self
+    }
+
+    /// A copy that reads a rejected POST's `{code, description}` as the OAuth error `{error, error_description}`.
+    /// Some servers (awork) name the error in `code`; read only as `error`, a revoked refresh token would look like a
+    /// server error and never sign out.
+    pub fn reading_code_errors(mut self) -> Self {
+        self.code_errors = true;
         self
     }
 
@@ -255,6 +266,7 @@ impl Fetcher {
             Ok(response) if self.server_errors_fail && post && (response.status == 429 || response.status >= 500) => {
                 Err(McpError::other(format!("HTTP {}", response.status)))
             }
+            Ok(response) if self.code_errors && post && !response.ok() => Ok(rename_code_error(response)),
             other => other,
         }
     }
@@ -294,6 +306,31 @@ impl Fetcher {
             }
         }
     }
+}
+
+/// `decodeMisnamedError` in `exchange`: a JSON object whose string `code` names the error, with an optional string
+/// `description` and no `error` key, is answered as `{error: code, error_description: description}` with the same
+/// status. Anything else is returned as it came.
+fn rename_code_error(mut response: HttpResponse) -> HttpResponse {
+    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&response.body) else { return response };
+    let Some(code) = obj.get("code").and_then(Value::as_str) else { return response };
+    let description = match obj.get("description") {
+        None => None,
+        Some(Value::String(description)) => Some(description.clone()),
+        Some(_) => return response,
+    };
+    if obj.contains_key("error") {
+        return response;
+    }
+    let mut body = serde_json::Map::new();
+    body.insert("error".into(), Value::String(code.to_string()));
+    if let Some(description) = description {
+        body.insert("error_description".into(), Value::String(description));
+    }
+    response.body = Bytes::from(Value::Object(body).to_string());
+    response.headers.insert(reqwest::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response.headers.remove(reqwest::header::CONTENT_LENGTH);
+    response
 }
 
 /// `parseErrorResponse`: a standard OAuth error body becomes `OAuthError(error, error_description ?? error)`;
@@ -367,6 +404,41 @@ mod tests {
         // Without configured headers nothing is added anywhere.
         let bare = Fetcher::new("demo").merge_server_headers(get("https://mcp.example.com/mcp"));
         assert!(bare.headers.is_empty());
+    }
+
+    fn response(status: u16, body: &str) -> HttpResponse {
+        HttpResponse { status, status_text: String::new(), headers: HeaderMap::new(), body: Bytes::from(body.to_string()) }
+    }
+
+    /// `signs out when the token endpoint names invalid_grant in \`code\` instead of \`error\`` (2.6.7 #71723).
+    #[test]
+    fn an_error_named_in_code_reads_as_an_oauth_error() {
+        let renamed = rename_code_error(response(
+            400,
+            r#"{"code":"invalid_grant","description":"The specified refresh token is no longer valid."}"#,
+        ));
+        assert_eq!(renamed.status, 400);
+        match parse_error_response(renamed.status, &renamed.text()) {
+            McpError::OAuth { code, message } => {
+                assert_eq!(code, "invalid_grant");
+                assert_eq!(message, "The specified refresh token is no longer valid.");
+            }
+            other => panic!("{other:?}"),
+        }
+        let bare = rename_code_error(response(400, r#"{"code":"invalid_grant"}"#));
+        assert_eq!(bare.text(), r#"{"error":"invalid_grant"}"#);
+        // A body that names `error`, a code that is not a string, a description that is not a string, or no JSON
+        // object at all is left alone.
+        for body in [
+            r#"{"error":"invalid_client","code":"invalid_grant"}"#,
+            r#"{"error":null,"code":"invalid_grant"}"#,
+            r#"{"code":400}"#,
+            r#"{"code":"invalid_grant","description":1}"#,
+            r#"["code"]"#,
+            "boom",
+        ] {
+            assert_eq!(rename_code_error(response(400, body)).text(), body);
+        }
     }
 
     #[test]

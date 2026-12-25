@@ -22,7 +22,7 @@ use url::Url;
 use super::{EventSink, SendOptions, StreamEnd, Transport, TransportEvent, TransportKind};
 use crate::error::{McpError, SdkErrorCode};
 use crate::jsonrpc;
-use crate::oauth::ConnectAuth;
+use crate::oauth::ConnectionAuth;
 use crate::oauth::discovery::parse_www_authenticate;
 use crate::oauth::fetch::{Body, Fetcher, HttpRequest};
 
@@ -38,7 +38,7 @@ pub struct HttpOptions {
     pub url: Url,
     /// Configured request headers (`requestInit.headers`).
     pub headers: Option<IndexMap<String, String>>,
-    pub auth_provider: Option<Arc<ConnectAuth>>,
+    pub auth_provider: Option<Arc<ConnectionAuth>>,
     pub fetch: Fetcher,
 }
 
@@ -115,7 +115,7 @@ struct SseOptions {
 pub struct HttpTransport {
     url: Url,
     headers: Option<IndexMap<String, String>>,
-    provider: Option<Arc<ConnectAuth>>,
+    provider: Option<Arc<ConnectionAuth>>,
     fetch: Fetcher,
     events: EventSink,
     session_id: Mutex<Option<String>>,

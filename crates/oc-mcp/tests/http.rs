@@ -756,7 +756,10 @@ async fn http_oauth_temporary_refresh_failure_keeps_the_login() {
     fake.lock().refresh_status = Some(400);
     manager.connect("secure").await.unwrap();
     assert!(matches!(manager.status("secure"), Some(Status::NeedsAuth { .. })), "{:?}", manager.servers());
-    assert!(store.get(&id).await.unwrap().is_none());
+    // Signed out in place (2.6.7): the row stays, without tokens.
+    let value = store.get(&id).await.unwrap().unwrap().value;
+    assert!(oc_mcp::oauth::connect::is_invalidated(&value), "{value}");
+    assert_eq!((value["access"].as_str(), value["refresh"].as_str()), (Some(""), Some("")));
     manager.shutdown().await;
 }
 

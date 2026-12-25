@@ -199,6 +199,12 @@ impl Setup {
     async fn value(&self) -> Value {
         self.store.get(&self.id).await.unwrap().map(|r| r.value).unwrap_or(Value::Null)
     }
+
+    /// Signed out in place (2.6.7): the row stays selected so no other account takes over, but holds no tokens.
+    async fn invalidated(&self) -> bool {
+        let value = self.value().await;
+        oc_mcp::oauth::connect::is_invalidated(&value) && value["access"] == "" && value["refresh"] == ""
+    }
 }
 
 fn pair(a: &str, b: &str) -> Option<(String, String)> {
@@ -250,6 +256,10 @@ async fn guarded() -> (Server, Arc<Mutex<Guard>>) {
             ("POST", "/token") => match state.token {
                 "unavailable" => Some(Response::builder().status(503).body(Body::from("upstream unavailable")).unwrap()),
                 "invalid_grant" => json(400, json!({"error": "invalid_grant"})),
+                "invalid_grant_as_code" => json(
+                    400,
+                    json!({"code": "invalid_grant", "description": "The specified refresh token is no longer valid."}),
+                ),
                 _ => json(200, json!({"access_token": "a2", "token_type": "Bearer", "refresh_token": "r2", "expires_in": 3600})),
             },
             (_, "/mcp") => {
@@ -342,7 +352,7 @@ async fn keeps_the_credential_when_a_refresh_ahead_of_expiry_is_rejected_and_sig
     assert_eq!(setup.stored().await, pair("a1", "r1"));
     let error = provider.on_unauthorized(&HeaderMap::new()).await.unwrap_err();
     assert!(matches!(error, oc_mcp::McpError::Unauthorized(_)), "{error:?}");
-    assert_eq!(setup.stored().await, None);
+    assert!(setup.invalidated().await);
 }
 
 /// #67044: a server that still refuses the token it just saw refreshed needs a new login after one refresh, instead of
@@ -683,7 +693,73 @@ async fn signs_out_when_the_token_endpoint_answers_invalid_grant() {
         }
         other => panic!("{:?}", other.err()),
     }
-    assert_eq!(setup.stored().await, None);
+    assert!(setup.invalidated().await);
+    // Signed out, it sends nothing until a new sign-in.
+    match connect(setup.provider().await, &setup.config).await {
+        Err(ConnectError::NeedsAuth { .. }) => {}
+        other => panic!("{:?}", other.err()),
+    }
+    assert_eq!(refresh_tokens(&server), ["r1"]);
+}
+
+/// `signs out when the token endpoint names invalid_grant in \`code\` instead of \`error\`` (2.6.7 #71723).
+#[tokio::test]
+async fn signs_out_when_the_token_endpoint_names_invalid_grant_in_code_instead_of_error() {
+    let (server, state) = guarded().await;
+    state.lock().token = "invalid_grant_as_code";
+    let setup = Setup::new(&server.url("/mcp"), None, json!({}), None).await;
+    match connect(setup.provider().await, &setup.config).await {
+        Err(ConnectError::NeedsAuth { .. }) => {}
+        other => panic!("{:?}", other.err()),
+    }
+    assert!(setup.invalidated().await);
+}
+
+/// `keeps another saved account unselected when a refused refresh signs out the active one` (2.6.7 #73776).
+#[tokio::test]
+async fn keeps_another_saved_account_unselected_when_a_refused_refresh_signs_out_the_active_one() {
+    let (server, state) = guarded().await;
+    let setup = Setup::new(&server.url("/mcp"), None, json!({}), None).await;
+    let other = setup
+        .store
+        .create("mcp_test", "other", json!({"type": "oauth", "methodID": "oauth", "access": "other", "refresh": "other-refresh",
+                                            "expires": now() + 3_600_000, "metadata": {"serverUrl": server.url("/mcp")}}))
+        .await
+        .unwrap();
+    state.lock().token = "invalid_grant";
+    let provider = setup.provider().await;
+    provider.token().await.unwrap();
+    let error = provider.on_unauthorized(&HeaderMap::new()).await.unwrap_err();
+    assert!(matches!(error, oc_mcp::McpError::Unauthorized(_)), "{error:?}");
+    let mut ids: Vec<String> = setup.store.list("mcp_test").await.unwrap().into_iter().map(|row| row.id).collect();
+    ids.sort();
+    let mut expected = vec![setup.id.clone(), other];
+    expected.sort();
+    assert_eq!(ids, expected);
+    assert!(setup.invalidated().await);
+}
+
+/// `refreshes again without the scope when the authorization server refuses one` (2.6.7 #69605).
+#[tokio::test]
+async fn refreshes_again_without_the_scope_when_the_authorization_server_refuses_one() {
+    let server = serve(Arc::new(|req, origin| match (req.method.as_str(), req.path.as_str()) {
+        (_, "/.well-known/oauth-authorization-server") => json(200, as_metadata(origin)),
+        ("POST", "/token") if req.form().contains_key("scope") => {
+            json(400, json!({"error": "invalid_scope", "error_description": "scope must be omitted"}))
+        }
+        ("POST", "/token") => {
+            json(200, json!({"access_token": "a2", "token_type": "Bearer", "refresh_token": "r2", "expires_in": 3600}))
+        }
+        _ => status(404),
+    }))
+    .await;
+    let setup = Setup::new(&server.url("/mcp"), None, json!({"scope": "mcp.read"}), None).await;
+    let provider = setup.provider().await;
+    provider.token().await.unwrap();
+    provider.on_unauthorized(&HeaderMap::new()).await.unwrap();
+    let scopes: Vec<Option<String>> = token_requests(&server).iter().map(|f| f.get("scope").cloned()).collect();
+    assert_eq!(scopes, [Some("mcp.read".to_string()), None]);
+    assert_eq!(setup.stored().await, pair("a2", "r2"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -763,7 +839,7 @@ async fn signs_out_a_credential_without_client_information() {
     let error = provider.on_unauthorized(&HeaderMap::new()).await.unwrap_err();
     assert!(matches!(error, oc_mcp::McpError::Unauthorized(_)), "{error:?}");
     assert!(token_requests(&server).is_empty());
-    assert_eq!(setup.stored().await, None);
+    assert!(setup.invalidated().await);
 }
 
 #[tokio::test]
@@ -1408,4 +1484,78 @@ async fn a_login_sends_the_configured_headers_only_to_the_servers_own_origin() {
     let resource_requests = resource.requests.lock().clone();
     assert!(!resource_requests.is_empty());
     assert!(resource_requests.iter().all(carries_gateway_header), "{:?}", resource.paths());
+}
+
+// ---- closing (2.6.7 #71902) ------------------------------------------------------------------------------------
+
+/// Hands out a new token on every call, as a refresh would, so a token closing asked for shows as one never sent.
+struct Counting(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl oc_mcp::oauth::McpIdentities for Counting {
+    fn oidc(&self, _id: &str) -> bool {
+        false
+    }
+    fn name(&self, id: &str) -> Option<String> {
+        Some(id.to_string())
+    }
+    async fn token(&self, _id: &str) -> Result<String, oc_mcp::oauth::IdentityFailure> {
+        Ok(format!("t{}", self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1))
+    }
+}
+
+/// `ends a legacy session with the token last used instead of asking for one that could start a refresh (#71902)`.
+#[tokio::test]
+async fn ends_a_legacy_session_with_the_token_last_used_instead_of_asking_for_one() {
+    // A legacy MCP server that mints a session, which the client ends with a DELETE when it closes.
+    let server = serve(Arc::new(|req, _| match req.method.as_str() {
+        "DELETE" => status(200),
+        "POST" => {
+            let body: Value = serde_json::from_str(&req.body).unwrap_or_default();
+            if body.get("id").is_none() {
+                return status(202);
+            }
+            let result = if body["method"] == "initialize" {
+                json!({"protocolVersion": body["params"]["protocolVersion"], "capabilities": {"tools": {}},
+                       "serverInfo": {"name": "legacy", "version": "1.0.0"}})
+            } else {
+                json!({"tools": []})
+            };
+            Some(
+                Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .header("mcp-session-id", "session")
+                    .body(Body::from(json!({"jsonrpc": "2.0", "id": body["id"], "result": result}).to_string()))
+                    .unwrap(),
+            )
+        }
+        _ => status(405),
+    }))
+    .await;
+    let counting = Arc::new(Counting(Default::default()));
+    let provider = ConnectAuth::identity("test", "corp", counting.clone());
+    let mut config = remote_with(&server.url("/mcp"), None);
+    config.protocol = Some(oc_mcp::Protocol::Legacy);
+    let connection = connect(provider, &config).await.unwrap();
+    // The standalone GET stream opens in the background after initialize; let it start before closing, as it does
+    // with upstream's client.
+    for _ in 0..1000 {
+        if server.requests.lock().iter().any(|r| r.method == Method::GET) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    connection.close().await;
+    let seen: Vec<(Method, Option<String>)> = server
+        .requests
+        .lock()
+        .iter()
+        .map(|r| (r.method.clone(), r.headers.get("authorization").and_then(|v| v.to_str().ok()).map(String::from)))
+        .collect();
+    let calls = counting.0.load(std::sync::atomic::Ordering::SeqCst);
+    let ended: Vec<_> = seen.iter().filter(|(method, _)| method == Method::DELETE).collect();
+    assert_eq!(ended.len(), 1, "{seen:?}");
+    assert_eq!(ended[0].1.as_deref(), Some(format!("Bearer t{calls}").as_str()));
+    assert_eq!(calls, seen.len() - ended.len(), "{seen:?}");
 }

@@ -239,19 +239,25 @@ pub async fn exchange(
             .to_string(),
     };
     let resource_url = Url::parse(&resource).map_err(|_| RefreshError::Failed(format!("Invalid URL: {resource}")))?;
-    // Some authorization servers (Microsoft Entra ID) refuse a refresh that names no scope.
     let scope = scope_from_credential(current).or_else(|| oauth.and_then(|o| o.scope.clone()));
     let refresh = current.get("refresh").and_then(Value::as_str).unwrap_or("").to_string();
-    let mut params = vec![
-        ("grant_type".to_string(), "refresh_token".to_string()),
-        ("refresh_token".to_string(), refresh.clone()),
-    ];
-    if let Some(scope) = scope.as_ref().filter(|s| !s.is_empty()) {
-        params.push(("scope".to_string(), scope.clone()));
-    }
-    let mut tokens = token_request(fetch, &authorization_server_url, metadata.as_ref(), params, &client, Some(&resource_url))
-        .await
-        .map_err(classify)?;
+    let request = |scope: Option<&String>| {
+        let mut params = vec![
+            ("grant_type".to_string(), "refresh_token".to_string()),
+            ("refresh_token".to_string(), refresh.clone()),
+        ];
+        if let Some(scope) = scope.filter(|s| !s.is_empty()) {
+            params.push(("scope".to_string(), scope.clone()));
+        }
+        token_request(fetch, &authorization_server_url, metadata.as_ref(), params, &client, Some(&resource_url))
+    };
+    // Some authorization servers (Microsoft Entra ID) refuse a refresh that names no scope, and others (Samokat) one
+    // that names any: an `invalid_scope` refresh is tried once more without it (2.6.7 #69605).
+    let tokens = match request(scope.as_ref()).await {
+        Err(McpError::OAuth { code, .. }) if scope.is_some() && code == "invalid_scope" => request(None).await,
+        result => result,
+    };
+    let mut tokens = tokens.map_err(classify)?;
     if tokens.refresh_token.is_none() {
         tokens.refresh_token = Some(refresh);
     }
