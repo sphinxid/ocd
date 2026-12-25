@@ -624,6 +624,15 @@ message: a single bad `type` fails both members of the "one or several" union in
 (fixed for every such query, `model.list`'s `types` included). Outside the harness, the 2.1.4 database the storage
 fixture comes from, migrated by the 2.6.4 binary, dumps the same as a fresh one, and ocd matches both.
 
+**2.6.7 TUI live sync (batch S16 of the 2.6.7 catch-up; debug build, 2026-12-25):** a TUI change, so checked in a
+pty with `scripts/tui_capture.py` against the official 2.6.7 binary, 100x34, the mock answering a prompt with streamed
+reasoning, text and a `read` call, then streamed reasoning and Markdown text after a stall. Typed into a new session,
+and reopened from a seeded session (`--session`): the transcripts are identical (`+ 1 thought`, the text, `+ 1 thought,
+1 read`, the answer with its bold, the footer line) apart from durations, the work directory's name and the tab dot
+2.6.7 puts before a reopened session. What 2.6.7 changes here are races (events overtaking a transcript read, replays
+after a reconnect, a missed `permission.replied`), which a pty capture cannot set up, so they rest on the 29 store
+tests ported from the client and TUI suites.
+
 **2.6.4 TUI experiments (batch S26 of the 2.6.4 catch-up; debug build, 2026-12-21):** TUI changes, so checked in a
 pty with `scripts/tui_capture.py` against the official 2.6.4 binary, 100x30, a seeded session (`hi`, answered with
 `Hello foobar from the mock.`) and `/compact`, the mock answering with a templated summary. `compaction_fold` on:
