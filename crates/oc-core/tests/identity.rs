@@ -1008,12 +1008,7 @@ async fn refuses_a_commands_token_that_is_cut_off_already_expired_or_has_an_expi
     }
 }
 
-// ---- identity_status (2.6.4, #71027, off in a release) ----------------------------------------------------------
-
-fn with_status(mut info: Value, enabled: bool) -> Value {
-    info["experimental"] = json!({"identity_status": enabled});
-    info
-}
+// ---- identity_status (2.6.4, #71027; graduated in 2.6.7, #74415) ----------------------------------------------
 
 async fn required_status(models: &Models, id: &str) -> Option<Value> {
     let integration = integrations(models).get(id).await.unwrap().unwrap();
@@ -1024,7 +1019,7 @@ async fn required_status(models: &Models, id: &str) -> Option<Value> {
 async fn asks_each_provider_that_uses_the_identity_for_a_sign_in_while_nobody_is_signed_in_to_it() {
     let (_idp, issuer) = identity_provider().await;
     let models = models();
-    configure(&models, &[document(with_status(oidc(&issuer, json!({})), true))]).await;
+    configure(&models, &[document(oidc(&issuer, json!({})))]).await;
     let required = json!({"status": {"status": "needs_auth", "message": "Sign in with Acme SSO"}});
 
     assert_eq!(required_status(&models, "acme-ai").await, Some(required.clone()));
@@ -1041,22 +1036,19 @@ async fn asks_each_provider_that_uses_the_identity_for_a_sign_in_while_nobody_is
     assert_eq!(required_status(&models, "acme-ai").await, Some(required));
 }
 
+/// 2.6.7 has no `identity_status` flag: a config that still turns it off (or on) changes nothing, and the config drops
+/// the key like any unknown one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn asks_for_no_sign_in_while_its_flag_is_off() {
+async fn an_old_identity_status_setting_changes_nothing() {
     let (_idp, issuer) = identity_provider().await;
-    for config in [with_status(oidc(&issuer, json!({})), false), oidc(&issuer, json!({}))] {
+    let required = json!({"status": {"status": "needs_auth", "message": "Sign in with Acme SSO"}});
+    for enabled in [false, true] {
+        let mut config = oidc(&issuer, json!({}));
+        config["experimental"] = json!({"identity_status": enabled});
         let models = models();
         configure(&models, &[document(config)]).await;
-        assert_eq!(required_status(&models, "acme-ai").await, None);
-        let listed = integrations(&models).list().await.unwrap();
-        assert!(serde_json::to_value(listed.iter().find(|i| i.id == "acme-ai").unwrap()).unwrap().get("experimental").is_none());
+        assert_eq!(required_status(&models, "acme-ai").await, Some(required.clone()), "{enabled}");
     }
-    // Config can turn it on later, and the next build reports it.
-    let models = models();
-    configure(&models, &[document(oidc(&issuer, json!({})))]).await;
-    assert_eq!(required_status(&models, "acme-ai").await, None);
-    configure(&models, &[document(with_status(oidc(&issuer, json!({})), true))]).await;
-    assert!(required_status(&models, "acme-ai").await.is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1068,7 +1060,6 @@ async fn asks_for_no_sign_in_for_a_command_identity_which_needs_none() {
     configure(
         &models,
         &[document(json!({
-            "experimental": {"identity_status": true},
             "identities": {"acme": {"type": "command", "name": "Acme SSO", "command": ["acme-token"]}},
             "providers": {"gateway": {"package": "@opencode/ai/providers/openai-compatible", "identity": "acme"}},
         }))],

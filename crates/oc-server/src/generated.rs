@@ -265,6 +265,7 @@ crate::lit_str!(LitVcsBranchUpdated, "vcs.branch.updated");
 crate::lit_str!(LitWebsearchUpdated, "websearch.updated");
 crate::lit_str!(LitWorktreeResolved, "worktree.resolved");
 crate::lit_str!(LitWorktreeUpdated, "worktree.updated");
+crate::lit_str!(LitFiles, "files");
 crate::lit_str!(LitNull, "null");
 
 // ---- component schemas --------------------------------------------------------------------
@@ -1907,11 +1908,11 @@ pub struct ConfigInfoEncodedExperimental {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sqlite_fts: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub litellm_gateways: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub portkey: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bifrost: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity_status: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_stream_tunnel: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6520,6 +6521,17 @@ pub struct PluginGuiBundle {
     pub manifest: String,
     pub revision: String,
     pub options: JsonObject,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<PluginGuiFile>>,
+    #[serde(rename = "filesError", default, skip_serializing_if = "Option::is_none")]
+    pub files_error: Option<String>,
+}
+
+/// Component schema `Plugin.GuiFile`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct PluginGuiFile {
+    pub path: String,
+    pub content: String,
 }
 
 /// Component schema `Plugin.ID`.
@@ -15890,6 +15902,10 @@ pub struct PluginListRequest {
 pub struct PluginGuiRequest {
     /// query parameter `id`.
     pub id: PluginID,
+    /// query parameter `include`.
+    pub include: Option<LitFiles>,
+    /// query parameter `revision`.
+    pub revision: Option<String>,
 }
 
 /// Request for `plugin.check` (`POST /api/plugin/check`).
@@ -18202,7 +18218,7 @@ pub trait Backend: Send + Sync + 'static {
     }
     /// `GET /api/plugin/gui` — `plugin.gui`: Read plugin GUI manifest.
     ///
-    /// Read an active plugin's Psychoscript `./gui-experimental` manifest descriptor (`directory`, `manifest`, `revision`, and `options`). Fails with not found when no active plugin has the id or the plugin exports no supported `./gui-experimental` manifest.
+    /// Read an active plugin's Psychoscript `./gui-experimental` manifest descriptor (`directory`, `manifest`, `revision`, and `options`). Pass `include=files` to also return the folder's UTF-8 source and asset files for web and remote clients. Fails with not found when no active plugin has the id or the plugin exports no supported `./gui-experimental` manifest.
     ///
     /// Scope `L`, envelope `Location`.
     async fn plugin_gui(&self, ctx: &RequestContext, req: PluginGuiRequest) -> Result<PluginGuiBundle, ApiError> {
@@ -20111,6 +20127,8 @@ pub(crate) async fn dispatch(
         Op::PluginGui => {
             let req = PluginGuiRequest {
                 id: crate::router::required(call.query_str("id", None)?, "id")?,
+                include: call.query_enum::<LitFiles>("include", "\"files\"")?,
+                revision: call.query_str("revision", None)?,
             };
             let out = backend.plugin_gui(&call.ctx, req).await?;
             Ok(respond::location(&call.ctx, &out))

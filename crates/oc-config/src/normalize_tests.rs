@@ -1275,7 +1275,8 @@ fn v2_4_5_experimental_flag_keys() {
 
 /// 2.6.4's ten new flags are `experimental` booleans in registry order, and the deprecated `session_tools` is kept
 /// after `codemode_vm`; the removed `litellm`, `identities` and `mcp_skills` (their features are on in every build)
-/// are dropped without a word, like any unknown key; a non-boolean new flag is dropped with a diagnostic.
+/// are dropped without a word, like any unknown key; a non-boolean new flag is dropped with a diagnostic. (2.6.4's
+/// `identity_status` is gone again in 2.6.7: see [`v2_6_7_experimental_flag_keys`].)
 #[test]
 fn v2_6_4_experimental_flag_keys() {
     let (encoded, d) = normalized(json!({ "experimental": {
@@ -1285,7 +1286,7 @@ fn v2_6_4_experimental_flag_keys() {
         "media_blob": true, "env_secrets": false,
     } }));
     assert!(d.is_empty(), "{d:?}");
-    let expected = r#"{"session_tools":true,"media_blob":true,"session_asset":false,"codemode_wait":true,"subagent_join":true,"codemode_shell_timeout":false,"idle_compaction":true,"portkey":true,"bifrost":false,"identity_status":true,"no_project":false,"sidebar_multi_select":true,"env_secrets":false}"#;
+    let expected = r#"{"session_tools":true,"media_blob":true,"session_asset":false,"codemode_wait":true,"subagent_join":true,"codemode_shell_timeout":false,"idle_compaction":true,"portkey":true,"bifrost":false,"no_project":false,"sidebar_multi_select":true,"env_secrets":false}"#;
     assert_eq!(serde_json::to_string(&encoded["experimental"]).unwrap(), expected);
     let info = Info::decode(&encoded).unwrap();
     assert_eq!(serde_json::to_string(&info.experimental).unwrap(), expected);
@@ -1297,12 +1298,32 @@ fn v2_6_4_experimental_flag_keys() {
     );
     assert_eq!(
         ["bifrost", "identity_status", "no_project", "sidebar_multi_select"].map(|k| experimental.flag(k)),
-        [Some(false), Some(true), Some(false), Some(true)]
+        [Some(false), None, Some(false), Some(true)]
     );
     assert_eq!(["litellm", "identities", "mcp_skills", "session_tools"].map(|k| experimental.flag(k)), [None, None, None, None]);
 
     let (encoded, d) = normalized(json!({ "experimental": { "no_project": "yes", "session_tools": 1, "portkey": true } }));
     assert_eq!(paths(&d, DiagnosticKind::Invalid), pv(&[&["experimental", "session_tools"], &["experimental", "no_project"]]));
+    assert_eq!(encoded["experimental"], json!({ "portkey": true }));
+}
+
+/// 2.6.7's `litellm_gateways` is an `experimental` boolean after `sqlite_fts`; the graduated `identity_status` is
+/// dropped without a word, like any unknown key; a non-boolean `litellm_gateways` is dropped with a diagnostic.
+#[test]
+fn v2_6_7_experimental_flag_keys() {
+    let (encoded, d) = normalized(json!({ "experimental": {
+        "bifrost": true, "identity_status": true, "litellm_gateways": true, "sqlite_fts": false,
+    } }));
+    assert!(d.is_empty(), "{d:?}");
+    let expected = r#"{"sqlite_fts":false,"litellm_gateways":true,"bifrost":true}"#;
+    assert_eq!(serde_json::to_string(&encoded["experimental"]).unwrap(), expected);
+    let info = Info::decode(&encoded).unwrap();
+    assert_eq!(serde_json::to_string(&info.experimental).unwrap(), expected);
+    let experimental = info.experimental.unwrap();
+    assert_eq!(["litellm_gateways", "identity_status"].map(|k| experimental.flag(k)), [Some(true), None]);
+
+    let (encoded, d) = normalized(json!({ "experimental": { "litellm_gateways": "yes", "portkey": true } }));
+    assert_eq!(paths(&d, DiagnosticKind::Invalid), pv(&[&["experimental", "litellm_gateways"]]));
     assert_eq!(encoded["experimental"], json!({ "portkey": true }));
 }
 

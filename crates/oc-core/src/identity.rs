@@ -253,7 +253,7 @@ pub struct SignIn {
     pub id: String,
     pub identity: IdentityOidc,
     /// Whether the integration reports that it needs a sign-in while nobody is signed in to the identity (2.6.4,
-    /// `identity_status`, #71027).
+    /// `identity_status`, #71027; always, from 2.6.7).
     pub required: bool,
 }
 

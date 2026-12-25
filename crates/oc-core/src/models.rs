@@ -455,12 +455,10 @@ fn method(m: &IntegrationMethod) -> Method {
 /// Also undoes what config no longer asks for: a sign-in from the last build, and, for a provider that now names an
 /// identity, the key method the configured-provider plugin gave it before (upstream rebuilds the registry instead).
 ///
-/// With `identity_status` (2.6.4, #71027, off in a release), a provider that signs in through an OpenID Connect
-/// identity reports that it needs a sign-in while nobody is signed in to it. The flag is read on every build, as
-/// upstream reads it again with each config change.
+/// A provider that signs in through an OpenID Connect identity reports that it needs a sign-in while nobody is signed
+/// in to it (2.6.4's `identity_status`, #71027, which 2.6.7 graduates, #74415).
 fn register_identity_sign_ins(state: &LocationIntegrations, entries: &[Entry], enabled: bool) {
     use oc_ai::credentials::OAuthMethod;
-    let required = oc_config::flag::enabled(entries, "identity_status");
     let integrations = &state.integrations;
     let configured = crate::identity::configured(entries);
     let providers = crate::identity::providers(entries);
@@ -510,7 +508,7 @@ fn register_identity_sign_ins(state: &LocationIntegrations, entries: &[Entry], e
         if let Some(name) = name.filter(|n| !n.is_empty()) {
             integrations.update(&provider_id, |r| r.name = name);
         }
-        let sign_in = crate::identity::SignIn::new(provider_id.clone(), id, identity).required(required);
+        let sign_in = crate::identity::SignIn::new(provider_id.clone(), id, identity).required(true);
         let method = sign_in.info().method();
         integrations.register_oauth_with(Arc::new(sign_in), true);
         registrations.sign_ins.push((provider_id, method, created));

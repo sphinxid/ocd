@@ -1971,16 +1971,15 @@ pub struct Experimental {
     /// Flag: the SQLite full-text index of sessions (2.4.1; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sqlite_fts: Option<bool>,
+    /// Flag: named LiteLLM gateways, each with its own sign-in and catalog (2.6.7; accepted, not ported yet).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub litellm_gateways: Option<bool>,
     /// Flag: Portkey in /connect (2.6.4; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub portkey: Option<bool>,
     /// Flag: Bifrost in /connect (2.6.4; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bifrost: Option<bool>,
-    /// Flag: a provider signing in through an OpenID Connect identity reports needing a sign-in (2.6.4; accepted,
-    /// not ported yet).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub identity_status: Option<bool>,
     /// Flag: the browser stream tunnel (2.4.3; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub browser_stream_tunnel: Option<bool>,
@@ -2052,9 +2051,9 @@ impl Experimental {
             "idle_compaction" => self.idle_compaction,
             "compaction_jobs" => self.compaction_jobs,
             "sqlite_fts" => self.sqlite_fts,
+            "litellm_gateways" => self.litellm_gateways,
             "portkey" => self.portkey,
             "bifrost" => self.bifrost,
-            "identity_status" => self.identity_status,
             "browser_stream_tunnel" => self.browser_stream_tunnel,
             "rich_media" => self.rich_media,
             "mcp_apps" => self.mcp_apps,
@@ -2094,9 +2093,9 @@ impl Decode for Experimental {
             idle_compaction: opt(o, "idle_compaction")?,
             compaction_jobs: opt(o, "compaction_jobs")?,
             sqlite_fts: opt(o, "sqlite_fts")?,
+            litellm_gateways: opt(o, "litellm_gateways")?,
             portkey: opt(o, "portkey")?,
             bifrost: opt(o, "bifrost")?,
-            identity_status: opt(o, "identity_status")?,
             browser_stream_tunnel: opt(o, "browser_stream_tunnel")?,
             rich_media: opt(o, "rich_media")?,
             mcp_apps: opt(o, "mcp_apps")?,

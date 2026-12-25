@@ -17,6 +17,10 @@
 //! 2.6.4 adds `session_asset`, `subagent_join`, `codemode_shell_timeout`, `portkey`, `bifrost`, `identity_status`,
 //! `no_project` and `sidebar_multi_select`, and `codemode_wait` and `idle_compaction` (opt-in only). It removes
 //! `litellm`, `identities` and `mcp_skills`: LiteLLM, identities and MCP server skills are on in every build.
+//!
+//! 2.6.7 adds `litellm_gateways` and graduates `identity_status` (an OpenID Connect identity nobody is signed in to
+//! always reports a sign-in as needed). It also removes `codemode_wait`, `idle_compaction` and `env_secrets` with
+//! their features; ocd still registers those three until their features go.
 
 use indexmap::IndexMap;
 
@@ -99,6 +103,7 @@ pub const REGISTRY: &[(&str, &str)] = &[
         "sqlite_fts",
         "Build an SQLite full-text index of session titles and message text in the background, and enable the opencode.session.search and opencode.session.read tools. The index covers every session in the database and starts while any loaded location enables it; SQLite keeps it current from then on, also after this is turned off.",
     ),
+    ("litellm_gateways", "Connect named LiteLLM gateways separately, each with its own browser sign-in and model catalog."),
     (
         "portkey",
         "Offer Portkey in /connect and load the models a Portkey API key can use from its Model Catalog, with limits, capabilities and prices from models.dev.",
@@ -106,10 +111,6 @@ pub const REGISTRY: &[(&str, &str)] = &[
     (
         "bifrost",
         "Offer Bifrost in /connect and load the models a Bifrost virtual key can use from the gateway, with its limits and prices and capabilities from models.dev.",
-    ),
-    (
-        "identity_status",
-        "Report a provider that signs in through an OpenID Connect identity as needing a sign-in while nobody is signed in to that identity, before the first sign-in and after signing out, so /connect and the desktop app ask for one.",
     ),
     (
         "browser_stream_tunnel",
@@ -308,9 +309,9 @@ mod tests {
                 "idle_compaction",
                 "compaction_jobs",
                 "sqlite_fts",
+                "litellm_gateways",
                 "portkey",
                 "bifrost",
-                "identity_status",
                 "browser_stream_tunnel",
                 "rich_media",
                 "mcp_apps",
@@ -321,12 +322,13 @@ mod tests {
         );
         assert_eq!(resolve(&[], "latest", None).keys().copied().collect::<Vec<_>>(), REGISTRY.iter().map(|(k, _)| *k).collect::<Vec<_>>());
         assert_eq!(REGISTRY.len(), 29);
-        // 2.6.4 retires `litellm`, `identities` and `mcp_skills` (their features are on in every build; `kong`,
+        // 2.6.7 graduates `identity_status` (its behaviour is the default); 2.6.4 retires `litellm`, `identities` and `mcp_skills` (their features are on in every build; `kong`,
         // `gateway_discovery`, `go_onboarding` and `session_tools` came and went between 2.5.1 and 2.6.4); 2.5.1 retires
         // `google_ai_plan` (2.4.6 retired `model_speeds`, which 2.5.1 brings back); 2.4.5 retires `recommended_api` (its
         // behaviour is the default); 2.4.1 retires `automations`, `video_generate`, `mcp_events` and the `schedules`
         // alias; 2.3.1 retired `background_compaction` and `shell_timeout_background`, 2.3.0 `codemode_vm`.
         let gone = [
+            "identity_status",
             "litellm",
             "identities",
             "mcp_skills",
@@ -345,7 +347,7 @@ mod tests {
         for gone in gone {
             assert!(!resolve(&[], "dev", Some(gone)).contains_key(gone), "{gone}");
         }
-        for gone in ["litellm", "identities", "mcp_skills", "google_ai_plan", "recommended_api", "automations", "video_generate", "mcp_events", "schedules", "nope"] {
+        for gone in ["identity_status", "litellm", "identities", "mcp_skills", "google_ai_plan", "recommended_api", "automations", "video_generate", "mcp_events", "schedules", "nope"] {
             assert_eq!(resolve_key(&[], "dev", Some(gone), gone), None, "{gone}");
         }
     }
@@ -411,12 +413,17 @@ mod tests {
             "codemode_shell_timeout",
             "portkey",
             "bifrost",
-            "identity_status",
             "sidebar_multi_select",
+            "litellm_gateways",
         ] {
             assert!(schema_description(key).unwrap().ends_with(" Defaults to on in local and dev builds and off in releases."), "{key}");
         }
-        for key in ["litellm", "identities", "mcp_skills"] {
+        // 2.6.7: `litellm_gateways` is an ordinary flag; `identity_status` has graduated.
+        assert_eq!(
+            schema_description("litellm_gateways").unwrap(),
+            "Connect named LiteLLM gateways separately, each with its own browser sign-in and model catalog. Defaults to on in local and dev builds and off in releases."
+        );
+        for key in ["litellm", "identities", "mcp_skills", "identity_status"] {
             assert_eq!(schema_description(key), None, "{key}");
         }
         assert_eq!(schema_description("mcp_events"), None);
@@ -485,8 +492,8 @@ mod tests {
         assert_eq!(resolve_key(&[doc(json!({ key: true }))], "latest", Some("all"), key), None);
     }
 
-    /// The flags 2.4.3 adds, 2.5.1's `model_promotions` and `mcp_apps`, and 2.6.4's ordinary ones are off in a release
-    /// build unless named or turned on by a wildcard.
+    /// The flags 2.4.3 adds, 2.5.1's `model_promotions` and `mcp_apps`, 2.6.4's ordinary ones and 2.6.7's
+    /// `litellm_gateways` are off in a release build unless named or turned on by a wildcard.
     #[test]
     fn the_ordinary_flags_since_2_4_3_are_off_in_releases() {
         for key in [
@@ -501,9 +508,9 @@ mod tests {
             "codemode_shell_timeout",
             "portkey",
             "bifrost",
-            "identity_status",
             "no_project",
             "sidebar_multi_select",
+            "litellm_gateways",
         ] {
             assert_eq!(get(&[], "latest", None, key), (false, "default"), "{key}");
             assert_eq!(get(&[], "dev", None, key), (true, "default"), "{key}");

@@ -1056,6 +1056,7 @@ impl Backend for Engine {
 
     async fn plugin_gui(&self, ctx: &RequestContext, req: PluginGuiRequest) -> Result<PluginGuiBundle, ApiError> {
         // The active plugin's Psychoscript `plugin.toml` descriptor (2.6.4); a legacy `.cjs` bundle is not a GUI.
+        // 2.6.7's `include=files` and `revision` are decoded but not acted on yet: the answer carries no `files`.
         let loc = self.locations.get(&ctx.location.directory).await?;
         match self.app.plugins.gui(&loc.key, &req.id) {
             Some(bundle) => from_json(bundle),
