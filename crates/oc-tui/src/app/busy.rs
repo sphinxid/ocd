@@ -659,8 +659,10 @@ mod tests {
         assert_eq!(st.phase.phrase(4_200), "Retrying in 1s (attempt 2)…");
         assert_eq!(st.phase.phrase(6_000), "Retrying (attempt 2)…");
         assert!(st.phase.warning());
-        // A new attempt clears the retry.
+        // A new attempt (a later start; a replayed one changes nothing, 2.6.7) clears the retry.
         step(&mut s);
+        assert!(status(&s, None).unwrap().phase.warning());
+        s.apply(&ev("session.step.started", json!({"assistantMessageID":A,"agent":"build","model":{"id":"m1","providerID":"p"},"started":6})));
         assert_eq!(phrase(&s, None), "Waiting for Mock Model…");
         s.apply(&ev("session.step.ended", json!({"assistantMessageID":A,"finish":"stop"})));
         s.apply(&ev("session.compaction.started", json!({"reason":"auto"})));

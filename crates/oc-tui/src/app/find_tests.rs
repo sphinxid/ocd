@@ -33,7 +33,8 @@ fn fixture_with(find: bool, fold: bool) -> App {
         json!({ "id": "message-00", "type": "user", "text": "Where is the needle?", "time": { "created": 1 } }),
         json!({ "id": "message-01", "type": "assistant", "agent": "build", "model": model, "finish": "stop", "time": { "created": 2, "completed": 3 },
             "content": [{ "type": "text", "text": "The **Needle** is in the code:\n\n```ts\nconst needle = 1\n```\n\n| a | b |\n|---|---|\n| hay | needle |" }] }),
-        json!({ "id": "message-01a", "type": "assistant", "agent": "build", "model": model, "finish": "stop", "time": { "created": 4, "completed": 5 },
+        // Still streaming: a delta never reaches a finished answer (2.6.7).
+        json!({ "id": "message-01a", "type": "assistant", "agent": "build", "model": model, "time": { "created": 4 },
             "content": [{ "type": "text", "text": "```typescript\nconst x = 1\n```\n\nWe use typescript, **foo**bar." }] }),
         json!({ "id": "message-01b", "type": "compaction", "status": "completed", "reason": "manual", "summary": "The haystack was summarized, **foo**bar.", "time": { "created": 6 } }),
     ];
