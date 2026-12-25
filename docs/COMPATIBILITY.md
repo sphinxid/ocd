@@ -6,7 +6,8 @@ ocd targets opencode **2.6.4** (`anomalyco/opencode`, tag `v2.6.4`, commit `a448
 branch `v2` at commit `4617210` (2.0.26). It then caught up with 2.1.4, 2.2.2, 2.2.5, 2.2.7, 2.3.0, 2.3.1, 2.3.2, 2.4.1, 2.4.3, 2.4.5, 2.4.6, 2.5.1 and 2.6.4 in batches, listed with
 what each one checked in [UPGRADE-2.1.4.md](UPGRADE-2.1.4.md), [UPGRADE-2.2.2.md](UPGRADE-2.2.2.md),
 [UPGRADE-2.2.5.md](UPGRADE-2.2.5.md), [UPGRADE-2.2.7.md](UPGRADE-2.2.7.md), [UPGRADE-2.3.0.md](UPGRADE-2.3.0.md), [UPGRADE-2.3.1.md](UPGRADE-2.3.1.md), [UPGRADE-2.3.2.md](UPGRADE-2.3.2.md), [UPGRADE-2.4.1.md](UPGRADE-2.4.1.md), [UPGRADE-2.4.3.md](UPGRADE-2.4.3.md), [UPGRADE-2.4.5.md](UPGRADE-2.4.5.md), [UPGRADE-2.4.6.md](UPGRADE-2.4.6.md), [UPGRADE-2.5.1.md](UPGRADE-2.5.1.md) and [UPGRADE-2.6.4.md](UPGRADE-2.6.4.md).
-Wherever it has to look like opencode, ocd reports version 2.6.4.
+Wherever it has to look like opencode, ocd reports version 2.6.4. The catch-up with 2.6.7 is under way in batches
+([UPGRADE-2.6.7.md](UPGRADE-2.6.7.md)).
 
 - [How it is compared](#how-it-is-compared)
 - [Same as upstream](#same-as-upstream)
