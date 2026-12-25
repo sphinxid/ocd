@@ -173,7 +173,8 @@ def gatewayopt264_bifrost(ctx):
 def gatewayopt264_identity_status(ctx):
     """`identity_status`: a provider that signs in through an OpenID Connect identity nobody has signed in to reports
     "Sign in with <identity>" on its integration; another under a command identity, which needs no sign-in, reports
-    nothing. With the flag off, neither does. The identity provider is never asked: nobody signs in."""
+    nothing. With the flag off, neither does (2.6.4); 2.6.7 graduates the flag, so the off arm asks too. The identity
+    provider is never asked: nobody signs in."""
     dead = f"http://127.0.0.1:{port('gatewayopt264-dead')}"
     identities = {"acme": {"type": "oidc", "name": "Acme SSO", "issuer": dead, "client_id": "opencode"},
                   "corp": {"type": "command", "name": "Corp SSO", "command": ["sh", "-c", "printf corp-token"]}}

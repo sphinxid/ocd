@@ -57,8 +57,8 @@ def _unmasked(answer):
 @scenario("foundation267")
 def foundation267_openapi(ctx):
     """/openapi.json: every operation with its method and path (214 once the secret routes are masked), the `types`
-    of `GET /api/event` (without `env_secret.updated`), the description of each `experimental` config key, read from
-    whichever schema has `all_flags` (`litellm_gateways` after `sqlite_fts`, no `identity_status`), and `plugin.gui`:
+    of `GET /api/event` (without `env_secret.updated`), the `experimental` config keys in order with their descriptions,
+    from every object schema with `all_flags` (`litellm_gateways` after `sqlite_fts`, no `identity_status`), and `plugin.gui`:
     its query parameters, description and answer (`files` of `{path, content}` and `filesError`)."""
     ctx.set_script([])
     ctx.make_project()
@@ -72,13 +72,29 @@ def foundation267_openapi(ctx):
     types = next((p for p in params if p.get("name") == "types"), {})
     ctx.rec("event.types", [t for t in _enum_of(types.get("schema")) or [] if t not in MASKED_EVENTS])
     described = set()
-    for schema in doc["components"]["schemas"].values():
-        props = schema.get("properties") or {}
-        if "all_flags" in props:
-            described.add(json.dumps({k: v.get("description") for k, v in props.items() if k not in MASKED_FLAGS}))
+
+    def walk(v):
+        """Every object schema with `all_flags` among its properties, wherever it is nested (`Config.InfoEncoded`
+        holds `experimental` inline): its keys in order with their descriptions."""
+        if isinstance(v, dict):
+            props = v.get("properties")
+            if isinstance(props, dict) and "all_flags" in props:
+                described.add(json.dumps([[k, (p or {}).get("description")] for k, p in props.items()
+                                          if k not in MASKED_FLAGS]))
+            for x in v.values():
+                walk(x)
+        elif isinstance(v, list):
+            for x in v:
+                walk(x)
+
+    walk(doc["components"]["schemas"])
     ctx.rec("config.experimental.descriptions", [json.loads(d) for d in sorted(described)])
     gui = doc["paths"]["/api/plugin/gui"]["get"]
-    ctx.rec("plugin.gui.parameters", _resolve(doc, gui.get("parameters")))
+    # Every operation's `location` parameter is written differently in the served document (the binary wraps its
+    # description in `allOf`), so it is named and its schema left out.
+    params = gui.get("parameters") or []
+    ctx.rec("plugin.gui.parameters", [p.get("name") for p in params])
+    ctx.rec("plugin.gui.parameters.own", _resolve(doc, [p for p in params if p.get("name") != "location"]))
     ctx.rec("plugin.gui.description", gui.get("description"))
     ok = (gui.get("responses") or {}).get("200", {}).get("content", {}).get("application/json", {}).get("schema")
     ctx.rec("plugin.gui.200", _resolve(doc, ok))
