@@ -4,6 +4,9 @@ snapshot the 2.6.4 binary embeds with the provider plugins over it (the Claude a
 variant), the `models-dev:v9` row with the `v7` and `v8` rows freed at boot, and a malformed row repaired despite
 fresh check metadata.
 
+From the 2.6.7 catch-up the row is 2.6.7's `models-dev:v10` (`ROW`), and `v9` is seeded and freed with `v7` and `v8`,
+so the group compares against the 2.6.7 binary; the catalog contents still follow 2.6.4 until the 2.6.7 catalog lands.
+
 Every fetch goes to the harness's mock: `OPENCODE_MODELS_URL` names it, and the dead proxy stays in front of
 everything else. No scenario turns on `machines`."""
 import json
@@ -17,6 +20,7 @@ from parity.registry import scenario
 
 CATALOG_PATH = ("/experimental/v2.0/api.json?type=chat,decision,image,video,realtime,embedding,transcription,speech"
                 "&include=openai-codex,openai-chatgpt")
+ROW = "models-dev:v10:catalog"
 CLAUDE = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2")
 
 
@@ -71,11 +75,12 @@ def _focus(models):
 
 
 def _seed_v7_v8(ctx, source):
-    """Rows as 2.5.1 (`v7`) and a 2.6.x build before v9 (`v8`) cached them, for the default source and this one."""
+    """Rows as 2.5.1 (`v7`), a 2.6.x build before v9 (`v8`) and 2.6.4 (`v9`) cached them, for the default source and
+    this one."""
     con = sqlite3.connect(database(ctx))
     now = int(time.time() * 1000)
     try:
-        for prefix in ("models-dev:v7:catalog", "models-dev:v8:catalog"):
+        for prefix in ("models-dev:v7:catalog", "models-dev:v8:catalog", "models-dev:v9:catalog"):
             for key in (prefix, f"{prefix}:{source}"):
                 for k, v in ((key, {"updatedAt": now, "digest": "old", "version": "old", "base": "", "dateCosts": []}),
                              (f"{key}:meta", {"updatedAt": now, "digest": "old", "version": "old"})):
@@ -87,11 +92,11 @@ def _seed_v7_v8(ctx, source):
 
 
 def _hash_of(ctx):
-    """The hash suffix of the mock source's v9 key, from the row the first start wrote."""
+    """The hash suffix of the mock source's `ROW` key, from the row the first start wrote."""
     con = sqlite3.connect(database(ctx))
     try:
-        rows = [r[0] for r in con.execute("SELECT key FROM kv WHERE key LIKE 'models-dev:v9:catalog:%' "
-                                          "AND key NOT LIKE '%:meta'")]
+        rows = [r[0] for r in con.execute("SELECT key FROM kv WHERE key LIKE ? AND key NOT LIKE '%:meta'",
+                                          (f"{ROW}:%",))]
     finally:
         con.close()
     return rows[0].split(":")[3] if rows else None
@@ -125,8 +130,8 @@ def catalog264_bundled(ctx):
 @scenario("catalog264", timeout=300)
 def catalog264_fetch_and_cache(ctx):
     """A catalog fetched from a mock models.dev with the v9 request (`speech` among the types): the models listed
-    once it arrives, the one fetch without `If-None-Match`, and the `models-dev:v9:catalog:<hash>` row and its check
-    row (the ChatGPT plan lists with modalities, the default variants). Then `v7` and `v8` rows put beside it for this
+    once it arrives, the one fetch without `If-None-Match`, and the `models-dev:v10:catalog:<hash>` row and its check
+    row (the ChatGPT plan lists with modalities, the default variants). Then `v7`, `v8` and `v9` rows put beside it for this
     source and the default one: the next start frees this source's, keeps the default source's, and reads its own row
     without fetching."""
     ctx.set_script([])
@@ -167,7 +172,7 @@ def catalog264_malformed_row(ctx):
     _wait_models(ctx, lambda models: any(m.get("providerID") == "acme" for m in models))
     ctx.stop()
     source = _hash_of(ctx)
-    key = f"models-dev:v9:catalog:{source}"
+    key = f"{ROW}:{source}"
     con = sqlite3.connect(database(ctx))
     now = int(time.time() * 1000)
     try:
@@ -191,5 +196,5 @@ def catalog264_malformed_row(ctx):
     ctx.rec("repair.fetch.calls", _fetches(ctx.mock.requests[before:]))
     rows = _kv_rows(ctx) or {}
     ctx.rec("kv.after-repair", sorted(rows))
-    row = rows.get("models-dev:v9:catalog:<hash>") or {}
+    row = rows.get(f"{ROW}:<hash>") or {}
     ctx.rec("kv.after-repair.row", {"base": isinstance(row.get("base"), list), "digest": "digest" in row})

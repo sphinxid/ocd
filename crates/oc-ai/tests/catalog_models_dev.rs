@@ -1,5 +1,5 @@
 //! Port of `packages/core/test/models.test.ts` and `packages/core/test/plugin/models-dev.test.ts` (2.2.2:
-//! models.dev v2 catalog; 2.4.6: the gzipped, version-fenced cache; 2.5.1: `models-dev:v7` (2.6.4: `v9`), the speeds
+//! models.dev v2 catalog; 2.4.6: the gzipped, version-fenced cache; 2.5.1: `models-dev:v7` (2.6.4: `v9`, 2.6.7: `v10`), the speeds
 //! list and promotions).
 
 use async_trait::async_trait;
@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-const META_KEY: &str = "models-dev:v9:catalog:meta";
+const META_KEY: &str = "models-dev:v10:catalog:meta";
 
 /// A chat model in the models.dev v2 shape, served over one OpenAI-compatible API.
 fn source_model(id: &str, extra: Value) -> Value {
@@ -243,8 +243,8 @@ async fn cached(data: &Value) -> Vec<Snapshot> {
 
 #[test]
 fn cache_keys_and_dates() {
-    assert_eq!(cache_key("https://models.opencode.ai"), "models-dev:v9:catalog");
-    assert_eq!(cache_key("https://example.com"), format!("models-dev:v9:catalog:{}", oc_util::hash::fast("https://example.com")));
+    assert_eq!(cache_key("https://models.opencode.ai"), "models-dev:v10:catalog");
+    assert_eq!(cache_key("https://example.com"), format!("models-dev:v10:catalog:{}", oc_util::hash::fast("https://example.com")));
     assert_eq!(CATALOG_PATH, "/experimental/v2.0/api.json?type=chat,decision,image,video,realtime,embedding,transcription,speech&include=openai-codex,openai-chatgpt");
     assert_eq!(released("2026-01-01"), 1767225600000.0);
     assert_eq!(released("2025-02"), 1738368000000.0);
@@ -1360,9 +1360,9 @@ fn uses_the_recommended_api_and_its_variants() {
 }
 
 /// "caches gzipped compiled snapshot under v8 and evicts ID-only subscription catalogs" (2.4.6, #68631; 2.5.1, #69456;
-/// 2.6.4 writes v9 and frees v7)
+/// 2.6.4 writes v9 and frees v7; 2.6.7 writes v10 and frees v9 too)
 #[tokio::test]
-async fn caches_the_gzipped_compiled_snapshot_under_v9() {
+async fn caches_the_gzipped_compiled_snapshot_under_v10() {
     let models: serde_json::Map<String, Value> =
         (0..40).map(|i| (format!("acme-{i}"), source_model(&format!("acme-{i}"), json!({"name": format!("Acme Model {i}")})))).collect();
     let mut repeated = fixture();
@@ -1371,6 +1371,8 @@ async fn caches_the_gzipped_compiled_snapshot_under_v9() {
     let cache = Arc::new(MemoryCache::default());
     cache.set("models-dev:v7:catalog", json!({})).await.unwrap();
     cache.set("models-dev:v7:catalog:meta", json!({})).await.unwrap();
+    cache.set("models-dev:v9:catalog", json!({})).await.unwrap();
+    cache.set("models-dev:v9:catalog:meta", json!({})).await.unwrap();
     let service = ModelsDev::new(options(false, true), cache.clone(), MockHttp::new(&repeated, 200));
     assert!(service.refresh(true).await);
 
@@ -1382,6 +1384,8 @@ async fn caches_the_gzipped_compiled_snapshot_under_v9() {
     assert!(cache.get("models-dev:v7:catalog").await.is_none());
     assert!(cache.get("models-dev:v7:catalog:meta").await.is_none());
     assert!(cache.get("models-dev:v8:catalog").await.is_none());
+    assert!(cache.get("models-dev:v9:catalog").await.is_none());
+    assert!(cache.get("models-dev:v9:catalog:meta").await.is_none());
 
     let cold_http = MockHttp::new(&json!({}), 200);
     let cold = ModelsDev::new(options(false, true), cache.clone(), cold_http.clone());

@@ -25,8 +25,9 @@ use std::time::Duration;
 pub const DEFAULT_SOURCE: &str = "https://models.opencode.ai";
 /// KV key for the default source. Versioned so an entry cached for another catalog query or format is never read: v1
 /// was the v1 API, v2 had no realtime models, v3 no embedding or transcription models, v4 stored raw JSON bodies, v5 had
-/// no speeds, v6 no promotions, v7 only stored subscription model IDs, v8 omitted declared effort defaults.
-pub const DEFAULT_CACHE_KEY: &str = "models-dev:v9:catalog";
+/// no speeds, v6 no promotions, v7 only stored subscription model IDs, v8 omitted declared effort defaults, v9 omitted
+/// API-specific efforts.
+pub const DEFAULT_CACHE_KEY: &str = "models-dev:v10:catalog";
 /// Cache freshness and refresh interval.
 pub const TTL: Duration = Duration::from_secs(5 * 60);
 /// Fetch timeout (covers retries).
@@ -94,15 +95,15 @@ pub fn cache_key(source: &str) -> String {
     if source == DEFAULT_SOURCE {
         return DEFAULT_CACHE_KEY.to_string();
     }
-    format!("models-dev:v9:catalog:{}", oc_util::hash::fast(source))
+    format!("models-dev:v10:catalog:{}", oc_util::hash::fast(source))
 }
 
-/// The keys earlier versions cached the catalog under: the unversioned v1 key and the v2 to v8 keys (removed at
-/// startup, each with its `:meta` row). 2.6.4 frees `v7`, the key ocd used before, and `v8`, which no ocd wrote.
+/// The keys earlier versions cached the catalog under: the unversioned v1 key and the v2 to v9 keys (removed at
+/// startup, each with its `:meta` row). 2.6.4 freed `v7` and `v8`; 2.6.7 also frees `v9`, the key ocd used before.
 pub fn legacy_cache_keys(key: &str) -> Vec<String> {
-    ["", "v2:", "v3:", "v4:", "v5:", "v6:", "v7:", "v8:"]
+    ["", "v2:", "v3:", "v4:", "v5:", "v6:", "v7:", "v8:", "v9:"]
         .iter()
-        .map(|version| key.replacen("models-dev:v9:", &format!("models-dev:{version}"), 1))
+        .map(|version| key.replacen("models-dev:v10:", &format!("models-dev:{version}"), 1))
         .collect()
 }
 

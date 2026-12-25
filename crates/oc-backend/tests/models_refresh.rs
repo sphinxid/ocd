@@ -100,7 +100,7 @@ async fn refresh_publishes_globally_and_rebuilds_catalogs() {
     assert_eq!(catalog.provider("acme").map(|p| p.name.as_str()), Some("Acme"));
     // The refreshed catalog is cached normalized and gzipped, marked with ocd's version, so the next process
     // starts from it.
-    let cached = app.db.kv_get(&format!("models-dev:v9:catalog:{}", oc_util::hash::fast(&url))).unwrap().unwrap();
+    let cached = app.db.kv_get(&format!("models-dev:v10:catalog:{}", oc_util::hash::fast(&url))).unwrap().unwrap();
     assert_eq!(cached["version"], "ocd-1.2.3");
     let snapshots = oc_ai::catalog::models_dev::gunzip_snapshots(cached["base"].as_str().unwrap()).unwrap();
     assert_eq!(snapshots.iter().map(|s| s.info.id.as_str()).collect::<Vec<_>>(), ["acme"]);
