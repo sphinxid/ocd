@@ -2,7 +2,7 @@
 
 [← Compatibility](COMPATIBILITY.md)
 
-Status: planned (2026-12-25). ocd tracks opencode 2.6.4 ([UPGRADE-2.6.4.md](UPGRADE-2.6.4.md)), released as v0.6.0 and
+Status: under way (from 2026-12-25). ocd tracks opencode 2.6.4 ([UPGRADE-2.6.4.md](UPGRADE-2.6.4.md)), released as v0.6.0 and
 v0.6.1 (main `4fa2764`). Upstream released 2.6.5 (`224ee6e`, Dec 19), 2.6.6 (`bd15a6c`, Dec 20) and 2.6.7
 (`e78283a`, Dec 22). The target is 2.6.7. As before, the trees were compared tag to tag; `packages/desktop` (except
 Rune Web), `packages/cli-rs` and `packages/ai-rs` (the opencode-native previews) are out of scope.
@@ -93,3 +93,48 @@ S2, S4, S6, S7; then S3, S5, S8, S11; then S12, S14; then S18.
 ## Checks
 
 Batch entries are added here as they merge.
+
+- **S0** (done): the foundation. This plan is committed as docs/UPGRADE-2.6.7.md and linked from COMPATIBILITY.md.
+  `UPSTREAM_COMMIT` is `e78283a` (tag `v2.6.7`) in both release workflows and in BUILDING.md. The plugin helper was
+  rebuilt from that commit with bun 1.4.4. The build is reproducible: two builds give the same bytes (SHA-256
+  `58ca6635…`), and a build at the old pin still gives the old bundle. Nothing was held back from the bundle, because
+  all of it is safe. The rebuilt bundle has 2.6.7's flag registry, so the config plugins can read through the API no
+  longer have `codemode_wait`, `idle_compaction`, `env_secrets` or `identity_status`, and they do have
+  `litellm_gateways`. Its API client and event manifest no longer have `experimental.secret.*` or
+  `env_secret.updated`, so a plugin can't reach the secret routes, as in 2.6.7. It also has `plugin.gui`'s
+  `include`/`revision` and `Plugin.GuiFile`, the ID generator that keeps its order past 4,095 IDs per millisecond, and
+  `never` for an empty enum. The helper's GUI loader is ocd's own (`loader.ts`), so serving the GUI's files is still
+  S9's job.
+  - The models.dev cache is `models-dev:v10:catalog[:<hash>]`, and the `v9` row (ocd's before) is freed at startup
+    along with the older ones. The catalog's contents and shape are unchanged (S10's).
+  - Flags: `litellm_gateways` is registered after `sqlite_fts` with 2.6.7's text. Like any ordinary flag it is off in a
+    release build and on with `all`/`all_flags`. The config accepts it, but nothing reads it yet (S12).
+    `identity_status` has graduated: its key is gone, so the config drops it like any unknown key, and a provider that
+    signs in through an OpenID Connect identity nobody is signed in to always reports `needs_auth` "Sign in with
+    <name>". `codemode_wait`, `idle_compaction`, `env_secrets` and the `subagent_join` text are unchanged until S1. The
+    registry therefore still has 29 flags, and `ui` and `optInOnly` are 2.6.4's.
+  - OpenAPI: `plugin.gui` gets the optional `include` (`files`) and `revision` query parameters and 2.6.7's
+    description. `Plugin.GuiFile` is added, `Plugin.GuiBundle` gets the optional `files` and `filesError`, and
+    `Config.InfoEncoded`'s experimental keys follow the registry. That makes 217 operations (the secret routes stay
+    until S1) and 634 schemas. `generated.rs` was regenerated. `plugin.gui` decodes the new parameters (a bad
+    `include` is 2.6.7's 400) and still answers without `files` (S9).
+  - Not here: migrations 79 and 80 (S2 and S1), the workspace version, the web archive and the parity totals (S18).
+  - Tests: the registry's order, descriptions and release defaults with `litellm_gateways`, and `identity_status`
+    gone; `v2_6_7_experimental_flag_keys` (the key kept in order, `identity_status` dropped, a non-boolean rejected);
+    the identity tests port 2.6.7's (the "flag off" test now checks that an old `identity_status` setting changes
+    nothing, and the others no longer set it); the v10 key, and the v9 row freed.
+  - Side by side against the 2.6.7 binary (debug build): the new `foundation267` group is 4 of 4 identical. It
+    covers the operation list (214 once the secret routes are masked), the event types, the `experimental` config
+    keys in order, `plugin.gui`'s parameters, description and answer schema, the flag route under four
+    `OPENCODE_FLAGS` values, the config keys, and `plugin.gui` with the new query (404 and 400). ocd's three flags
+    that 2.6.7 removes, the secret routes and `env_secret.updated` are masked in the group until S1, which drops the
+    mask. `gatewayopt264_identity_status` is identical against 2.6.7: both arms now ask for the sign-in.
+    `catalog264_fetch_and_cache` and `catalog264_malformed_row` are identical; the group now reads the `v10` row and
+    seeds a `v9` row, which both binaries free. `catalog264_bundled` still differs, because the bundled catalog is
+    2.6.4's until S10. The harness masks version 2.6.7.
+  - Left for later: S1 removes the three flags (and their masks in foundation267), the secret routes and the event;
+    S9 serves `include=files`; S10 the v10 catalog shape and contents; S12 `litellm_gateways`; S16 the TUI test that
+    still names `identity_status` in a comment; S18 the version, archive, parity totals and the catalog groups'
+    re-baseline (catalog251 still names `v9` in its docstring). `oc-ai/tests/catalog_models_dev_upstream.rs` and
+    BUILDING.md's test checkout still name `opencode-2.6.4`, because that test compares ocd's normalizer with 2.6.4's
+    (S10 moves it).
