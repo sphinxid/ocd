@@ -586,7 +586,7 @@ impl Store {
     /// an assistant still streaming.
     fn stream_part(&mut self, ev: &Event, sid: &str, kind: &str, phase: Phase) {
         let d = &ev.data;
-        let mid = ev.str("assistantMessageID").unwrap_or("").to_string();
+        let mid = ev.str("assistantMessageID").unwrap_or("");
         let reading = self.message_reads.contains_key(sid);
         let Some(m) = self.messages.get_mut(sid).and_then(|l| l.iter_mut().rev().find(|m| m.id == mid)) else { return };
         if m.kind != "assistant" {
@@ -594,27 +594,24 @@ impl Store {
         }
         m.touch();
         let text = kind == "text";
-        let parts: Vec<usize> = m
-            .content
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| matches!((c, text), (Content::Text { .. }, true) | (Content::Reasoning { .. }, false)))
-            .map(|(i, _)| i)
-            .collect();
+        let of_kind = |c: &Content| matches!((c, text), (Content::Text { .. }, true) | (Content::Reasoning { .. }, false));
+        // The parts of this kind, by ordinal (counted without collecting them: deltas arrive by the thousand).
+        let len = m.content.iter().filter(|c| of_kind(c)).count();
+        let nth = |content: &[Content], n: usize| content.iter().enumerate().filter(|(_, c)| of_kind(c)).nth(n).map(|(i, _)| i);
         let ordinal = match d.get("ordinal").and_then(Value::as_u64) {
             Some(o) => o as usize,
             // (An event without its ordinal addresses the next part, or the latest.)
-            None if phase == Phase::Started => parts.len(),
-            None => parts.len().saturating_sub(1),
+            None if phase == Phase::Started => len,
+            None => len.saturating_sub(1),
         };
         let key = format!("{mid}:{kind}:{ordinal}");
         let mut change = None;
         let mut missed = false;
         match phase {
             Phase::Started => {
-                if ordinal > parts.len() {
+                if ordinal > len {
                     missed = true;
-                } else if ordinal == parts.len() {
+                } else if ordinal == len {
                     self.streaming.insert(key.clone(), Stream::Live);
                     change = Some(PartChange::Updated);
                     m.content.push(if text {
@@ -625,14 +622,17 @@ impl Store {
                 }
             }
             Phase::Delta | Phase::Ended => {
-                let at = parts.get(ordinal).copied();
+                let at = nth(&m.content, ordinal);
                 let settled = at.is_some_and(|i| matches!(&m.content[i], Content::Reasoning { time: Some(t), .. } if t.completed.is_some()));
+                // A settled reasoning part takes no more text.
                 if settled {
-                } else if phase == Phase::Delta {
+                    return;
+                }
+                if phase == Phase::Delta {
                     let live = self.streaming.get(&key) == Some(&Stream::Live);
                     if let Some(i) = at
                         && m.time.completed.is_none()
-                        && ordinal + 1 == parts.len()
+                        && ordinal + 1 == len
                         && let Content::Text { text, .. } | Content::Reasoning { text, .. } = &mut m.content[i]
                         && (live || !text.is_empty())
                     {
@@ -647,7 +647,7 @@ impl Store {
                             // A reload can replace a stream we saw start with just its empty placeholder.
                             if reloaded
                                 && !reading
-                                && let Some(&last) = parts.last()
+                                && let Some(last) = len.checked_sub(1).and_then(|l| nth(&m.content, l))
                                 && let Content::Text { text, .. } = &mut m.content[last]
                                 && text.is_empty()
                             {
@@ -675,7 +675,7 @@ impl Store {
             }
         }
         if let Some(read) = self.message_reads.get_mut(sid) {
-            read.rows.entry(mid.clone()).or_insert(RowChange::Updated);
+            read.rows.entry(mid.to_string()).or_insert(RowChange::Updated);
             if let Some(change) = change {
                 read.parts.insert(key, change);
             }
