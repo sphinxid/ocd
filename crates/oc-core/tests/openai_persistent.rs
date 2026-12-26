@@ -266,7 +266,7 @@ async fn keeps_persistent_instructions_in_session_context_while_the_variant_or_t
     keys_become(&env, &session, &[]).await;
     env.app.sessions.switch_model(&session, gateway("astra")).unwrap();
     keys_become(&env, &session, &[KEY]).await;
-    env.app.sessions.switch_model(&session, ModelRef { provider_id: "anthropic".into(), id: "claude".into(), variant: None }).unwrap();
+    env.app.sessions.switch_model(&session, ModelRef { provider_id: "anthropic".into(), id: "opus".into(), variant: None }).unwrap();
     keys_become(&env, &session, &[]).await;
 
     // Without its own model, the session follows its agent's.
