@@ -265,9 +265,9 @@ async fn full_codemode_end_to_end() {
     assert_eq!(inputs, ["code", "timeout", "background"]);
     assert!(execute.description.contains("Don't poll, sleep, or run it again."), "{}", execute.description);
     // tool-execute.test.ts "with full_codemode, execute names Bun's file APIs instead of ruling out filesystem
-    // access" (2.5.1 wording).
+    // access" (2.6.7 wording, #74742).
     assert!(
-        execute.description.contains("`fetch` does HTTP; `Bun.file`, `Bun.write` and `Bun.Glob` replace Node's `fs`. No imports or timers (no `setTimeout` or sleep). All other external access is via `tools`."),
+        execute.description.contains("Use `fetch` for HTTP requests, and `Bun.file`, `Bun.write`, and `Bun.Glob` instead of Node's `fs`. Imports and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`."),
         "{}",
         execute.description
     );
@@ -308,6 +308,9 @@ async fn full_codemode_end_to_end() {
     let read = pinned.iter().find(|l| l.path == "read").unwrap();
     assert!(read.line.contains("An image or PDF is attached to the execute result even if the program doesn't return it."), "{}", read.line);
     assert!(!read.line.contains("Each text line is prefixed"), "{}", read.line);
+    // tool-read.test.ts: the signature has no `lineCount`, and `limit` is positive (2.6.7, #73502).
+    assert!(!read.line.contains("lineCount"), "{}", read.line);
+    assert!(read.line.contains("@integer @exclusiveMinimum 0"), "{}", read.line);
     let read_tool = selected.snapshot.codemode_tool("read").unwrap();
     assert_eq!(read_tool.codemode_definition().unwrap().description, oc_tools::tools::code_mode::READ_DESCRIPTION);
     assert!(read_tool.options().pinned && read_tool.options().idempotent);

@@ -111,7 +111,7 @@ fn definition_is_verbatim_and_gated() {
     let definition = codemode::execute_definition(&snapshot).unwrap();
     assert_eq!(definition.name, "execute");
     // 2.4.3 (#66007) adds the fourth line; 2.5.1 (#69169) rewords it to fit 2,048 characters; 2.6.4 (#70429) adds
-    // the `sessionID` line.
+    // the `sessionID` line; 2.6.7 (#74742) rewords the `fetch` line.
     assert_eq!(
         definition.description,
         [
@@ -119,7 +119,7 @@ fn definition_is_verbatim_and_gated() {
             "Send plain JavaScript exactly as written: no code fence, JSON or other wrapper.",
             "The `sessionID` global is the calling session's ID.",
             "Each call is a fresh program; nothing carries over from earlier calls.",
-            "`fetch` does HTTP. No imports, direct filesystem access or timers (no `setTimeout` or sleep). All other external access is via `tools`.",
+            "Use `fetch` for HTTP requests. Imports, direct filesystem access, and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`.",
             "Inside `execute`, call only tools listed in the Code Mode catalog instructions or returned by `search`, via `tools` with their exact paths and signatures; ignore tools shown outside that catalog, which this runtime lacks. Don't infer or normalize names; keep bracket notation like `tools.<namespace>[\"tool-name\"](input)`.",
             "Prefer an explicit `return`; if omitted, the final top-level expression becomes the result.",
             "Await every call whose completion matters; pending calls are interrupted when the script ends. Do as much as you can in one script: independent calls together with `Promise.allSettled`, dependent steps in order.",

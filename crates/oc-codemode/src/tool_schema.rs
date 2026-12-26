@@ -415,6 +415,9 @@ fn render(schema: &Json, ctx: &Ctx, depth: usize, seen: &HashSet<String>) -> Str
         && is_truthy(Some(e))
     {
         return match e {
+            // No value matches an empty enum, and an empty union would leave the signature without a type (2.6.7,
+            // #74435).
+            Json::Array(values) if values.is_empty() => "never".into(),
             Json::Array(values) => values.iter().map(render_literal).collect::<Vec<_>>().join(" | "),
             _ => String::new(),
         };

@@ -41,6 +41,10 @@ struct MockHost {
     automation: bool,
     /// The jobs started, by ID.
     started_jobs: Mutex<Vec<String>>,
+    /// The calling session's model, when sessions are supported (`session_get` answers for `ses_test`).
+    parent_model: Mutex<Option<Option<oc_schema::ModelRef>>>,
+    /// The model of every child session asked for; `session_create` then fails so the call stops there.
+    created_models: Mutex<Vec<Option<oc_schema::ModelRef>>>,
 }
 
 #[async_trait]
@@ -109,6 +113,33 @@ impl ToolHost for MockHost {
 
     async fn models_available(&self) -> Result<Vec<crate::host::ModelSummary>, String> {
         self.models_list(&[]).await
+    }
+
+    async fn session_get(&self, session_id: &str) -> Result<crate::host::SessionSummary, String> {
+        let model = self.parent_model.lock().clone().ok_or("sessions are not supported")?;
+        Ok(crate::host::SessionSummary { id: session_id.into(), parent_id: None, agent: Some("build".into()), model, directory: String::new() })
+    }
+
+    async fn agent_resolve(&self, name: &str) -> Result<Option<crate::host::AgentSummary>, String> {
+        Ok(Some(crate::host::AgentSummary {
+            id: name.into(),
+            name: name.into(),
+            mode: "subagent".into(),
+            hidden: false,
+            description: None,
+            model: None,
+        }))
+    }
+
+    async fn session_create(
+        &self,
+        _parent_id: &str,
+        _title: &str,
+        _agent: &str,
+        model: Option<oc_schema::ModelRef>,
+    ) -> Result<crate::host::SessionSummary, String> {
+        self.created_models.lock().push(model);
+        Err("stop here".into())
     }
 
     async fn models_list(&self, types: &[String]) -> Result<Vec<crate::host::ModelSummary>, String> {
@@ -377,6 +408,34 @@ async fn subagent_model_failures() {
     ));
 }
 
+// tool-subagent.test.ts "strips the inherited persistent variant for OpenAI subagents while preserving ordinary
+// variants"; since 2.6.7 (#74258) no provider's `persistent` variant is inherited.
+#[tokio::test]
+async fn subagents_do_not_inherit_a_persistent_variant() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = |provider: &str, variant: Option<&str>| oc_schema::ModelRef {
+        id: "gpt-6.3-astra".into(),
+        provider_id: provider.into(),
+        variant: variant.map(str::to_string),
+    };
+    let cases = [
+        (model("openai", Some("persistent")), model("openai", None)),
+        (model("azure", Some("persistent")), model("azure", None)),
+        (model("openrouter", Some("persistent")), model("openrouter", None)),
+        (model("openai", Some("high")), model("openai", Some("high"))),
+        (model("openai", None), model("openai", None)),
+    ];
+    for (parent, child) in cases {
+        let host = Arc::new(MockHost::default());
+        *host.parent_model.lock() = Some(Some(parent.clone()));
+        let ctx = context(dir.path(), host.clone());
+        let input = json!({"agent": "fallback", "description": "sub from parent", "prompt": "review"});
+        let error = run(&tools::subagent::SubagentTool, input, ctx).await.unwrap_err();
+        assert_eq!(error.message, "Parent session not found: ses_test");
+        assert_eq!(*host.created_models.lock(), vec![Some(child)], "{parent:?}");
+    }
+}
+
 // tool-skill.test.ts (2.3.0, #63623): the skill tool returns `{directory, content}`; the name is metadata.
 #[tokio::test]
 async fn skill_tool_returns_directory_and_content() {
@@ -474,15 +533,23 @@ async fn external_directory_request() {
     assert_eq!(ok.output, Some(json!({"type": "text", "content": "data\n", "offset": 1})));
 }
 
-// tool-read.test.ts "rejects a zero limit before reading" (2.3.1, #63808).
+// tool-read.test.ts "rejects a zero limit before reading" (2.3.1, #63808); since 2.6.7 (#73502) the schema's
+// `exclusiveMinimum` rejects it, before permissions.
 #[tokio::test]
 async fn read_rejects_a_zero_limit_before_reading() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("README.md"), "hello").unwrap();
     let host = Arc::new(MockHost::default());
     let ctx = context(dir.path(), host.clone());
+    let definition = tools::read::ReadTool.definition(&DefinitionContext::default());
+    assert_eq!(definition.input_schema["properties"]["limit"]["type"], json!("integer"));
+    assert_eq!(definition.input_schema["properties"]["limit"]["exclusiveMinimum"], json!(0));
+    assert!(definition.input_schema["properties"]["limit"].get("minimum").is_none());
     let error = run(&tools::read::ReadTool, json!({"path": "README.md", "limit": 0}), ctx.clone()).await.unwrap_err();
-    assert_eq!(error.model_message(), "Limit must be a positive integer");
+    assert_eq!(
+        error.model_message(),
+        "Invalid arguments for tool \"read\":\n- limit: Expected a value greater than 0\n\nArguments provided:\n{\n  \"path\": \"README.md\",\n  \"limit\": 0\n}\n\nUpdate the arguments and call the tool again."
+    );
     assert!(host.requests.lock().is_empty());
     // A bounded page reports itself truncated in the metadata.
     std::fs::write(dir.path().join("lines.txt"), "one\ntwo\nthree\n").unwrap();
@@ -1227,6 +1294,103 @@ async fn websearch_reports_the_provider_message_for_mcp_tool_errors() {
     let err = run(&tool, json!({"query": "effect"}), context(dir.path(), Arc::new(MockHost::default()))).await.unwrap_err();
     assert_eq!(err.message, "Web search failed: You've hit the free MCP rate limit.");
     assert_eq!(err.metadata.map(Value::Object), Some(json!({"provider": "exa"})));
+}
+
+/// A provider that fails every search with `status`.
+struct HttpFailing {
+    id: &'static str,
+    status: Arc<Mutex<u16>>,
+}
+
+#[async_trait]
+impl crate::websearch::SearchProvider for HttpFailing {
+    fn info(&self) -> crate::websearch::ProviderInfo {
+        crate::websearch::ProviderInfo { id: self.id.into(), name: self.id.into() }
+    }
+    async fn execute(&self, _query: &str) -> Result<Vec<crate::websearch::SearchResult>, crate::websearch::ProviderError> {
+        let status = *self.status.lock();
+        Err(crate::websearch::ProviderError::status(status, "POST", "https://mcp.exa.ai/mcp?exaApiKey=secret", None))
+    }
+}
+
+/// tool-websearch.test.ts "reports safe HTTP failures with the attempted provider": a 402 from the hosted provider
+/// names its billing page (2.6.0, #71400); other providers and statuses keep the generic texts.
+#[tokio::test]
+async fn websearch_reports_safe_http_failures_with_the_attempted_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let status = Arc::new(Mutex::new(0u16));
+    let websearch = Arc::new(crate::websearch::WebSearch::new(Arc::new(NullStore), reqwest::Client::new()));
+    websearch.add_provider(Arc::new(HttpFailing { id: "exa", status: status.clone() }));
+    websearch.add_provider(Arc::new(HttpFailing { id: "opencode", status: status.clone() }));
+    let tool = tools::websearch::WebSearchTool::new(websearch.clone());
+    let cases = [
+        ("exa", 402, "Web search request failed (HTTP 402)"),
+        ("opencode", 402, tools::websearch::HOSTED_PAYMENT_REQUIRED),
+        ("exa", 403, "Web search request failed (HTTP 403)"),
+        ("exa", 429, "Web search rate limited (HTTP 429)"),
+        ("exa", 401, "Web search authentication failed (HTTP 401)"),
+        ("opencode", 401, "Web search authentication failed (HTTP 401)"),
+        ("opencode", 429, "Web search rate limited (HTTP 429)"),
+    ];
+    for (provider, code, message) in cases {
+        websearch.set_config_selection(Some(crate::websearch::Selection::Provider(provider.into())));
+        *status.lock() = code;
+        let err = run(&tool, json!({"query": "effect"}), context(dir.path(), Arc::new(MockHost::default()))).await.unwrap_err();
+        let session = err.to_session_error();
+        assert_eq!((session.kind.as_str(), session.message.as_str()), ("tool.execution", message), "{provider} {code}");
+        assert!(!session.message.contains("secret"));
+        assert_eq!(err.metadata.map(Value::Object), Some(json!({"provider": provider})));
+    }
+    assert_eq!(
+        tools::websearch::HOSTED_PAYMENT_REQUIRED,
+        "OpenCode Web Search requires payment (HTTP 402). Check workspace credits in Console → Settings → Billing or choose another websearch.provider."
+    );
+}
+
+/// tool-websearch.test.ts "explains disabled provider configuration" and "explains when no web search provider is
+/// configured" (2.6.7, #70497).
+#[tokio::test]
+async fn websearch_explains_disabled_and_missing_provider_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let websearch = Arc::new(crate::websearch::WebSearch::new(Arc::new(NullStore), reqwest::Client::new()));
+    websearch.add_provider(Arc::new(HttpFailing { id: "exa", status: Arc::new(Mutex::new(500)) }));
+    websearch.set_config_selection(Some(crate::websearch::Selection::Disabled));
+    let tool = tools::websearch::WebSearchTool::new(websearch);
+    let host = Arc::new(MockHost::default());
+    let err = run(&tool, json!({"query": "effect"}), context(dir.path(), host.clone())).await.unwrap_err();
+    let session = err.to_session_error();
+    assert_eq!(
+        (session.kind.as_str(), session.message.as_str()),
+        ("tool.execution", "Web search is disabled. Set websearch.provider or choose a provider to enable it.")
+    );
+    assert!(host.forms.lock().is_empty());
+
+    // No providers at all (every built-in one removed): the consent flow has nothing to offer.
+    let websearch = Arc::new(crate::websearch::WebSearch::new(Arc::new(NullStore), reqwest::Client::new()));
+    for provider in websearch.providers().await {
+        websearch.remove_provider(&provider.id);
+    }
+    assert!(websearch.providers().await.is_empty());
+    let tool = tools::websearch::WebSearchTool::new(websearch);
+    let err = run(&tool, json!({"query": "effect"}), context(dir.path(), host.clone())).await.unwrap_err();
+    let session = err.to_session_error();
+    assert_eq!(
+        (session.kind.as_str(), session.message.as_str()),
+        (
+            "tool.execution",
+            "No web search provider is configured. Connect a provider or set a search API key (https://opencode.ai/docs/websearch)."
+        )
+    );
+    assert!(host.forms.lock().is_empty());
+
+    // Choosing "Disable web search" in the consent form explains the same way.
+    let websearch = Arc::new(crate::websearch::WebSearch::new(Arc::new(NullStore), reqwest::Client::new()));
+    websearch.add_provider(Arc::new(HttpFailing { id: "exa", status: Arc::new(Mutex::new(500)) }));
+    let tool = tools::websearch::WebSearchTool::new(websearch);
+    *host.form.lock() = Some(FormResponse::Answered(serde_json::from_value(json!({"choice": "disable"})).unwrap()));
+    let err = run(&tool, json!({"query": "effect"}), context(dir.path(), host.clone())).await.unwrap_err();
+    assert_eq!(err.model_message(), tools::websearch::DISABLED);
+    assert_eq!(host.forms.lock().len(), 1);
 }
 
 struct NullStore;

@@ -13,6 +13,44 @@ use crate::websearch::{SearchResult, Selection, WebSearch, WebSearchError};
 
 pub const NO_RESULTS: &str = "No search results found. Please try a different query.";
 
+/// `WebSearch.ProviderRequiredError`'s failure text (2.6.7, #70497).
+pub const NO_PROVIDER: &str =
+    "No web search provider is configured. Connect a provider or set a search API key (https://opencode.ai/docs/websearch).";
+
+/// `WebSearch.DisabledError`'s failure text (2.6.7, #70497).
+pub const DISABLED: &str = "Web search is disabled. Set websearch.provider or choose a provider to enable it.";
+
+/// A 402 from the hosted provider (`hostedPaymentRequired`, 2.6.0, #71400).
+pub const HOSTED_PAYMENT_REQUIRED: &str = "OpenCode Web Search requires payment (HTTP 402). Check workspace credits in Console → Settings → Billing or choose another websearch.provider.";
+
+/// Why the consent flow did not pick a provider: a `WebSearch` error (mapped like a query's) or another cause (the
+/// fallback text).
+enum ChooseError {
+    Search(WebSearchError),
+    Cause(ErrorCause),
+}
+
+/// The tool's `mapError` for a `WebSearch` error.
+fn search_failure(error: WebSearchError, fallback: String) -> ToolError {
+    let empty = || ErrorCause::Error(String::new());
+    match error {
+        WebSearchError::ProviderRequired => ToolError::with_cause(NO_PROVIDER, empty()),
+        WebSearchError::Disabled => ToolError::with_cause(DISABLED, empty()),
+        WebSearchError::Request { provider_id, error } => {
+            let message = match error.status {
+                _ if error.tool => format!("Web search failed: {}", error.message),
+                None => fallback,
+                Some(402) if provider_id == "opencode" => HOSTED_PAYMENT_REQUIRED.into(),
+                Some(429) => "Web search rate limited (HTTP 429)".into(),
+                Some(401) => "Web search authentication failed (HTTP 401)".into(),
+                Some(status) => format!("Web search request failed (HTTP {status})"),
+            };
+            ToolError::with_cause(message, empty()).with_metadata(meta(vec![("provider", json!(provider_id))]))
+        }
+        WebSearchError::ProviderNotFound(_) => ToolError::with_cause(fallback, empty()),
+    }
+}
+
 static SELECTION_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 /// Description (year computed at call time; upstream computes it at module load).
@@ -61,13 +99,15 @@ impl WebSearchTool {
     }
 
     /// Consent flow when no provider is selected. `Ok(Some(id))` = chosen provider.
-    async fn choose(&self, websearch: &WebSearch, ctx: &ToolContext) -> Result<Option<String>, ErrorCause> {
-        if matches!(websearch.default_provider().await, Ok(Some(_))) {
-            return Ok(None);
+    async fn choose(&self, websearch: &WebSearch, ctx: &ToolContext) -> Result<Option<String>, ChooseError> {
+        match websearch.default_provider().await {
+            Ok(Some(_)) => return Ok(None),
+            Ok(None) => {}
+            Err(error) => return Err(ChooseError::Search(error)),
         }
         let providers = websearch.providers().await;
         if providers.is_empty() {
-            return Err(ErrorCause::Error(String::new()));
+            return Err(ChooseError::Search(WebSearchError::ProviderRequired));
         }
         let names = providers.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ");
         let form = |title: &str, key: &str, description: &str, options: Vec<FormOption>| FormRequest {
@@ -85,7 +125,7 @@ impl WebSearchTool {
             }],
         };
         let opt = |value: &str, label: String| FormOption { value: value.into(), label, description: None };
-        let cancelled = || ErrorCause::Error("Web search cancelled".into());
+        let cancelled = || ChooseError::Cause(ErrorCause::Error("Web search cancelled".into()));
         let response = ctx
             .host
             .ask_form(form(
@@ -99,12 +139,12 @@ impl WebSearchTool {
                 ],
             ))
             .await
-            .map_err(ErrorCause::Error)?;
+            .map_err(|m| ChooseError::Cause(ErrorCause::Error(m)))?;
         let FormResponse::Answered(answer) = response else { return Err(cancelled()) };
         let choice = answer.get("choice").and_then(Value::as_str).unwrap_or("").to_string();
         if choice == "disable" {
             websearch.select(Selection::Disabled).await;
-            return Err(ErrorCause::Error(String::new()));
+            return Err(ChooseError::Search(WebSearchError::Disabled));
         }
         let provider_id = if choice == "choose" {
             let response = ctx
@@ -116,7 +156,7 @@ impl WebSearchTool {
                     providers.iter().map(|p| opt(&p.id, p.name.clone())).collect(),
                 ))
                 .await
-                .map_err(ErrorCause::Error)?;
+                .map_err(|m| ChooseError::Cause(ErrorCause::Error(m)))?;
             let FormResponse::Answered(answer) = response else { return Err(cancelled()) };
             answer.get("provider").and_then(Value::as_str).map(String::from).unwrap_or_else(|| "random".into())
         } else {
@@ -127,7 +167,7 @@ impl WebSearchTool {
             return Ok(None);
         }
         let Some(provider) = providers.iter().find(|p| p.id == provider_id) else {
-            return Err(ErrorCause::Error(String::new()));
+            return Err(ChooseError::Search(WebSearchError::ProviderRequired));
         };
         websearch.select(Selection::Provider(provider.id.clone())).await;
         Ok(Some(provider.id.clone()))
@@ -166,29 +206,19 @@ impl Tool for WebSearchTool {
             let chosen = {
                 let _guard = SELECTION_LOCK.lock().await;
                 match tokio::time::timeout(Duration::from_secs(60), self.choose(&websearch, &ctx)).await {
-                    Err(_) => Err(ErrorCause::Error("Web search cancelled".into())),
+                    Err(_) => Err(ChooseError::Cause(ErrorCause::Error("Web search cancelled".into()))),
                     Ok(r) => r,
                 }
             };
             result = match chosen {
-                Err(cause) => return Err(ToolError::with_cause(fallback, cause)),
+                Err(ChooseError::Cause(cause)) => return Err(ToolError::with_cause(fallback, cause)),
+                Err(ChooseError::Search(error)) => return Err(search_failure(error, fallback)),
                 Ok(id) => websearch.query(&input.query, id.as_deref(), Some(&ctx.session_id), &on_provider).await,
             };
         }
         let response = match result {
             Ok(response) => response,
-            Err(WebSearchError::Request { provider_id, error }) => {
-                let message = match error.status {
-                    _ if error.tool => format!("Web search failed: {}", error.message),
-                    None => fallback,
-                    Some(429) => "Web search rate limited (HTTP 429)".into(),
-                    Some(401) => "Web search authentication failed (HTTP 401)".into(),
-                    Some(status) => format!("Web search request failed (HTTP {status})"),
-                };
-                return Err(ToolError::with_cause(message, ErrorCause::Error(String::new()))
-                    .with_metadata(meta(vec![("provider", json!(provider_id))])));
-            }
-            Err(_) => return Err(ToolError::with_cause(fallback, ErrorCause::Error(String::new()))),
+            Err(error) => return Err(search_failure(error, fallback)),
         };
         Ok(ToolResult::text(to_model_content(&response.results))
             .with_output(structured(&response.results))

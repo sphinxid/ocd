@@ -242,9 +242,10 @@ impl Tool for SubagentTool {
         let child = match &existing {
             Some(existing) => existing.clone(),
             None => {
-                // A subagent is an independent conversation; don't implicitly inherit persistent reasoning (2.6.4).
+                // A subagent is an independent conversation; don't implicitly inherit persistent reasoning, whatever
+                // the provider (2.6.7, #74258).
                 let inherited = parent.model.clone().map(|m| {
-                    if m.provider_id == "openai" && m.variant.as_deref() == Some("persistent") { ModelRef { variant: None, ..m } } else { m }
+                    if m.variant.as_deref() == Some("persistent") { ModelRef { variant: None, ..m } } else { m }
                 });
                 let model = override_model.clone().or_else(|| agent.model.clone()).or(inherited);
                 host.session_create(&ctx.session_id, &input.description, &input.agent, model).await.map_err(|m| {

@@ -3,7 +3,7 @@
 with malformed ones: opencode 2.2 drops the malformed tools and keeps the rest. With `--echo` it lists typed tools
 instead and answers every call with the arguments it received (as JSON text). With `--framing` it lists `big` (an
 11 MiB result, above the old SDK read buffer) and `huge` (17 MiB without a newline), and writes a line that is not
-JSON after the handshake."""
+JSON after the handshake. With `--never` it lists `pick`, whose `choice` is an empty enum (no value matches it)."""
 import json
 import sys
 
@@ -27,6 +27,12 @@ ECHO_TOOLS = [
         "type": "object", "properties": {"count": {"type": "integer"}}}},
 ]
 
+NEVER_TOOLS = [
+    {"name": "pick", "description": "A tool whose choice no value matches.", "inputSchema": {
+        "type": "object", "properties": {"choice": {"enum": []}, "label": {"type": "string"}},
+        "required": ["choice", "label"]}},
+]
+
 FRAMING_TOOLS = [
     {"name": "big", "description": "An 11 MiB result.", "inputSchema": {"type": "object"}},
     {"name": "huge", "description": "17 MiB without a message boundary.", "inputSchema": {"type": "object"}},
@@ -43,6 +49,7 @@ for arg in sys.argv[1:]:
         import time
         time.sleep(float(arg.split("=", 1)[1]))
 FRAMING = "--framing" in sys.argv[1:]
+NEVER = "--never" in sys.argv[1:]
 # `--prompts`: offers `explain` (a required `topic`, an optional `depth`) answering with text, an embedded text resource
 # and a blob, and refusing the topic `rejected` with a JSON-RPC error.
 PROMPTS = "--prompts" in sys.argv[1:]
@@ -74,7 +81,7 @@ for line in sys.stdin:
             sys.stdout.write("not json\n")
             sys.stdout.flush()
     elif method == "tools/list":
-        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": FRAMING_TOOLS if FRAMING else ECHO_TOOLS if ECHO else TOOLS}})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": FRAMING_TOOLS if FRAMING else NEVER_TOOLS if NEVER else ECHO_TOOLS if ECHO else TOOLS}})
     elif method == "tools/call" and FRAMING:
         if msg.get("params", {}).get("name") == "huge":
             sys.stdout.write("x" * (17 * 1024 * 1024))

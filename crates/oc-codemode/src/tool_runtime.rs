@@ -544,8 +544,13 @@ impl Prepared {
                 None => name.clone(),
             };
             let closest = self.rank(&candidates, &query).first().map(|e| e.description.path.clone());
-            let message = match closest {
-                Some(c) => format!("Unknown tool '{name}'. Did you mean {}?", tool_expression(&c)),
+            // When the suggestion reads the same as the attempted name (a display-prefixed walk such as
+            // `tools.tools.shop.show`), quote the attempt as an expression so the two differ (2.6.7, #74479).
+            let message = match closest.map(|c| tool_expression(&c)) {
+                Some(suggestion) => {
+                    let attempted = if suggestion == name { tool_expression(&name) } else { name.clone() };
+                    format!("Unknown tool '{attempted}'. Did you mean {suggestion}?")
+                }
                 None => format!("Unknown tool '{name}'."),
             };
             return Err(tool_runtime_error(
