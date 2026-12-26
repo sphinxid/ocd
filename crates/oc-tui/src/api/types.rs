@@ -772,8 +772,23 @@ pub struct Event {
     pub location: Option<LocationRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
+    /// Set on events the server stored (`durable`; streaming deltas have none): their place in the aggregate's
+    /// sequence, which tells a replay from a new event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durable: Option<Durable>,
     #[serde(default)]
     pub data: Value,
+}
+
+/// An event's `durable` stamp.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Durable {
+    #[serde(rename = "aggregateID", default)]
+    pub aggregate_id: String,
+    #[serde(default)]
+    pub seq: i64,
+    #[serde(default)]
+    pub version: i64,
 }
 
 impl Event {

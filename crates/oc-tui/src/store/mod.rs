@@ -6,9 +6,12 @@ use crate::api::types::*;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+pub mod live;
 pub mod reread;
 #[cfg(test)]
 mod reread_tests;
+
+use live::{FormRead, MessageRead, Move, PartChange, RowChange, Stream};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Catalog {
@@ -26,10 +29,20 @@ pub enum Catalog {
     UsageLimits,
 }
 
-/// `streamKey`: `<assistantMessageID>:<kind>:<ordinal>`.
-fn stream_key(mid: &str, kind: &str, d: &Value) -> String {
-    let ordinal = d.get("ordinal").map(|o| o.to_string()).unwrap_or_else(|| "undefined".into());
-    format!("{mid}:{kind}:{ordinal}")
+/// What a tool event did to its call: nothing, a change a read in flight merges, or a miss (the call it follows was
+/// never seen).
+enum ToolEdit {
+    Same,
+    Changed(PartChange),
+    Missed,
+}
+
+/// The three phases of a streamed text or reasoning part.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Started,
+    Delta,
+    Ended,
 }
 
 /// Follow-up reads requested by event handling.
@@ -110,14 +123,35 @@ pub struct Store {
     anchored: HashSet<String>,
     /// Text and reasoning parts whose start this client saw (`streaming`, 2.4.5 #68097), keyed
     /// `<message>:<kind>:<ordinal>`. A part already open when its message was read missed its earlier deltas: one
-    /// that came back empty waits for its ended event's full text, one that came back with text extends it.
-    streaming: HashSet<String>,
+    /// that came back empty waits for its ended event's full text, one that came back with text extends it. A read
+    /// that replaced a part this client was following marks it reloaded (2.6.7): it waits for its full text too.
+    streaming: HashMap<String, Stream>,
+    /// `messageReads` (2.6.7, #74465): each session's transcript read in flight, with the rows and parts live events
+    /// changed meanwhile.
+    message_reads: HashMap<String, MessageRead>,
+    /// `compactionSeq`: the durable sequence of each session's last compaction settlement. A compaction keeps its
+    /// start ID when it settles, so the transcript alone cannot recognize a replay.
+    compaction_seq: HashMap<String, i64>,
+    /// `sessionReads`: session reads in flight (by token), with the moves that arrived meanwhile.
+    session_reads: HashMap<u64, HashMap<String, Move>>,
+    /// `formUpdates`: each session's form list in flight, with the form events that arrived meanwhile.
+    form_reads: HashMap<String, FormRead>,
+    /// The last token handed to a read.
+    read_token: u64,
     /// `stranded`: inputs by session that an inbox read stopped listing (delivered or cancelled while the event was
     /// missed). Their rows stay where they were admitted until a transcript read places or drops them.
     stranded: HashMap<String, HashSet<String>>,
     /// The cursor each session's older page in flight was taken from ([`Store::take_older_cursor`]). A newer read
     /// that replaces the transcript forgets it, so that page no longer adjoins.
-    paging: HashMap<String, String>,
+    paging: HashMap<String, OlderPage>,
+}
+
+/// An older page in flight (`loadMore`): the cursor it is read from, and which request it is (`owns`). A page taken
+/// again from the same cursor after an eviction is another request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OlderPage {
+    pub cursor: String,
+    token: u64,
 }
 
 /// `DELETED_SESSION_LIMIT`.
@@ -288,9 +322,10 @@ impl Store {
         }
         self.sessions.remove(id);
         self.active.remove(id);
+        self.clear_transcript(id);
+        self.form_reads.remove(id);
         self.messages.remove(id);
         self.message_cursor.remove(id);
-        self.forget_reads(id);
         self.pending.remove(id);
         self.permissions.remove(id);
         self.forms.remove(id);
@@ -447,10 +482,10 @@ impl Store {
             self.pending.get(id).map(|p| p.iter().filter(|i| self.outbox.contains(&i.id)).cloned().collect()).unwrap_or_default();
         let keep_msgs: Vec<Message> =
             self.messages.get(id).map(|p| p.iter().filter(|i| self.outbox.contains(&i.id)).cloned().collect()).unwrap_or_default();
+        self.clear_transcript(id);
         self.messages.remove(id);
         self.message_cursor.remove(id);
         self.pending.remove(id);
-        self.forget_reads(id);
         self.loaded.remove(&format!("session.message:{id}"));
         self.loaded.remove(&format!("session.pending:{id}"));
         if !keep_msgs.is_empty() {
@@ -467,15 +502,45 @@ impl Store {
         self.messages.entry(sid.to_string()).or_default()
     }
 
+    /// `message.insert`: a new row, which a read in flight keeps beside its answer.
     fn insert_message(&mut self, sid: &str, m: Message) {
-        let list = self.msgs(sid);
+        let list = self.messages.entry(sid.to_string()).or_default();
         if list.iter().any(|x| x.id == m.id) {
             return;
+        }
+        if let Some(read) = self.message_reads.get_mut(sid) {
+            read.rows.insert(m.id.clone(), RowChange::Added);
         }
         list.push(m);
     }
 
-    /// Edit an assistant message; whether it was found.
+    /// `message.changed`: a live event changed (or added) a row while a read was in flight.
+    fn changed(&mut self, sid: &str, id: &str) {
+        let Some(read) = self.message_reads.get_mut(sid) else { return };
+        if read.rows.contains_key(id) {
+            return;
+        }
+        let indexed = self.messages.get(sid).is_some_and(|l| l.iter().any(|m| m.id == id));
+        read.rows.insert(id.to_string(), if indexed { RowChange::Updated } else { RowChange::Added });
+    }
+
+    /// A live event changed a part while a read was in flight.
+    fn part_changed(&mut self, sid: &str, key: String, change: PartChange) {
+        if let Some(read) = self.message_reads.get_mut(sid) {
+            read.parts.insert(key, change);
+        }
+    }
+
+    /// `message.missed`: a durable event named something the transcript does not have (a reconnect may have missed
+    /// the assistant, a part start or the call preceding a result). The transcript is read once more after the read
+    /// in flight; with none in flight, the rows stay unloaded.
+    fn missed(&mut self, sid: &str) {
+        if let Some(read) = self.message_reads.get_mut(sid) {
+            read.miss();
+        }
+    }
+
+    /// Edit an assistant message; whether it was found. Missing rows stay unloaded.
     fn edit_assistant(&mut self, sid: &str, mid: &str, f: impl FnOnce(&mut Message)) -> bool {
         if let Some(list) = self.messages.get_mut(sid)
             && let Some(m) = list.iter_mut().rev().find(|m| m.id == mid)
@@ -483,46 +548,157 @@ impl Store {
         {
             f(m);
             m.touch();
+            if let Some(read) = self.message_reads.get_mut(sid) {
+                read.rows.entry(mid.to_string()).or_insert(RowChange::Updated);
+            }
             return true;
         }
         false
     }
 
-    fn edit_tool(&mut self, sid: &str, mid: &str, tid: &str, f: impl FnOnce(&mut ToolPart)) {
-        self.edit_assistant(sid, mid, |m| {
-            if let Some(Content::Tool(t)) =
-                m.content.iter_mut().rev().find(|c| matches!(c, Content::Tool(t) if t.id == tid))
-            {
-                f(t);
-            }
-        });
-    }
-
-    fn edit_text(&mut self, sid: &str, mid: &str, f: impl FnOnce(&mut String)) {
-        self.edit_assistant(sid, mid, |m| {
-            if let Some(Content::Text { text, .. }) = m.content.iter_mut().rev().find(|c| matches!(c, Content::Text { .. })) {
-                f(text);
-            }
-        });
-    }
-
-    fn edit_reasoning(&mut self, sid: &str, mid: &str, f: impl FnOnce(&mut String, &mut Option<Value>, &mut Option<PartTime>)) {
-        self.edit_assistant(sid, mid, |m| {
-            if let Some(Content::Reasoning { text, native, time }) = m.content.iter_mut().rev().find(|c| {
-                matches!(c, Content::Reasoning { time, .. } if time.as_ref().and_then(|t| t.completed).is_none())
+    /// `message.editTool`: edit a tool call of an assistant. A durable event naming a call the assistant does not
+    /// have revalidates the transcript.
+    fn edit_tool(&mut self, ev: &Event, sid: &str, f: impl FnOnce(&mut ToolPart) -> ToolEdit) {
+        let mid = ev.str("assistantMessageID").unwrap_or("").to_string();
+        let tid = ev.str("id").unwrap_or("").to_string();
+        let mut outcome = None;
+        self.edit_assistant(sid, &mid, |m| {
+            outcome = Some(match m.content.iter_mut().rev().find_map(|c| match c {
+                Content::Tool(t) if t.id == tid => Some(t),
+                _ => None,
             }) {
-                f(text, native, time);
-            }
+                Some(t) => f(t),
+                None if ev.durable.is_some() => ToolEdit::Missed,
+                None => ToolEdit::Same,
+            });
         });
+        match outcome {
+            Some(ToolEdit::Changed(change)) => self.part_changed(sid, format!("{mid}:tool:{tid}"), change),
+            Some(ToolEdit::Missed) => self.missed(sid),
+            _ => {}
+        }
+    }
+
+    /// A streamed text or reasoning event. Parts are addressed by their ordinal within their kind: a replayed start is
+    /// ignored, a start past the next ordinal revalidates the transcript, and deltas only reach the last open part of
+    /// an assistant still streaming.
+    fn stream_part(&mut self, ev: &Event, sid: &str, kind: &str, phase: Phase) {
+        let d = &ev.data;
+        let mid = ev.str("assistantMessageID").unwrap_or("").to_string();
+        let reading = self.message_reads.contains_key(sid);
+        let Some(m) = self.messages.get_mut(sid).and_then(|l| l.iter_mut().rev().find(|m| m.id == mid)) else { return };
+        if m.kind != "assistant" {
+            return;
+        }
+        m.touch();
+        let text = kind == "text";
+        let parts: Vec<usize> = m
+            .content
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| matches!((c, text), (Content::Text { .. }, true) | (Content::Reasoning { .. }, false)))
+            .map(|(i, _)| i)
+            .collect();
+        let ordinal = match d.get("ordinal").and_then(Value::as_u64) {
+            Some(o) => o as usize,
+            // (An event without its ordinal addresses the next part, or the latest.)
+            None if phase == Phase::Started => parts.len(),
+            None => parts.len().saturating_sub(1),
+        };
+        let key = format!("{mid}:{kind}:{ordinal}");
+        let mut change = None;
+        let mut missed = false;
+        match phase {
+            Phase::Started => {
+                if ordinal > parts.len() {
+                    missed = true;
+                } else if ordinal == parts.len() {
+                    self.streaming.insert(key.clone(), Stream::Live);
+                    change = Some(PartChange::Updated);
+                    m.content.push(if text {
+                        Content::Text { text: String::new(), native: None }
+                    } else {
+                        Content::Reasoning { text: String::new(), native: d.get("native").cloned(), time: Some(PartTime { created: ev.created, completed: None }) }
+                    });
+                }
+            }
+            Phase::Delta | Phase::Ended => {
+                let at = parts.get(ordinal).copied();
+                let settled = at.is_some_and(|i| matches!(&m.content[i], Content::Reasoning { time: Some(t), .. } if t.completed.is_some()));
+                if settled {
+                } else if phase == Phase::Delta {
+                    let live = self.streaming.get(&key) == Some(&Stream::Live);
+                    if let Some(i) = at
+                        && m.time.completed.is_none()
+                        && ordinal + 1 == parts.len()
+                        && let Content::Text { text, .. } | Content::Reasoning { text, .. } = &mut m.content[i]
+                        && (live || !text.is_empty())
+                    {
+                        text.push_str(d.get("delta").and_then(Value::as_str).unwrap_or(""));
+                        change = Some(PartChange::Updated);
+                    }
+                } else {
+                    let full = d.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                    let reloaded = self.streaming.remove(&key) == Some(Stream::Reloaded);
+                    match at {
+                        None => {
+                            // A reload can replace a stream we saw start with just its empty placeholder.
+                            if reloaded
+                                && !reading
+                                && let Some(&last) = parts.last()
+                                && let Content::Text { text, .. } = &mut m.content[last]
+                                && text.is_empty()
+                            {
+                                *text = full;
+                            }
+                            missed = true;
+                        }
+                        Some(i) => {
+                            change = Some(PartChange::Ended);
+                            match &mut m.content[i] {
+                                Content::Text { text, .. } => *text = full,
+                                Content::Reasoning { text, native, time } => {
+                                    *text = full;
+                                    let created = time.as_ref().map(|t| t.created).unwrap_or(ev.created);
+                                    *time = Some(PartTime { created, completed: Some(ev.created) });
+                                    if let Some(n) = d.get("native") {
+                                        *native = Some(n.clone());
+                                    }
+                                }
+                                Content::Tool(_) => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(read) = self.message_reads.get_mut(sid) {
+            read.rows.entry(mid.clone()).or_insert(RowChange::Updated);
+            if let Some(change) = change {
+                read.parts.insert(key, change);
+            }
+        }
+        if missed {
+            self.missed(sid);
+        }
     }
 
     fn active_assistant(list: &mut [Message]) -> Option<&mut Message> {
         list.iter_mut().rev().find(|m| m.kind == "assistant" && m.time.completed.is_none())
     }
 
-    /// `latestAssistant`: the last assistant message, completed or not.
-    fn latest_assistant(list: &mut [Message]) -> Option<&mut Message> {
-        list.iter_mut().rev().find(|m| m.kind == "assistant")
+    /// `message.clearRetry`: a failed stream can project retry state onto an assistant that already completed
+    /// (2.4.5, #68113), so the last assistant, completed or not, loses it.
+    fn clear_retry(&mut self, sid: &str) {
+        let Some(m) = self.messages.get_mut(sid).and_then(|l| l.iter_mut().rev().find(|m| m.kind == "assistant")) else { return };
+        if m.retry.take().is_none() {
+            return;
+        }
+        m.touch();
+        let id = m.id.clone();
+        if let Some(read) = self.message_reads.get_mut(sid) {
+            read.rows.entry(id).or_insert(RowChange::Updated);
+        }
     }
 
     fn remove_pending(&mut self, sid: &str, inbox: &str) {
@@ -605,6 +781,12 @@ impl Store {
     /// The loaded messages that are where the server has them, oldest first (`history` in `message.sync`). An input's
     /// row sits where it was admitted until its delivery moves it, so it is not history.
     pub fn history(&self, sid: &str) -> Vec<&Message> {
+        self.history_within(sid, None)
+    }
+
+    /// [`Store::history`], without the rows live events added while a read was in flight: only new rows sit outside
+    /// the history window.
+    fn history_within(&self, sid: &str, live: Option<&MessageRead>) -> Vec<&Message> {
         if !self.anchored.contains(sid) {
             return Vec::new();
         }
@@ -612,7 +794,12 @@ impl Store {
         let stranded = self.stranded.get(sid);
         self.messages(sid)
             .iter()
-            .filter(|m| !self.outbox.contains(&m.id) && !inputs.contains(&m.id) && !stranded.is_some_and(|s| s.contains(&m.id)))
+            .filter(|m| {
+                live.is_none_or(|l| l.rows.get(&m.id) != Some(&RowChange::Added))
+                    && !self.outbox.contains(&m.id)
+                    && !inputs.contains(&m.id)
+                    && !stranded.is_some_and(|s| s.contains(&m.id))
+            })
             .collect()
     }
 
@@ -622,40 +809,145 @@ impl Store {
         self.history(sid).into_iter().map(|m| (m.id.clone(), reread::unsettled(m))).collect()
     }
 
+    /// Start a session's transcript read (`message.sync` after an invalidation). `None` while one is in flight: that
+    /// read is followed by another once it settles, so the newest state is read either way. Otherwise the token the
+    /// answer is handed back with ([`Store::message_read_end`]); live events that arrive meanwhile are merged into it.
+    pub fn message_read_begin(&mut self, sid: &str) -> Option<u64> {
+        if let Some(read) = self.message_reads.get_mut(sid) {
+            read.again = true;
+            return None;
+        }
+        self.read_token += 1;
+        let token = self.read_token;
+        self.message_reads.insert(sid.to_string(), MessageRead { token, ..Default::default() });
+        Some(token)
+    }
+
+    /// Whether a transcript read of the session is in flight.
+    pub fn message_reading(&self, sid: &str) -> bool {
+        self.message_reads.contains_key(sid)
+    }
+
+    /// The answer to a transcript read ([`Store::message_read_begin`]; `None` when it failed). Only the newest read
+    /// publishes: one that an eviction or a deletion retired is dropped. `true`: the transcript is to be read again
+    /// (it was invalidated meanwhile, or a live event named something the read did not have).
+    pub fn message_read_end(&mut self, sid: &str, token: u64, read: Option<reread::Read>) -> bool {
+        if self.message_reads.get(sid).is_none_or(|r| r.token != token) {
+            return false;
+        }
+        let mut live = self.message_reads.remove(sid).unwrap_or_default();
+        if let Some(read) = read {
+            self.publish(sid, read.fetched, read.refreshed, read.next, &mut live);
+        }
+        live.again
+    }
+
     /// A newest-first page read from the start of the transcript, with no kept messages to refresh.
     pub fn apply_messages(&mut self, sid: &str, fetched: Vec<Message>, next: Option<String>) {
         self.apply_read(sid, fetched, Vec::new(), next);
+    }
+
+    /// [`Store::publish`] of a read no live event raced.
+    pub fn apply_read(&mut self, sid: &str, fetched: Vec<Message>, refreshed: Vec<Message>, next: Option<String>) {
+        self.publish(sid, fetched, refreshed, next, &mut MessageRead::default());
     }
 
     /// `message.sync`'s publish: `fetched` newest first (the newest page and any older pages that bridged it to the
     /// loaded history), `refreshed` the kept messages read again, `next` the cursor past the oldest page. The loaded
     /// history stays when the fetched messages start inside it: the messages before that point cannot have been
     /// removed, since a revert removes from its boundary to the end. Kept pages keep the cursor to the page before
-    /// them.
-    pub fn apply_read(&mut self, sid: &str, mut fetched: Vec<Message>, refreshed: Vec<Message>, next: Option<String>) {
+    /// them. Rows and parts that live events changed while the read was in flight (`live`) win where they know more.
+    fn publish(&mut self, sid: &str, mut fetched: Vec<Message>, refreshed: Vec<Message>, next: Option<String>, live: &mut MessageRead) {
         fetched.reverse();
+        // A late join can see the settlement before the running compaction is loaded. Keep the start's identity and
+        // position, just as an in-place settlement would.
+        if let Some(fallback) = live.fallback.clone() {
+            let settled = self.messages(sid).iter().find(|m| m.id == fallback && m.kind == "compaction").cloned();
+            let row = fetched.iter().rposition(|m| m.kind == "compaction");
+            if let (Some(at), Some(settled)) = (row, settled) {
+                let row = &fetched[at];
+                let running = |m: &Message| m.status.as_deref() == Some("running");
+                if running(row) && !running(&settled) {
+                    let mut merged = settled.clone();
+                    merged.id = row.id.clone();
+                    merged.time = row.time.clone();
+                    merged.metadata = row.metadata.clone().or(settled.metadata.clone());
+                    merged.touch();
+                    fetched[at] = merged;
+                    live.rows.remove(&settled.id);
+                } else if row.id != settled.id
+                    && row.reason == settled.reason
+                    && row.status == settled.status
+                    && match row.status.as_deref() {
+                        Some("completed") => row.summary == settled.summary,
+                        Some("failed") => row.error.as_ref().map(|e| &e.kind) == settled.error.as_ref().map(|e| &e.kind),
+                        _ => false,
+                    }
+                {
+                    // A previous compaction can have the same outcome. Let a fresh page resolve the identity.
+                    live.rows.remove(&settled.id);
+                    live.miss();
+                }
+            }
+        }
         let ids: HashSet<String> = fetched.iter().map(|m| m.id.clone()).collect();
         let admitted: HashSet<String> = self
             .pending
             .get(sid)
             .map(|p| p.iter().filter(|i| i.kind == "user" || i.kind == "synthetic").map(|i| i.id.clone()).collect())
             .unwrap_or_default();
+        // Same protection as the pending sync: a re-fetch racing an admission must not wipe its local transcript row,
+        // and rows live events added during the read are newer than it.
         let local: Vec<Message> = self
             .messages(sid)
             .iter()
-            .filter(|m| !ids.contains(&m.id) && (self.outbox.contains(&m.id) || admitted.contains(&m.id)))
+            .filter(|m| {
+                !ids.contains(&m.id)
+                    && (self.outbox.contains(&m.id) || admitted.contains(&m.id) || live.rows.get(&m.id) == Some(&RowChange::Added))
+            })
             .cloned()
             .collect();
+        // The loaded pages before the read, when it starts inside them.
         let kept: Option<Vec<Message>> = {
-            let history = self.history(sid);
-            reread::before(&history, fetched.first().map(|m| m.id.as_str())).map(|kept| {
-                // (A server lists each message once; a kept row the read also lists is not doubled.)
-                kept.iter()
-                    .filter(|m| !ids.contains(&m.id))
-                    .map(|m| refreshed.iter().find(|r| r.id == m.id).cloned().unwrap_or_else(|| (*m).clone()))
-                    .collect()
-            })
+            let history = self.history_within(sid, Some(&*live));
+            // (A server lists each message once; a kept row the read also lists is not doubled.)
+            reread::before(&history, fetched.first().map(|m| m.id.as_str()))
+                .map(|kept| kept.iter().filter(|m| !ids.contains(&m.id)).map(|m| (*m).clone()).collect())
         };
+        let current = self.messages(sid);
+        // The newest of a row the read has and live events changed meanwhile.
+        let mut latest = |item: Message| -> Message {
+            if !live.rows.contains_key(&item.id) {
+                return item;
+            }
+            let Some(now) = current.iter().rev().find(|m| m.id == item.id) else { return item };
+            if item.kind == "assistant" && now.kind == "assistant" {
+                // A missed retry start means the live events may belong to a newer attempt. Revalidate once instead of
+                // merging content across attempts.
+                if item.time.created > now.time.created {
+                    live.miss();
+                    // Keep an answer that already settled on screen until the fresh read arrives.
+                    return if item.time.completed.is_none() && now.time.completed.is_some() { now.clone() } else { item };
+                }
+                if item.time.created < now.time.created {
+                    return now.clone();
+                }
+                return live::merge_assistant(&item, now, &live.parts);
+            }
+            if item.kind == "compaction" && item.status.as_deref() == Some("running") && now.kind == "compaction" {
+                return now.clone();
+            }
+            item
+        };
+        let kept: Option<Vec<Message>> = kept.map(|kept| {
+            kept.into_iter()
+                .map(|m| match refreshed.iter().find(|r| r.id == m.id) {
+                    Some(read) => latest(read.clone()),
+                    None => m,
+                })
+                .collect()
+        });
+        let fetched: Vec<Message> = fetched.into_iter().map(&mut latest).collect();
         // 2.2.7 (#61679): the transcript only holds delivered input, so a pending row it contains missed its
         // `inbox.delivered` event (and maybe its enqueued echo) while the event stream was down.
         for id in admitted.iter().filter(|id| ids.contains(*id)) {
@@ -668,9 +960,30 @@ impl Store {
         let mut messages = kept.unwrap_or_default();
         messages.extend(fetched);
         messages.extend(local);
-        // A reload can replace a part whose stream this client was following with the server's read (2.4.5).
-        let read: HashSet<&str> = messages.iter().map(|m| m.id.as_str()).collect();
-        self.streaming.retain(|key| !read.contains(key.split(':').next().unwrap_or("")));
+        // A reload replaces the parts this client was following. Streams of an open assistant that live events
+        // updated during the read keep their prefixes; the rest wait for their full values (2.4.5, 2.6.7).
+        if !self.streaming.is_empty() {
+            let before: HashSet<&str> = self.messages.get(sid).map(|l| l.iter().map(|m| m.id.as_str()).collect()).unwrap_or_default();
+            let after: HashMap<&str, &Message> = messages.iter().map(|m| (m.id.as_str(), m)).collect();
+            let mut drop = Vec::new();
+            for (key, state) in self.streaming.iter_mut() {
+                let id = key.split(':').next().unwrap_or("");
+                if !before.contains(id) {
+                    continue;
+                }
+                match after.get(id) {
+                    Some(m) if m.kind == "assistant" && m.time.completed.is_none() => {
+                        if !live.parts.contains_key(key) {
+                            *state = Stream::Reloaded;
+                        }
+                    }
+                    _ => drop.push(key.clone()),
+                }
+            }
+            for key in drop {
+                self.streaming.remove(&key);
+            }
+        }
         self.messages.insert(sid.to_string(), messages);
         if !keep_cursor {
             self.message_cursor.insert(sid.to_string(), next);
@@ -687,24 +1000,26 @@ impl Store {
         self.message_cursor.get(sid).is_some_and(|c| c.is_some()) || self.paging.contains_key(sid)
     }
 
-    pub fn take_older_cursor(&mut self, sid: &str) -> Option<String> {
+    pub fn take_older_cursor(&mut self, sid: &str) -> Option<OlderPage> {
         let cursor = self.message_cursor.get_mut(sid)?.take()?;
-        self.paging.insert(sid.to_string(), cursor.clone());
-        Some(cursor)
+        self.read_token += 1;
+        let page = OlderPage { cursor, token: self.read_token };
+        self.paging.insert(sid.to_string(), page.clone());
+        Some(page)
     }
 
     /// A page read from `from` failed: its cursor is read again next time, unless a newer read replaced the transcript.
-    pub fn restore_older_cursor(&mut self, sid: &str, from: &str) {
-        if self.paging.get(sid).map(String::as_str) == Some(from) {
+    pub fn restore_older_cursor(&mut self, sid: &str, from: &OlderPage) {
+        if self.paging.get(sid) == Some(from) {
             self.paging.remove(sid);
-            self.message_cursor.insert(sid.to_string(), Some(from.to_string()));
+            self.message_cursor.insert(sid.to_string(), Some(from.cursor.clone()));
         }
     }
 
-    /// `loadMore`'s publish of the page read from `from` (a cursor [`Store::take_older_cursor`] gave). A page whose
-    /// transcript a newer read replaced no longer adjoins it and is dropped.
-    pub fn prepend_page(&mut self, sid: &str, from: &str, older: Vec<Message>, next: Option<String>) {
-        if self.paging.get(sid).map(String::as_str) != Some(from) {
+    /// `loadMore`'s publish of the page read from `from` (a page [`Store::take_older_cursor`] gave). A page whose
+    /// transcript a newer read replaced or evicted no longer adjoins it and is dropped.
+    pub fn prepend_page(&mut self, sid: &str, from: &OlderPage, older: Vec<Message>, next: Option<String>) {
+        if self.paging.get(sid) != Some(from) {
             return;
         }
         self.paging.remove(sid);
@@ -722,8 +1037,18 @@ impl Store {
         self.message_cursor.insert(sid.to_string(), next);
     }
 
-    /// A session's transcript reads are forgotten (eviction, deletion); an older page in flight no longer adjoins.
-    fn forget_reads(&mut self, sid: &str) {
+    /// `clearTranscript`: a session's transcript reads are forgotten (eviction, deletion). The read in flight and the
+    /// one queued after it no longer publish, an older page in flight no longer adjoins, and the streams of its
+    /// messages are dropped.
+    fn clear_transcript(&mut self, sid: &str) {
+        self.message_reads.remove(sid);
+        self.compaction_seq.remove(sid);
+        if let Some(list) = self.messages.get(sid)
+            && !self.streaming.is_empty()
+        {
+            let ids: HashSet<&str> = list.iter().map(|m| m.id.as_str()).collect();
+            self.streaming.retain(|key, _| !ids.contains(key.split(':').next().unwrap_or("")));
+        }
         self.anchored.remove(sid);
         self.stranded.remove(sid);
         self.paging.remove(sid);
@@ -770,6 +1095,25 @@ impl Store {
         let sid = ev.session_id().unwrap_or("").to_string();
         let d = &ev.data;
         let s = |k: &str| d.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        // A durable event about an assistant the transcript does not have revalidates it once a read is in flight
+        // (2.6.7, #74465). A step start creates its assistant.
+        if ev.durable.is_some()
+            && ev.kind != "session.step.started"
+            && self.message_reads.contains_key(&sid)
+            && let Some(mid) = d.get("assistantMessageID").and_then(Value::as_str)
+            && !self.messages(&sid).iter().any(|m| m.id == mid)
+        {
+            self.missed(&sid);
+        }
+        // A replayed compaction settlement is dropped by its durable sequence.
+        if matches!(ev.kind.as_str(), "session.compaction.ended" | "session.compaction.failed")
+            && let Some(durable) = &ev.durable
+        {
+            if self.compaction_seq.get(&sid).is_some_and(|seq| *seq >= durable.seq) {
+                return fx;
+            }
+            self.compaction_seq.insert(sid.clone(), durable.seq);
+        }
         match ev.kind.as_str() {
             "server.connected" => {
                 fx.push(Effect::ActiveSync);
@@ -863,17 +1207,25 @@ impl Store {
             }
             "session.permissions" => {}
             "session.moved" => {
-                if let Some(current) = self.sessions.get(&sid).cloned() {
-                    let location: LocationRef = d.get("location").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default();
+                let location: LocationRef = d.get("location").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default();
+                let mv = Move {
+                    location: location.clone(),
+                    project_id: d.get("projectID").and_then(|p| p.as_str()).unwrap_or("").to_string(),
+                    subpath: d.get("subpath").and_then(|p| p.as_str()).map(|s| s.to_string()),
+                };
+                // A move may race any number of session reads: it wins over their answers.
+                for moves in self.session_reads.values_mut() {
+                    moves.insert(sid.clone(), mv.clone());
+                }
+                if let Some(info) = self.sessions.get_mut(&sid) {
                     let previous = json!({
-                        "location": current.location,
-                        "projectID": current.project_id,
-                        "subpath": current.subpath,
+                        "location": info.location,
+                        "projectID": info.project_id,
+                        "subpath": info.subpath,
                     });
-                    let info = self.sessions.get_mut(&sid).unwrap();
-                    info.location = location.clone();
-                    info.project_id = d.get("projectID").and_then(|p| p.as_str()).unwrap_or("").to_string();
-                    info.subpath = d.get("subpath").and_then(|p| p.as_str()).map(|s| s.to_string());
+                    info.location = mv.location;
+                    info.project_id = mv.project_id;
+                    info.subpath = mv.subpath;
                     let m = Message {
                         id: ev.message_id(),
                         kind: "location-switched".into(),
@@ -893,6 +1245,10 @@ impl Store {
                     let mut m = list.remove(pos);
                     m.time.created = ev.created;
                     m.touch();
+                    // Delivered now, so newer than a read in flight.
+                    if let Some(read) = self.message_reads.get_mut(&sid) {
+                        read.rows.insert(m.id.clone(), RowChange::Added);
+                    }
                     list.push(m);
                 }
             }
@@ -1013,6 +1369,12 @@ impl Store {
                 let agent = s("agent");
                 let model: Option<ModelRef> = d.get("model").and_then(|m| serde_json::from_value(m.clone()).ok());
                 let started = d.get("started").and_then(|v| v.as_i64()).unwrap_or(ev.created);
+                // A replayed or older start cannot reopen a settled step or rewind a retry in progress (2.6.7).
+                let existing = self.messages(&sid).iter().find(|m| m.id == mid && m.kind == "assistant");
+                if existing.is_some_and(|m| m.time.completed.is_some() || started <= m.time.created) {
+                    return fx;
+                }
+                self.changed(&sid, &mid);
                 let list = self.msgs(&sid);
                 if let Some(existing) = list.iter_mut().find(|m| m.id == mid && m.kind == "assistant") {
                     existing.agent = Some(agent);
@@ -1020,6 +1382,7 @@ impl Store {
                     existing.retry = None;
                     existing.error = None;
                     existing.finish = None;
+                    existing.native = None;
                     existing.time.created = started;
                     existing.time.first_token = None;
                     existing.time.streamed = None;
@@ -1030,13 +1393,11 @@ impl Store {
                 if let Some(cur) = Self::active_assistant(list) {
                     cur.time.completed = Some(ev.created);
                     cur.touch();
+                    let id = cur.id.clone();
+                    self.changed(&sid, &id);
                 }
-                // A failed stream can leave retry state on an assistant that already completed (2.4.5, #68113).
-                if let Some(latest) = Self::latest_assistant(list)
-                    && latest.retry.take().is_some()
-                {
-                    latest.touch();
-                }
+                self.clear_retry(&sid);
+                let list = self.msgs(&sid);
                 if !list.iter().any(|m| m.id == mid) {
                     list.push(Message {
                         id: mid,
@@ -1087,32 +1448,23 @@ impl Store {
                     }
                 });
             }
-            "session.text.started" => {
-                let mid = s("assistantMessageID");
-                let key = stream_key(&mid, "text", d);
-                if self.edit_assistant(&sid, &mid, |m| m.content.push(Content::Text { text: String::new(), native: None })) {
-                    self.streaming.insert(key);
-                }
-            }
-            "session.text.delta" => {
-                let delta = s("delta");
-                let mid = s("assistantMessageID");
-                let followed = self.streaming.contains(&stream_key(&mid, "text", d));
-                self.edit_text(&sid, &mid, |t| {
-                    if followed || !t.is_empty() {
-                        t.push_str(&delta)
-                    }
-                });
-            }
-            "session.text.ended" => {
-                let text = s("text");
-                let mid = s("assistantMessageID");
-                self.streaming.remove(&stream_key(&mid, "text", d));
-                self.edit_text(&sid, &mid, |t| *t = text);
-            }
+            "session.text.started" => self.stream_part(ev, &sid, "text", Phase::Started),
+            "session.text.delta" => self.stream_part(ev, &sid, "text", Phase::Delta),
+            "session.text.ended" => self.stream_part(ev, &sid, "text", Phase::Ended),
+            "session.reasoning.started" => self.stream_part(ev, &sid, "reasoning", Phase::Started),
+            "session.reasoning.delta" => self.stream_part(ev, &sid, "reasoning", Phase::Delta),
+            "session.reasoning.ended" => self.stream_part(ev, &sid, "reasoning", Phase::Ended),
             "session.tool.input.started" => {
                 let (id, name, c) = (s("id"), s("name"), ev.created);
-                self.edit_assistant(&sid, &s("assistantMessageID"), |m| {
+                let mid = s("assistantMessageID");
+                let key = format!("{mid}:tool:{id}");
+                let mut added = false;
+                self.edit_assistant(&sid, &mid, |m| {
+                    // A replayed start keeps the call it already streams.
+                    if m.content.iter().any(|c| matches!(c, Content::Tool(t) if t.id == id)) {
+                        return;
+                    }
+                    added = true;
                     m.content.push(Content::Tool(ToolPart {
                         id,
                         name,
@@ -1121,50 +1473,68 @@ impl Store {
                         time: ToolTime { created: c, ..Default::default() },
                     }))
                 });
+                if added {
+                    self.part_changed(&sid, key, PartChange::Updated);
+                }
             }
             "session.tool.input.delta" => {
                 let delta = s("delta");
-                self.edit_tool(&sid, &s("assistantMessageID"), &s("id"), |t| {
-                    if t.state.status == "streaming" {
-                        match &mut t.state.input {
-                            Value::String(cur) => cur.push_str(&delta),
-                            other => *other = Value::String(delta),
-                        }
+                self.edit_tool(ev, &sid, |t| {
+                    if t.state.status != "streaming" {
+                        return ToolEdit::Same;
                     }
+                    match &mut t.state.input {
+                        Value::String(cur) => cur.push_str(&delta),
+                        other => *other = Value::String(delta),
+                    }
+                    ToolEdit::Changed(PartChange::Updated)
                 });
             }
             "session.tool.input.ended" => {
                 let text = s("text");
-                self.edit_tool(&sid, &s("assistantMessageID"), &s("id"), |t| {
-                    if t.state.status == "streaming" {
-                        t.state.input = Value::String(text);
+                self.edit_tool(ev, &sid, |t| {
+                    if t.state.status != "streaming" {
+                        return ToolEdit::Same;
                     }
+                    t.state.input = Value::String(text);
+                    ToolEdit::Changed(PartChange::Ended)
                 });
             }
             "session.tool.called" => {
                 let c = ev.created;
                 let input = d.get("input").cloned().unwrap_or(json!({}));
                 let executed = d.get("executed").and_then(|v| v.as_bool());
-                self.edit_tool(&sid, &s("assistantMessageID"), &s("id"), move |t| {
+                // Only a streaming call starts running: a replayed call cannot undo its result.
+                self.edit_tool(ev, &sid, move |t| {
+                    if t.state.status != "streaming" {
+                        return ToolEdit::Same;
+                    }
                     t.time.ran = Some(c);
                     t.executed = executed;
                     t.state = ToolState { status: "running".into(), input, metadata: Some(json!({})), ..Default::default() };
+                    ToolEdit::Changed(PartChange::Updated)
                 });
             }
             "session.tool.progress" => {
                 let meta = d.get("metadata").cloned();
-                self.edit_tool(&sid, &s("assistantMessageID"), &s("id"), move |t| {
-                    if t.state.status == "running" {
-                        t.state.metadata = meta;
+                self.edit_tool(ev, &sid, move |t| {
+                    if t.state.status != "running" {
+                        return ToolEdit::Same;
                     }
+                    t.state.metadata = meta;
+                    ToolEdit::Changed(PartChange::Progress)
                 });
             }
             "session.tool.success" => {
                 let c = ev.created;
                 let d2 = d.clone();
-                self.edit_tool(&sid, &s("assistantMessageID"), &s("id"), move |t| {
+                self.edit_tool(ev, &sid, move |t| {
+                    // A result for a call still streaming here missed the call in between.
+                    if t.state.status == "streaming" {
+                        return ToolEdit::Missed;
+                    }
                     if t.state.status != "running" {
-                        return;
+                        return ToolEdit::Same;
                     }
                     t.state = ToolState {
                         status: "completed".into(),
@@ -1176,14 +1546,15 @@ impl Store {
                     let executed = d2.get("executed").and_then(|v| v.as_bool()).unwrap_or(false);
                     t.executed = Some(executed || t.executed == Some(true));
                     t.time.completed = Some(c);
+                    ToolEdit::Changed(PartChange::Ended)
                 });
             }
             "session.tool.failed" => {
                 let c = ev.created;
                 let d2 = d.clone();
-                self.edit_tool(&sid, &s("assistantMessageID"), &s("id"), move |t| {
+                self.edit_tool(ev, &sid, move |t| {
                     if t.state.status != "streaming" && t.state.status != "running" {
-                        return;
+                        return ToolEdit::Same;
                     }
                     let input = if t.state.input.is_string() { json!({}) } else { t.state.input.clone() };
                     t.state = ToolState {
@@ -1196,46 +1567,7 @@ impl Store {
                     let executed = d2.get("executed").and_then(|v| v.as_bool()).unwrap_or(false);
                     t.executed = Some(executed || t.executed == Some(true));
                     t.time.completed = Some(c);
-                });
-            }
-            "session.reasoning.started" => {
-                let c = ev.created;
-                let native = d.get("native").cloned();
-                let mid = s("assistantMessageID");
-                let key = stream_key(&mid, "reasoning", d);
-                let edited = self.edit_assistant(&sid, &mid, move |m| {
-                    m.content.push(Content::Reasoning {
-                        text: String::new(),
-                        native,
-                        time: Some(PartTime { created: c, completed: None }),
-                    })
-                });
-                if edited {
-                    self.streaming.insert(key);
-                }
-            }
-            "session.reasoning.delta" => {
-                let delta = s("delta");
-                let mid = s("assistantMessageID");
-                let followed = self.streaming.contains(&stream_key(&mid, "reasoning", d));
-                self.edit_reasoning(&sid, &mid, |t, _, _| {
-                    if followed || !t.is_empty() {
-                        t.push_str(&delta)
-                    }
-                });
-            }
-            "session.reasoning.ended" => {
-                let (text, c) = (s("text"), ev.created);
-                let n = d.get("native").cloned();
-                let mid = s("assistantMessageID");
-                self.streaming.remove(&stream_key(&mid, "reasoning", d));
-                self.edit_reasoning(&sid, &mid, move |t, native, time| {
-                    *t = text;
-                    let created = time.as_ref().map(|t| t.created).unwrap_or(c);
-                    *time = Some(PartTime { created, completed: Some(c) });
-                    if n.is_some() {
-                        *native = n;
-                    }
+                    ToolEdit::Changed(PartChange::Ended)
                 });
             }
             "session.retry.scheduled" => {
@@ -1267,12 +1599,7 @@ impl Store {
             }
             "session.execution.succeeded" | "session.execution.failed" | "session.execution.interrupted" => {
                 self.active.insert(sid.clone(), false);
-                if let Some(list) = self.messages.get_mut(&sid)
-                    && let Some(latest) = Self::latest_assistant(list)
-                    && latest.retry.take().is_some()
-                {
-                    latest.touch();
-                }
+                self.clear_retry(&sid);
                 if ev.kind == "session.execution.interrupted" && s("reason") == "shutdown" {
                     return fx;
                 }
@@ -1362,12 +1689,15 @@ impl Store {
                 }
             }
             "session.compaction.ended" => {
-                let list = self.msgs(&sid);
                 let summary = d.get("text").and_then(|v| v.as_str()).map(|s| s.to_string());
                 let tokens: Option<TokenUsage> = d.get("tokens").and_then(|t| serde_json::from_value(t.clone()).ok());
                 let reason = d.get("reason").and_then(|v| v.as_str()).map(|s| s.to_string());
                 let native = d.get("native").cloned();
-                if let Some(m) = list.iter_mut().rev().find(|m| m.kind == "compaction" && m.status.as_deref() == Some("running")) {
+                let running = self.messages(&sid).iter().rev().find(|m| m.kind == "compaction" && m.status.as_deref() == Some("running")).map(|m| m.id.clone());
+                let id = running.clone().unwrap_or_else(|| ev.message_id());
+                self.changed(&sid, &id);
+                let list = self.msgs(&sid);
+                if let Some(m) = running.and_then(|r| list.iter_mut().find(|m| m.id == r)) {
                     m.status = Some("completed".into());
                     m.summary = summary;
                     m.tokens = tokens;
@@ -1376,17 +1706,23 @@ impl Store {
                     m.cost = d.get("cost").and_then(|v| v.as_f64());
                     m.touch();
                 } else {
-                    list.push(Message {
-                        id: ev.message_id(),
-                        kind: "compaction".into(),
-                        status: Some("completed".into()),
-                        summary,
-                        tokens,
-                        reason,
-                        native,
-                        time: MessageTime { created: ev.created, ..Default::default() },
-                        ..Default::default()
-                    });
+                    if let Some(read) = self.message_reads.get_mut(&sid) {
+                        read.fallback.get_or_insert(id.clone());
+                    }
+                    let list = self.msgs(&sid);
+                    if !list.iter().any(|m| m.id == id) {
+                        list.push(Message {
+                            id,
+                            kind: "compaction".into(),
+                            status: Some("completed".into()),
+                            summary,
+                            tokens,
+                            reason,
+                            native,
+                            time: MessageTime { created: ev.created, ..Default::default() },
+                            ..Default::default()
+                        });
+                    }
                 }
             }
             "session.compaction.failed" => {
@@ -1401,23 +1737,33 @@ impl Store {
                 });
                 let reason = d.get("reason").and_then(|v| v.as_str()).unwrap_or("manual").to_string();
                 let created = ev.created;
-                let mid = ev.message_id();
+                let running = self.messages(&sid).iter().rev().find(|m| m.kind == "compaction" && m.status.as_deref() == Some("running")).map(|m| m.id.clone());
+                let id = running.clone().or(input.clone()).unwrap_or_else(|| ev.message_id());
+                self.changed(&sid, &id);
                 let list = self.msgs(&sid);
-                if let Some(m) = list.iter_mut().rev().find(|m| m.kind == "compaction" && m.status.as_deref() == Some("running")) {
+                if let Some(m) = running.and_then(|r| list.iter_mut().find(|m| m.id == r)) {
                     m.status = Some("failed".into());
                     m.error = Some(error);
                     m.reason = Some(reason);
                     m.touch();
                 } else {
-                    list.push(Message {
-                        id: input.unwrap_or(mid),
-                        kind: "compaction".into(),
-                        status: Some("failed".into()),
-                        error: Some(error),
-                        reason: Some(reason),
-                        time: MessageTime { created, ..Default::default() },
-                        ..Default::default()
-                    });
+                    if input.is_none()
+                        && let Some(read) = self.message_reads.get_mut(&sid)
+                    {
+                        read.fallback.get_or_insert(id.clone());
+                    }
+                    let list = self.msgs(&sid);
+                    if !list.iter().any(|m| m.id == id) {
+                        list.push(Message {
+                            id,
+                            kind: "compaction".into(),
+                            status: Some("failed".into()),
+                            error: Some(error),
+                            reason: Some(reason),
+                            time: MessageTime { created, ..Default::default() },
+                            ..Default::default()
+                        });
+                    }
                 }
             }
             "permission.asked" => {
@@ -1440,6 +1786,9 @@ impl Store {
             }
             "form.created" => {
                 if let Some(form) = d.get("form").and_then(|f| serde_json::from_value::<FormInfo>(f.clone()).ok()) {
+                    if let Some(read) = self.form_reads.get_mut(&form.session_id) {
+                        read.set(&form.id, Some(form.clone()));
+                    }
                     let loc = if form.session_id == "global" { ev.location.clone() } else { None };
                     let list = self.forms.entry(form.session_id.clone()).or_default();
                     if !list.iter().any(|(f, _)| f.id == form.id) {
@@ -1549,9 +1898,81 @@ impl Store {
     }
 
     pub fn remove_form(&mut self, sid: &str, fid: &str) {
+        if let Some(read) = self.form_reads.get_mut(sid) {
+            read.set(fid, None);
+        }
         if let Some(list) = self.forms.get_mut(sid) {
             list.retain(|(f, _)| f.id != fid);
         }
+    }
+
+    /// `permission.sync`'s answer: the session's pending requests replace its list, so a request answered elsewhere
+    /// clears (2.6.7, #72910). Most synced sessions have nothing pending, and storing an empty list over none would
+    /// only wake every reader, so that is skipped. Whether the list changed.
+    pub fn apply_permission_list(&mut self, sid: &str, list: Vec<PermissionRequest>) -> bool {
+        if list.is_empty() && self.permissions.get(sid).is_none_or(|l| l.is_empty()) {
+            return false;
+        }
+        self.permissions.insert(sid.to_string(), list);
+        true
+    }
+
+    /// Start a session's form list (`form.sync`): form events that arrive meanwhile are kept over its answer. The
+    /// token the answer is handed back with ([`Store::form_read_end`]).
+    pub fn form_read_begin(&mut self, sid: &str) -> u64 {
+        self.read_token += 1;
+        self.form_reads.insert(sid.to_string(), FormRead { token: self.read_token, ..Default::default() });
+        self.read_token
+    }
+
+    /// The answer to a session's form list (`None`: the request failed). Forms created meanwhile join it and forms
+    /// answered or cancelled meanwhile leave it; an answer a newer list or a deletion replaced is dropped. An empty
+    /// answer over no forms is skipped. Whether the list changed.
+    pub fn form_read_end(&mut self, sid: &str, token: u64, list: Option<Vec<FormInfo>>) -> bool {
+        if self.form_reads.get(sid).is_none_or(|r| r.token != token) {
+            return false;
+        }
+        let read = self.form_reads.remove(sid).unwrap_or_default();
+        let Some(list) = list else { return false };
+        if list.is_empty() && read.updates.is_empty() && self.forms.get(sid).is_none_or(|l| l.is_empty()) {
+            return false;
+        }
+        let mut forms: Vec<FormInfo> = list;
+        for (id, form) in read.updates {
+            match form {
+                Some(form) => match forms.iter_mut().find(|f| f.id == id) {
+                    Some(f) => *f = form,
+                    None => forms.push(form),
+                },
+                None => forms.retain(|f| f.id != id),
+            }
+        }
+        self.forms.insert(sid.to_string(), forms.into_iter().map(|f| (f, None)).collect());
+        true
+    }
+
+    /// Start a session read (`session.sync`, with or without its children): moves that arrive meanwhile win over its
+    /// answer ([`Store::session_read_end`]).
+    pub fn session_read_begin(&mut self) -> u64 {
+        self.read_token += 1;
+        self.session_reads.insert(self.read_token, HashMap::new());
+        self.read_token
+    }
+
+    /// The moves that arrived while a session read was in flight, to apply over its answer
+    /// ([`Store::remember_read`]).
+    pub fn session_read_end(&mut self, token: u64) -> HashMap<String, Move> {
+        self.session_reads.remove(&token).unwrap_or_default()
+    }
+
+    /// [`Store::remember`] a session read's answer, with a move that raced the read over its location.
+    pub fn remember_read(&mut self, mut info: SessionInfo, moves: &HashMap<String, Move>) {
+        if let Some(mv) = moves.get(&info.id) {
+            info.location = mv.location.clone();
+            info.project_id = mv.project_id.clone();
+            info.subpath = mv.subpath.clone();
+        }
+        self.remember(info);
     }
 
     /// Pending permission requests for a session family (first = shown).

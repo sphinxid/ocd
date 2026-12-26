@@ -1780,7 +1780,7 @@ impl App {
         let from = cursor.clone();
         let started = self.store.deletion_epoch;
         let owner = sid.clone();
-        self.spawn(async move { c.messages_refs(&sid, 100, Some(&cursor)).await.map(|p| (sid, p)) }, move |app, r| {
+        self.spawn(async move { c.messages_refs(&sid, 100, Some(&cursor.cursor)).await.map(|p| (sid, p)) }, move |app, r| {
             match r {
                 Ok((sid, page)) => {
                     if !app.store.deleted_since(&sid, started) {

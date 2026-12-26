@@ -1121,7 +1121,10 @@ impl App {
         let c = self.client.clone();
         let id = id.to_string();
         let started = self.store.deletion_epoch;
+        // A move that arrives while this is in flight wins over its answer (2.6.7).
+        let reading = self.store.session_read_begin();
         self.spawn(async move { c.session_get(&id).await }, move |app, r| {
+            let moves = app.store.session_read_end(reading);
             let info = match r {
                 Ok(info) => info,
                 Err(e) => {
@@ -1133,7 +1136,7 @@ impl App {
             if !app.store.deleted_since(&info.id, started) {
                 let id = info.id.clone();
                 app.store.outbox.remove(&info.id);
-                app.store.remember(info);
+                app.store.remember_read(info, &moves);
                 if app.session_id().is_some() {
                     app.epilogue_update();
                 }
@@ -1147,23 +1150,29 @@ impl App {
         });
     }
 
+    /// Read a session's transcript again (`message.invalidate` then `message.sync`). A read already in flight is
+    /// followed by one more once it settles. Live events that arrive meanwhile are merged into the answer, and only
+    /// the newest read publishes: one an eviction or a deletion retired is dropped (2.6.7, #74465).
     pub fn fetch_messages(&mut self, id: &str) {
+        // (Without a runtime nothing is read, so no read is left in flight.)
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let Some(token) = self.store.message_read_begin(id) else { return };
         let c = self.client.clone();
         let sid = id.to_string();
-        let started = self.store.deletion_epoch;
         // A re-read keeps the loaded history (2.4.3): older pages bridge a short gap, and kept messages that were
         // still running are read again.
         let history = self.store.history_snapshot(id);
-        self.spawn(async move { crate::store::reread::read_newest(&c, &sid, 100, &history).await.map(|r| (sid, r)) }, move |app, r| {
-            let r = r.inspect_err(|e| {
+        self.spawn(async move { anyhow::Ok((crate::store::reread::read_newest(&c, &sid, 100, &history).await, sid)) }, move |app, out| {
+            let Ok((r, sid)) = out else { return };
+            if let Err(e) = &r {
                 app.evict_missing(e);
-            });
-            if let Ok((sid, read)) = r
-                && !app.store.deleted_since(&sid, started)
-            {
-                app.store.apply_read(&sid, read.fetched, read.refreshed, read.next);
-                app.dirty = true;
             }
+            if app.store.message_read_end(&sid, token, r.ok()) {
+                app.fetch_messages(&sid);
+            }
+            app.dirty = true;
         });
     }
 
@@ -1173,7 +1182,7 @@ impl App {
         let sid = id.to_string();
         let from = cursor.clone();
         let owner = sid.clone();
-        self.spawn(async move { c.messages_refs(&sid, 100, Some(&cursor)).await.map(|p| (sid, p)) }, move |app, r| {
+        self.spawn(async move { c.messages_refs(&sid, 100, Some(&cursor.cursor)).await.map(|p| (sid, p)) }, move |app, r| {
             match r {
                 Ok((sid, page)) => {
                     let msgs: Vec<Message> = page.data.into_iter().filter_map(Message::from_value).collect();
@@ -1225,6 +1234,7 @@ impl App {
         // Children (family): every direct subagent, paged 200 at a time, so a root's family cost
         // counts all of them. Then permissions/forms.
         let started = self.store.deletion_epoch;
+        let reading = self.store.session_read_begin();
         let c = self.client.clone();
         let sid = id.to_string();
         self.spawn(
@@ -1243,16 +1253,18 @@ impl App {
                 Ok(all)
             },
             move |app, r| {
+                let moves = app.store.session_read_end(reading);
                 if let Ok(list) = r {
                     for s in list {
                         if !app.store.deleted_since(&s.id, started) {
-                            app.store.remember(s);
+                            app.store.remember_read(s, &moves);
                         }
                     }
                     app.dirty = true;
                 }
             },
         );
+        // The session's pending permissions replace its list, so one answered elsewhere clears (2.6.7, #72910).
         let c = self.client.clone();
         let sid = id.to_string();
         self.spawn(async move { c.session_permissions(&sid).await.map(|p| (sid, p)) }, move |app, r| {
@@ -1261,31 +1273,21 @@ impl App {
             });
             if let Ok((sid, list)) = r
                 && !app.store.deleted_since(&sid, started)
+                && app.store.apply_permission_list(&sid, list)
             {
-                let entry = app.store.permissions.entry(sid).or_default();
-                for p in list {
-                    if !entry.iter().any(|x| x.id == p.id) {
-                        entry.push(p);
-                    }
-                }
                 app.dirty = true;
             }
         });
+        // Its forms too, with the forms created, answered or cancelled while the list was in flight.
         let c = self.client.clone();
         let sid = id.to_string();
-        self.spawn(async move { c.session_forms(&sid).await.map(|p| (sid, p)) }, move |app, r| {
-            let r = r.inspect_err(|e| {
+        let forms = self.store.form_read_begin(id);
+        self.spawn(async move { anyhow::Ok((c.session_forms(&sid).await, sid)) }, move |app, out| {
+            let Ok((r, sid)) = out else { return };
+            if let Err(e) = &r {
                 app.evict_missing(e);
-            });
-            if let Ok((sid, list)) = r
-                && !app.store.deleted_since(&sid, started)
-            {
-                let entry = app.store.forms.entry(sid).or_default();
-                for f in list {
-                    if !entry.iter().any(|(x, _)| x.id == f.id) {
-                        entry.push((f, None));
-                    }
-                }
+            }
+            if app.store.form_read_end(&sid, forms, r.ok()) {
                 app.dirty = true;
             }
         });
