@@ -123,6 +123,9 @@ Batch entries are added here as they merge.
     gone; `v2_6_7_experimental_flag_keys` (the key kept in order, `identity_status` dropped, a non-boolean rejected);
     the identity tests port 2.6.7's (the "flag off" test now checks that an old `identity_status` setting changes
     nothing, and the others no longer set it); the v10 key, and the v9 row freed.
+    Workspace suite (fenced, with three other batches building): 5,285 passed, 15 ignored and 3 failed. All three
+    pass when rerun alone, so they were load timing: `local_providers`' event order, `codemode_agents_join_owned_work`
+    and the TUI's frame-cost check.
   - Side by side against the 2.6.7 binary (debug build): the new `foundation267` group is 4 of 4 identical. It
     covers the operation list (214 once the secret routes are masked), the event types, the `experimental` config
     keys in order, `plugin.gui`'s parameters, description and answer schema, the flag route under four
