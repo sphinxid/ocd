@@ -1,6 +1,8 @@
 //! Golden tests: scrollback commits (rows and per-cell styles) captured from upstream's
 //! `RunScrollbackStream` (`testdata/scrollback.json`): on OpenTUI 0.7.0 (2.2.2), and the Markdown cases (`md*`,
-//! `stream-md`, `quiet-full*`, `task-*`, `r9-*`) on OpenTUI 0.9.4 (2.4.1, `scripts/mini_scrollback_golden.test.ts`).
+//! `stream-md`, `quiet-full*`, `task-*`, `r9-*`) on OpenTUI 0.9.4 (2.4.1, `scripts/mini_scrollback_golden.test.ts`);
+//! `stream-md`, `quiet-full-reasoning-first` and `r9-reasoning-w60` again on 2.6.7 (OpenTUI 0.9.18, `OCD_GEN_EACH=1`),
+//! where an entry after a pending spacer starts on a new line (#74381).
 //! Each case replays the same `StreamCommit`s and compares every commit snapshot.
 
 use super::super::cell::{Color, Glyph, Intent};
@@ -143,4 +145,80 @@ fn matches_upstream_scrollback_commits() {
         }
     }
     assert!(failed.is_empty(), "{} of {} cases differ: {failed:?}", failed.len(), cases.len());
+}
+
+/// `terminalText(commits, width)`: the commits written to a 16-row terminal as the split footer writes them (a
+/// commit that starts on a new line breaks an open one; rows end their lines; the last row only with a trailing
+/// newline), then `!` on the line `complete(false)` left open, read back from the screen with its rows trimmed.
+fn terminal_text(commits: Vec<StreamCommit>, width: usize) -> String {
+    let mut sink = TestSink { width, tail: 0, commits: Vec::new() };
+    let mut stream = ScrollbackStream::new(theme::fallback(Mode::Dark), false, false, false, false);
+    for c in commits {
+        stream.append(&mut sink, c);
+    }
+    stream.complete(&mut sink, false);
+    let mut bytes = String::new();
+    let mut tail = 0;
+    for c in &sink.commits {
+        if c.start_on_new_line && tail > 0 {
+            bytes.push_str("\r\n");
+        }
+        let widths = row_widths(&c.buf, c.row_columns);
+        for (y, w) in widths.iter().enumerate() {
+            let row: String = c.buf.row_text(y as u16).chars().take(*w).collect();
+            bytes.push_str(&row);
+            if y + 1 < widths.len() || c.trailing_newline {
+                bytes.push_str("\r\n");
+            }
+        }
+        tail = tail_after_commit(c, tail, width);
+    }
+    bytes.push('!');
+    let mut vt = vt100::Parser::new(16, width as u16, 0);
+    vt.process(bytes.as_bytes());
+    vt.screen().rows(0, width as u16).map(|r| r.trim_end().to_string()).collect::<Vec<_>>().join("\n")
+}
+
+fn user(text: &str) -> StreamCommit {
+    use crate::mini::types::{EntryKind, Phase, Source};
+    StreamCommit { kind: EntryKind::User, text: text.into(), phase: Phase::Start, source: Source::System, ..Default::default() }
+}
+
+fn assistant(text: &str) -> StreamCommit {
+    use crate::mini::types::{EntryKind, Phase, Source};
+    StreamCommit { kind: EntryKind::Assistant, text: text.into(), phase: Phase::Progress, source: Source::Assistant, message_id: Some("msg-1".into()), part_id: Some("part-1".into()), ..Default::default() }
+}
+
+// scrollback.surface.test.ts (2.6.7, #74381): "a reply after a prompt row gets the full width for its first line
+// (#73914)".
+#[test]
+fn a_reply_after_a_prompt_row_gets_the_full_width_for_its_first_line() {
+    let words = "one two three four five six seven eight nine ten eleven twelve thirteen";
+    let text = terminal_text(vec![user("a prompt that fills most of the row"), assistant(words)], 60);
+    // Wrapped as a continuation of the prompt row, the first line would break after about 20 columns.
+    assert!(text.contains("one two three four five six seven eight nine ten eleven"), "{text}");
+}
+
+// scrollback.surface.test.ts (2.6.7, #74381): "text streamed in several commits keeps each row on its own line
+// (#73916)".
+#[test]
+fn text_streamed_in_several_commits_keeps_each_row_on_its_own_line() {
+    use crate::mini::types::{EntryKind, Phase, Source, ToolStateKind};
+    let shell = StreamCommit { kind: EntryKind::Tool, source: Source::Tool, part_id: Some("shell:sh_1".into()), tool: Some("shell".into()), shell: Some("x".into()), ..Default::default() };
+    let text = terminal_text(
+        vec![
+            StreamCommit { phase: Phase::Start, ..shell.clone() },
+            StreamCommit { text: "hi\nthere\n".into(), phase: Phase::Progress, tool_state: Some(ToolStateKind::Running), ..shell.clone() },
+            StreamCommit {
+                text: "Shell exited with code 3".into(),
+                phase: Phase::Final,
+                tool_state: Some(ToolStateKind::Error),
+                tool_error: Some("Shell exited with code 3".into()),
+                ..shell
+            },
+        ],
+        60,
+    );
+    assert!(text.contains("hi\nthere\n"), "{text}");
+    assert!(!text.contains("hithere"), "{text}");
 }

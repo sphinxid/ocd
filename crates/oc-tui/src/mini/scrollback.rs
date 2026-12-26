@@ -213,15 +213,19 @@ impl ScrollbackStream {
 
     fn create_entry(&self, sink: &dyn Sink, commit: &StreamCommit, body: &EntryBody) -> Active {
         let flags = entry_flags(commit);
+        let rows = separator_rows(self.rendered.as_ref(), commit, body);
+        let pending_spacer = if rows > 0 { rows } else if self.rendered.is_none() && self.wrote { 1 } else { 0 };
+        // The surface fits its first row after the line the previous entry left open, but a pending spacer goes out
+        // first and starts a new line, so that row gets the full width (2.6.7, #74381).
+        let start_on_new_line = flags.start_on_new_line || pending_spacer > 0;
         let tail = sink.tail_column();
         let width = sink.width();
-        let first_line_offset = if !flags.start_on_new_line && tail > 0 && tail < width { tail } else { 0 };
+        let first_line_offset = if !start_on_new_line && tail > 0 && tail < width { tail } else { 0 };
         let (kind, filetype) = match body {
             EntryBody::Text(_) => (ActiveKind::Text, None),
             EntryBody::Code { filetype, .. } => (ActiveKind::Code, filetype.clone()),
             _ => (ActiveKind::Markdown, None),
         };
-        let rows = separator_rows(self.rendered.as_ref(), commit, body);
         Active {
             kind,
             filetype,
@@ -229,9 +233,9 @@ impl ScrollbackStream {
             content: String::new(),
             committed_rows: 0,
             committed_blocks: 0,
-            pending_spacer: if rows > 0 { rows } else if self.rendered.is_none() && self.wrote { 1 } else { 0 },
+            pending_spacer,
             rendered: false,
-            start_on_new_line: flags.start_on_new_line,
+            start_on_new_line,
             first_line_offset,
             commits: 0,
         }
@@ -286,7 +290,9 @@ impl ScrollbackStream {
                 } else {
                     let spacer = std::mem::take(&mut a.pending_spacer);
                     self.write_spacer(sink, spacer);
-                    let t = if done && target == height { trailing } else { false };
+                    // Text: a row followed by another ends its line; only the last row waits for the caller's line
+                    // ending (2.6.7, #74381). Code keeps its open last row while streaming.
+                    let t = if a.kind == ActiveKind::Text { target < height || trailing } else if done && target == height { trailing } else { false };
                     let from = a.committed_rows;
                     Self::commit_rows(sink, &mut a, &buf, from, target, t);
                     a.committed_rows = target;

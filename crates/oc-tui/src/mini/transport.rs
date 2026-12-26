@@ -373,6 +373,9 @@ pub struct Transport {
     finished_tools: HashSet<String>,
     tool_messages: HashSet<String>,
     quiet_text: indexmap::IndexMap<String, Vec<(String, String)>>,
+    /// Replies whose text already rendered with tools hidden (2.6.7, #74381). Settlement and the live terminal event
+    /// can both reach a reply, in either order; only the first renders it.
+    quiet_rendered: HashSet<String>,
     skill_messages: HashSet<String>,
     shell_commands: HashMap<String, String>,
     shell_started: HashSet<String>,
@@ -427,6 +430,7 @@ impl Transport {
             finished_tools: HashSet::new(),
             tool_messages: HashSet::new(),
             quiet_text: indexmap::IndexMap::new(),
+            quiet_rendered: HashSet::new(),
             skill_messages: HashSet::new(),
             shell_commands: HashMap::new(),
             shell_started: HashSet::new(),
@@ -636,9 +640,10 @@ impl Transport {
     fn flush_quiet_text(&mut self, message_id: &str) {
         let parts = self.quiet_text.shift_remove(message_id);
         let Some(parts) = parts else { return };
-        if self.tool_messages.contains(message_id) {
+        if self.tool_messages.contains(message_id) || self.quiet_rendered.contains(message_id) {
             return;
         }
+        self.quiet_rendered.insert(message_id.into());
         let commits = parts
             .into_iter()
             .filter(|p| !p.1.is_empty())
@@ -824,6 +829,11 @@ impl Transport {
                 if has_tools {
                     self.remember_tool_message(&id);
                 }
+                // With tools hidden, live text was buffered rather than rendered, so a finished reply renders whole,
+                // once, and drops its buffer. A running one is left to the live terminal event.
+                let quiet = !self.show_tools() && !has_tools && render;
+                let completed = message.get("time").and_then(|t| t.get("completed")).is_some_and(|c| !c.is_null());
+                let quiet_whole = quiet && completed && !self.quiet_rendered.contains(&id);
                 let (mut text_ord, mut reasoning_ord) = (0, 0);
                 for item in &content {
                     match data_str(item, "type") {
@@ -833,8 +843,14 @@ impl Transport {
                             let text = data_str(item, "text").to_string();
                             let visible = render && (self.show_tools() || !has_tools);
                             let update = self.fragments.project(&m, &p, &text, visible);
-                            if visible && text.len() > update.previous.len() {
-                                let slice = text.get(update.previous.len()..).unwrap_or_default().to_string();
+                            let slice = if !quiet {
+                                text.get(update.previous.len()..).unwrap_or_default().to_string()
+                            } else if quiet_whole {
+                                text.clone()
+                            } else {
+                                String::new()
+                            };
+                            if visible && !slice.is_empty() {
                                 self.write(vec![StreamCommit { kind: EntryKind::Assistant, source: Source::Assistant, text: slice, phase: Phase::Progress, message_id: Some(id.clone()), part_id: Some(p), ..Default::default() }], None);
                             }
                         }
@@ -853,6 +869,10 @@ impl Transport {
                             self.render_tool(&id, &part, render);
                         }
                     }
+                }
+                if quiet_whole {
+                    self.quiet_rendered.insert(id.clone());
+                    self.quiet_text.shift_remove(&id);
                 }
                 if let Some(err) = message.get("error").filter(|e| !e.is_null())
                     && !self.errors.contains(&id)
@@ -1386,6 +1406,7 @@ impl Transport {
         self.finished_tools.clear();
         self.tool_messages.clear();
         self.quiet_text.clear();
+        self.quiet_rendered.clear();
         self.skill_messages.clear();
         self.shell_commands.clear();
         self.shell_started.clear();

@@ -105,7 +105,7 @@ pub fn settings() -> Vec<(&'static str, &'static str, &'static str, Vec<Value>, 
     v.push(("Alerts", "Release highlights", "highlights", a, b, json!(true)));
     let (a, b) = onoff();
     v.push(("Terminal", "Window title", "terminal.title", a, b, json!(true)));
-    v.push(("Terminal", "Copy behavior", "terminal.copy", vec![json!("manual"), json!("select")], vec![], json!(if cfg!(windows) { "manual" } else { "select" })));
+    v.push(("Terminal", "Copy behavior", "terminal.copy", crate::config::COPY_MODES.iter().map(|m| json!(m)).collect(), vec![], json!(crate::config::default_copy_mode())));
     let (a, b) = onoff();
     v.push(("Debug", "Developer tools", "debug.devtools", a, b, json!(false)));
     v
@@ -226,7 +226,7 @@ pub fn setting_keywords(path: &str) -> &'static str {
         "attention.volume" => "sound volume audio volume",
         "highlights" => "what's new changelog release notes",
         "terminal.title" => "terminal title tab title",
-        "terminal.copy" => "selection clipboard",
+        "terminal.copy" => "selection clipboard primary selection middle click",
         "debug.devtools" => "debug bar developer tools",
         _ => "",
     }

@@ -24,6 +24,20 @@ pub struct Config {
     pub terminal_suspend: bool,
 }
 
+/// `terminal.copy`'s values (2.6.7 `CopyMode`).
+pub const COPY_MODES: [&str; 4] = ["manual", "select", "primary", "both"];
+
+/// `copyMode({})`: the copy behaviour with `terminal.copy` unset.
+pub fn default_copy_mode() -> &'static str {
+    if cfg!(windows) {
+        "manual"
+    } else if cfg!(target_os = "linux") {
+        "both"
+    } else {
+        "select"
+    }
+}
+
 /// Strip `//` and `/* */` comments and trailing commas from JSONC text.
 pub fn strip_jsonc(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -269,8 +283,10 @@ impl Config {
     pub fn terminal_title(&self) -> bool {
         self.bool("terminal.title").unwrap_or(true)
     }
+    /// `copyMode(config)` (2.6.7, #32370): `manual`, `select` (clipboard), `primary` (the primary selection, for
+    /// middle-click paste) or `both`; unset, `manual` on Windows, `both` on Linux and `select` elsewhere.
     pub fn copy_mode(&self) -> &str {
-        self.str("terminal.copy").unwrap_or(if cfg!(windows) { "manual" } else { "select" })
+        self.str("terminal.copy").unwrap_or(default_copy_mode())
     }
     pub fn prompt_editor(&self) -> bool {
         self.bool("prompt.editor").unwrap_or(true)

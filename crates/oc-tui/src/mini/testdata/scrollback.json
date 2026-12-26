@@ -165,7 +165,7 @@
 "width": 80,
 "height": 1,
 "rowColumns": 80,
-"startOnNewLine": false,
+"startOnNewLine": true,
 "trailingNewline": false,
 "rows": [
 "Thinking: Let me think about this request."
@@ -197,7 +197,7 @@
 "width": 80,
 "height": 1,
 "rowColumns": 80,
-"startOnNewLine": false,
+"startOnNewLine": true,
 "trailingNewline": true,
 "rows": [
 "Hello! I can help with that."
@@ -639,7 +639,7 @@
 "width": 80,
 "height": 1,
 "rowColumns": 80,
-"startOnNewLine": false,
+"startOnNewLine": true,
 "trailingNewline": true,
 "rows": [
 "Hello! I can help with that."
@@ -10402,7 +10402,7 @@
 "width": 60,
 "height": 12,
 "rowColumns": 60,
-"startOnNewLine": false,
+"startOnNewLine": true,
 "trailingNewline": true,
 "rows": [
 "Thinking: ## Plan",
@@ -10523,7 +10523,7 @@
 "width": 60,
 "height": 1,
 "rowColumns": 60,
-"startOnNewLine": false,
+"startOnNewLine": true,
 "trailingNewline": false,
 "rows": [
 "Answer after thought."

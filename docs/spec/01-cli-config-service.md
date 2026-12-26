@@ -1176,7 +1176,7 @@ Command description `"List configuration sources"` (`packages/cli/src/commands/c
 | `scroll` | `{ speed?: number ≥ 0.001, acceleration?: boolean }` | – |
 | `attention` | `{ notifications?: bool, sound?: bool, volume?: 0..1, sound_pack?: string, sounds?: Partial<Record<"default"\|"question"\|"permission"\|"error"\|"done"\|"subagent_done", string>> }` | `false`, `false`, `0.4`, `"opencode.default"`, `{}` |
 | `diffs` | `{ source?: "working"\|"branch"\|"committed"\|"turn", wrap?: "word"\|"none", tree?: bool, single?: bool, view?: "auto"\|"split"\|"unified" }` | source "branch" (per description) |
-| `terminal` | `{ title?: bool, copy?: "manual"\|"select" }` | – |
+| `terminal` | `{ title?: bool, copy?: "manual"\|"select"\|"primary"\|"both" }` (2.6.7) | – |
 | `prompt` | `{ editor?: bool, paste?: "compact"\|"full", image_preview?: bool }` | – |
 | `session` | `{ sidebar?: "auto"\|"hide", scrollbar?: bool, thinking?: "show"\|"hide", grouping?: "auto"\|"none", verbosity?: "low"\|"medium"\|"high", image_preview?: bool, tps?: bool, markdown?: "source"\|"rendered", new_location?: "launch"\|"inherit", permissions?: "prompt"\|"autoaccept" }` | `new_location "launch"`, `permissions "prompt"`, `tps true` |
 | `tabs` | `{ mode?: "auto"\|"on"\|"off", enabled?: bool (legacy), scope?: "global"\|"cwd", layout?: "horizontal"\|"vertical", indicators?: "status"\|"numbers" }` | mode `auto` (or from `enabled`), scope `cwd`, layout `horizontal`, indicators `status`; `enabled = mode==="on" \|\| (mode==="auto" && env.HERDR_ENV !== "1")` |

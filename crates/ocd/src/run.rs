@@ -912,12 +912,18 @@ struct State {
 }
 
 /// `state.ended`: a deferred replaced each time it resolves (a terminal execution event of a job session), or
-/// rejected when the event stream fails.
+/// rejected when the event stream fails. `started` counts `state.started` the same way (2.6.7, #74358): an execution
+/// of a job session starting.
 #[derive(Clone, Default)]
 struct Ended {
     generation: u64,
+    started: u64,
     error: Option<String>,
 }
+
+/// `INBOX_GRACE_MS` (2.6.7, #74358): how long an undelivered inbox item may wait for its wake to start before the
+/// run stops waiting on it.
+const INBOX_GRACE: std::time::Duration = std::time::Duration::from_millis(2_000);
 
 type Admission = futures::future::Shared<futures::future::BoxFuture<'static, Result<Value, String>>>;
 
@@ -927,6 +933,8 @@ struct Shared {
     state: Mutex<State>,
     render: tokio::sync::Mutex<Render>,
     ended: tokio::sync::watch::Sender<Ended>,
+    /// `input.inboxGrace ?? INBOX_GRACE_MS`.
+    inbox_grace: std::time::Duration,
     admission: Mutex<Option<Admission>>,
     /// Set once the run is over (`controller.abort()`): the stream ending is no failure then.
     closed: AtomicBool,
@@ -1242,6 +1250,26 @@ impl Shared {
         self.ended.borrow().generation
     }
 
+    /// `within(moved, ms)`: whether an execution in the tree started or ended (or the event stream failed: the waiter
+    /// that follows surfaces it) after the snapshot `(generation, started)`, within `grace`.
+    async fn moved_within(&self, (generation, started): (u64, u64), grace: std::time::Duration) -> bool {
+        let mut rx = self.ended.subscribe();
+        let moved = async {
+            loop {
+                {
+                    let e = rx.borrow_and_update();
+                    if e.generation > generation || e.started > started || e.error.is_some() {
+                        return;
+                    }
+                }
+                if rx.changed().await.is_err() {
+                    return std::future::pending().await;
+                }
+            }
+        };
+        tokio::time::timeout(grace, moved).await.is_ok()
+    }
+
     async fn consume(self: Arc<Self>, mut stream: EventStream) -> Result<(), String> {
         loop {
             let event = match stream.next().await {
@@ -1292,6 +1320,9 @@ impl Shared {
                 if phase == Phase::Cancelling && (ty == "session.inbox.delivered" || ty == "session.step.started") {
                     tokio::spawn(interrupt(self.p.client.clone(), session_id.clone()));
                 }
+                if ty == "session.execution.started" {
+                    self.ended.send_modify(|e| e.started += 1);
+                }
                 if terminal.is_some() {
                     self.bump();
                 }
@@ -1327,6 +1358,11 @@ impl Shared {
     /// queued or running; `None` once nothing is left. Work moves job → inbox → active, so reading in that order
     /// can't miss it.
     async fn background(&self) -> Result<Option<Vec<Value>>, String> {
+        // Any execution in the tree starting or ending from here on means queued work is moving.
+        let moved = {
+            let e = self.ended.borrow();
+            (e.generation, e.started)
+        };
         let admission = self.admission.lock().clone();
         let Some(admission) = admission else { return Ok(None) };
         let admitted = admission.await?;
@@ -1368,20 +1404,25 @@ impl Shared {
             sessions.iter().map(|sid| client.call("session.inbox.list", Req::new().path("sessionID", sid))),
         )
         .await;
-        let mut busy = false;
+        let mut queued = false;
         for inbox in inboxes {
             let inbox = inbox.map_err(|e| e.to_string())?;
-            busy |= inbox.get("data").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
-        }
-        if busy {
-            return Ok(Some(running));
+            queued |= inbox.get("data").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
         }
         // Only tracked sessions wake this wait (2.6.4, #71402). An older child may itself be waiting for this run to
         // exit.
         let active = client.call("session.active", Req::new()).await.map_err(|e| e.to_string())?;
         let tracked = self.state.lock().job_sessions.clone();
         let woken = active.get("data").and_then(Value::as_object).is_some_and(|o| o.keys().any(|sid| tracked.contains(sid)));
-        Ok(woken.then_some(running))
+        if woken {
+            return Ok(Some(running));
+        }
+        if !queued {
+            return Ok(None);
+        }
+        // A woken inbox item starts its execution within moments (2.6.7, #74358). One admitted with `resume: false`
+        // after the session went idle waits for a wake this run never sends, so waiting on it would never end.
+        Ok(self.moved_within(moved, self.inbox_grace).await.then_some(running))
     }
 
     async fn projected(&self) -> Result<(bool, Vec<Value>), String> {
@@ -1919,6 +1960,7 @@ impl Prompt {
             p: self,
             render: tokio::sync::Mutex::new(Render::default()),
             ended: tokio::sync::watch::channel(Ended::default()).0,
+            inbox_grace: INBOX_GRACE,
             admission: Mutex::new(None),
             closed: AtomicBool::new(false),
             tasks: Mutex::new(vec![]),
@@ -1965,6 +2007,99 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fake API answering the background reads: an inbox holding one item for every session, no active session, no
+    /// jobs, and an event stream that sends `session.execution.started` for `ses_1` after `start` (never with `None`).
+    async fn background_api(start: Option<std::time::Duration>) -> String {
+        use axum::body::Body;
+        use axum::response::Response;
+        use futures::StreamExt;
+        let app = axum::Router::new().fallback(move |request: axum::extract::Request| async move {
+            let path = request.uri().path().to_string();
+            let json = |v: Value| Response::builder().header("content-type", "application/json").body(Body::from(v.to_string())).unwrap();
+            if path.ends_with("/event") {
+                let connected = futures::stream::once(async { Ok::<_, std::io::Error>("data: {\"id\":\"evt_0\",\"type\":\"server.connected\",\"data\":{}}\n\n".to_string()) });
+                let started = futures::stream::once(async move {
+                    match start {
+                        Some(after) => tokio::time::sleep(after).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                    Ok("data: {\"id\":\"evt_woken\",\"type\":\"session.execution.started\",\"data\":{\"sessionID\":\"ses_1\"}}\n\n".to_string())
+                });
+                let rest = futures::stream::pending();
+                return Response::builder().header("content-type", "text/event-stream").body(Body::from_stream(connected.chain(started).chain(rest))).unwrap();
+            }
+            if path.ends_with("/inbox") {
+                return json(json!({ "data": [{ "id": "msg_late_notice" }] }));
+            }
+            if path.ends_with("/active") {
+                return json(json!({ "data": {} }));
+            }
+            json(json!({ "data": [] }))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    fn background_run(url: &str, grace: std::time::Duration) -> Arc<Shared> {
+        let client = Client::new(&crate::client::Endpoint { url: url.into(), password: None });
+        let admitted: Admission = futures::future::ready(Ok(json!({ "id": "msg_1", "time": { "created": 1 } }))).boxed().shared();
+        Arc::new(Shared {
+            message_id: "msg_1".into(),
+            state: Mutex::new(State { phase: Phase::Settled, promoted: true, failure: None, outcomes: vec![], job_sessions: ["ses_1".to_string()].into_iter().collect(), owned: HashMap::new() }),
+            p: Prompt {
+                client,
+                session_id: "ses_1".into(),
+                directory: "/work".into(),
+                message: "hi".into(),
+                files: vec![],
+                agent: None,
+                model: None,
+                thinking: false,
+                format: Format::Json,
+                auto: false,
+                standalone: false,
+                exit: Arc::new(AtomicI32::new(0)),
+            },
+            render: tokio::sync::Mutex::new(Render::default()),
+            ended: tokio::sync::watch::channel(Ended::default()).0,
+            inbox_grace: grace,
+            admission: Mutex::new(Some(admitted)),
+            closed: AtomicBool::new(false),
+            tasks: Mutex::new(vec![]),
+        })
+    }
+
+    // noninteractive.test.ts (2.6.7, #74358): "exits when an item admitted without a wake is left in the inbox after
+    // the Session goes idle": a notice admitted with `resume: false` after the turn waits for a wake this run never
+    // sends, so once the grace passes the run stops waiting on it.
+    #[tokio::test]
+    async fn an_inbox_item_nothing_wakes_stops_holding_the_run_after_the_grace() {
+        let url = background_api(None).await;
+        let shared = background_run(&url, std::time::Duration::from_millis(5));
+        let stream = shared.p.client.subscribe().await.unwrap();
+        shared.track(tokio::spawn(shared.clone().consume(stream)));
+        assert_eq!(shared.background().await.unwrap(), None);
+        shared.stop_tasks().await;
+    }
+
+    // noninteractive.test.ts (2.6.7, #74358): "waits for the reply an inbox item wakes when its execution starts during
+    // the grace": with a grace longer than any test, only the started execution ends the wait, and the item is still
+    // waited on.
+    #[tokio::test]
+    async fn an_inbox_item_whose_execution_starts_during_the_grace_is_waited_on() {
+        let url = background_api(Some(std::time::Duration::from_millis(200))).await;
+        let shared = background_run(&url, std::time::Duration::from_secs(3600));
+        let mut stream = shared.p.client.subscribe().await.unwrap();
+        // The connected event is read here, as `run` does before admission.
+        assert!(stream.next().await.is_some());
+        shared.track(tokio::spawn(shared.clone().consume(stream)));
+        let pending = tokio::time::timeout(std::time::Duration::from_secs(60), shared.background()).await.expect("the started execution ends the wait");
+        assert_eq!(pending.unwrap(), Some(vec![]));
+        shared.stop_tasks().await;
+    }
 
     // noninteractive.ts (2.3.1, #64343): a cancelled run does not wait on image jobs; since 2.4.5 (#68198) it waits
     // for Code Mode jobs, which it cancels.

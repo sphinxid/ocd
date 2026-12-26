@@ -179,8 +179,9 @@ pub fn coalesce_progress_commit(previous: &StreamCommit, current: &StreamCommit)
     Some(StreamCommit { text: format!("{}{}", previous.text, current.text), ..current.clone() })
 }
 
+/// A `!` command the user ran (`commit.shell`) is not the model's tool call, so hiding tools keeps it (2.6.7, #74381).
 fn tool_transcript(c: &StreamCommit) -> bool {
-    c.kind == EntryKind::Tool || c.part_id.as_deref().is_some_and(|p| p.starts_with("skill:"))
+    (c.kind == EntryKind::Tool && c.shell.is_none()) || c.part_id.as_deref().is_some_and(|p| p.starts_with("skill:"))
 }
 
 /// `formatContextUsage(tokens, percent)`.

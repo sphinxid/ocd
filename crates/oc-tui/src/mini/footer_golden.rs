@@ -334,3 +334,55 @@ fn home_and_end_move_within_the_prompt_line() {
     assert_eq!(col(0) - col(1), "hello world".len() as u64);
     assert_eq!(col(2), col(0));
 }
+
+// footer.test.ts (2.6.7, #74381): "tools setting %s controls tool and skill transcripts": hiding tools drops the
+// model's tool and skill rows, but a `!` command the user ran (`commit.shell`) shows either way (#73912).
+#[test]
+fn hiding_tools_keeps_shell_commands() {
+    use crate::mini::types::{EntryKind, Phase, Source, ToolStateKind};
+    for tools in [true, false] {
+        let doc: Value = serde_json::from_str(crate::theme::OPENCODE_CLASSIC).unwrap();
+        let t = crate::theme::resolve::resolve_document(&doc, Mode::Dark).unwrap();
+        let mut f = Footer::new(
+            FooterOptions {
+                agents: vec![],
+                references: vec![],
+                agent: Some("build".into()),
+                model_label: "Mock One".into(),
+                model: None,
+                variant: None,
+                first: true,
+                history: vec![],
+                theme: theme::resolve(&t, None, false),
+                settings: MiniSettings { tools, ..Default::default() },
+                keybinds: Keybinds::new(None, 2000, true),
+                animations: false,
+                cursor_style: 1,
+                wrote: true,
+                startup: None,
+                directory: "/project".into(),
+                image_preview: false,
+                prompt_image_preview: false,
+                markdown_source: false,
+            },
+            80,
+            30,
+            4,
+            Instant::now(),
+        );
+        let commit = |kind, source, text: &str, part: &str| StreamCommit { kind, source, text: text.into(), phase: Phase::Progress, message_id: Some("msg_2".into()), part_id: Some(part.into()), ..Default::default() };
+        f.append(StreamCommit { message_id: Some("msg_1".into()), ..commit(EntryKind::User, Source::System, "do the thing", "prt_user") });
+        f.append(StreamCommit { tool: Some("read".into()), ..commit(EntryKind::Tool, Source::Tool, "Read file.txt", "prt_read") });
+        f.append(commit(EntryKind::Tool, Source::Tool, "Skill demo", "skill:demo"));
+        f.append(commit(EntryKind::Assistant, Source::Assistant, "all done", "prt_text"));
+        let shell = StreamCommit { kind: EntryKind::Tool, source: Source::Tool, part_id: Some("shell:sh_1".into()), tool: Some("shell".into()), shell: Some("echo hi".into()), ..Default::default() };
+        f.append(StreamCommit { phase: Phase::Start, ..shell.clone() });
+        f.append(StreamCommit { text: "hi\n".into(), tool_state: Some(ToolStateKind::Completed), ..shell });
+        let parts: Vec<_> = f.queue.iter().chain(f.flushed.iter()).filter_map(|c| c.part_id.clone()).collect();
+        let shells = parts.iter().filter(|p| p.as_str() == "shell:sh_1").count();
+        assert_eq!(shells, 2, "tools {tools}: {parts:?}");
+        assert!(parts.contains(&"prt_user".to_string()) && parts.contains(&"prt_text".to_string()), "{parts:?}");
+        assert_eq!(parts.contains(&"prt_read".to_string()), tools, "{parts:?}");
+        assert_eq!(parts.contains(&"skill:demo".to_string()), tools, "{parts:?}");
+    }
+}

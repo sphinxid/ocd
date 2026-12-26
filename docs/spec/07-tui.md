@@ -256,9 +256,9 @@ On `session.deleted` for the current session, the app navigates home and shows a
 
 #### Mouse on the root
 
-- **Right button down:** when copy mode is not `"select"`, copies the selection and swallows the event.
-- **Mouse up:** a link under the cursor opens with `openUrl`. Otherwise, in `"select"` mode, copy-on-select runs on release (`src/app.tsx:1327-1339`).
-- **Copy mode:** `config.terminal.copy ?? (win32 ? "manual" : "select")` (`:547-548`).
+- **Right button down:** when copy mode is not `"select"` or `"both"`, copies the selection to the clipboard and swallows the event.
+- **Mouse up:** a link under the cursor opens with `openUrl`. Otherwise copy-on-select runs on release with the mode's selections: `select` → clipboard, `primary` → primary selection, `both` → clipboard then primary, `manual` → nothing (2.6.7 `copyOnSelectRelease`). The first selection decides success; a primary-only copy is silent and ignores errors.
+- **Copy mode:** `copyMode(config)`: `config.terminal.copy ?? (win32 ? "manual" : linux ? "both" : "select")` (2.6.7).
 - **Selection keys:** intercepted at priority 101, before all bindings (`:551-557`).
 - **Console copy:** shows the toast "Copied to clipboard" (info) (`:563-572`).
 

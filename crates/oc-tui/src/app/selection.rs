@@ -1,5 +1,6 @@
 //! Mouse text selection and copy (`src/util/selection.ts`, spec §5.15): drag to select over the
-//! rendered screen, copy-on-select (`terminal.copy = "select"`) or right-click copy (`"manual"`).
+//! rendered screen, copy-on-select (`terminal.copy = "select"`, the primary selection with `"primary"`, both with
+//! `"both"`) or right-click copy (`"manual"`, and `"primary"` for the clipboard).
 
 use super::App;
 use crate::keymap::Stroke;
@@ -70,13 +71,23 @@ impl App {
     /// within the prompt's text, by position, the pastes that lie wholly inside it (2.3.0, #63275); a selection
     /// that also covers something else, by label.
     pub fn copy_selection(&mut self) -> bool {
+        self.copy_selection_to(&[crate::clipboard::Selection::Clipboard])
+    }
+
+    /// `copy(renderer, toast, clipboard, selections)` (2.6.7): like a native selection, an update of the primary
+    /// selection alone is silent and best effort; one that includes the clipboard reports how it went.
+    pub fn copy_selection_to(&mut self, selections: &[crate::clipboard::Selection]) -> bool {
         let Some(mut text) = self.selection_text() else { return false };
         if let Some((a, b)) = self.selection_prompt_range() {
             text = self.editor.expand_tracked(a, b);
         } else if self.selection_in_prompt() {
             text = crate::state::expand_pasted_text_placeholders(&text, &self.editor.info().pasted);
         }
-        if crate::clipboard::write(&text) {
+        let ok = crate::clipboard::write_to(&text, selections);
+        if !selections.contains(&crate::clipboard::Selection::Clipboard) {
+            return true;
+        }
+        if ok {
             self.info("Copied to clipboard");
         } else {
             self.toast(super::Toast::new("error", "Failed to copy to clipboard"));
@@ -152,8 +163,21 @@ impl App {
         had
     }
 
+    /// `copyOnSelectEnabled()`: a drag release copies to the clipboard (`select`, `both`), so Ctrl+C and Esc only
+    /// dismiss the selection and right-click doesn't copy it.
     fn copy_on_select(&self) -> bool {
-        self.config.copy_mode() == "select"
+        matches!(self.config.copy_mode(), "select" | "both")
+    }
+
+    /// `releaseSelections[mode]`: where a drag release copies the selection; `None` for `manual`.
+    fn release_selections(&self) -> Option<&'static [crate::clipboard::Selection]> {
+        use crate::clipboard::Selection::{Clipboard, Primary};
+        match self.config.copy_mode() {
+            "select" => Some(&[Clipboard]),
+            "primary" => Some(&[Primary]),
+            "both" => Some(&[Clipboard, Primary]),
+            _ => None,
+        }
     }
 
     /// Left button down: start a new (empty) selection.
@@ -181,8 +205,8 @@ impl App {
             return false;
         }
         s.focus = (x, y);
-        if self.copy_on_select() {
-            self.copy_selection();
+        if let Some(selections) = self.release_selections() {
+            self.copy_selection_to(selections);
         }
         self.dirty = true;
         true
