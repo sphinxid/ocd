@@ -71,8 +71,10 @@
 //!   answers "ok", so each of its compactions fails and it never reaches a fork from before a compaction or a revert
 //!   past one; those count as the compaction rebuild above, as 2.6.4's `projectFork` and `InstructionState.rewind`
 //!   start them from the newest instructions.
-//! - The OpenAI provider plugin (`opencode.provider.openai`) is disabled, as upstream's harness doesn't load it:
-//!   otherwise each prompt would sync the Persistent entry from the (non-OpenAI) model and remove it.
+//! - Persistent mode's instruction sync is off ([`Engine::persistent_sync_off`]) while its reminders stay on, as
+//!   upstream's harness loads the Persistent plugin with a host that refuses the sync's writes: otherwise each prompt
+//!   would sync the Persistent entry from the (non-Persistent) model and remove it. The OpenAI provider plugin stays
+//!   disabled, as upstream's harness doesn't load it.
 //!
 //! # Running
 //!
@@ -417,6 +419,7 @@ impl<'s> Harness<'s> {
         let db = oc_storage::Database::open(&dir.join("opencode.db"), &global.data).unwrap();
         let app = App::new(global, db, "2.6.4");
         let engine = Engine::new(app.clone(), &oc_core::services::default_services(&app));
+        engine.persistent_sync_off.store(true, std::sync::atomic::Ordering::Relaxed);
         engine.install();
         engine.idle.advance(world.lock().offset);
         *slot.lock() = Arc::downgrade(&engine);

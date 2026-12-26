@@ -5,7 +5,7 @@ variant), the `models-dev:v9` row with the `v7` and `v8` rows freed at boot, and
 fresh check metadata.
 
 From the 2.6.7 catch-up the row is 2.6.7's `models-dev:v10` (`ROW`), and `v9` is seeded and freed with `v7` and `v8`,
-so the group compares against the 2.6.7 binary; the catalog contents still follow 2.6.4 until the 2.6.7 catalog lands.
+so the group compares against the 2.6.7 binary; from S10 the bundled catalog is the one the 2.6.7 binary embeds.
 
 Every fetch goes to the harness's mock: `OPENCODE_MODELS_URL` names it, and the dead proxy stays in front of
 everything else. No scenario turns on `machines`."""

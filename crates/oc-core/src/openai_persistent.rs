@@ -239,6 +239,9 @@ impl crate::runner::Engine {
     }
 
     async fn persistent_sync_inner(&self, session_id: &str) -> anyhow::Result<()> {
+        if self.persistent_sync_off.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
         let session = self.app.sessions.get(session_id)?;
         // Which built-in plugins run is known once the location's plugins activated: until then (as on the first
         // prompt after a restart) a disabled plugin would still look enabled, and its hook would run.

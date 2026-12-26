@@ -1,4 +1,4 @@
-//! OpenAI Persistent mode's session side (`plugin/provider/openai.ts`, 2.6.4 #70452 #70814 #70824):
+//! Persistent mode's session side (`plugin/persistent.ts`, 2.6.7 #74258; 2.6.4 #70452 #70814 #70824):
 //! provider-openai.test.ts's Persistent tests and session-runner-message.test.ts's persistent effort update.
 
 use std::path::Path;
@@ -100,6 +100,10 @@ impl Env {
             self.app.bus.commit_one(serde_json::from_value::<SessionEvent>(event).unwrap()).unwrap();
         }
     }
+}
+
+fn gateway(id: &str) -> ModelRef {
+    ModelRef { provider_id: "gateway".into(), id: id.into(), variant: Some("persistent".into()) }
 }
 
 fn astra(variant: &str) -> ModelRef {
@@ -219,7 +223,16 @@ async fn keeps_persistent_instructions_in_session_context_while_the_variant_or_t
         "agent": {
             "build": {"model": "openai/gpt-6.3-astra#persistent"},
             "plain": {"model": "openai/gpt-6.3-astra"}
-        }
+        },
+        "providers": {"gateway": {
+            "name": "Gateway",
+            "package": "@opencode/ai/providers/openai/responses",
+            "settings": {"apiKey": "test", "baseURL": "http://127.0.0.1:9/v1"},
+            "models": {
+                "astra": {"variants": [{"id": "persistent", "settings": {"reasoningEffort": "disabled"}}]},
+                "plain": {"variants": [{"id": "persistent", "settings": {"reasoningEffort": "high"}}]}
+            }
+        }}
     }));
     let services = oc_core::services::default_services(&env.app);
     let engine = oc_core::runner::Engine::new(env.app.clone(), &services);
@@ -245,6 +258,16 @@ async fn keeps_persistent_instructions_in_session_context_while_the_variant_or_t
     keys_become(&env, &session, &[KEY]).await;
     env.app.sessions.switch_model(&session, ModelRef { provider_id: "google".into(), id: "gemini-2.5-pro".into(), variant: None }).unwrap();
     keys_become(&env, &session, &[]).await;
+    // 2.6.7 (#74258): another provider's `persistent` variant that turns effort off is Persistent mode too, one that
+    // keeps an effort isn't.
+    env.app.sessions.switch_model(&session, gateway("astra")).unwrap();
+    keys_become(&env, &session, &[KEY]).await;
+    env.app.sessions.switch_model(&session, gateway("plain")).unwrap();
+    keys_become(&env, &session, &[]).await;
+    env.app.sessions.switch_model(&session, gateway("astra")).unwrap();
+    keys_become(&env, &session, &[KEY]).await;
+    env.app.sessions.switch_model(&session, ModelRef { provider_id: "anthropic".into(), id: "claude".into(), variant: None }).unwrap();
+    keys_become(&env, &session, &[]).await;
 
     // Without its own model, the session follows its agent's.
     let session = env.session(None, Some("build"), None).await;
@@ -258,12 +281,12 @@ async fn keeps_persistent_instructions_in_session_context_while_the_variant_or_t
     assert_eq!(env.keys(&session), vec![KEY]);
 }
 
-/// With `opencode.provider.openai` disabled, its prompt hook never runs: not even on the first prompt after a restart,
-/// before the location's plugins activated (the prompt-cache model found a fresh server removing a Persistent entry
-/// set through the API).
+/// With `opencode.provider.openai.persistent-reminders` disabled (from 2.6.7 the plugin with the instruction sync), its
+/// prompt hook never runs: not even on the first prompt after a restart, before the location's plugins activated (the
+/// prompt-cache model found a fresh server removing a Persistent entry set through the API).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_disabled_openai_plugin_leaves_the_persistent_entry_alone_before_activation() {
-    let env = env(json!({"plugins": ["-opencode.provider.openai"]}));
+async fn a_disabled_persistent_plugin_leaves_the_persistent_entry_alone_before_activation() {
+    let env = env(json!({"plugins": ["-opencode.provider.openai.persistent-reminders"]}));
     let services = oc_core::services::default_services(&env.app);
     let engine = oc_core::runner::Engine::new(env.app.clone(), &services);
     engine.install();
@@ -276,7 +299,20 @@ async fn a_disabled_openai_plugin_leaves_the_persistent_entry_alone_before_activ
     assert_eq!(env.keys(&session), vec![KEY]);
 }
 
-/// session-runner-message.test.ts "maps OpenAI persistent variant switches to disabled effort updates".
+/// With `opencode.provider.openai` disabled the sync still runs (2.6.7: it moved to the Persistent plugin).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disabled_openai_plugin_no_longer_stops_the_sync() {
+    let env = env(json!({"plugins": ["-opencode.provider.openai"]}));
+    let services = oc_core::services::default_services(&env.app);
+    let engine = oc_core::runner::Engine::new(env.app.clone(), &services);
+    engine.install();
+    let session = env.session(Some(astra("persistent")), None, None).await;
+    env.app.sessions.prompt(&session, PromptInput { text: "start".into(), ..Default::default() }).await.unwrap();
+    assert_eq!(env.keys(&session), vec![KEY]);
+}
+
+/// session-runner-message.test.ts "maps %s persistent variant switches to disabled effort updates" (openai and,
+/// from 2.6.7, opencode).
 #[test]
 fn maps_openai_persistent_variant_switches_to_disabled_effort_updates() {
     let switched: oc_schema::Message = serde_json::from_value(json!({
@@ -289,12 +325,13 @@ fn maps_openai_persistent_variant_switches_to_disabled_effort_updates() {
     .unwrap();
     let messages = oc_core::lower::to_llm_message(&switched, &astra("persistent"), "openai");
     assert_eq!(serde_json::to_value(&messages).unwrap(), serde_json::to_value(vec![LlmMessage::effort(Some("disabled".into()), Some("high".into()))]).unwrap());
-    // Another provider's `persistent` is no effort.
-    let other = ModelRef { provider_id: "azure".into(), ..astra("persistent") };
+    // Another provider's `persistent` turns effort off too (2.6.7, #74258).
+    let other = ModelRef { provider_id: "opencode".into(), ..astra("persistent") };
     let switched: oc_schema::Message = serde_json::from_value(json!({
         "type": "model-switched", "id": "msg_other", "model": other.clone(), "previous": ModelRef { variant: Some("high".into()), ..other.clone() },
         "time": {"created": 0},
     }))
     .unwrap();
-    assert!(oc_core::lower::to_llm_message(&switched, &other, "azure").is_empty());
+    let messages = oc_core::lower::to_llm_message(&switched, &other, "openai");
+    assert_eq!(serde_json::to_value(&messages).unwrap(), serde_json::to_value(vec![LlmMessage::effort(Some("disabled".into()), Some("high".into()))]).unwrap());
 }

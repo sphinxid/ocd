@@ -78,6 +78,10 @@ pub struct Engine {
     /// Tools tests register in every location after the built-ins (a stand-in for a plugin's tool transform).
     #[doc(hidden)]
     pub extra_tools: Mutex<Vec<Arc<dyn oc_tools::Tool>>>,
+    /// Turns Persistent mode's instruction sync off while its reminders stay on: the prompt-cache test's stand-in for
+    /// upstream's harness, whose plugin host refuses the sync's writes.
+    #[doc(hidden)]
+    pub persistent_sync_off: std::sync::atomic::AtomicBool,
     me: std::sync::Weak<Engine>,
 }
 
@@ -191,6 +195,7 @@ impl Engine {
             },
             videos: Arc::new(crate::video::VideoGeneration::new(me.clone())),
             extra_tools: Mutex::new(Vec::new()),
+            persistent_sync_off: std::sync::atomic::AtomicBool::new(false),
             me: me.clone(),
         })
     }
