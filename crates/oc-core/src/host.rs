@@ -205,10 +205,6 @@ impl ToolHost for CoreHost {
         }
     }
 
-    fn secret_redactor(&self) -> Option<Arc<oc_tools::redact::Redactor>> {
-        crate::env_secret::shell_redactor(&self.app.plugins, self.location.as_deref()?)
-    }
-
     async fn load_instructions(&self, session_id: &str, paths: Vec<PathBuf>) -> Result<(), String> {
         self.inject_instructions(session_id, paths.into_iter().map(|p| (p.display().to_string(), None)).collect())
     }
@@ -431,14 +427,6 @@ impl ToolHost for CoreHost {
     async fn job_complete_background(&self, notification_id: &str) -> Result<(), String> {
         self.app.jobs.complete_background(notification_id);
         Ok(())
-    }
-
-    async fn job_deliver(&self, id: &str) -> bool {
-        self.app.jobs.deliver(id).await
-    }
-
-    async fn job_annotate(&self, id: &str, metadata: oc_schema::Metadata) {
-        self.app.jobs.annotate(id, metadata);
     }
 
     async fn subagent_job_start(&self, recovery: JobRecovery) -> Result<(), String> {

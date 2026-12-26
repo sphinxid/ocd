@@ -417,14 +417,6 @@ impl ShellService {
     /// cut, and ends before one the limit would cut, holding back a valid prefix at the end of a running command's
     /// output (#63984).
     pub fn output(&self, id: &str, cursor: Option<u64>, limit: Option<u64>) -> Result<ShellOutput, NotFound> {
-        self.output_with(id, cursor, limit, None)
-    }
-
-    /// [`ShellService::output`] scrubbed by the location's secret redactor (`env_secrets`, 2.5.1 #68325): while the
-    /// command runs, the page holds back the last bytes up to the longest secret's length, so half of a secret
-    /// still being written is never returned; each page is scrubbed with the bytes around it, and the rest of a
-    /// secret the previous page already redacted is dropped.
-    pub fn output_with(&self, id: &str, cursor: Option<u64>, limit: Option<u64>, redactor: Option<&crate::redact::Redactor>) -> Result<ShellOutput, NotFound> {
         let (running, size, file) = match self.lookup(id).ok_or_else(|| NotFound { id: id.to_string() })? {
             Command::Spawned(command) => {
                 (command.info.lock().status == ShellStatus::Running, command.size.load(Ordering::SeqCst), command.file.clone())
@@ -448,27 +440,8 @@ impl ShellService {
         // A UTF-8 character can straddle either edge by up to three bytes.
         let offset = start.saturating_sub(3);
         let bytes = read_range(&file, offset, size.min(start.saturating_add(limit).saturating_add(3)) - offset).unwrap_or_default();
-        let Some(redactor) = redactor.filter(|r| r.active()) else {
-            let (output, cursor) = output_page(&bytes, offset, start, limit, running);
-            return Ok(ShellOutput { output, cursor, size, truncated: false });
-        };
-        let (first, end) = page_bounds(&bytes, offset, start, limit, running);
-        let overlap = redactor.max_needle_length() as i64;
-        let safe_limit = if running { (start as i64).max(size as i64 - overlap) } else { size as i64 };
-        let safe_end = (end as i64).min((first as i64).max(safe_limit - offset as i64)) as usize;
-        let safe_cursor = offset + first.max(safe_end) as u64;
-        let body = if safe_end > first { String::from_utf8_lossy(&bytes[first..safe_end]).into_owned() } else { String::new() };
-        if body.is_empty() {
-            return Ok(ShellOutput { output: String::new(), cursor: start, size, truncated: false });
-        }
-        let abs_start = offset + first as u64;
-        let abs_end = offset + safe_end as u64;
-        let prefix_start = abs_start.saturating_sub(overlap as u64);
-        let suffix_end = size.min(abs_end + overlap as u64);
-        let prefix = read_range(&file, prefix_start, abs_start - prefix_start).unwrap_or_default();
-        let suffix = read_range(&file, abs_end, suffix_end - abs_end).unwrap_or_default();
-        let output = redactor.window(&String::from_utf8_lossy(&prefix), &body, &String::from_utf8_lossy(&suffix), false);
-        Ok(ShellOutput { output, cursor: safe_cursor, size, truncated: false })
+        let (output, cursor) = output_page(&bytes, offset, start, limit, running);
+        Ok(ShellOutput { output, cursor, size, truncated: false })
     }
 
     /// Terminal state and bounded tail.
@@ -479,18 +452,6 @@ impl ShellService {
     /// [`ShellService::result`]; with `wait`, stops waiting for the exit after that long and returns the output so
     /// far, still running.
     pub async fn result_within(&self, started: &ShellInfo, wait: Option<Duration>, max_lines: usize, max_bytes: usize) -> ShellResult {
-        self.result_with(started, wait, max_lines, max_bytes, None).await
-    }
-
-    /// [`ShellService::result_within`], its capture scrubbed by the location's secret redactor (`env_secrets`).
-    pub async fn result_with(
-        &self,
-        started: &ShellInfo,
-        wait: Option<Duration>,
-        max_lines: usize,
-        max_bytes: usize,
-        redactor: Option<&crate::redact::Redactor>,
-    ) -> ShellResult {
         let ended = match wait {
             None => Some(self.wait(&started.id).await),
             Some(limit) => tokio::time::timeout(limit, self.wait(&started.id)).await.ok(),
@@ -519,17 +480,17 @@ impl ShellService {
                 let read = move |start: u64, length: u64| read_range(&file, start, length).unwrap_or_default();
                 let running = command.info.lock().status == ShellStatus::Running;
                 if command.remote.is_none() {
-                    let store = Store { written, newlines: Some(newlines), error: None, running, read: &read, redactor };
+                    let store = Store { written, newlines: Some(newlines), error: None, running, read: &read };
                     Some(super::result::capture(&store, max_lines, max_bytes, &info.file))
                 } else {
                     let error = command.error.lock().clone();
-                    let store = Store { written, newlines: Some(newlines), error, running, read: &read, redactor };
+                    let store = Store { written, newlines: Some(newlines), error, running, read: &read };
                     let mut capture = super::result::capture(&store, max_lines, max_bytes, &info.file);
                     capture.killed = command.killed.lock().clone();
                     Some(capture)
                 }
             }
-            Some(Command::Daemon(_, run)) => Some(daemon_capture(&run, &info.file, max_lines, max_bytes, redactor)),
+            Some(Command::Daemon(_, run)) => Some(daemon_capture(&run, &info.file, max_lines, max_bytes)),
         };
         ShellResult { info, capture }
     }
@@ -1202,7 +1163,7 @@ fn file_size(path: &Path) -> u64 {
 
 /// The capture of a daemon command's file: the daemon's line count when it reported one, the file's size, and why it
 /// was killed when nothing of its own tells.
-fn daemon_capture(run: &Run, file: &str, max_lines: usize, max_bytes: usize, redactor: Option<&crate::redact::Redactor>) -> super::result::Capture {
+fn daemon_capture(run: &Run, file: &str, max_lines: usize, max_bytes: usize) -> super::result::Capture {
     let path = PathBuf::from(file);
     let written = file_size(&path);
     let read = move |start: u64, length: u64| read_range(&path, start, length).unwrap_or_default();
@@ -1212,7 +1173,6 @@ fn daemon_capture(run: &Run, file: &str, max_lines: usize, max_bytes: usize, red
         error: run.output_error(),
         running: run.info().status == ShellStatus::Running,
         read: &read,
-        redactor,
     };
     let mut capture = super::result::capture(&store, max_lines, max_bytes, file);
     capture.killed = run.killed();

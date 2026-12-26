@@ -526,8 +526,6 @@ pub struct Patch {
     pub agents: Vec<(String, Option<Option<String>>)>,
     /// `experimental.mcp_apps` (2.5.1 #69209).
     pub mcp_apps: Option<Option<bool>>,
-    /// `experimental.env_secrets` (2.5.1 #68325).
-    pub env_secrets: Option<Option<bool>>,
 }
 
 /// `PATCH /api/experimental/config` (`Config.update`): applies the patch to the last existing of
@@ -580,10 +578,8 @@ fn apply_patch(text: &str, patch: &Patch) -> Result<String, String> {
             text = apply_agent_model_patch(&text, id, model.as_deref())?;
         }
     }
-    for (key, value) in [("mcp_apps", patch.mcp_apps), ("env_secrets", patch.env_secrets)] {
-        if let Some(value) = value {
-            text = edit_config_json(&text, &["experimental", key], value.map(Value::Bool).as_ref())?;
-        }
+    if let Some(value) = patch.mcp_apps {
+        text = edit_config_json(&text, &["experimental", "mcp_apps"], value.map(Value::Bool).as_ref())?;
     }
     Ok(text)
 }

@@ -26,7 +26,7 @@ pub const DESCRIPTION: &str = concat!(
 
 /// The description with `full_codemode`: the runtime also has Bun's file APIs, a script runs as a job that moves to
 /// the background after its timeout, and input blocks are described (`description(true, false, false)`: 2.6.4 says
-/// the model will be notified, #69949, #70518; the `wait` wording is `codemode_wait`'s, opt-in only).
+/// the model will be notified, #69949, #70518).
 pub const FULL_DESCRIPTION: &str = concat!(
     "Run JavaScript in a confined Code Mode runtime to work with files and data, script tool calls and HTTP requests, and compose results.\n",
     "Send plain JavaScript exactly as written: no code fence, JSON or other wrapper.\n",
@@ -54,21 +54,8 @@ const FRESH_LINE: &str = "Each call is a fresh program; nothing carries over fro
 /// `description(full, repl)` (2.4.6): [`description`], where the REPL (`codemode_repl`, which needs full Code Mode)
 /// says that top-level bindings persist instead of that each call is fresh.
 pub fn description_for(full: bool, repl: bool) -> String {
-    description_with(full, repl, false)
-}
-
-/// Full Code Mode's background line without `wait` (`description(true, _, false)`).
-const BACKGROUND_LINE: &str = "If a script is still running after its timeout (2 minutes by default), it moves to the background and keeps going; `background: true` starts it there. You will be notified when it finishes. Don't poll, sleep, or run it again.";
-
-/// The background line once `wait` is offered (2.6.4, `codemode_wait`, opt-in only).
-pub const WAIT_BACKGROUND_LINE: &str = "If a script is still running after its timeout (2 minutes by default), it moves to the background and keeps going; `background: true` starts it there. Until it finishes, do other work, or call the top-level `wait` tool when you have nothing else to do to block and get its result. Don't poll, sleep, or run it again.";
-
-/// `description(full, repl, wait)` (2.6.4): [`description_for`], where `wait` (`waitOffered`, which needs full Code
-/// Mode) says to call the top-level `wait` tool rather than that the model will be notified.
-pub fn description_with(full: bool, repl: bool, wait: bool) -> String {
     let text = description(full);
-    let text = if full && repl { text.replacen(FRESH_LINE, REPL_LINE, 1) } else { text.to_string() };
-    if full && wait { text.replacen(BACKGROUND_LINE, WAIT_BACKGROUND_LINE, 1) } else { text }
+    if full && repl { text.replacen(FRESH_LINE, REPL_LINE, 1) } else { text.to_string() }
 }
 
 /// The model-facing description: [`FULL_DESCRIPTION`] with `full_codemode`, else [`DESCRIPTION`].
@@ -644,20 +631,6 @@ mod tests {
             assert!(text.contains("\nThe `sessionID` global is the calling session's ID.\n"), "{text}");
         }
         assert_eq!(description_for(false, true), DESCRIPTION);
-    }
-
-    /// tool.ts (2.6.4, `codemode_wait`): with `wait` offered, full Code Mode's background line points at the top-level
-    /// `wait` tool; the plain description, which has no background line, doesn't change.
-    #[test]
-    fn wait_description() {
-        assert!(FULL_DESCRIPTION.contains(BACKGROUND_LINE));
-        let waited = description_with(true, false, true);
-        assert_eq!(waited, FULL_DESCRIPTION.replace(BACKGROUND_LINE, WAIT_BACKGROUND_LINE));
-        assert!(!waited.contains("You will be notified when it finishes"));
-        assert!(description_with(true, true, true).contains("Persistent REPL") && description_with(true, true, true).contains(WAIT_BACKGROUND_LINE));
-        assert_eq!(description_with(false, false, true), DESCRIPTION);
-        assert_eq!(description_with(true, false, false), FULL_DESCRIPTION);
-        assert!(description_with(true, true, true).encode_utf16().count() <= 4096);
     }
 
     #[test]

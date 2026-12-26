@@ -1933,9 +1933,6 @@ pub struct Experimental {
     /// Flag: the full Code Mode work in progress.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub full_codemode: Option<bool>,
-    /// Opt-in-only flag: the wait tool for background jobs (2.6.4; accepted, not ported yet).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub codemode_wait: Option<bool>,
     /// Flag: subagent work joins before it reports (2.6.4; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagent_join: Option<bool>,
@@ -1961,10 +1958,6 @@ pub struct Experimental {
     /// Local-only flag: `opencode:///api/...` from Code Mode (never on in an ocd build).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub opencode_api: Option<bool>,
-    /// Opt-in-only flag: a summary prepared for idle sessions before the prompt cache expires (2.6.4; accepted, not
-    /// ported yet).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub idle_compaction: Option<bool>,
     /// Flag: subagents and background jobs in compaction checkpoints (2.4.3; accepted, not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction_jobs: Option<bool>,
@@ -1996,9 +1989,6 @@ pub struct Experimental {
     /// Flag: multi-select in the app sidebar (2.6.4; reported by the flag route, nothing else reads it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sidebar_multi_select: Option<bool>,
-    /// Opt-in-only flag: write-only environment secrets (2.5.1; accepted, not ported yet).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub env_secrets: Option<bool>,
     /// Settings for the generate_video tool: `false` turns the tool off, `{model}` sets its preferred model
     /// (accepted; video generation is not ported yet).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2039,7 +2029,6 @@ impl Experimental {
             "model_promotions" => self.model_promotions,
             "model_speeds" => self.model_speeds,
             "full_codemode" => self.full_codemode,
-            "codemode_wait" => self.codemode_wait,
             "subagent_join" => self.subagent_join,
             "codemode_repl" => self.codemode_repl,
             "codemode_shell_timeout" => self.codemode_shell_timeout,
@@ -2048,7 +2037,6 @@ impl Experimental {
             "home_memory" => self.home_memory,
             "project_overlay" => self.project_overlay,
             "opencode_api" => self.opencode_api,
-            "idle_compaction" => self.idle_compaction,
             "compaction_jobs" => self.compaction_jobs,
             "sqlite_fts" => self.sqlite_fts,
             "litellm_gateways" => self.litellm_gateways,
@@ -2059,7 +2047,6 @@ impl Experimental {
             "mcp_apps" => self.mcp_apps,
             "no_project" => self.no_project,
             "sidebar_multi_select" => self.sidebar_multi_select,
-            "env_secrets" => self.env_secrets,
             _ => None,
         }
     }
@@ -2081,7 +2068,6 @@ impl Decode for Experimental {
             model_promotions: opt(o, "model_promotions")?,
             model_speeds: opt(o, "model_speeds")?,
             full_codemode: opt(o, "full_codemode")?,
-            codemode_wait: opt(o, "codemode_wait")?,
             subagent_join: opt(o, "subagent_join")?,
             codemode_repl: opt(o, "codemode_repl")?,
             codemode_shell_timeout: opt(o, "codemode_shell_timeout")?,
@@ -2090,7 +2076,6 @@ impl Decode for Experimental {
             home_memory: opt(o, "home_memory")?,
             project_overlay: opt(o, "project_overlay")?,
             opencode_api: opt(o, "opencode_api")?,
-            idle_compaction: opt(o, "idle_compaction")?,
             compaction_jobs: opt(o, "compaction_jobs")?,
             sqlite_fts: opt(o, "sqlite_fts")?,
             litellm_gateways: opt(o, "litellm_gateways")?,
@@ -2101,7 +2086,6 @@ impl Decode for Experimental {
             mcp_apps: opt(o, "mcp_apps")?,
             no_project: opt(o, "no_project")?,
             sidebar_multi_select: opt(o, "sidebar_multi_select")?,
-            env_secrets: opt(o, "env_secrets")?,
             video_generate: opt(o, "video_generate")?,
             part_rows: opt(o, "part_rows")?,
             image_generate: opt(o, "image_generate")?,

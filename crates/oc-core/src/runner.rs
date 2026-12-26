@@ -68,8 +68,8 @@ pub struct Engine {
     pub goals: crate::goal::Goals,
     /// Background summaries held per session (`compaction.background`).
     pub(crate) precomputed: Mutex<HashMap<String, crate::compaction::Precomputed>>,
-    /// Idle compaction's timers (`idle_compaction`, 2.6.4) and the session clock (`Clock`), which the `core/date`
-    /// source and Persistent mode's reminders read too.
+    /// The session clock (`Clock`), which background summaries, the `core/date` source and Persistent mode's
+    /// reminders read. (2.6.4's idle compaction kept its timers here too; 2.6.7 removed it.)
     pub idle: crate::compaction::Idle,
     /// Automations (the top-level `automations` setting).
     pub automations: Arc<crate::automation::Automations>,
@@ -153,16 +153,6 @@ pub(crate) fn agent_model(catalog: &oc_ai::catalog::Catalog, agent: &Agent) -> O
 /// `all_flags` (no longer opt-in only since 2.4.1).
 pub fn full_codemode(entries: &[oc_config::schema::Entry]) -> bool {
     oc_config::flag::enabled(entries, "full_codemode")
-}
-
-/// `waitOffered` (2.6.4, `codemode_wait`, opt-in only): `full_codemode` and `codemode_wait` on and `subagent_join` off.
-/// The `wait` tool is registered, and the background texts point at it, only then.
-pub fn wait_offered(entries: &[oc_config::schema::Entry]) -> bool {
-    oc_tools::wait_guidance::offered(
-        full_codemode(entries),
-        oc_config::flag::enabled(entries, "codemode_wait"),
-        oc_config::flag::enabled(entries, crate::subagent_report::FLAG),
-    )
 }
 
 fn agent_not_found(id: &str) -> anyhow::Error {
@@ -868,8 +858,6 @@ impl Engine {
         snapshot.agents = crate::codemode_agents::enabled(&self.app, &location.entries, &location.key);
         // `mode.repl` (2.4.6): the opt-in `codemode_repl` flag, with full Code Mode; a subagent's REPL idles out sooner.
         snapshot.repl = snapshot.full && oc_config::flag::enabled(&location.entries, "codemode_repl");
-        // `waitOffered` (2.6.4): the flags alone, as the `wait` tool's registration reads them.
-        snapshot.wait = wait_offered(&location.entries);
         snapshot.subagent = snapshot.repl && session.parent_id.is_some();
         crate::codemode_agents::shape(&self.app, &mut snapshot, &session);
         // `modelTools` (`tool/model-policy.ts`): the tools the session's model doesn't get leave the snapshot before
@@ -1034,24 +1022,11 @@ impl Engine {
             let _ = registry.namespace(crate::automation::tools::namespace());
             crate::plugins::insert_tools(&mut registry, crate::automation::PLUGIN_ID, crate::automation::tools::tools(&self.automations));
         }
-        // `opencode.tool.env-secret` adds `request_secret` while `env_secrets` is on (2.5.1, opt-in only).
-        if oc_config::flag::enabled(&location.entries, crate::env_secret::FLAG)
-            && self.app.plugins.enabled(key).is_none_or(|enabled| enabled.iter().any(|e| e == crate::env_secret::PLUGIN_ID))
-        {
-            crate::plugins::insert_tools(&mut registry, crate::env_secret::PLUGIN_ID, vec![crate::env_secret::RequestSecretTool::new(&self.app)]);
-        }
         // `opencode.tool.cancel` adds `cancel` only with `full_codemode` (2.4.5).
         if full_codemode(&location.entries)
             && self.app.plugins.enabled(key).is_none_or(|enabled| enabled.iter().any(|e| e == crate::cancel_tool::PLUGIN_ID))
         {
             crate::plugins::insert_tools(&mut registry, crate::cancel_tool::PLUGIN_ID, vec![crate::cancel_tool::CancelTool::new(&self.app)]);
-        }
-        // `opencode.tool.wait` adds `wait` only while it is offered (2.6.4: `codemode_wait`, opt-in only, with
-        // `full_codemode` and without `subagent_join`).
-        if wait_offered(&location.entries)
-            && self.app.plugins.enabled(key).is_none_or(|enabled| enabled.iter().any(|e| e == crate::wait_tool::PLUGIN_ID))
-        {
-            crate::plugins::insert_tools(&mut registry, crate::wait_tool::PLUGIN_ID, vec![crate::wait_tool::WaitTool::new(&self.app)]);
         }
         // `opencode.tool.cd` adds `cd`, and `opencode.tool.machine` the `machine` tools, while `machines` is on (2.4.5).
         // The machine tools are registered even with no machines, so adding the first one mid-session leaves the tool
@@ -1183,7 +1158,7 @@ impl Engine {
             instructions::skill_source(skills),
             instructions::machine_source(machines),
             instructions::discovery_source(discovery),
-            // On the session clock, as the reminders and idle compaction are.
+            // On the session clock, as the reminders are.
             instructions::date_source_at(self.idle.now()),
             instructions::environment_source_at(
                 cwd,
@@ -1194,8 +1169,6 @@ impl Engine {
             // `core/temp-dir` (2.6.4): left out, and removed, while the cwd is on a paired machine.
             instructions::temp_dir_source(cwd, &g.tmp.display().to_string()),
             cwd_instructions,
-            // `core/secrets` (2.5.1, `env_secrets`).
-            crate::env_secret::instruction_source(&self.app.plugins, location),
         ];
         let entries: Vec<(String, Option<String>)> = self.app.db.with(|c| {
             let mut s = c.prepare("SELECT key, value FROM instruction_entry WHERE session_id = ? ORDER BY key")?;
@@ -1402,7 +1375,6 @@ impl Engine {
             subagents: Some(subagents),
             websearch_disabled: loaded.websearch_disabled,
             subagent_join: oc_config::flag::enabled(&loaded.sel.location.entries, crate::subagent_report::FLAG),
-            wait_offered: wait_offered(&loaded.sel.location.entries),
         }
     }
 
@@ -1428,7 +1400,6 @@ impl Engine {
         let ctx = DefinitionContext {
             shell: Some(shell),
             subagent_join: oc_config::flag::enabled(&sel.location.entries, crate::subagent_report::FLAG),
-            wait_offered: wait_offered(&sel.location.entries),
             ..DefinitionContext::default()
         };
         sel.snapshot.definitions(&ctx, crate::codemode::execute_definition(&sel.snapshot))
@@ -1578,7 +1549,6 @@ impl Engine {
             instructions_claude: oc_config::discovery::instructions_claude(),
             codemode_shell_timeout: oc_config::flag::enabled(entries, "codemode_shell_timeout"),
             subagent_join: oc_config::flag::enabled(entries, crate::subagent_report::FLAG),
-            wait_offered: wait_offered(entries),
             image_model: match oc_config::fold::image_generate(entries) {
                 Some(oc_config::schema::ImageGenerate::Settings { model: Some(m) }) => Some(oc_tools::tools::image_generate::ConfiguredModel {
                     provider_id: m.provider_id.clone(),
@@ -1769,15 +1739,6 @@ impl Engine {
                     continue;
                 }
                 let selected = self.prepare_context(session_id).await?;
-                // A summary prepared while the session was idle is swapped in before a cold prompt, which keeps new
-                // input (especially attachments) out of the checkpoint's text-only recent history (2.6.4).
-                if pending.is_some() && !continuing && self.idle_ready(session_id) {
-                    let loaded = self.load(selected.clone()).await?;
-                    if self.resume_idle(&loaded).await.map_err(DrainError::Failed)? {
-                        crate::media_limit::clear_session(session_id);
-                        continue;
-                    }
-                }
                 // Before the prompt this step delivers, so taking back an interrupted prompt still finds it
                 // unanswered. The first step is a fresh drain's, or a new turn's that no steer started.
                 let steered = pending.as_ref().is_some_and(|p| p.delivery == oc_schema::event::Delivery::Steer);
@@ -2068,12 +2029,10 @@ impl Engine {
             })
             .await;
             match outcome {
-                Ok(Outcome::Completed { needs_continuation, cache }) => {
-                    // The session is about to go idle, which leaves the background summary time to finish. Only the
-                    // final response of a turn can arm idle compaction.
+                Ok(Outcome::Completed { needs_continuation }) => {
+                    // The session is about to go idle, which leaves the background summary time to finish.
                     if !needs_continuation {
-                        let cache = cache.map(|c| crate::step::CacheWindow { started: self.idle.on_clock(c.started), ..c });
-                        self.precompute_with(&loaded, true, cache).await.map_err(DrainError::Failed)?;
+                        self.precompute(&loaded, true).await.map_err(DrainError::Failed)?;
                     }
                     return Ok(needs_continuation);
                 }
@@ -2301,7 +2260,6 @@ impl Engine {
             instructions_claude: oc_config::discovery::instructions_claude(),
             codemode_shell_timeout: oc_config::flag::enabled(entries, "codemode_shell_timeout"),
             subagent_join: oc_config::flag::enabled(entries, crate::subagent_report::FLAG),
-            wait_offered: wait_offered(entries),
             ..Default::default()
         };
         Ok(CheckEnv {
@@ -2368,8 +2326,6 @@ impl Engine {
             agents: false,
             // Nor the REPL: each check is a program of its own.
             repl: false,
-            // Nor `wait`: a check has no background work of its own to wait on.
-            wait: false,
             subagent: false,
             // `CodeModeTool.check` offers no direct tool.
             offered: Some(Arc::default()),
@@ -3028,10 +2984,6 @@ impl oc_tools::registry::ExecuteHooks for CoreHooks {
         }
         if let Some(plan) = &self.plan {
             plan.after(tool, input, result, ctx).await;
-        }
-        // `opencode.tool.env-secret` scrubs the location's secrets from every result and failure (2.5.1).
-        if let Some(redactor) = crate::env_secret::tool_redactor(&self.plugins, &self.key) {
-            crate::env_secret::scrub_result(&redactor, result);
         }
         // The OpenCode Console plugin watches what a finished shell command started.
         if tool == "shell"

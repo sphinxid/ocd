@@ -4,9 +4,9 @@ inline, the request naming each pasted attachment's stored file, and a reference
 `no_project`'s scratch folders (#71430: `experimental.location.scratch` makes `<data>/scratch/<uuid>`, which is its
 own hidden project, and a session there moves into a listed project).
 
-Compared against the official 2.6.4 binary. `idle_compaction` needs an hour of cache lifetime to pass, so it is
-covered by ocd's own tests only; `console_watches` would need the Console; and the `machines` home key check is never
-run here: no scenario turns `machines` on."""
+Compared against the official 2.6.4 binary. `idle_compaction` was never compared here (it needs an hour of cache
+lifetime to pass) and is gone as in 2.6.7; `console_watches` would need the Console; and the `machines` home key check
+is never run here: no scenario turns `machines` on."""
 import base64
 import os
 import re

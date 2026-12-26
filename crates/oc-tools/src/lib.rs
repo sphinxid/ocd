@@ -16,7 +16,6 @@ pub mod mime;
 mod mime_db;
 pub mod patch;
 pub mod policy;
-pub mod redact;
 pub mod registry;
 pub mod repair;
 pub mod ripgrep;
@@ -26,7 +25,6 @@ pub mod tool_output;
 pub mod tools;
 pub mod util;
 pub mod validate;
-pub mod wait_guidance;
 pub mod websearch;
 
 pub use host::ToolHost;

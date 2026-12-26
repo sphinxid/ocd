@@ -164,9 +164,9 @@ fn a_database_migrated_from_2_1_4_matches_a_fresh_database() {
         })
         .unwrap()
     };
-    assert_eq!(ids(&migrated).len(), 78);
+    assert_eq!(ids(&migrated).len(), 79);
     assert_eq!(ids(&migrated), ids(&fresh));
-    assert_eq!(ids(&fresh).last().unwrap(), "20261211112203_session_asset");
+    assert_eq!(ids(&fresh).last().unwrap(), "20261220221803_clear_env_secret");
 
     let mut expected = tables(&fresh);
     expected.retain(|t| t != "migration");
@@ -244,10 +244,13 @@ fn schema_dump(db: &Database) -> String {
 }
 
 /// A 2.1.4 database migrated by ocd, and a fresh one, have exactly the schema the real 2.6.4 binary gives a
-/// migrated 2.1.4 database (and a fresh one).
+/// migrated 2.1.4 database (and a fresh one), plus 2.6.7's `20261220221803_clear_env_secret`, which changes no table.
+/// (2.6.7's other migration, `20261218030000_session_doorbell`, comes with the doorbell.)
 #[test]
 fn schema_matches_the_one_the_2_6_4_binary_migrates_to() {
-    let expected = include_str!("fixtures/schema-2.6.4.txt");
+    let expected = include_str!("fixtures/schema-2.6.4.txt")
+        .replacen("migrations 78: last=20261211112203_session_asset", "migrations 79: last=20261220221803_clear_env_secret", 1)
+        .replacen("  mig 20261211112203_session_asset\n", "  mig 20261211112203_session_asset\n  mig 20261220221803_clear_env_secret\n", 1);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("opencode.db");
     {
@@ -1133,7 +1136,7 @@ fn a_fresh_database_imports_legacy_credentials() {
         .unwrap();
     assert_eq!(rows, [("openai".to_string(), "OAuth".to_string())]);
     let n: i64 = db.with(|c| c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0))).unwrap();
-    assert_eq!(n, 78);
+    assert_eq!(n, 79);
 }
 
 /// `database-migration.test.ts` "leaves legacy credentials out of in-memory databases" (2.3.1): only a database file
@@ -1273,7 +1276,7 @@ fn the_automation_table_has_no_session_foreign_key() {
 
 /// 2.4.1's machine migrations (`20261119211416_machine`, `20261120004954_machine-key`) run whatever the `machines`
 /// flag says: a database as opencode 2.3.2 left it gets the `machine` table with a unique `key` (and 2.4.3's `space`
-/// table), and matches a fresh one. (Built from the fresh schema, so later migrations count as run: 75 of 78.)
+/// table), and matches a fresh one. (Built from the fresh schema, so later migrations count as run: 76 of 79.)
 #[test]
 fn a_2_3_2_database_gets_the_machine_table() {
     let dir = tempfile::tempdir().unwrap();
@@ -1298,7 +1301,7 @@ fn a_2_3_2_database_gets_the_machine_table() {
             c.execute("INSERT INTO migration (id, time_completed) VALUES (?, 0)", [id]).unwrap();
         }
         let n: i64 = c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 75);
+        assert_eq!(n, 76);
     }
     let db = Database::open(&path, dir.path()).unwrap();
     assert_eq!(schema_dump(&db), schema_dump(&Database::memory().unwrap()));
@@ -1339,7 +1342,7 @@ fn a_2_4_1_database_gets_the_space_table() {
             c.execute("INSERT INTO migration (id, time_completed) VALUES (?, 0)", [id]).unwrap();
         }
         let n: i64 = c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 77);
+        assert_eq!(n, 78);
     }
     let db = Database::open(&path, dir.path()).unwrap();
     assert_eq!(schema_dump(&db), schema_dump(&Database::memory().unwrap()));
@@ -1380,7 +1383,7 @@ fn a_2_4_6_database_gets_the_env_secret_table() {
             c.execute("INSERT INTO migration (id, time_completed) VALUES (?, 0)", [id]).unwrap();
         }
         let n: i64 = c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 77);
+        assert_eq!(n, 78);
     }
     let db = Database::open(&path, dir.path()).unwrap();
     assert_eq!(schema_dump(&db), schema_dump(&Database::memory().unwrap()));
@@ -1415,6 +1418,34 @@ fn a_2_4_6_database_gets_the_env_secret_table() {
         })
         .unwrap();
     assert_eq!(left, ["sec_1"]);
+}
+
+/// `database-migration.test.ts` (2.6.7, #74135) "empties the retained env_secret table without dropping it":
+/// `20261220221803_clear_env_secret` deletes every stored secret, whatever the flags say, and keeps the table for a
+/// downgrade; run again over an empty table, it still leaves it empty.
+#[test]
+fn clear_env_secret_empties_the_retained_table() {
+    let db = Database::memory().unwrap();
+    db.with(|c| {
+        c.execute_batch(
+            "INSERT INTO env_secret (id, name, scope, scope_key, value, time_created, time_updated)
+               VALUES ('one', 'API_KEY', 'global', 'global', 'plain', 1, 1)",
+        )
+    })
+    .unwrap();
+    let rerun = || {
+        db.with(|c| c.execute("DELETE FROM migration WHERE id = '20261220221803_clear_env_secret'", [])).unwrap();
+        oc_storage::migrate::apply(&db, None).unwrap();
+        db.with(|c| c.query_row("SELECT count(*) FROM env_secret", [], |r| r.get::<_, i64>(0))).unwrap()
+    };
+    assert_eq!(rerun(), 0);
+    // The table is already empty on a database that never stored a secret.
+    assert_eq!(rerun(), 0);
+    assert!(!columns(&db, "env_secret").is_empty());
+    let done: i64 = db
+        .with(|c| c.query_row("SELECT count(*) FROM migration WHERE id = '20261220221803_clear_env_secret'", [], |r| r.get(0)))
+        .unwrap();
+    assert_eq!(done, 1);
 }
 
 /// The three migrations 2.6.4 adds.
@@ -1458,7 +1489,7 @@ fn a_2_5_1_database_gets_the_2_6_4_migrations() {
     let path = dir.path().join("opencode.db");
     a_2_5_1_database(&path, &MIGRATIONS_2_6_4, |c| {
         let n: i64 = c.query_row("SELECT count(*) FROM migration", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 75);
+        assert_eq!(n, 76);
     });
     let db = Database::open(&path, dir.path()).unwrap();
     assert_eq!(schema_dump(&db), schema_dump(&Database::memory().unwrap()));

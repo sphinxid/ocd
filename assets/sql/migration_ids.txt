@@ -76,3 +76,4 @@
 20261209191917_session_media_blobs
 20261210063519_automation_timeout
 20261211112203_session_asset
+20261220221803_clear_env_secret

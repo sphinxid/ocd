@@ -36,11 +36,10 @@ from collections import OrderedDict
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 # String patterns the server checks that the document leaves out (`Schema.isPattern` with a full regular expression
-# exports no `pattern`): `Push.DeviceID` (2.4.3 schema/push.ts), a lowercase canonical UUID, and 2.5.1's
-# `EnvSecret.Name` (schema/env-secret.ts; checked after its lengths). Request bodies get theirs in src/validate.rs.
+# exports no `pattern`): `Push.DeviceID` (2.4.3 schema/push.ts), a lowercase canonical UUID. Request bodies get theirs
+# in src/validate.rs.
 UNEXPORTED_PATTERNS = {
     "Push.DeviceID": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-    "EnvSecret.Name": "^[A-Z_][A-Z0-9_]*$",
 }
 
 SPEC_PATH = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "assets", "openapi.json")
@@ -175,13 +174,12 @@ SPECIAL = {
 # Optional + nullable properties that must tell "absent" from `null` (`Option<Option<T>>`): a
 # persistent PTY `title` of `null` clears the user title, an absent one leaves it alone; so do a config patch's
 # `shell`, each agent's `model` (2.5.1: `agents` is a record of any agent; 2.4.5 had `agents.title.model`) and its
-# `experimental.mcp_apps` and `experimental.env_secrets` (2.5.1: `null` removes the key).
+# `experimental.mcp_apps` (2.5.1: `null` removes the key).
 DOUBLE_OPTION = {
     ("PersistentPty.UpdateInput", "title"),
     ("Config.Patch", "shell"),
     ("ConfigPatchAgentsValue", "model"),
     ("ConfigPatchExperimental", "mcp_apps"),
-    ("ConfigPatchExperimental", "env_secrets"),
 }
 
 # Optional JSON properties where an explicit `null` differs from leaving the key out: an automation update's `state`
@@ -880,11 +878,10 @@ for info in op_infos:
             pat = f"Some({rust_str(pattern)})" if pattern else "None"
             lengths = [resolved.get(k) if isinstance(resolved, dict) else None for k in ("minLength", "maxLength")]
             if any(x is not None for x in lengths):
-                # `Schema.isMinLength`/`isMaxLength` before the pattern, as `EnvSecret.Name` declares them.
-                mn, mx = (f"Some({x})" if x is not None else "None" for x in lengths)
-                call_expr = f"call.query_str_len({rust_str(name)}, {mn}, {mx}, {pat})?"
-            else:
-                call_expr = f"call.query_str({rust_str(name)}, {pat})?"
+                # 2.5.1's `EnvSecret.Name` was the only query string with length checks (`Call::query_str_len`, which
+                # went with 2.6.7's secret routes): a new one needs that check back in src/router.rs.
+                raise SystemExit(f"query parameter {name} has length checks, which the router no longer decodes")
+            call_expr = f"call.query_str({rust_str(name)}, {pat})?"
         if required:
             decode.append(f"{fid}: crate::router::required({call_expr}, {rust_str(name)})?")
             fields.append((fid, ty, doc, name, "query"))

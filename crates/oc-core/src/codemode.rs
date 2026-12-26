@@ -31,7 +31,7 @@ pub fn execute_definition(snapshot: &Snapshot) -> Option<ToolDefinition> {
         // Full Code Mode (2.4.5) describes its file APIs and takes `timeout` and `background`.
         ToolDefinition::new(
             execute_tool::NAME,
-            execute_tool::description_with(snapshot.full, snapshot.repl, snapshot.wait),
+            execute_tool::description_for(snapshot.full, snapshot.repl),
             execute_tool::input_schema_for(snapshot.full),
         )
             .with_freeform(Some(oc_schema::Freeform::text().with_field("code")))
@@ -1250,7 +1250,7 @@ impl Tool for ExecuteTool {
         execute_definition(&self.0).unwrap_or_else(|| {
             ToolDefinition::new(
                 execute_tool::NAME,
-                execute_tool::description_with(self.0.full, self.0.repl, self.0.wait),
+                execute_tool::description_for(self.0.full, self.0.repl),
                 execute_tool::input_schema_for(self.0.full),
             )
         })

@@ -30,10 +30,10 @@ struct Doc {
 }
 
 /// String patterns the server checks after the length checks that the document leaves out (`Schema.isPattern` with a
-/// full regular expression exports no `pattern`), by component and property: 2.5.1's `EnvSecret.Name` and the secret
-/// value of `EnvSecret.SetInput` (`schema/env-secret.ts`). The text is the JavaScript source Effect's message shows.
-const UNEXPORTED_PATTERNS: &[(&str, Option<&str>, &str)] =
-    &[("EnvSecret.Name", None, "^[A-Z_][A-Z0-9_]*$"), ("EnvSecret.SetInput", Some("value"), r"^[^\0]+$")];
+/// full regular expression exports no `pattern`), by component and property. The text is the JavaScript source
+/// Effect's message shows. 2.5.1's only entries (`EnvSecret.Name` and the secret value) went with 2.6.7's
+/// environment secrets, so the list is empty.
+const UNEXPORTED_PATTERNS: &[(&str, Option<&str>, &str)] = &[];
 
 /// The key that carries an [`UNEXPORTED_PATTERNS`] entry in the loaded document.
 const LATE_PATTERN: &str = "x-ocd-pattern";
@@ -796,26 +796,11 @@ mod tests {
         assert_eq!(starts_with_prefix("^[^#]+$"), None);
     }
 
-    /// 2.5.1's new request bodies, as the 2.5.1 binary answers them: `EnvSecret.Name`'s lengths before its pattern,
-    /// the secret value's NUL check, a `sessionID` annotated with `allOf`, and a record that isn't an array.
+    /// 2.5.1's new request bodies, as the 2.5.1 binary answers them: a `sessionID` annotated with `allOf`, and a
+    /// record that isn't an array. (2.6.7 removed the secret routes and their bodies.)
     #[test]
     fn v2_5_1_bodies() {
-        let set = |body: Value| msg("experimental.secret.set", body);
-        let pattern = "Expected a string matching the RegExp ^[A-Z_][A-Z0-9_]*$\n  at [\"name\"]";
-        assert_eq!(set(json!({"name": "TOKEN", "value": "a\nb", "scope": "global", "x": 1})), None);
-        assert_eq!(set(json!({"name": "bad-name", "value": "v", "scope": "global"})).unwrap(), pattern);
-        assert_eq!(
-            set(json!({"name": "", "value": "v", "scope": "global"})).unwrap(),
-            "Expected a value with a length of at least 1\n  at [\"name\"]"
-        );
-        assert_eq!(
-            set(json!({"name": "a".repeat(129), "value": "v", "scope": "global"})).unwrap(),
-            "Expected a value with a length of at most 128\n  at [\"name\"]"
-        );
-        assert_eq!(
-            set(json!({"name": "TOKEN", "value": "a\u{0}", "scope": "global"})).unwrap(),
-            "Expected a string matching the RegExp ^[^\\0]+$\n  at [\"value\"]"
-        );
+        assert_eq!(msg("experimental.secret.set", json!({"name": "TOKEN", "value": "v", "scope": "global"})), None);
         let resource = |body: Value| msg("experimental.mcp.app.resource", body);
         assert_eq!(resource(json!({"sessionID": "ses_1", "uri": "ui://x"})), None);
         assert_eq!(

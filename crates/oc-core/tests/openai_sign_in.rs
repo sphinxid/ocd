@@ -400,7 +400,7 @@ async fn moves_only_token_sharing_credentials_to_the_new_method_id_and_caches_th
 #[test]
 fn registers_the_context_caps_plugin_after_the_openai_plugin() {
     let ids = oc_core::plugins::BUILTIN_PLUGINS;
-    assert_eq!(ids.len(), 118);
+    assert_eq!(ids.len(), 116);
     let openai = ids.iter().position(|id| *id == "opencode.provider.openai").unwrap();
     // 2.6.4: Persistent mode's reminders come between them.
     assert_eq!(ids[openai + 1], "opencode.provider.openai.persistent-reminders");

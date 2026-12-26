@@ -43,20 +43,6 @@ fn push_error(error: oc_core::push::list::ListError) -> ApiError {
     }
 }
 
-/// `EnvSecret.InvalidError` as the routes answer it: a 400 `env_secret_invalid` with the field at fault.
-fn env_secret_error(error: oc_core::env_secret::Error) -> ApiError {
-    match error {
-        oc_core::env_secret::Error::Invalid(invalid) => {
-            let e = ApiError::invalid_request(invalid.message).with_kind("env_secret_invalid");
-            match invalid.field {
-                Some(field) => e.with_field(field),
-                None => e,
-            }
-        }
-        oc_core::env_secret::Error::Store(error) => defect_chain(error),
-    }
-}
-
 impl Engine {
     /// A subagent's notifications follow its top-level session's bell, so a bell on the subagent would do nothing.
     fn reject_subagent_bell(&self, session_id: &str) -> Result<(), ApiError> {
@@ -64,17 +50,6 @@ impl Engine {
             return Err(ApiError::invalid_request("Set the bell on the top-level session, not on a subagent"));
         }
         Ok(())
-    }
-
-    /// `EnvSecretHandler.requireEnabled` (2.5.1): the request's location must turn on `env_secrets`. The routes take
-    /// no location of their own, so a request naming a directory that doesn't exist is a defect (500), as upstream's
-    /// handler dies on it.
-    async fn require_env_secrets(&self, ctx: &RequestContext) -> Result<(), ApiError> {
-        let loc = self.locations.get(&ctx.location.directory).await.map_err(|e| defect(format!("{e:?}")))?;
-        if oc_config::flag::enabled(&loc.location.entries, "env_secrets") {
-            return Ok(());
-        }
-        Err(ApiError::forbidden("Environment secrets are disabled; enable experimental.env_secrets."))
     }
 
     /// 2.6.4 `SessionHandler`'s `assetsEnabled`: the route has no Location of its own, so `session_asset` is read from
@@ -1491,36 +1466,6 @@ impl Backend for Engine {
         Ok(LocationPublicRef { directory: directory.display().to_string() })
     }
 
-    // ---- environment secrets ------------------------------------------------------------------
-
-    /// `experimental.secret.list` (2.5.1 `handlers/env-secret.ts`): the stored secrets' names, scopes and times, never
-    /// a value; a 403 while `env_secrets` is off where the request names its location.
-    async fn experimental_secret_list(&self, ctx: &RequestContext, req: ExperimentalSecretListRequest) -> Result<Vec<EnvSecretSummary>, ApiError> {
-        self.require_env_secrets(ctx).await?;
-        let list = self
-            .app
-            .plugins
-            .env_secrets
-            .list(req.project_id.as_deref(), req.scope.as_ref().map(EnvSecretScope::as_str))
-            .map_err(defect_chain)?;
-        list.iter().map(|summary| from_json(summary.to_json())).collect()
-    }
-
-    /// `experimental.secret.set`: creates or rotates a secret (`env_secret.updated`); a refused input is a 400
-    /// `env_secret_invalid` naming its field.
-    async fn experimental_secret_set(&self, ctx: &RequestContext, req: ExperimentalSecretSetRequest) -> Result<EnvSecretSummary, ApiError> {
-        self.require_env_secrets(ctx).await?;
-        let b = req.body;
-        let set = self.app.plugins.env_secrets.set(&b.name, &b.value, b.scope.as_str(), b.project_id.as_deref());
-        from_json(set.map_err(env_secret_error)?.to_json())
-    }
-
-    /// `experimental.secret.remove`: deletes a secret, if there is one (204 either way).
-    async fn experimental_secret_remove(&self, ctx: &RequestContext, req: ExperimentalSecretRemoveRequest) -> Result<(), ApiError> {
-        self.require_env_secrets(ctx).await?;
-        self.app.plugins.env_secrets.remove(&req.name, req.scope.as_str(), req.project_id.as_deref()).map_err(env_secret_error)
-    }
-
     // ---- credential ---------------------------------------------------------------------------
 
     async fn credential_list(&self, _ctx: &RequestContext, _req: CredentialListRequest) -> Result<Vec<CredentialEntry>, ApiError> {
@@ -2320,15 +2265,9 @@ impl Backend for Engine {
 
     async fn shell_output(&self, ctx: &RequestContext, req: ShellOutputRequest) -> Result<ShellOutputData, ApiError> {
         self.owned_shell(ctx, &req.id).await?;
-        let key = self.locations.get(&ctx.location.directory).await?.key.clone();
         let page = self
             .shell()
-            .output_with(
-                &req.id,
-                req.cursor.map(|c| c.max(0) as u64),
-                req.limit.map(|l| l.max(0) as u64),
-                oc_core::env_secret::shell_redactor(&self.app.plugins, &key).as_deref(),
-            )
+            .output(&req.id, req.cursor.map(|c| c.max(0) as u64), req.limit.map(|l| l.max(0) as u64))
             .map_err(|_| ApiError::shell_not_found(&req.id))?;
         conv(page)
     }
@@ -2565,7 +2504,6 @@ impl Backend for Engine {
             shell: req.body.shell,
             agents: req.body.agents.unwrap_or_default().into_iter().map(|(id, agent)| (id, agent.model)).collect(),
             mcp_apps: experimental.mcp_apps,
-            env_secrets: experimental.env_secrets,
         };
         tokio::task::spawn_blocking(move || oc_config::load::update(&dir, &patch))
             .await

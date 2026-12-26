@@ -1276,7 +1276,8 @@ fn v2_4_5_experimental_flag_keys() {
 /// 2.6.4's ten new flags are `experimental` booleans in registry order, and the deprecated `session_tools` is kept
 /// after `codemode_vm`; the removed `litellm`, `identities` and `mcp_skills` (their features are on in every build)
 /// are dropped without a word, like any unknown key; a non-boolean new flag is dropped with a diagnostic. (2.6.4's
-/// `identity_status` is gone again in 2.6.7: see [`v2_6_7_experimental_flag_keys`].)
+/// `identity_status`, `codemode_wait` and `idle_compaction` are gone again in 2.6.7: see
+/// [`v2_6_7_experimental_flag_keys`].)
 #[test]
 fn v2_6_4_experimental_flag_keys() {
     let (encoded, d) = normalized(json!({ "experimental": {
@@ -1286,7 +1287,7 @@ fn v2_6_4_experimental_flag_keys() {
         "media_blob": true, "env_secrets": false,
     } }));
     assert!(d.is_empty(), "{d:?}");
-    let expected = r#"{"session_tools":true,"media_blob":true,"session_asset":false,"codemode_wait":true,"subagent_join":true,"codemode_shell_timeout":false,"idle_compaction":true,"portkey":true,"bifrost":false,"no_project":false,"sidebar_multi_select":true,"env_secrets":false}"#;
+    let expected = r#"{"session_tools":true,"media_blob":true,"session_asset":false,"subagent_join":true,"codemode_shell_timeout":false,"portkey":true,"bifrost":false,"no_project":false,"sidebar_multi_select":true}"#;
     assert_eq!(serde_json::to_string(&encoded["experimental"]).unwrap(), expected);
     let info = Info::decode(&encoded).unwrap();
     assert_eq!(serde_json::to_string(&info.experimental).unwrap(), expected);
@@ -1294,7 +1295,7 @@ fn v2_6_4_experimental_flag_keys() {
     assert_eq!(
         ["session_asset", "codemode_wait", "subagent_join", "codemode_shell_timeout", "idle_compaction", "portkey"]
             .map(|k| experimental.flag(k)),
-        [Some(false), Some(true), Some(true), Some(false), Some(true), Some(true)]
+        [Some(false), None, Some(true), Some(false), None, Some(true)]
     );
     assert_eq!(
         ["bifrost", "identity_status", "no_project", "sidebar_multi_select"].map(|k| experimental.flag(k)),
@@ -1307,12 +1308,14 @@ fn v2_6_4_experimental_flag_keys() {
     assert_eq!(encoded["experimental"], json!({ "portkey": true }));
 }
 
-/// 2.6.7's `litellm_gateways` is an `experimental` boolean after `sqlite_fts`; the graduated `identity_status` is
-/// dropped without a word, like any unknown key; a non-boolean `litellm_gateways` is dropped with a diagnostic.
+/// 2.6.7's `litellm_gateways` is an `experimental` boolean after `sqlite_fts`; the graduated `identity_status` and
+/// the removed `codemode_wait`, `idle_compaction` and `env_secrets` are dropped without a word, like any unknown key,
+/// whatever their value; a non-boolean `litellm_gateways` is dropped with a diagnostic.
 #[test]
 fn v2_6_7_experimental_flag_keys() {
     let (encoded, d) = normalized(json!({ "experimental": {
         "bifrost": true, "identity_status": true, "litellm_gateways": true, "sqlite_fts": false,
+        "codemode_wait": true, "idle_compaction": "yes", "env_secrets": true,
     } }));
     assert!(d.is_empty(), "{d:?}");
     let expected = r#"{"sqlite_fts":false,"litellm_gateways":true,"bifrost":true}"#;
@@ -1320,7 +1323,10 @@ fn v2_6_7_experimental_flag_keys() {
     let info = Info::decode(&encoded).unwrap();
     assert_eq!(serde_json::to_string(&info.experimental).unwrap(), expected);
     let experimental = info.experimental.unwrap();
-    assert_eq!(["litellm_gateways", "identity_status"].map(|k| experimental.flag(k)), [Some(true), None]);
+    assert_eq!(
+        ["litellm_gateways", "identity_status", "codemode_wait", "idle_compaction", "env_secrets"].map(|k| experimental.flag(k)),
+        [Some(true), None, None, None, None]
+    );
 
     let (encoded, d) = normalized(json!({ "experimental": { "litellm_gateways": "yes", "portkey": true } }));
     assert_eq!(paths(&d, DiagnosticKind::Invalid), pv(&[&["experimental", "litellm_gateways"]]));
@@ -1328,8 +1334,8 @@ fn v2_6_7_experimental_flag_keys() {
 }
 
 /// 2.5.1's new flags are `experimental` booleans in registry order: `model_promotions` and `model_speeds` after
-/// `console_watches`, `mcp_apps` and `env_secrets` after `rich_media`; a non-boolean is dropped with a diagnostic.
-/// (2.5.1's `litellm` and `identities` are gone again in 2.6.4: see [`v2_6_4_experimental_flag_keys`].)
+/// `console_watches`, `mcp_apps` (and `env_secrets`, gone in 2.6.7) after `rich_media`; a non-boolean is dropped with a
+/// diagnostic. (2.5.1's `litellm` and `identities` are gone again in 2.6.4: see [`v2_6_4_experimental_flag_keys`].)
 #[test]
 fn v2_5_1_experimental_flag_keys() {
     let (encoded, d) = normalized(json!({ "experimental": {
@@ -1338,18 +1344,18 @@ fn v2_5_1_experimental_flag_keys() {
         "console_watches": false, "full_codemode": true,
     } }));
     assert!(d.is_empty(), "{d:?}");
-    let expected = r#"{"console_watches":false,"model_promotions":true,"model_speeds":true,"full_codemode":true,"sqlite_fts":true,"browser_stream_tunnel":true,"rich_media":false,"mcp_apps":false,"env_secrets":true}"#;
+    let expected = r#"{"console_watches":false,"model_promotions":true,"model_speeds":true,"full_codemode":true,"sqlite_fts":true,"browser_stream_tunnel":true,"rich_media":false,"mcp_apps":false}"#;
     assert_eq!(serde_json::to_string(&encoded["experimental"]).unwrap(), expected);
     let info = Info::decode(&encoded).unwrap();
     assert_eq!(serde_json::to_string(&info.experimental).unwrap(), expected);
     let experimental = info.experimental.unwrap();
     assert_eq!(
         ["model_promotions", "model_speeds", "mcp_apps", "env_secrets"].map(|k| experimental.flag(k)),
-        [Some(true), Some(true), Some(false), Some(true)]
+        [Some(true), Some(true), Some(false), None]
     );
 
-    let (encoded, d) = normalized(json!({ "experimental": { "env_secrets": "yes", "mcp_apps": true } }));
-    assert_eq!(paths(&d, DiagnosticKind::Invalid), pv(&[&["experimental", "env_secrets"]]));
+    let (encoded, d) = normalized(json!({ "experimental": { "model_speeds": "yes", "mcp_apps": true } }));
+    assert_eq!(paths(&d, DiagnosticKind::Invalid), pv(&[&["experimental", "model_speeds"]]));
     assert_eq!(encoded["experimental"], json!({ "mcp_apps": true }));
 }
 

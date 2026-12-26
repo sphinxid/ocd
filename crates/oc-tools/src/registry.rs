@@ -198,7 +198,6 @@ impl Registry {
             full: false,
             agents: false,
             repl: false,
-            wait: false,
             subagent: false,
             offered: None,
         }
@@ -241,9 +240,6 @@ pub struct Snapshot {
     /// The Code Mode REPL applies (`mode.repl`: the opt-in `codemode_repl` flag with full Code Mode, 2.4.6): `execute`
     /// calls run as cells of the session's persistent interpreter, and its description says so.
     pub repl: bool,
-    /// `waitOffered` (2.6.4, `codemode_wait`, opt-in only): the top-level `wait` tool is offered, and the full
-    /// description's background line points at it.
-    pub wait: bool,
     /// `mode.subagent`: the REPL's session is a subagent's, whose idle interpreter is evicted sooner.
     pub subagent: bool,
     /// `DirectOffers` (2.6.4, #69434): the direct tools the model's request advertised (after the session hooks), which

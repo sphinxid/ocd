@@ -117,7 +117,6 @@ pub const PUBLIC_EVENT_TYPES: &[&str] = &[
     "session.asset.added",
     "session.asset.updated",
     "session.asset.removed",
-    "env_secret.updated",
     "session.status",
     "session.idle",
     "tui.prompt.append",

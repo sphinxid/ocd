@@ -101,9 +101,6 @@ pub struct DefinitionContext {
     /// `experimental.subagent_join` (2.6.4, #71445/#71464): the shell offers `persistent` and the subagent tool says
     /// it reports once its work joins.
     pub subagent_join: bool,
-    /// `waitOffered` (2.6.4, `codemode_wait`, opt-in only): the `wait` tool is offered (`full_codemode` and
-    /// `codemode_wait` on, `subagent_join` off), so the shell's `background` input and the subagent tool point at it.
-    pub wait_offered: bool,
 }
 
 impl DefinitionContext {
@@ -154,9 +151,6 @@ pub struct ToolConfig {
     /// `experimental.subagent_join` (2.6.4, #71445/#71464): a shell call may be marked `persistent`, and a subagent's
     /// launch says it reports once its work joins.
     pub subagent_join: bool,
-    /// `waitOffered` (2.6.4, `codemode_wait`, opt-in only): a background command's, script's, subagent's, image's or
-    /// video's start text tells the model to call `wait` when it has nothing else to do.
-    pub wait_offered: bool,
 }
 
 impl Default for ToolConfig {
@@ -173,7 +167,6 @@ impl Default for ToolConfig {
             instructions_claude: true,
             codemode_shell_timeout: false,
             subagent_join: false,
-            wait_offered: false,
         }
     }
 }

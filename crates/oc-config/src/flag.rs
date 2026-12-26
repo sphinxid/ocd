@@ -19,8 +19,8 @@
 //! `litellm`, `identities` and `mcp_skills`: LiteLLM, identities and MCP server skills are on in every build.
 //!
 //! 2.6.7 adds `litellm_gateways` and graduates `identity_status` (an OpenID Connect identity nobody is signed in to
-//! always reports a sign-in as needed). It also removes `codemode_wait`, `idle_compaction` and `env_secrets` with
-//! their features; ocd still registers those three until their features go.
+//! always reports a sign-in as needed). It also removes `codemode_wait` (the wait tool), `idle_compaction` and
+//! `env_secrets` with their features; a config that still names one drops it like any unknown key.
 
 use indexmap::IndexMap;
 
@@ -56,12 +56,8 @@ pub const REGISTRY: &[(&str, &str)] = &[
     ),
     ("full_codemode", "Enable the full Code Mode work in progress."),
     (
-        "codemode_wait",
-        "Offer the wait tool for background jobs. Requires full Code Mode and explicit opt-in on every channel.",
-    ),
-    (
         "subagent_join",
-        "Let subagent work join before it reports: mark a shell persistent to keep it running after its session reports, and stop offering the wait tool.",
+        "Let subagent work join before it reports: mark a shell persistent to keep it running after its session reports.",
     ),
     (
         "codemode_repl",
@@ -90,10 +86,6 @@ pub const REGISTRY: &[(&str, &str)] = &[
     (
         "opencode_api",
         "Let Code Mode scripts call the OpenCode HTTP API with fetch(\"opencode:///api/...\"), in-process and already signed in, with calls checked as the equivalent opencode api shell command. On by default in local and dev builds and unavailable in releases.",
-    ),
-    (
-        "idle_compaction",
-        "Prepare a summary for idle sessions with at least 200k input tokens before the prompt cache expires and use it on a cold resume. Off by default in every build.",
     ),
     (
         "compaction_jobs",
@@ -129,17 +121,13 @@ pub const REGISTRY: &[(&str, &str)] = &[
         "sidebar_multi_select",
         "In the desktop and web app sidebar, select several sessions or tabs with shift-click and cmd/ctrl-click and act on them together: archive, delete, pin, mute, mark read, regenerate titles and close tabs.",
     ),
-    (
-        "env_secrets",
-        "Store write-only environment secrets, inject them into shell commands and scrub them from tool output. Off by default in every build, including local and dev; opt in with OPENCODE_FLAGS=env_secrets or experimental.env_secrets: true.",
-    ),
 ];
 
 /// `ConfigFlag.ui`: flags the server reports to clients at `GET /api/experimental/flag`, so they can adapt their UI.
-pub const UI: &[&str] = &["full_codemode", "mcp_apps", "env_secrets", "sidebar_multi_select", "no_project"];
+pub const UI: &[&str] = &["full_codemode", "mcp_apps", "sidebar_multi_select", "no_project"];
 
 /// `ConfigFlag.optInOnly`: flags that `all` and `all_flags` skip, off by default on every channel.
-pub const OPT_IN_ONLY: &[&str] = &["todo", "codemode_wait", "env_secrets", "model_speeds", "idle_compaction"];
+pub const OPT_IN_ONLY: &[&str] = &["todo", "model_speeds"];
 
 /// `ConfigFlag.localOnly`: flags that stay off outside local and dev builds, whatever `OPENCODE_FLAGS` or config say.
 pub const LOCAL_ONLY: &[&str] = &["opencode_api"];
@@ -256,8 +244,8 @@ mod tests {
         (s.enabled, s.source.as_str())
     }
 
-    /// `every(state, local)`: every flag in `state`, except the opt-in-only ones (`todo`, `codemode_wait`,
-    /// `env_secrets`, `model_speeds`, `idle_compaction`), which the build defaults and both wildcards leave off, and
+    /// `every(state, local)`: every flag in `state`, except the opt-in-only ones (`todo`, `model_speeds`), which the
+    /// build defaults and both wildcards leave off, and
     /// the local-only `opencode_api`, given separately (off by default).
     fn every_with(enabled: bool, source: Source, api: State) -> IndexMap<&'static str, State> {
         REGISTRY
@@ -297,7 +285,6 @@ mod tests {
                 "model_promotions",
                 "model_speeds",
                 "full_codemode",
-                "codemode_wait",
                 "subagent_join",
                 "codemode_repl",
                 "codemode_shell_timeout",
@@ -306,7 +293,6 @@ mod tests {
                 "home_memory",
                 "project_overlay",
                 "opencode_api",
-                "idle_compaction",
                 "compaction_jobs",
                 "sqlite_fts",
                 "litellm_gateways",
@@ -316,18 +302,21 @@ mod tests {
                 "rich_media",
                 "mcp_apps",
                 "no_project",
-                "sidebar_multi_select",
-                "env_secrets"
+                "sidebar_multi_select"
             ]
         );
         assert_eq!(resolve(&[], "latest", None).keys().copied().collect::<Vec<_>>(), REGISTRY.iter().map(|(k, _)| *k).collect::<Vec<_>>());
-        assert_eq!(REGISTRY.len(), 29);
-        // 2.6.7 graduates `identity_status` (its behaviour is the default); 2.6.4 retires `litellm`, `identities` and `mcp_skills` (their features are on in every build; `kong`,
+        assert_eq!(REGISTRY.len(), 26);
+        // 2.6.7 removes `codemode_wait`, `idle_compaction` and `env_secrets` with their features and graduates
+        // `identity_status` (its behaviour is the default); 2.6.4 retires `litellm`, `identities` and `mcp_skills` (their features are on in every build; `kong`,
         // `gateway_discovery`, `go_onboarding` and `session_tools` came and went between 2.5.1 and 2.6.4); 2.5.1 retires
         // `google_ai_plan` (2.4.6 retired `model_speeds`, which 2.5.1 brings back); 2.4.5 retires `recommended_api` (its
         // behaviour is the default); 2.4.1 retires `automations`, `video_generate`, `mcp_events` and the `schedules`
         // alias; 2.3.1 retired `background_compaction` and `shell_timeout_background`, 2.3.0 `codemode_vm`.
         let gone = [
+            "codemode_wait",
+            "idle_compaction",
+            "env_secrets",
             "identity_status",
             "litellm",
             "identities",
@@ -347,7 +336,7 @@ mod tests {
         for gone in gone {
             assert!(!resolve(&[], "dev", Some(gone)).contains_key(gone), "{gone}");
         }
-        for gone in ["identity_status", "litellm", "identities", "mcp_skills", "google_ai_plan", "recommended_api", "automations", "video_generate", "mcp_events", "schedules", "nope"] {
+        for gone in ["codemode_wait", "idle_compaction", "env_secrets", "identity_status", "litellm", "identities", "mcp_skills", "google_ai_plan", "recommended_api", "automations", "video_generate", "mcp_events", "schedules", "nope"] {
             assert_eq!(resolve_key(&[], "dev", Some(gone), gone), None, "{gone}");
         }
     }
@@ -364,15 +353,11 @@ mod tests {
             "Enable the full Code Mode work in progress. Defaults to on in local and dev builds and off in releases."
         );
         assert_eq!(schema_description("todo").unwrap(), REGISTRY[0].1);
-        // 2.5.1: `codemode_repl` is no longer opt-in only, so it gets the note; `env_secrets` and `model_speeds` are,
-        // so they keep the registry's text; `rich_media` gets the note.
+        // 2.5.1: `codemode_repl` is no longer opt-in only, so it gets the note; `model_speeds` is, so it keeps the
+        // registry's text; `rich_media` gets the note.
         assert_eq!(
             schema_description("codemode_repl").unwrap(),
             "Keep Code Mode top-level declarations alive across execute calls within a session, persisted to SQLite with lazy unloading of cold bindings. Requires full_codemode. Defaults to on in local and dev builds and off in releases."
-        );
-        assert_eq!(
-            schema_description("env_secrets").unwrap(),
-            "Store write-only environment secrets, inject them into shell commands and scrub them from tool output. Off by default in every build, including local and dev; opt in with OPENCODE_FLAGS=env_secrets or experimental.env_secrets: true."
         );
         assert_eq!(
             schema_description("model_speeds").unwrap(),
@@ -389,16 +374,7 @@ mod tests {
         assert!(schema_description("opencode_api").unwrap().ends_with("unavailable in releases."));
         assert!(!schema_description("opencode_api").unwrap().contains("Defaults to"));
         assert_eq!(schema_description("google_ai_plan"), None);
-        // 2.6.4: `codemode_wait` and `idle_compaction` are opt-in only and keep the registry's text; the other new flags
-        // get the note; the removed ones have no key.
-        assert_eq!(
-            schema_description("codemode_wait").unwrap(),
-            "Offer the wait tool for background jobs. Requires full Code Mode and explicit opt-in on every channel."
-        );
-        assert_eq!(
-            schema_description("idle_compaction").unwrap(),
-            "Prepare a summary for idle sessions with at least 200k input tokens before the prompt cache expires and use it on a cold resume. Off by default in every build."
-        );
+        // 2.6.4's new ordinary flags get the note; the removed ones have no key.
         assert_eq!(
             schema_description("no_project").unwrap(),
             "Start desktop sessions without choosing a project, each in its own persistent working directory. Defaults to on in local and dev builds and off in releases."
@@ -418,12 +394,17 @@ mod tests {
         ] {
             assert!(schema_description(key).unwrap().ends_with(" Defaults to on in local and dev builds and off in releases."), "{key}");
         }
-        // 2.6.7: `litellm_gateways` is an ordinary flag; `identity_status` has graduated.
+        // 2.6.7: `litellm_gateways` is an ordinary flag; `identity_status` has graduated; `codemode_wait`,
+        // `idle_compaction` and `env_secrets` are gone; `subagent_join` no longer mentions the wait tool.
         assert_eq!(
             schema_description("litellm_gateways").unwrap(),
             "Connect named LiteLLM gateways separately, each with its own browser sign-in and model catalog. Defaults to on in local and dev builds and off in releases."
         );
-        for key in ["litellm", "identities", "mcp_skills", "identity_status"] {
+        assert_eq!(
+            schema_description("subagent_join").unwrap(),
+            "Let subagent work join before it reports: mark a shell persistent to keep it running after its session reports. Defaults to on in local and dev builds and off in releases."
+        );
+        for key in ["litellm", "identities", "mcp_skills", "identity_status", "codemode_wait", "idle_compaction", "env_secrets"] {
             assert_eq!(schema_description(key), None, "{key}");
         }
         assert_eq!(schema_description("mcp_events"), None);
@@ -432,7 +413,7 @@ mod tests {
     /// `ConfigFlag.ui`: what `GET /api/experimental/flag` reports.
     #[test]
     fn ui_flags() {
-        assert_eq!(UI, ["full_codemode", "mcp_apps", "env_secrets", "sidebar_multi_select", "no_project"]);
+        assert_eq!(UI, ["full_codemode", "mcp_apps", "sidebar_multi_select", "no_project"]);
         assert!(UI.iter().all(|k| REGISTRY.iter().any(|(r, _)| r == k)));
     }
 
@@ -445,12 +426,12 @@ mod tests {
         }
     }
 
-    /// `flag.test.ts` "%s is opt-in only: on only when named in OPENCODE_FLAGS or experimental.%s" (2.6.4: `todo`,
-    /// `codemode_wait`, `env_secrets`, `model_speeds` and `idle_compaction`).
+    /// `flag.test.ts` "%s is opt-in only: on only when named in OPENCODE_FLAGS or experimental.%s" (2.6.7: `todo` and
+    /// `model_speeds`).
     #[test]
     fn opt_in_only_flags_are_on_only_when_named() {
-        assert_eq!(OPT_IN_ONLY, ["todo", "codemode_wait", "env_secrets", "model_speeds", "idle_compaction"]);
-        for key in ["todo", "codemode_wait", "env_secrets", "model_speeds", "idle_compaction"] {
+        assert_eq!(OPT_IN_ONLY, ["todo", "model_speeds"]);
+        for key in ["todo", "model_speeds"] {
             assert_eq!(get(&[], "dev", Some("all"), key), (false, "default"), "{key}");
             assert_eq!(get(&[doc(json!({"all_flags": true}))], "dev", None, key), (false, "default"), "{key}");
             assert_eq!(get(&[], "latest", Some(key), key), (true, "env"), "{key}");

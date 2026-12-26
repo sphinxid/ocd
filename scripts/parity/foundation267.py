@@ -2,22 +2,18 @@
 ordinary flag, `identity_status` graduated), the config keys and their schema text, the OpenAPI document's
 operations and event types, and `plugin.gui`'s new `include` and `revision` query parameters with the `files` and
 `filesError` fields of its answer (the GUI's files themselves are a later batch's: these scenarios ask for a plugin
-that doesn't exist, so both binaries answer before any file is read).
-
-Compared against the official 2.6.7 binary. Until the removals batch (S1) lands, ocd still has the three flags 2.6.7
+that doesn't exist, so both binaries answer before any file is read). With batch S1, the three experiments 2.6.7
 removes (`codemode_wait`, `idle_compaction`, `env_secrets`), the `experimental.secret.*` routes and the
-`env_secret.updated` event: they are left out of what these scenarios record (`MASKED_*`), and that mask goes with S1.
-No scenario turns on `machines`: every `OPENCODE_FLAGS` with `all` names `-machines`."""
+`env_secret.updated` event are gone from both, and a config or `OPENCODE_FLAGS` that still names them changes nothing.
+
+Compared against the official 2.6.7 binary. No scenario turns on `machines`: every `OPENCODE_FLAGS` with `all` names
+`-machines`."""
 import json
 
 from parity.foundation251 import _restart, _sub
 from parity.registry import scenario
 
 METHODS = ("get", "put", "post", "delete", "patch")
-# Temporary (until S1): what ocd still has of the three experiments 2.6.7 removes.
-MASKED_FLAGS = ("codemode_wait", "idle_compaction", "env_secrets")
-MASKED_PATHS = ("/api/experimental/secret",)
-MASKED_EVENTS = ("env_secret.updated",)
 
 
 def _enum_of(v):
@@ -45,19 +41,10 @@ def _resolve(doc, schema, depth=0):
     return schema
 
 
-def _unmasked(answer):
-    """A flag route answer without the masked flags."""
-    if isinstance(answer, dict) and isinstance(answer.get("data"), dict):
-        return {**answer, "data": {k: v for k, v in answer["data"].items() if k not in MASKED_FLAGS}}
-    if isinstance(answer, dict):
-        return {k: v for k, v in answer.items() if k not in MASKED_FLAGS}
-    return answer
-
-
 @scenario("foundation267")
 def foundation267_openapi(ctx):
-    """/openapi.json: every operation with its method and path (214 once the secret routes are masked), the `types`
-    of `GET /api/event` (without `env_secret.updated`), the `experimental` config keys in order with their descriptions,
+    """/openapi.json: every operation with its method and path (214: no `experimental.secret.*`), the `types` of
+    `GET /api/event` (no `env_secret.updated`), the `experimental` config keys in order with their descriptions,
     from every object schema with `all_flags` (`litellm_gateways` after `sqlite_fts`, no `identity_status`), and `plugin.gui`:
     its query parameters, description and answer (`files` of `{path, content}` and `filesError`)."""
     ctx.set_script([])
@@ -65,12 +52,12 @@ def foundation267_openapi(ctx):
     ctx.start()
     status, _, doc = ctx.server.request("GET", "/openapi.json")
     ops = sorted(f"{m.upper()} {p} {o['operationId']}" for p, item in doc["paths"].items()
-                 for m, o in item.items() if m in METHODS and p not in MASKED_PATHS)
+                 for m, o in item.items() if m in METHODS)
     ctx.rec("openapi", {"status": status, "operations": len(ops)})
     ctx.rec("openapi.operations", ops)
     params = doc["paths"]["/api/event"]["get"].get("parameters", [])
     types = next((p for p in params if p.get("name") == "types"), {})
-    ctx.rec("event.types", [t for t in _enum_of(types.get("schema")) or [] if t not in MASKED_EVENTS])
+    ctx.rec("event.types", _enum_of(types.get("schema")) or [])
     described = set()
 
     def walk(v):
@@ -79,8 +66,7 @@ def foundation267_openapi(ctx):
         if isinstance(v, dict):
             props = v.get("properties")
             if isinstance(props, dict) and "all_flags" in props:
-                described.add(json.dumps([[k, (p or {}).get("description")] for k, p in props.items()
-                                          if k not in MASKED_FLAGS]))
+                described.add(json.dumps([[k, (p or {}).get("description")] for k, p in props.items()]))
             for x in v.values():
                 walk(x)
         elif isinstance(v, list):
@@ -102,26 +88,29 @@ def foundation267_openapi(ctx):
 
 @scenario("foundation267")
 def foundation267_flags(ctx):
-    """GET /api/experimental/flag reports `full_codemode`, `mcp_apps`, `sidebar_multi_select` and `no_project` (ocd's
-    `env_secrets` masked until S1): off by default in a release build, on where a directory's config turns them on,
-    and with `OPENCODE_FLAGS=all`; naming `litellm_gateways` or the graduated `identity_status` changes nothing there."""
+    """GET /api/experimental/flag reports `full_codemode`, `mcp_apps`, `sidebar_multi_select` and `no_project`: off
+    by default in a release build, on where a directory's config turns them on, and with `OPENCODE_FLAGS=all`; naming
+    `litellm_gateways`, the graduated `identity_status` or the removed `env_secrets`, `codemode_wait` and
+    `idle_compaction` changes nothing there."""
     ctx.set_script([])
     ctx.make_project()
     on = _sub(ctx, "on", {"sidebar_multi_select": True, "no_project": True, "mcp_apps": True,
-                          "litellm_gateways": True, "identity_status": False})
+                          "litellm_gateways": True, "identity_status": False, "env_secrets": True,
+                          "codemode_wait": True, "idle_compaction": True})
     ctx.start()
     ctx.booted()
     for label, headers in [("flag", None), ("flag.config", {"x-opencode-directory": on})]:
         _, body = ctx.call(label, "GET", "/api/experimental/flag", record=False,
                            **({"headers": headers} if headers else {}))
-        ctx.rec(label, _unmasked(body))
+        ctx.rec(label, body)
     for flags in ["all,-machines", "all,-machines,-no_project", "litellm_gateways,identity_status,no_project",
-                  "-full_codemode,-sidebar_multi_select"]:
+                  "-full_codemode,-sidebar_multi_select", "env_secrets,codemode_wait,idle_compaction,mcp_apps",
+                  "all,-machines,-env_secrets"]:
         _restart(ctx, flags)
         for label, headers in [(f"flag.env.{flags}", None), (f"flag.env.{flags}.config", {"x-opencode-directory": on})]:
             _, body = ctx.call(label, "GET", "/api/experimental/flag", record=False,
                                **({"headers": headers} if headers else {}))
-            ctx.rec(label, _unmasked(body))
+            ctx.rec(label, body)
 
 
 @scenario("foundation267")
@@ -161,3 +150,41 @@ def foundation267_plugin_gui(ctx):
         ("missing-id", "include=files&revision=r1"),
     ]:
         ctx.call(f"plugin.gui.{label}", "GET", f"/api/plugin/gui?{query}")
+
+
+@scenario("foundation267")
+def foundation267_removed(ctx):
+    """What 2.6.7 removed (batch S1) stays gone where a client or config still names it: `experimental.secret.*` is
+    an unknown route (GET, PUT and DELETE, also where a directory's config turns `env_secrets` on); a config naming
+    `env_secrets`, `codemode_wait` or `idle_compaction` (booleans or not) keeps the rest of the document; and
+    `PATCH /api/experimental/config` writes none of them to the global file, beside `mcp_apps` or on their own."""
+    from parity.config251 import CONFIG, _global_config, _write_global
+
+    ctx.set_script([])
+    ctx.make_project(config_extra={"experimental": {
+        "env_secrets": True, "codemode_wait": True, "idle_compaction": True, "sqlite_fts": True,
+    }})
+    bad = _sub(ctx, "bad", {"env_secrets": "yes", "codemode_wait": 1, "idle_compaction": "on", "portkey": True})
+    ctx.start()
+    ctx.booted()
+    secret = "/api/experimental/secret"
+    for label, headers in [("default", None), ("config", {"x-opencode-directory": ctx.project})]:
+        extra = {"headers": headers} if headers else {}
+        ctx.call(f"secret.list.{label}", "GET", secret, **extra)
+        ctx.call(f"secret.set.{label}", "PUT", secret, {"scope": "global", "name": "TOKEN", "value": "x"}, **extra)
+        ctx.call(f"secret.remove.{label}", "DELETE", secret + "?scope=global&name=TOKEN", **extra)
+    for label, headers in [("config", {}), ("config.bad", {"x-opencode-directory": bad})]:
+        status, body = ctx.call(label, "GET", "/api/config", record=False, **({"headers": headers} if headers else {}))
+        ctx.rec(f"{label}.experimental", {"status": status, "experimental": (body.get("data") or {}).get("experimental")
+                                          if isinstance(body, dict) else body})
+    _write_global(ctx, '{\n  // keep this comment\n  $PROVIDERS,\n  "experimental": { "subagent_depth": 2 }\n}\n')
+    for label, body in [
+        ("patch.both", {"experimental": {"mcp_apps": True, "env_secrets": True, "codemode_wait": True}}),
+        ("patch.removed-only", {"experimental": {"env_secrets": True, "idle_compaction": True}}),
+        ("patch.removed-not-boolean", {"experimental": {"env_secrets": "yes"}}),
+        ("patch.removed-null", {"experimental": {"mcp_apps": None, "env_secrets": None}}),
+    ]:
+        status, data = ctx.call(label, "PATCH", CONFIG, body, record=False)
+        with open(_global_config(ctx)) as f:
+            ctx.rec(label, {"status": status, "body": data if status != 204 else None, "file": f.read()})
+    ctx.call("flag.after-patches", "GET", "/api/experimental/flag")

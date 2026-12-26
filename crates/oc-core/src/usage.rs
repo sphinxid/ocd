@@ -11,31 +11,6 @@ pub struct RawUsage {
     pub cache_write: Option<f64>,
 }
 
-/// `cacheTTL(usage, key)` (2.6.4, #71266): the lifetime of the cache writes a response reports in its raw provider usage,
-/// for idle compaction. Providers report the lifetime of new writes, not an absolute expiry or the TTL of reads.
-pub fn cache_ttl(usage: Option<&oc_ai::Usage>, key: &str) -> Option<&'static str> {
-    let raw = usage?.provider_metadata.as_ref()?.get(key)?;
-    let positive = |v: Option<&serde_json::Value>| v.and_then(serde_json::Value::as_f64).is_some_and(|n| n > 0.0);
-    if let Some(creation) = raw.get("cache_creation").filter(|c| c.is_object()) {
-        if positive(creation.get("ephemeral_1h_input_tokens")) {
-            return Some("1h");
-        }
-        if positive(creation.get("ephemeral_5m_input_tokens")) {
-            return Some("5m");
-        }
-    }
-    let details = raw.get("input_tokens_details").filter(|d| !d.is_null()).or_else(|| raw.get("prompt_tokens_details"))?;
-    let writes = details.get("cache_write_tokens_details").filter(|w| w.is_object())?;
-    // A long-lived prefix can be followed by shorter-lived conversation history.
-    if positive(writes.get("ttl_30m_tokens")) {
-        return Some("30m");
-    }
-    if positive(writes.get("ttl_12h_tokens")) {
-        return Some("12h");
-    }
-    None
-}
-
 fn safe(x: Option<f64>) -> u64 {
     match x {
         Some(v) if v.is_finite() && v > 0.0 => v as u64,

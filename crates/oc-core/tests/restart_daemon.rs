@@ -173,6 +173,8 @@ async fn shell_commands_kept_by_the_daemon_are_taken_back() {
         text,
         &format!("Command moved to the background (shell ID: {}).\nPID: 1001\nOutput is streaming to: {}", foreground.id, foreground.file)
     );
+    // `session-execution.test.ts` (2.6.7, #74716): the second part is always the background instruction.
+    assert_eq!(content[1], ToolContent::Text { text: oc_tools::tools::shell::BACKGROUND_INSTRUCTION.into() });
     assert_eq!(json!(metadata), json!({"shellID": foreground.id, "status": "running", "truncated": false, "pid": 1001}));
 
     // Both commands are watched as background jobs; each reports once it ends.

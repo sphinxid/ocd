@@ -22,24 +22,24 @@ fn invalid(kind: &str, message: &str) -> (u16, Value) {
     (400, json!({ "_tag": "InvalidRequestError", "kind": kind, "message": message }))
 }
 
-/// `server/test/flag.test.ts` (2.6.4): the route reports `full_codemode`, `mcp_apps`, `env_secrets`,
-/// `sidebar_multi_select` and `no_project`, off in a release build and following the location's config; the removed
-/// `litellm` is no flag any more.
+/// `server/test/flag.test.ts` (2.6.7): the route reports `full_codemode`, `mcp_apps`, `sidebar_multi_select` and
+/// `no_project`, off in a release build and following the location's config; the removed `litellm` and `env_secrets`
+/// are no flags any more, whatever the config says.
 #[tokio::test]
 async fn the_flag_route_reports_the_2_6_4_ui_flags() {
     let h = harness();
     let r = h.get("/api/experimental/flag").await;
-    let off = json!({ "full_codemode": false, "mcp_apps": false, "env_secrets": false, "sidebar_multi_select": false, "no_project": false });
+    let off = json!({ "full_codemode": false, "mcp_apps": false, "sidebar_multi_select": false, "no_project": false });
     assert_eq!(res(&r), (200, json!({ "location": { "directory": h.dir() }, "data": off })));
-    let on = sub(&h, "on", json!({ "sidebar_multi_select": true, "no_project": true, "litellm": true }));
+    let on = sub(&h, "on", json!({ "sidebar_multi_select": true, "no_project": true, "litellm": true, "env_secrets": true }));
     let r = h.req_in(Some(&on), "GET", "/api/experimental/flag", None).await;
     assert_eq!(
         r.json()["data"],
-        json!({ "full_codemode": false, "mcp_apps": false, "env_secrets": false, "sidebar_multi_select": true, "no_project": true })
+        json!({ "full_codemode": false, "mcp_apps": false, "sidebar_multi_select": true, "no_project": true })
     );
     assert_eq!(
         r.json()["data"].as_object().unwrap().keys().collect::<Vec<_>>(),
-        ["full_codemode", "mcp_apps", "env_secrets", "sidebar_multi_select", "no_project"]
+        ["full_codemode", "mcp_apps", "sidebar_multi_select", "no_project"]
     );
 }
 

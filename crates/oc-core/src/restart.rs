@@ -190,9 +190,7 @@ impl Engine {
         if self.app.jobs.get(&info.id).is_some() {
             return;
         }
-        let key = self.app.sessions.get(session_id).ok().map(|s| s.location.directory).unwrap_or_default();
-        let redaction = crate::env_secret::redaction(&self.app.plugins, &key);
-        let job = oc_tools::tools::shell::job(self.shell.clone(), info.clone(), limits.0, limits.1, None, Some(redaction));
+        let job = oc_tools::tools::shell::job(self.shell.clone(), info.clone(), limits.0, limits.1, None);
         let started = self.app.jobs.start_input(crate::job::StartInput {
             id: info.id.clone(),
             kind: "shell".into(),
@@ -207,13 +205,7 @@ impl Engine {
             }),
             notification_id,
             background: true,
-            run: oc_tools::tools::shell::annotate_on_settle(job.run, job.settled.clone(), {
-                let (app, id) = (self.app.clone(), info.id.clone());
-                move |metadata| {
-                    app.jobs.annotate(&id, metadata);
-                    Box::pin(async {})
-                }
-            }),
+            run: job.run,
         });
         let finished = self.shell.get(&info.id).is_ok_and(|current| current.status != oc_schema::message::ShellStatus::Running);
         let notify = {
@@ -223,13 +215,6 @@ impl Engine {
             async move {
                 let job = app.jobs.wait(&job_id).await?;
                 if job.status == JobStatus::Running {
-                    return None;
-                }
-                // A `wait` already returned this result inline, so its notice is skipped (2.6.4).
-                if !app.jobs.deliver(&job_id).await {
-                    if let Some(id) = &job.notification_id {
-                        app.jobs.complete_background(id);
-                    }
                     return None;
                 }
                 let output = if job.status == JobStatus::Completed {
@@ -325,7 +310,6 @@ impl Engine {
             return Ok(());
         }
         let Some(limits) = self.shell_of(session_id).await else { return Ok(()) };
-        let wait = self.wait_offered_for(session_id).await;
         for (assistant, call, executed) in calls {
             let tool_call = oc_tools::shell::daemon::ToolCall {
                 session_id: session_id.into(),
@@ -333,7 +317,7 @@ impl Engine {
                 call_id: call.clone(),
             };
             let Some(info) = self.shell.by_tool_call(&tool_call) else { continue };
-            let (content, metadata) = oc_tools::tools::shell::background_tool_result_with(&info, wait);
+            let (content, metadata) = oc_tools::tools::shell::background_tool_result(&info);
             self.app.bus.commit_one(SessionEvent::ToolSuccess {
                 session_id: session_id.into(),
                 assistant_message_id: assistant,
@@ -572,18 +556,6 @@ impl Engine {
         }));
         if let Err(error) = failed {
             tracing::warn!(sessionID = session_id, callID = %call.call_id, error = %error, "failed to settle an interrupted Code Mode call");
-        }
-    }
-
-    /// `waitOfferedFor`: whether the `wait` tool is offered at a session's location (2.6.4, `codemode_wait`).
-    async fn wait_offered_for(&self, session_id: &str) -> bool {
-        let Ok(session) = self.app.sessions.get(session_id) else { return false };
-        if session.location.workspace_id.is_some() {
-            return false;
-        }
-        match self.location(&session.location.directory).await {
-            Ok(location) => crate::runner::wait_offered(&location.entries),
-            Err(_) => false,
         }
     }
 

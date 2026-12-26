@@ -19,21 +19,9 @@ pub fn description(subagents: Option<&[crate::tool::SubagentSummary]>) -> String
     description_with(subagents, false)
 }
 
-/// The description's line about what to do meanwhile (`description(wait, ...)`).
-const KEEP_WORKING: &str = "Keep working on non-overlapping tasks, or briefly tell the user what you launched and end your response. Do not sleep, poll, or proactively check on the child's progress.";
-/// [`KEEP_WORKING`] once `wait` is offered (2.6.4, `codemode_wait`).
-const KEEP_WORKING_WAIT: &str = "Keep working on non-overlapping tasks, or call `wait` when you have nothing else to do. Do not sleep, poll, or proactively check on the child's progress.";
-
-/// [`description`], with `join` (`subagent_join`) saying the child reports when it goes idle.
+/// `description(join)`: [`description`], with `join` (`subagent_join`) saying the child reports when it goes idle.
 pub fn description_with(subagents: Option<&[crate::tool::SubagentSummary]>, join: bool) -> String {
-    description_for(subagents, join, false)
-}
-
-/// `description(wait, join)`: [`description_with`], where `wait` (`waitOffered`, 2.6.4 `codemode_wait`) points at the
-/// `wait` tool.
-pub fn description_for(subagents: Option<&[crate::tool::SubagentSummary]>, join: bool, wait: bool) -> String {
-    let base = if join { JOIN_DESCRIPTION } else { DESCRIPTION };
-    let base = if wait { base.replacen(KEEP_WORKING, KEEP_WORKING_WAIT, 1) } else { base.to_string() };
+    let base = (if join { JOIN_DESCRIPTION } else { DESCRIPTION }).to_string();
     let Some(list) = subagents.filter(|l| !l.is_empty()) else { return base };
     let mut sorted = list.to_vec();
     sorted.sort_by(|a, b| js::locale_compare(&a.id, &b.id));
@@ -52,14 +40,9 @@ pub fn background_text(session_id: &str) -> String {
     background_text_with(session_id, false)
 }
 
-/// `backgroundResult`'s text; with `join` (`subagent_join`, 2.6.4 #71464) the child reports once, when it goes idle.
+/// `backgroundResult(sessionID, join)`'s text; with `join` (`subagent_join`, 2.6.4 #71464) the child reports once, when
+/// it goes idle.
 pub fn background_text_with(session_id: &str, join: bool) -> String {
-    background_text_for(session_id, join, false)
-}
-
-/// `backgroundResult(sessionID, wait, join)`: [`background_text_with`], where `wait` (`waitOffered`, 2.6.4
-/// `codemode_wait`) points at the `wait` tool.
-pub fn background_text_for(session_id: &str, join: bool, wait: bool) -> String {
     [
         if join {
             format!("The subagent is working in the background (sessionID: {session_id}). You will receive a <background-result kind=\"subagent\"> message when it goes idle.")
@@ -67,11 +50,7 @@ pub fn background_text_for(session_id: &str, join: bool, wait: bool) -> String {
             format!("The subagent is working in the background (sessionID: {session_id}). You will receive a <background-result kind=\"subagent\"> message when it goes idle, and again after each later round of work.")
         },
         "DO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.".into(),
-        if wait {
-            "Keep working on other tasks, or call `wait` when you have nothing else to do.".into()
-        } else {
-            "Work on non-overlapping tasks, or briefly tell the user what you launched and end your response.".into()
-        },
+        "Work on non-overlapping tasks, or briefly tell the user what you launched and end your response.".into(),
         "To send it follow-ups or change its instructions while it runs, call subagent again with this sessionID.".into(),
     ]
     .join("\n")
@@ -184,7 +163,7 @@ impl Tool for SubagentTool {
     }
 
     fn definition(&self, ctx: &DefinitionContext) -> ToolDefinition {
-        super::definition("subagent", description_for(ctx.subagents.as_deref(), ctx.subagent_join, ctx.wait_offered), include_str!("../../schemas/subagent.json"))
+        super::definition("subagent", description_with(ctx.subagents.as_deref(), ctx.subagent_join), include_str!("../../schemas/subagent.json"))
     }
 
     /// `tool.execute.before`: strip empty `model` / `sessionID`.
@@ -292,7 +271,7 @@ impl Tool for SubagentTool {
             after_seq: None,
         };
         host.subagent_job_start(recovery).await.map_err(|m| ToolError::with_cause(format!("Failed to prompt subagent: {}", child.id), ErrorCause::Error(m)))?;
-        let output = background_text_for(&child.id, ctx.config.subagent_join, ctx.config.wait_offered);
+        let output = background_text_with(&child.id, ctx.config.subagent_join);
         Ok(ToolResult::text(output.clone())
             .with_output(json!({"sessionID": child.id, "status": "running", "output": output}))
             .with_metadata(meta(vec![("sessionID", json!(child.id)), ("status", json!("running"))])))
@@ -304,38 +283,8 @@ mod tests {
     use super::*;
     use crate::tool::SubagentSummary;
 
-    /// tool-subagent.test.ts (2.6.4, #71464): "subagent_join wording simplifies idle wording while leaving flag-off
-    /// unchanged".
-    /// tool-subagent.test.ts / subagent.ts (2.6.4, `codemode_wait`): with `wait` offered, the launch text and the
-    /// description point at it; without it neither changes.
-    #[test]
-    fn wait_wording() {
-        let waited = background_text_for("ses_child", false, true);
-        assert_eq!(
-            waited,
-            [
-                "The subagent is working in the background (sessionID: ses_child). You will receive a <background-result kind=\"subagent\"> message when it goes idle, and again after each later round of work.",
-                "DO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.",
-                "Keep working on other tasks, or call `wait` when you have nothing else to do.",
-                "To send it follow-ups or change its instructions while it runs, call subagent again with this sessionID.",
-            ]
-            .join("\n")
-        );
-        assert_eq!(background_text_for("ses_child", false, false), background_text("ses_child"));
-        let described = description_for(None, false, true);
-        assert_eq!(
-            described,
-            DESCRIPTION.replace(
-                "Keep working on non-overlapping tasks, or briefly tell the user what you launched and end your response.",
-                "Keep working on non-overlapping tasks, or call `wait` when you have nothing else to do."
-            )
-        );
-        assert!(described.contains("\nKeep working on non-overlapping tasks, or call `wait` when you have nothing else to do. Do not sleep, poll, or proactively check on the child's progress.\n"));
-        assert_eq!(description_for(None, false, false), DESCRIPTION);
-        let listed = [crate::tool::SubagentSummary { id: "explore".into(), description: Some("Explores".into()) }];
-        assert!(description_for(Some(&listed), false, true).starts_with(&described));
-    }
-
+    /// tool-subagent.test.ts (2.6.4, #71464; 2.6.7 drops the `wait` argument): "subagent_join wording simplifies idle
+    /// wording while leaving flag-off unchanged".
     #[test]
     fn subagent_join_wording() {
         let joined = background_text_with("ses_wording_child", true);

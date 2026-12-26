@@ -1300,22 +1300,23 @@ fn clearing_beside_a_v1_model_keeps_the_native_block() {
     assert_eq!(read_json(&config), json!({}));
 }
 
-/// `config.test.ts` (2.5.1 #69209, #68325): "sets and clears the global mcp_apps flag without replacing unrelated
-/// JSONC", and `env_secrets` the same way.
+/// `config.test.ts` (2.5.1 #69209): "sets and clears the global mcp_apps flag without replacing unrelated JSONC".
+/// 2.6.7 drops `env_secrets` from the patch, so a request naming it changes nothing (see oc-backend's
+/// `the_secret_routes_are_gone`).
 #[test]
-fn update_sets_and_clears_the_mcp_apps_and_env_secrets_flags() {
+fn update_sets_and_clears_the_mcp_apps_flag() {
     let tmp = Tmp::new();
     let global = tmp.mkdir("global");
     let config = global.join("opencode.jsonc");
     std::fs::write(&config, "{\n  // keep this comment\n  \"experimental\": { \"subagent_depth\": 2 }\n}\n").unwrap();
-    for (mcp_apps, env_secrets) in [(Some(true), None), (Some(false), Some(true))] {
-        update(&global, &Patch { mcp_apps: Some(mcp_apps), env_secrets: env_secrets.map(Some), ..Default::default() }).unwrap();
+    for mcp_apps in [true, false] {
+        update(&global, &Patch { mcp_apps: Some(Some(mcp_apps)), ..Default::default() }).unwrap();
         assert!(std::fs::read_to_string(&config).unwrap().contains("// keep this comment"));
     }
-    assert_eq!(read_json(&config)["experimental"], json!({ "subagent_depth": 2, "mcp_apps": false, "env_secrets": true }));
-    update(&global, &Patch { mcp_apps: Some(None), env_secrets: Some(None), ..Default::default() }).unwrap();
+    assert_eq!(read_json(&config)["experimental"], json!({ "subagent_depth": 2, "mcp_apps": false }));
+    update(&global, &Patch { mcp_apps: Some(None), ..Default::default() }).unwrap();
     let text = std::fs::read_to_string(&config).unwrap();
-    assert!(!text.contains("mcp_apps") && !text.contains("env_secrets"), "{text}");
+    assert!(!text.contains("mcp_apps"), "{text}");
     assert_eq!(read_json(&config)["experimental"], json!({ "subagent_depth": 2 }));
 }
 

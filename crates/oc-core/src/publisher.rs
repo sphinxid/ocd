@@ -28,8 +28,6 @@ pub struct Settlement {
     /// The billed tokens and the reported prompt size, which price the step when the endpoint reports no cost.
     pub billed: TokenUsage,
     pub context_tokens: Option<u64>,
-    /// `SessionUsage.cacheTTL` of the finish usage: the lifetime of the cache writes it reports (2.6.4).
-    pub cache_ttl: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -957,7 +955,6 @@ impl Publisher {
                         cost: usage.as_ref().and_then(|u| u.cost),
                         billed: tokens(usage.as_ref()),
                         context_tokens: usage.as_ref().and_then(|u| u.context_tokens),
-                        cache_ttl: crate::usage::cache_ttl(usage.as_ref(), &self.key),
                     });
                 }
                 if reason.normalized == FinishReason::ContentFilter {

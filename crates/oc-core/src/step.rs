@@ -60,16 +60,8 @@ pub trait Snapshotter: Send + Sync {
     async fn files(&self, from: &str, to: &str) -> Option<Vec<String>>;
 }
 
-/// When a completed step's request started and the lifetime of the cache writes its response reported, which arm idle
-/// compaction (2.6.4 `Outcome.Completed.cache`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CacheWindow {
-    pub started: u64,
-    pub ttl: Option<&'static str>,
-}
-
 pub enum Outcome {
-    Completed { needs_continuation: bool, cache: Option<CacheWindow> },
+    Completed { needs_continuation: bool },
     /// Retry the step after the decision's delay. `fresh_assistant`: output had started, so that message stays as is
     /// (history replays it cut at its last local call that ran) and the retry streams into a new one.
     Retry { error: SessionError, decision: Decision, fresh_assistant: bool },
@@ -260,7 +252,6 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
     // interruption before any provider output then still records the step when the capture finished
     // (always, without snapshots): `step.started` + `step.failed` "Step interrupted".
     let _snapshot_driver = tokio::spawn(start_snapshot.clone());
-    let started = oc_schema::id::now_ms();
     let publisher = Publisher::new(
         input.bus.clone(),
         PubInput {
@@ -269,7 +260,7 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
             model: input.model.clone(),
             credential_id: input.credential_id.clone(),
             provider_metadata_key: input.provider_metadata_key.clone(),
-            started,
+            started: oc_schema::id::now_ms(),
             assistant_message_id: input.assistant_message_id.clone(),
             pending_snapshot: Some(start_snapshot.clone().boxed()),
         },
@@ -698,7 +689,7 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
         }
         // Only a closed location hands off to a new one. Otherwise keep the claim for restart.
         if closed {
-            return Ok(Outcome::Completed { needs_continuation: true, cache: None });
+            return Ok(Outcome::Completed { needs_continuation: true });
         }
         return Err(StepError::Interrupted);
     }
@@ -725,7 +716,6 @@ pub async fn attempt(input: Input<'_>) -> Result<Outcome, StepError> {
     if record.finish.as_ref().is_some_and(|f| f.finish == oc_schema::types::FinishReason::Length) {
         return Ok(Outcome::OutputLimit { needs_continuation });
     }
-    let cache = CacheWindow { started, ttl: record.finish.as_ref().and_then(|f| f.cache_ttl) };
-    Ok(Outcome::Completed { needs_continuation, cache: Some(cache) })
+    Ok(Outcome::Completed { needs_continuation })
 }
 

@@ -37,7 +37,7 @@ use crate::location::Location;
 
 /// Built-in (internal) plugin ids in activation order (`core/src/plugin/internal.ts` `pre`, the
 /// provider and web-search plugins, `post`), as `plugin.list` reports them.
-pub const BUILTIN_PLUGINS: [&str; 118] = [
+pub const BUILTIN_PLUGINS: [&str; 116] = [
     "opencode.tool.input.repair",
     "opencode.config.worktree",
     "opencode.config.mcp",
@@ -113,8 +113,6 @@ pub const BUILTIN_PLUGINS: [&str; 118] = [
     "opencode.prompt.verbosity",
     "opencode.prompt.identity",
     "opencode.tool.edit",
-    // 2.5.1: write-only environment secrets (`env_secrets`, opt-in only); nothing without its flag.
-    "opencode.tool.env-secret",
     "opencode.tool.glob",
     "opencode.tool.grep",
     "opencode.tool.image-generate",
@@ -133,9 +131,6 @@ pub const BUILTIN_PLUGINS: [&str; 118] = [
     "opencode.tool.automation",
     // 2.4.5: the `cancel` tool for background work, added only with `full_codemode`.
     "opencode.tool.cancel",
-    // 2.6.4: the `wait` tool, added only with `codemode_wait` (opt-in only) and `full_codemode`, without
-    // `subagent_join`.
-    "opencode.tool.wait",
     // 2.4.3: the `cd` tool (`machines`). 2.4.1: machine paths (`machines`), `opencode.session.interrupt` (a Code
     // Mode tool, `full_codemode` until 2.4.6) and session search (`sqlite_fts`).
     "opencode.tool.cd",
@@ -184,7 +179,7 @@ pub const BUILTIN_PLUGINS: [&str; 118] = [
 ];
 
 /// Index of the first `post` internal plugin in [`BUILTIN_PLUGINS`].
-const POST_START: usize = 96;
+const POST_START: usize = 94;
 
 /// The ocd-native internal plugins in upstream order.
 pub fn internal_plugins() -> InternalPlugins {
@@ -286,7 +281,6 @@ pub fn tool_plugin(tool: &dyn Tool) -> Option<&'static str> {
     Some(match tool.name() {
         "patch" => "opencode.tool.patch",
         "edit" => "opencode.tool.edit",
-        crate::env_secret::TOOL if tool.options().namespace.is_none() => crate::env_secret::PLUGIN_ID,
         "glob" => "opencode.tool.glob",
         "grep" => "opencode.tool.grep",
         oc_tools::tools::image_generate::NAME => "opencode.tool.image-generate",
@@ -313,7 +307,6 @@ pub fn tool_plugin(tool: &dyn Tool) -> Option<&'static str> {
         "cd" if tool.options().namespace.is_none() => oc_tools::tools::machine::CD_PLUGIN_ID,
         _ if oc_tools::tools::machine::is_machine_tool(tool) => oc_tools::tools::machine::MACHINE_PLUGIN_ID,
         crate::cancel_tool::NAME if tool.options().namespace.is_none() && !tool.options().codemode => crate::cancel_tool::PLUGIN_ID,
-        crate::wait_tool::NAME if tool.options().namespace.is_none() && !tool.options().codemode => crate::wait_tool::PLUGIN_ID,
         _ if crate::session_search::tools::is_search_tool(tool) => crate::session_search::tools::PLUGIN_ID,
         _ if matches!(tool.options().namespace.as_deref(), Some("opencode" | "opencode.session")) => "opencode.tools",
         _ => return None,
@@ -449,8 +442,6 @@ pub struct Plugins {
     pub browsers: Arc<crate::browser::Browsers>,
     /// The built-in session warming plugin (`opencode.warming`).
     pub warming: Arc<crate::warming::Warming>,
-    /// The write-only environment secrets (`env_secrets`) that `opencode.tool.env-secret` injects and scrubs.
-    pub env_secrets: Arc<crate::env_secret::EnvSecrets>,
     /// The built-in Claude Agent provider plugin (`opencode.provider.claude-agent`).
     pub claude: Arc<crate::claude_agent::ClaudeAgent>,
     /// The built-in LM Studio, Ollama and vLLM discovery plugins.
@@ -527,7 +518,6 @@ impl Plugins {
             global,
             claude: crate::claude_agent::ClaudeAgent::new(db.clone(), bus.clone(), me.clone()),
             local: crate::local_providers::LocalProviders::new(bus.clone(), me.clone()),
-            env_secrets: Arc::new(crate::env_secret::EnvSecrets::new(db.clone(), bus.clone())),
             db,
             copilot: crate::copilot::Copilot::new(bus.clone(), version),
             account_models: crate::account_models::AccountModels::new(bus.clone(), version),
@@ -1494,10 +1484,8 @@ impl Plugins {
         self.locations.lock().get(key).and_then(|state| state.location.clone())
     }
 
-    /// `shell.create.before`: the built-in env secret plugin adds the location's secrets to the environment (2.5.1,
-    /// `env_secrets`), then plugins may rewrite the command, cwd, timeout, shell and env.
+    /// `shell.create.before`: plugins may rewrite the command, cwd, timeout, shell and env.
     pub async fn shell_before(&self, key: &str, invocation: &mut oc_tools::host::ShellInvocation) -> Result<(), String> {
-        crate::env_secret::inject(self, key, &mut invocation.env);
         if !self.has_hook(key, "shell.create.before", None) {
             return Ok(());
         }
@@ -3318,9 +3306,8 @@ mod tests {
         assert_eq!(ids.pre.last().unwrap(), "opencode.warming");
         assert_eq!(ids.post.first().unwrap(), "opencode.config.instruction");
         assert_eq!(after(&ids.pre, "opencode.tool.automation"), "opencode.tool.cancel");
-        // 2.6.4: `wait` between `cancel` and `cd`.
-        assert_eq!(after(&ids.pre, "opencode.tool.cancel"), "opencode.tool.wait");
-        assert_eq!(after(&ids.pre, "opencode.tool.wait"), "opencode.tool.cd");
+        // 2.6.7: `wait` (2.6.4, between `cancel` and `cd`) is gone.
+        assert_eq!(after(&ids.pre, "opencode.tool.cancel"), "opencode.tool.cd");
         assert_eq!(after(&ids.pre, "opencode.provider.gitlab"), "opencode.provider.google-ai-plan");
         assert_eq!(after(&ids.pre, "opencode.provider.google-ai-plan"), "opencode.provider.google.vertex");
         assert_eq!(after(&ids.pre, "opencode.tool.cd"), "opencode.tool.machine");
