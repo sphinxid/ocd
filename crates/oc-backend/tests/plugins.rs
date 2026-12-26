@@ -817,9 +817,11 @@ async fn local_plugin_hot_reload() {
     s.shutdown().await;
 }
 
-/// plugin.test.ts (2.6.4): `plugin.gui` serves an active local plugin's Psychoscript `plugin.toml` descriptor with the
-/// options its server entry gets and an opaque revision; editing only `plugin.toml` changes the revision and
-/// announces `plugin.updated` without restarting the server entry.
+/// plugin.test.ts (2.6.7): `plugin.gui` serves an active local plugin's Psychoscript `plugin.toml` descriptor with the
+/// options its server entry gets and an opaque revision; `include=files` adds the folder's files under a revision of
+/// their own, which a matching `revision` leaves out, and a file over 2 MiB answers `filesError` instead. Editing only
+/// `plugin.toml`, or a GUI script in the folder, changes the revision and announces `plugin.updated` without
+/// restarting the server entry.
 #[tokio::test]
 async fn local_plugin_gui_manifest_is_served_and_reloads_alone() {
     require_bun!();
@@ -850,6 +852,21 @@ async fn local_plugin_gui_manifest_is_served_and_reloads_alone() {
     assert_eq!(bundle["options"], json!({ "token": "secret" }));
     let revision = bundle["revision"].as_str().unwrap().to_string();
     assert!(revision.len() == 64 && revision.chars().all(|c| c.is_ascii_hexdigit()), "{revision}");
+    assert!(bundle.get("files").is_none(), "{bundle}");
+    let with_files = s.h.get("/api/plugin/gui?id=fixture.gui&include=files").await.json()["data"].clone();
+    let paths: Vec<&str> = with_files["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+    assert!(paths.contains(&"plugin.toml"), "{paths:?}");
+    assert_ne!(with_files["revision"], bundle["revision"]);
+    let known = with_files["revision"].as_str().unwrap().to_string();
+    let unchanged = s.h.get(&format!("/api/plugin/gui?id=fixture.gui&include=files&revision={known}")).await.json()["data"].clone();
+    assert!(unchanged.get("files").is_none(), "{unchanged}");
+    assert_eq!(unchanged["revision"], known.as_str());
+    let oversized = plugin.join("huge.js");
+    std::fs::write(&oversized, "x".repeat(2 * 1024 * 1024 + 1)).unwrap();
+    let overflow = s.h.get("/api/plugin/gui?id=fixture.gui&include=files").await.json()["data"].clone();
+    std::fs::remove_file(&oversized).unwrap();
+    assert!(overflow.get("files").is_none(), "{overflow}");
+    assert_eq!(overflow["filesError"], "plugin file exceeds 2 MiB limit");
     let missing = s.h.get("/api/plugin/gui?id=missing").await;
     assert_eq!(missing.status, 404);
     assert_eq!(missing.json()["message"], "No active plugin with a ./gui-experimental manifest: missing");
@@ -874,6 +891,120 @@ async fn local_plugin_gui_manifest_is_served_and_reloads_alone() {
     }
     s.updates_until_plugin_updated(1).await;
     assert_eq!(std::fs::read_to_string(&starts).unwrap(), "x");
+
+    // Editing a GUI script inside the folder also bumps the revision and publishes plugin.updated without restarting
+    // the server entry (2.6.7: the whole folder is watched).
+    let after_manifest = s.h.get("/api/plugin/gui?id=fixture.gui").await.json()["data"]["revision"].clone();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    while s.events.lock().try_recv().is_ok() {}
+    std::fs::write(plugin.join("init.js"), "// edited\n").unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let now = s.h.get("/api/plugin/gui?id=fixture.gui").await.json()["data"]["revision"].clone();
+        if now != after_manifest {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the GUI script edit did not reload the GUI");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    s.updates_until_plugin_updated(1).await;
+    assert_eq!(std::fs::read_to_string(&starts).unwrap(), "x");
+    s.shutdown().await;
+}
+
+/// gui.ts (2.6.7): `include=files` returns the folder's kept UTF-8 files sorted by path (scripts, styles, JSON, HTML,
+/// WGSL, `plugin.toml`, and SVG icons at most two folders below `icons/`; no `.d.ts`, no hidden, `node_modules` or
+/// `target` folders, no file that isn't UTF-8, no link out of the folder) under the revision
+/// `sha256(JSON.stringify([revision, files]))`. A folder of more than 512 such files, a file over 2 MiB or more than
+/// 16 MiB in all answers `filesError` with the bundle's own revision and no files.
+#[tokio::test]
+async fn gui_files_are_filtered_sorted_and_capped() {
+    require_bun!();
+    let dir = tempfile::tempdir().unwrap();
+    let root = oc_util::fs::canonicalize(dir.path()).unwrap();
+    let manifest = "id = \"fixture-gui\"\nname = \"Fixture GUI\"\nversion = \"0.1.0\"\ncontract = \"1.19\"\n";
+    let make = |name: &str| {
+        let plugin = root.join(name);
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(plugin.join("index.ts"), format!("export default {{ id: \"fixture.{name}\", setup() {{}} }}\n")).unwrap();
+        std::fs::write(plugin.join("plugin.toml"), manifest).unwrap();
+        plugin
+    };
+    let write = |plugin: &Path, rel: &str, bytes: &[u8]| {
+        let file = plugin.join(rel);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, bytes).unwrap();
+    };
+    let kept = make("kept");
+    for rel in ["b/z.tsx", "a.jsx", "style.css", "page.html", "shader.wgsl", "data.json", "icons/a.svg", "icons/x/y.svg", "icons/x/y/z.svg", "Ä.js"] {
+        write(&kept, rel, format!("// {rel}\n").as_bytes());
+    }
+    write(&kept, "quote.js", "export const s = \"\\\"\u{1}\u{7f}\u{2028}\"\n".as_bytes());
+    for rel in ["README.md", "types.d.ts", "icons/x/y/z/w.svg", "logo.svg", ".hidden/a.js", "node_modules/m/index.js", "target/out.js", "sub/.cache/a.js", "sub/node_modules/a.js", "binary.js"] {
+        write(&kept, rel, if rel == "binary.js" { b"\xff\xfe\x00" } else { b"x" });
+    }
+    std::fs::write(root.join("outside.js"), "outside").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("outside.js"), kept.join("escape.js")).unwrap();
+        std::os::unix::fs::symlink(kept.join("a.jsx"), kept.join("alias.js")).unwrap();
+        std::os::unix::fs::symlink(&kept, kept.join("b/loop")).unwrap();
+    }
+    let count = make("count");
+    for i in 0..510 {
+        write(&count, &format!("f/{i:03}.js"), b"1");
+    }
+    let size = make("size");
+    write(&size, "big.js", &vec![b'x'; 2 * 1024 * 1024 + 1]);
+    write(&size, "bin/big.png", &vec![b'x'; 3 * 1024 * 1024]);
+    let total = make("total");
+    for i in 0..9 {
+        write(&total, &format!("chunk{i}.js"), &vec![b'x'; 1900 * 1024]);
+    }
+    let plugins: Vec<String> = [&kept, &count, &size, &total].iter().map(|p| p.display().to_string()).collect();
+    let s = setup(json!(plugins), vec![]).await;
+
+    let base = s.h.get("/api/plugin/gui?id=fixture.kept").await.json()["data"].clone();
+    let served = s.h.get("/api/plugin/gui?id=fixture.kept&include=files").await;
+    assert_eq!(served.status, 200, "{}", String::from_utf8_lossy(&served.body));
+    let bundle = served.json()["data"].clone();
+    let files = bundle["files"].as_array().unwrap();
+    let paths: Vec<&str> = files.iter().map(|f| f["path"].as_str().unwrap()).collect();
+    let mut expected = vec!["a.jsx", "b/z.tsx", "data.json", "icons/a.svg", "icons/x/y.svg", "icons/x/y/z.svg", "index.ts", "page.html", "plugin.toml", "quote.js", "shader.wgsl", "style.css", "Ä.js"];
+    if cfg!(unix) {
+        expected.insert(1, "alias.js");
+    }
+    assert_eq!(paths, expected);
+    assert_eq!(files[0], json!({ "path": "a.jsx", "content": "// a.jsx\n" }));
+    // `JSON.stringify([revision, files])`, byte for byte.
+    let listed: Vec<String> = files
+        .iter()
+        .map(|f| format!("{{\"path\":{},\"content\":{}}}", f["path"], serde_json::to_string(f["content"].as_str().unwrap()).unwrap()))
+        .collect();
+    let input = format!("[{},[{}]]", base["revision"], listed.join(","));
+    assert_eq!(bundle["revision"], oc_util::hash::sha256(input).as_str());
+    let other = s.h.get("/api/plugin/gui?id=fixture.kept&include=files&revision=stale").await.json()["data"].clone();
+    assert_eq!(other["files"], bundle["files"]);
+    let empty = s.h.get("/api/plugin/gui?id=fixture.kept&include=files&revision=").await.json()["data"].clone();
+    assert_eq!(empty["files"], bundle["files"]);
+    // `revision` without `include=files` is ignored.
+    let plain = s.h.get(&format!("/api/plugin/gui?id=fixture.kept&revision={}", bundle["revision"].as_str().unwrap())).await.json()["data"].clone();
+    assert_eq!(plain, base);
+
+    let ok = s.h.get("/api/plugin/gui?id=fixture.count&include=files").await.json()["data"].clone();
+    assert_eq!(ok["files"].as_array().unwrap().len(), 512);
+    write(&count, "f/510.js", b"1");
+    for (id, error) in [
+        ("count", "plugin folder exceeds 512 file limit"),
+        ("size", "plugin file exceeds 2 MiB limit"),
+        ("total", "plugin folder exceeds 16 MiB total size limit"),
+    ] {
+        let base = s.h.get(&format!("/api/plugin/gui?id=fixture.{id}")).await.json()["data"].clone();
+        let failed = s.h.get(&format!("/api/plugin/gui?id=fixture.{id}&include=files")).await.json()["data"].clone();
+        assert_eq!(failed["filesError"], error, "{id}");
+        assert!(failed.get("files").is_none(), "{id}");
+        assert_eq!(failed["revision"], base["revision"], "{id}");
+    }
     s.shutdown().await;
 }
 

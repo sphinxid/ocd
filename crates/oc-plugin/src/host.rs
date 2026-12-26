@@ -57,8 +57,10 @@ pub enum HostEvent {
     RpcChanged { location: LocationRef },
     /// The plugin inventory changed (publish `plugin.updated`). `activation` as for `DomainsChanged`.
     PluginsChanged { location: LocationRef, activation: bool },
-    /// A local plugin source file to watch; on change, call `load` again for its locations.
-    Watch { file: PathBuf },
+    /// A local plugin source file to watch; on change, call `load` again for its locations. With `ignore` (2.6.7, a
+    /// local plugin's `./gui-experimental` folder) `file` is a folder watched with everything below it except these
+    /// entries of it (`.git`, `node_modules`, `target`).
+    Watch { file: PathBuf, ignore: Vec<String> },
     /// The sidecar died; it will be restarted.
     Crashed { status: String },
     /// The sidecar was restarted and every location reloaded; rebuild all plugin domains.
@@ -580,6 +582,20 @@ impl PluginHost {
         }
     }
 
+    /// `Plugin.gui` with `include=files` (2.6.7): upstream's `readGuiFiles` over the GUI `directory` in the sidecar.
+    /// Answers `{revision, files?}` (the revision over `revision` and the files, without files when it equals `known`)
+    /// or `{revision, filesError}` when the folder breaks a limit.
+    pub async fn gui_files(&self, directory: &str, revision: &str, known: Option<&str>) -> Result<Value, String> {
+        let sidecar = self.inner.ensure().await?;
+        sidecar
+            .request("gui.files", json!({ "directory": directory, "revision": revision, "known": known }))
+            .await
+            .map_err(|error| match error {
+                CallError::Remote(error) => error.message,
+                CallError::Closed(message) => format!("Plugin host is not running: {message}"),
+            })
+    }
+
     /// Last known plugin inventory of the location's package/local plugins (and failures).
     pub fn packages(&self, location: &LocationRef) -> Vec<Value> {
         self.inner.with(location, |s| s.inventory.clone()).unwrap_or_default()
@@ -907,7 +923,12 @@ impl Incoming for Handler {
         }
         if method == "watch" {
             if let Some(file) = params.get("file").and_then(Value::as_str) {
-                inner.emit(HostEvent::Watch { file: PathBuf::from(file) });
+                let ignore = params
+                    .get("ignore")
+                    .and_then(Value::as_array)
+                    .map(|names| names.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+                inner.emit(HostEvent::Watch { file: PathBuf::from(file), ignore });
             }
             return;
         }

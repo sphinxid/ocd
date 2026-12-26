@@ -802,11 +802,13 @@ fn real(path: &std::path::Path) -> String {
 
 /// 2.2 loader: a package with only a GUI part (and a TUI part) loads under its directory name with nothing to run;
 /// a TUI-only package has no entrypoint for the server. 2.6.4: the GUI part is a Psychoscript `plugin.toml`, and
-/// the loaded plugin carries its `Plugin.GuiBundle`.
+/// the loaded plugin carries its `Plugin.GuiBundle`. 2.6.7: the local GUI folder is watched without its `.git`,
+/// `node_modules` and `target`, and `gui.files` reads it with upstream's `readGuiFiles`.
 #[tokio::test]
 async fn gui_only_and_tui_only_packages() {
     require_bun!();
     let s = setup();
+    let mut events = s.host.subscribe();
     let result = s.host.load(request(&s, vec![add(fixture("gui-only"), json!({ "flag": true })), add(fixture("tui-only"), json!({}))])).await;
     assert_eq!(result.resolution.enabled_ids(), ["opencode.agent", "gui-only", "opencode.browser"]);
     let inventory = result.inventory(|id| json!({ "id": id }));
@@ -827,6 +829,21 @@ async fn gui_only_and_tui_only_packages() {
     assert_eq!(gui["options"], json!({ "flag": true }));
     let revision = gui["revision"].as_str().unwrap();
     assert!(revision.len() == 64 && revision.chars().all(|c| c.is_ascii_hexdigit()), "{revision}");
+    let mut watched = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let HostEvent::Watch { file, ignore } = event {
+            watched.push((file.to_string_lossy().into_owned(), ignore));
+        }
+    }
+    let ignore = vec![".git".to_string(), "node_modules".to_string(), "target".to_string()];
+    assert!(watched.contains(&(directory.clone(), ignore)), "{watched:?}");
+    let read = s.host.gui_files(&directory, revision, None).await.unwrap();
+    let paths: Vec<&str> = read["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, ["plugin.toml", "tui.ts"]);
+    let files_revision = read["revision"].as_str().unwrap();
+    assert_ne!(files_revision, revision);
+    let unchanged = s.host.gui_files(&directory, revision, Some(files_revision)).await.unwrap();
+    assert_eq!(unchanged, json!({ "revision": files_revision }));
     let failures = &result.resolution.failures;
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0]["state"]["error"], format!("Plugin entrypoint not found: {}", fixture("tui-only")));

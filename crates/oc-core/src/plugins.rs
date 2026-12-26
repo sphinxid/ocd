@@ -483,6 +483,9 @@ pub struct Plugins {
     /// Configured local plugin targets watched as trees (`watchConfiguredSources`), each folder below them except
     /// `FSUtil.ignoreGlobs`' (2.4.3, #66471).
     trees: Mutex<HashSet<PathBuf>>,
+    /// Local plugins' `./gui-experimental` folders watched as trees (2.6.7 #73905), each with the entries of it the
+    /// watch leaves out (`.git`, `node_modules`, `target`; like parcel's literal `ignore` paths, only directly below it).
+    gui_trees: Mutex<HashMap<PathBuf, Vec<String>>>,
     /// Bumped whenever cached plugin `provider`/`model`/`integration` results are dropped (a
     /// reload, new registrations, a (re)activation): part of [`Plugins::catalog_state`].
     catalog_epoch: std::sync::atomic::AtomicU64,
@@ -550,6 +553,7 @@ impl Plugins {
             catalog_cache: Mutex::new(HashMap::new()),
             watched: Mutex::new(HashSet::new()),
             trees: Mutex::new(HashSet::new()),
+            gui_trees: Mutex::new(HashMap::new()),
             catalog_epoch: std::sync::atomic::AtomicU64::new(0),
             published: Mutex::new(HashMap::new()),
             projector: RwLock::new(None),
@@ -829,7 +833,8 @@ impl Plugins {
 
     async fn host_event(&self, event: HostEvent) {
         match event {
-            HostEvent::Watch { file } => self.watch_file(file),
+            HostEvent::Watch { file, ignore } if !ignore.is_empty() => self.watch_gui(file, ignore),
+            HostEvent::Watch { file, .. } => self.watch_file(file),
             // An activation announces its own changes once it finished (`Plugins::activate`).
             HostEvent::PluginsChanged { activation: true, .. } => {}
             HostEvent::PluginsChanged { location, activation: false } => self.announce(&location.key()),
@@ -945,6 +950,59 @@ impl Plugins {
         self.watch_path(&file);
     }
 
+    /// 2.6.7 (#73905): a local plugin's `./gui-experimental` folder is watched with everything below it except the
+    /// `ignore`d entries of it, so editing any GUI file reloads the plugin (and its GUI revision) without touching the
+    /// server entry. A missing folder is watched where its nearest existing ancestor is (`watchTarget`).
+    fn watch_gui(&self, folder: PathBuf, ignore: Vec<String>) {
+        if oc_config::discovery::filewatcher_disabled() {
+            return;
+        }
+        if !folder.is_dir() {
+            let mut ancestor = folder.as_path();
+            while let Some(parent) = ancestor.parent() {
+                ancestor = parent;
+                if ancestor.exists() {
+                    return self.watch_file(ancestor.to_path_buf());
+                }
+            }
+            return;
+        }
+        {
+            let mut trees = self.gui_trees.lock();
+            if trees.get(&folder) == Some(&ignore) {
+                return;
+            }
+            trees.insert(folder.clone(), ignore.clone());
+        }
+        self.watch_gui_folders(&folder, &folder, &ignore);
+    }
+
+    /// Watches `folder` (inside the GUI tree `root`) and the folders below it, except the `ignore`d entries of `root`.
+    fn watch_gui_folders(&self, root: &Path, folder: &Path, ignore: &[String]) {
+        let mut pending = vec![folder.to_path_buf()];
+        while let Some(next) = pending.pop() {
+            if gui_ignored(root, &next, ignore) {
+                continue;
+            }
+            self.watch_path(&next);
+            let Ok(entries) = std::fs::read_dir(&next) else { continue };
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    pending.push(entry.path());
+                }
+            }
+        }
+    }
+
+    /// The GUI tree a change at `path` belongs to, outside its ignored entries.
+    fn in_gui_tree(&self, path: &Path) -> Option<(PathBuf, Vec<String>)> {
+        self.gui_trees
+            .lock()
+            .iter()
+            .find(|(root, ignore)| path.starts_with(root) && !gui_ignored(root, path, ignore))
+            .map(|(root, ignore)| (root.clone(), ignore.clone()))
+    }
+
     /// `watchConfiguredSources`: a configured local plugin outside the config roots is watched where it lives, a
     /// folder with every folder below it except dependency and VCS folders (`ignore: FSUtil.ignoreGlobs`, 2.4.3
     /// #66471), so `bun install` or a commit there doesn't reload plugins. Watches start on first sighting and stay.
@@ -1028,17 +1086,29 @@ impl Plugins {
         for file in files.iter().filter(|f| f.is_dir() && self.in_tree(f)) {
             self.watch_folders(file);
         }
+        for file in files.iter().filter(|f| f.is_dir()) {
+            if let Some((root, ignore)) = self.in_gui_tree(file) {
+                self.watch_gui_folders(&root, file, &ignore);
+            }
+        }
         // Changes a module the plugin loaded did not make count only outside the ignored folders of a configured
         // target (2.4.3, #66471).
         let counted: Vec<&PathBuf> = {
             let watched = self.watched.lock();
-            files.iter().filter(|f| watched.contains(*f) || self.in_tree(f)).collect()
+            files.iter().filter(|f| watched.contains(*f) || self.in_tree(f) || self.in_gui_tree(f).is_some()).collect()
+        };
+        if counted.is_empty() {
+            return;
+        }
+        // The sidecar names a GUI folder by its real path, which a local target may reach through a link.
+        let under = |file: &Path, local: &Path| {
+            file.starts_with(local) || oc_util::fs::canonicalize(local).is_ok_and(|real| file.starts_with(real))
         };
         let targets: Vec<Arc<Location>> = {
             let locations = self.locations.lock();
             locations
                 .values()
-                .filter(|s| counted.iter().any(|f| s.locals.iter().any(|l| f.starts_with(l) || *f == l)))
+                .filter(|s| counted.iter().any(|f| s.locals.iter().any(|l| under(f, l))))
                 .filter_map(|s| s.location.clone())
                 .collect()
         };
@@ -1382,8 +1452,10 @@ impl Plugins {
     }
 
     /// `Plugin.gui`: the `Plugin.GuiBundle` of the active plugin `id` at the location, when it has a Psychoscript
-    /// `./gui-experimental` manifest (2.6.4).
-    pub fn gui(&self, key: &str, id: &str) -> Option<Value> {
+    /// `./gui-experimental` manifest (2.6.4). With `include_files` (2.6.7 `include=files`) the folder's kept files are
+    /// read now: the answer's revision covers them, and they are left out when it equals `known` (the caller's
+    /// `revision`). A folder over a limit answers `filesError` with the bundle's own revision and no files.
+    pub async fn gui(&self, key: &str, id: &str, include_files: bool, known: Option<&str>) -> Option<Value> {
         let active = self
             .inventory(key)
             .iter()
@@ -1391,15 +1463,37 @@ impl Plugins {
         if !active {
             return None;
         }
-        let locations = self.locations.lock();
-        let result = locations.get(key)?.result.as_ref()?;
-        let gui = result.resolution.packages.values().find(|loaded| loaded.id == id)?.gui.as_ref()?;
-        Some(json!({
-            "directory": gui["directory"],
-            "manifest": gui["manifest"],
-            "revision": gui["revision"],
-            "options": gui["options"],
-        }))
+        let mut bundle = {
+            let locations = self.locations.lock();
+            let result = locations.get(key)?.result.as_ref()?;
+            let gui = result.resolution.packages.values().find(|loaded| loaded.id == id)?.gui.as_ref()?;
+            json!({
+                "directory": gui["directory"],
+                "manifest": gui["manifest"],
+                "revision": gui["revision"],
+                "options": gui["options"],
+            })
+        };
+        if !include_files {
+            return Some(bundle);
+        }
+        let directory = bundle["directory"].as_str().unwrap_or_default().to_string();
+        let revision = bundle["revision"].as_str().unwrap_or_default().to_string();
+        let read = match self.host.get() {
+            Some(host) => host.gui_files(&directory, &revision, known.filter(|k| !k.is_empty())).await,
+            None => Err("Plugin host is not running".to_string()),
+        };
+        match read {
+            Ok(read) => {
+                for field in ["revision", "files", "filesError"] {
+                    if let Some(value) = read.get(field) {
+                        bundle[field] = value.clone();
+                    }
+                }
+            }
+            Err(error) => bundle["filesError"] = Value::String(error),
+        }
+        Some(bundle)
     }
 
     /// Enabled plugin ids (built-in gating), `None` when the location loaded no operations.
@@ -3364,6 +3458,16 @@ mod tests {
 }
 
 /// Whether `path` is `root` or below it outside the folders `FSUtil.ignoreGlobs` names (`node_modules`, `.git`, ...).
+/// Whether `path` is one of the `ignore`d entries of the GUI tree `root`, or below one (2.6.7: parcel resolves each
+/// literal `ignore` entry against the watched folder).
+fn gui_ignored(root: &Path, path: &Path, ignore: &[String]) -> bool {
+    path.strip_prefix(root)
+        .ok()
+        .and_then(|rel| rel.components().next())
+        .and_then(|first| first.as_os_str().to_str())
+        .is_some_and(|first| ignore.iter().any(|name| name == first))
+}
+
 fn in_tree(root: &Path, path: &Path) -> bool {
     path.strip_prefix(root).is_ok_and(|rel| {
         !rel.components().any(|c| c.as_os_str().to_str().is_some_and(|n| oc_config::discovery::IGNORED_DIRECTORIES.contains(&n)))
@@ -3372,7 +3476,22 @@ fn in_tree(root: &Path, path: &Path) -> bool {
 
 #[cfg(test)]
 mod tree_tests {
-    use super::in_tree;
+    use super::{gui_ignored, in_tree};
+
+    // 2.6.7 (#73905): a local plugin's `./gui-experimental` folder is watched without its own `.git`, `node_modules`
+    // and `target` (parcel's literal ignore paths, resolved against the folder).
+    #[test]
+    fn a_gui_folder_watch_leaves_out_its_vcs_dependency_and_build_folders() {
+        let root = Path::new("/p/gui");
+        let ignore = [".git".to_string(), "node_modules".to_string(), "target".to_string()];
+        for counted in ["/p/gui", "/p/gui/app.tsx", "/p/gui/icons/a.svg", "/p/gui/lib/node_modules/x.js", "/p/gui/targets/a.js", "/p/gui/.github/x"] {
+            assert!(!gui_ignored(root, Path::new(counted), &ignore), "{counted}");
+        }
+        for ignored in ["/p/gui/.git", "/p/gui/.git/HEAD", "/p/gui/node_modules/x/index.js", "/p/gui/target/debug/app"] {
+            assert!(gui_ignored(root, Path::new(ignored), &ignore), "{ignored}");
+        }
+        assert!(!gui_ignored(root, Path::new("/p/other/node_modules/x"), &ignore));
+    }
     use std::path::Path;
 
     // 2.4.3 (#66471): a configured plugin folder's watch ignores its dependency and VCS folders.
