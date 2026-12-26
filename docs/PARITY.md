@@ -268,6 +268,14 @@ to theirs, and the records whose result a later version changed are in the skip 
 
 ## Results
 
+**2.6.7 GUI plugin files (batch S9 of the 2.6.7 catch-up; debug build, 2026-12-26):** against the official 2.6.7
+binary, the new `gui267` group is **3 of 3 identical**: `plugin.gui?include=files` with the kept files in order and their
+contents (a top-level dotfile such as `.eslintrc.json` is kept, hidden folders are not; a link inside the folder counts
+under its own name), a revision equal to `sha256(JSON.stringify([revision, files]))` that a matching `revision` answers
+without files; the 512-file, 2 MiB and 16 MiB limits with their `filesError` texts and the bundle's own revision; and the
+watched folder (a script edit and a script added in a new folder announce `plugin.updated`, edits to `README.md` or under
+`node_modules`, `.git` or `target` don't). `foundation267_plugin_gui` stays identical against 2.6.7.
+
 **2.6.7 copy on select, Mini and `run` (batch S15 of the 2.6.7 catch-up; debug build, 2026-12-26):** against the
 official 2.6.7 binary, the new `run267` group is **1 of 1 identical**: the run exits within the grace with the
 child's item still queued (the build before this batch waited until the harness killed it), and `run227` stays 6 of 7
