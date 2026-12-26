@@ -66,6 +66,12 @@ const hostPlugin: BunPlugin = {
         ? { path: path.join(upstream, "packages", "codemode", "src", "codemode", "tool-schema.ts") }
         : undefined,
     )
+    // 2.6.7's GUI file reader (plugin/gui.ts, which the helper runs as is) takes only `FSUtil.contains` from the
+    // util package's file system module; src/fs-util.ts has it without the globbing and Effect nodes that module
+    // brings in.
+    build.onResolve({ filter: /^@opencode\/util\/fs-util$/ }, (args) =>
+      args.importer === path.join(coreSource, "plugin", "gui.ts") ? { path: path.join(src, "fs-util.ts") } : undefined,
+    )
     // Our sources live outside the upstream workspace: resolve their bare imports from
     // packages/plugin, and `@upstream-core/*` from packages/core/src.
     build.onResolve({ filter: /^@upstream-core\// }, (args) => ({

@@ -3,7 +3,7 @@
 
 import { ensurePluginRuntime } from "@opencode/plugin/runtime"
 import { format } from "node:util"
-import { makeLoader, type Installed, type Operation } from "./loader.js"
+import { guiFiles, makeLoader, type Installed, type Operation } from "./loader.js"
 import { LocationRuntime, type Generation } from "./location.js"
 import { isDomain } from "./domains.js"
 import { log, logError, Peer, RemoteError } from "./peer.js"
@@ -39,7 +39,7 @@ let app: unknown = { name: "opencode", version: "0.0.0", channel: "local" }
 const locations = new Map<string, LocationRuntime>()
 let locationCounter = 0
 
-const loader = makeLoader((file) => peer.notify("watch", { file }))
+const loader = makeLoader((file, ignore) => peer.notify("watch", ignore?.length ? { file, ignore } : { file }))
 
 const io = {
   request: (method: string, params: unknown, signal?: AbortSignal) => peer.request(method, params, signal),
@@ -71,6 +71,11 @@ peer.handle("initialize", (params: { app?: unknown; protocol?: number }) => {
 
 peer.handle("module.load", (params: { operation: Operation; install?: Installed }) =>
   loader.load(params.operation, params.install ?? undefined),
+)
+
+// `plugin.gui?include=files` (2.6.7): the GUI folder's files and the revision over them.
+peer.handle("gui.files", (params: { directory: string; revision: string; known?: string }) =>
+  guiFiles(params.directory, params.revision, params.known ?? undefined),
 )
 
 peer.handle(

@@ -8,6 +8,7 @@
 import { Host } from "@opencode/plugin/host"
 import { createPluginSources } from "@opencode/plugin/source"
 import { fromPromise } from "@opencode/plugin/promise/adapter"
+import { readGuiFiles } from "@upstream-core/plugin/gui.js"
 import type { Plugin } from "@opencode/plugin/effect/plugin"
 import { Effect, Schema } from "effect"
 import { createHash } from "node:crypto"
@@ -54,7 +55,23 @@ const Module = Schema.Struct({
   ]),
 })
 
-export function makeLoader(watch: (file: string) => void) {
+// module.ts `IGNORED_GUI_DIRS` (2.6.7): a local plugin's `./gui-experimental` folder is watched without these.
+const IGNORED_GUI_DIRS = [".git", "node_modules", "target"]
+
+/**
+ * `Plugin.gui` with 2.6.7's `includeFiles` (core/src/plugin.ts): the folder's kept files read now with upstream's
+ * `readGuiFiles`, a revision over the bundle's revision and those files, and no files when the caller already has that
+ * revision. A read error answers `filesError` with the bundle's own revision.
+ */
+export async function guiFiles(directory: string, revision: string, known: string | undefined) {
+  const read = await readGuiFiles(directory)
+  if ("error" in read) return { revision, filesError: read.error }
+  const next = sha256(JSON.stringify([revision, read.files]))
+  if (known && known === next) return { revision: next }
+  return { revision: next, files: read.files }
+}
+
+export function makeLoader(watch: (file: string, ignore?: readonly string[]) => void) {
   const sources = createPluginSources(async (file) => watch(file))
   const generations = new Map<string, Generation>()
 
@@ -74,7 +91,7 @@ export function makeLoader(watch: (file: string) => void) {
     return { plugin, version: loaded.version }
   }
 
-  // `loadGui` (2.6.4): only a Psychoscript `plugin.toml` inside the package is a GUI; a legacy Electron bundle is
+  // `loadGui` (2.6.7): only a Psychoscript `plugin.toml` inside the package is a GUI; a legacy Electron bundle is
   // warned about and ignored.
   const loadGui = async (
     entry: Host.GuiEntrypoint,
@@ -111,14 +128,16 @@ export function makeLoader(watch: (file: string) => void) {
       })
       return undefined
     }
-    // A local plugin's `plugin.toml` is outside the server entry's import graph: watch it and hash its bytes so
-    // edits reload the GUI without restarting the server entry.
-    if (local) watch(resolved.manifest)
+    // A local plugin's `./gui-experimental` folder is outside the server entry's import graph: watch its directory
+    // and hash kept files so web and remote clients receive `plugin.updated` on any GUI file edit without restarting
+    // the server entry.
+    if (local) watch(resolved.directory, IGNORED_GUI_DIRS)
     const manifestHash = local ? await readFile(resolved.manifest).then(sha256, () => undefined) : undefined
     if (local && !manifestHash) {
       log("warn", "ignoring unreadable ./gui-experimental plugin.toml manifest", { pluginID, manifest: resolved.manifest })
       return undefined
     }
+    const files = local ? await readGuiFiles(resolved.directory) : undefined
     // The GUI receives the same options as the server entry; they cross to the app, so they must be JSON.
     let options: Record<string, unknown>
     try {
@@ -129,7 +148,7 @@ export function makeLoader(watch: (file: string) => void) {
     return {
       directory: resolved.directory,
       manifest: resolved.manifest,
-      revision: sha256(JSON.stringify([revision, manifestHash])),
+      revision: sha256(JSON.stringify([revision, manifestHash, files])),
       options,
     }
   }
