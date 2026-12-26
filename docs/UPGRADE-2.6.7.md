@@ -141,3 +141,76 @@ Batch entries are added here as they merge.
     re-baseline (catalog251 still names `v9` in its docstring). `oc-ai/tests/catalog_models_dev_upstream.rs` and
     BUILDING.md's test checkout still name `opencode-2.6.4`, because that test compares ocd's normalizer with 2.6.4's
     (S10 moves it).
+- **S13** (done): MCP OAuth and credentials (providers-mcp-ai rows 15–18, batch P4).
+  - Headers to the server's origin only (2.6.5 #72662), its own commit first: a remote server's configured `headers`
+    (often secrets, such as Cloudflare Access tokens) were sent by ocd on refresh with every OAuth request, including
+    discovery and the token request at an authorization server on another origin. `Fetcher::for_server` now merges
+    them only into requests whose origin equals the server URL's, and both a connection's refresh (`connect_provider`)
+    and a login (`authorize`, whose probe no longer adds them itself) use it. User-visible: an authorization server
+    elsewhere no longer receives the headers; a login's discovery and token requests to the server's own origin now
+    carry them (as upstream).
+  - Refresh after a 401 (#73776, #71723, #69605, #71902): a refused refresh invalidates the credential in place (no
+    tokens, `expires` 0, `metadata.rejected`) instead of removing it, so no other saved account gets selected, and the
+    next connect sends no refresh; a token endpoint naming the OAuth error in `code` (with `description`) instead of
+    `error` is read as that error; an `invalid_scope` refresh is retried once without `scope` (the saved scope is
+    kept); once a connection closes (`ConnectionAuth`, one per connection), its requests reuse the token last sent and
+    a 401 refuses without a refresh, so the legacy session's DELETE can't start a refresh.
+  - Credentials (#74368): `OAuthValue::invalidated`/`is_invalidated` moved to oc-ai's credential layer (identities use
+    them); any sign-in now removes the invalidated rows of its integration and, without a label of its own, takes the
+    replaced row's label (a shared sign-in still replaces every row).
+  - Codemode hosts (#74439): `agenttools.wolfram.com` and `mcp.launchdarkly.com` are dialed without `?codemode=false`;
+    the dial URL is now `connection::dial_url`, tested with upstream's quirks table without connecting.
+  - Tests: oc-mcp tests/oauth.rs (refresh and login with a cross-origin authorization server never receiving the
+    header, both shown to fail with the origin check removed; invalidated in place, `code` errors, another account
+    kept unselected, scope retry, legacy DELETE with the last token, shown to fail without the closing guard; existing
+    sign-out tests now expect invalidation), tests/http.rs (manager sign-out keeps the row invalidated), fetch.rs and
+    connection.rs unit tests (origin merge, `code` rename, dial URLs), oc-ai credentials_integration.rs (the ported
+    integration case). Every OAuth and MCP server is a loopback mock; the Wolfram and LaunchDarkly cases only build
+    URLs.
+  - Full fenced suite (`cargo test --workspace --no-fail-fast`, CARGO_BUILD_JOBS=2): exit 0, 336 test binaries, 5297
+    passed, 0 failed, 15 ignored.
+  - Side by side: new group `mcpauth267` (scripts/parity/mcpauth267.py, in PARITY.md) 4 of 4 identical against the
+    2.6.7 binary; `mcp227` and `auth230` 10 of 10 identical against 2.6.7.
+  - Left for later: `identity_status` graduation itself (flag key, gate always true, flipping the oc-core identity
+    tests and the TUI test) is S0's; nothing of it is touched here. Row 13 (the LiteLLM sign-in bound to its proxy) is
+    S12's.
+- **S17** (done): ACP rework (#74441) and quota `-32003` (#73743), in `crates/ocd/src/acp.rs`.
+  - Quota: a session failure named `provider.quota` (from `session.execution.failed` or `session.step.failed`) answers
+    JSON-RPC `-32003` with the bare message and the same `data` (`service`, `errorName`, `status`, `retryAfterMs`);
+    every other failure keeps `-32603` "Internal error: …" (`AcpError::service_failure`).
+  - Turn engine rewritten after 2.6.7's `turn.ts`: one event subscription per attached session (`Sub`: a queue with
+    `prompt`/`replied` markers, an ask registry, one ask worker) that outlives the prompt. After the response a
+    background consumer streams it until the next prompt, which drains it to its marker and reuses its queue, asks and
+    worker; events before the new prompt's own `session.inbox.delivered` go to the background consumer, after it the
+    prompt inherits its children, shells, asks and tools. A slash command with an active background consumer is
+    submitted without taking it over. The subscription closes when a prompt fails before any terminal, when a prompt
+    cancelled before anything started has no pending work (children kept for the next prompt), when the feed ends, and
+    synchronously on `session/close`, `session/delete` and re-attach.
+  - Ask registry (`Pending{session, tool, prompt, settled}`): only a root ask not raised by a completed call holds the
+    prompt's response (the turn reads on for the background until it is answered); a `session.tool.success` with a
+    `metadata.jobID` detaches its asks; `session.execution.interrupted` withdraws the session's tool asks; a cancelled
+    prompt answers only its own asks with the fallback; settled asks are not asked or have their request cancelled
+    without a reply.
+  - Nearest listener: each subscription keeps a depth map of its descendants (indexed from `session.created` for every
+    listener before the event is queued); a descendant's permission or form is asked only by the closest attached
+    session, and once across listeners.
+  - User-visible: after `end_turn` (or a cancel) ACP clients now see the turns that wake the session (MCP events,
+    media completions, notices, `/goal` rounds) without a tracked child or shell; a wake still running when the next
+    prompt is sent streams until that prompt starts; `/review`-style commands no longer cut a running wake off; a
+    background script's or image job's permission no longer holds `end_turn`, and older child or wake permissions
+    survive the next prompt and its cancellation; a directly prompted child session asks its own and its descendants'
+    permissions and forms; an exhausted quota is `-32003`.
+  - Tests: new wire harness `crates/ocd/src/acp_wire.rs` (fake opencode server on loopback with a driven event feed,
+    the agent's JSON-RPC to an in-process client, generous 120 s deadlines and no fixed short timeouts), with 16
+    ported cases: `permission.test.ts` (10, the image-job case's three rows in one), `turn.test.ts` (4),
+    `prompt.test.ts` quota rows (with a `-32603` control) and "streams a later wake after cancelling…". Existing
+    in-crate ACP tests (42 with these) and `tests/acp.rs` (5) pass. Full fenced suite (debug, load 12-18): 5301
+    passed, 15 ignored, 2 failed under load that pass alone (oc-core `codemode_225`
+    `progress_is_sent_at_most_every_100_ms`, `codemode_agents_join` `codemode_agents_join_owned_work`; neither touches
+    ACP).
+  - Side by side (debug build, 2.6.7 binary): `acp` group with the new `acp267.py` (`acp_267_quota`,
+    `acp_267_wakes_after_end_turn`) **10 of 10 identical**; against 2.6.4 both new scenarios differ as expected.
+  - Docs: COMPATIBILITY.md ACP row, PARITY.md `acp` row and a results paragraph; `acp267` registered in
+    `scripts/parity/scenarios.py`.
+  - Left for later: nothing in ACP. The `run` 2 s inbox grace (#74358, `run/noninteractive.ts`) is not ACP and is left
+    to S15 (its plan row).
