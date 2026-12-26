@@ -349,3 +349,120 @@ Batch entries are added here as they merge.
       subagent's report or added `persistent` to the notice, so the behaviour already matches.
     - `foundation251`, `config251_patch_flags` and `foundation264` still exercise the removed flags against their own
       binaries, so they now differ there.
+- **S10** (done): the models.dev catalog has 2.6.7's v10 shape and contents, and Persistent mode is on for any
+  Responses model that declares `disabled` effort.
+  - Catalog: `assets/models-dev/compiled.json` is the compiled catalog the 2.6.7 binary embeds (332 providers, 11,507
+    models, 32 speeds lists, 55 dated prices; extracted from the binary's `{base, dateCosts}` literal without running
+    it, the same extraction reproduces 2.6.4's file byte for byte), and `snapshot.txt` is 2.6.7's committed raw
+    catalog (11,944 models). Each API's own `capabilities.reasoning` (decoded like the model's, with its declared
+    default; an API whose reasoning doesn't decode is skipped) decides the model's variants and default variant, so
+    OpenAI's and Azure's GPT models on Chat Completions routes lose the efforts their route doesn't list. The Azure
+    and Vertex decision entrypoints join the package lists (`CATALOG_PACKAGES` now matches 2.6.7's 133 generated
+    entrypoints plus the alias, and `BUILDS_OWN_URL`), so a fetched or snapshot catalog keeps `gemini-decision-2` as
+    the bundled one does; their request side is S11's.
+  - Persistent (#74258): `openai-responses` and `open-responses` variants map `disabled` to the `persistent` variant
+    (`Variant.persistent()`), which OpenCode's, Azure's and OpenAI's `gpt-6.3-astra` and `gpt-6.3-astra-healthcare`
+    (and their fast modes) offer in the bundled catalog. The new `oc_ai::catalog::persistent` (plugin
+    `opencode.provider.openai.persistent-reminders`, after the OpenAI plugin) keeps the original picker for older
+    catalogs: OpenAI's `gpt-6.3-astra` gets the variant unless it has one or runs on a Chat Completions package; the
+    OpenAI plugin no longer adds it. The instruction sync moved to that plugin's ID, and Persistent mode is on for a
+    `persistent` variant on `openai`, or on another provider when the catalog model's `persistent` variant has
+    `reasoningEffort: "disabled"`. A switch to or from `persistent` is a `disabled` effort update on any provider.
+  - Google AI plan (#73058): Gemini Helium is listed first and is the default for new sessions and the TUI's pick at
+    `high` right after the sign-in.
+  - Tests: models.test's per-API reasoning cases (`acme-responses` `["high", "persistent"]`, `acme-chat` `["low"]`),
+    the bundled catalog's counts and Persistent models, a new `v10_cases_normalize_like_upstream` and the bundled
+    compiled catalog on four days (one more for 2.6.7's January prices) against upstream's normalizer, both now on the
+    2.6.7 checkout (`catalog_models_dev_upstream.rs`, BUILDING.md); provider-openai's gateway Persistent sync (a
+    configured provider whose `persistent` variant turns effort off, and one that keeps an effort), the Persistent
+    plugin's disable switch (and the OpenAI plugin's no longer stopping the sync), session-runner-message's opencode
+    effort update; provider-google-ai-plan's Helium order and default, and dialog-model's sign-in default in the TUI.
+    The prompt-cache harness turns only the instruction sync off (`Engine::persistent_sync_off`), as upstream's
+    harness host refuses its writes.
+  - Workspace suite (fenced): 339 test binaries, 5,315 passed, 1 failed, 15 ignored; the failure, `oc-tui`
+    `app::perf::perf_frame_cost_independent_of_transcript_length` (54 ms against a 40 ms budget while three other
+    batches built), passes alone. An earlier run cut short by its timeout had `oc-core`
+    `browser::stream_mux::tests::a_silent_peer_times_out_and_pings_are_sent_meanwhile` fail once; it passed in the
+    full run and alone.
+  - Side by side with the 2.6.7 binary: the new `catalog267` group is 3 of 3 identical (the bundled Persistent models
+    and Chat Completions efforts; per-API reasoning from a mock models.dev with the legacy picker, also with the
+    plugin disabled; Persistent mode on OpenCode's `gpt-6.3-astra`). `catalog264` 3 of 3 (`catalog264_bundled` now
+    identical), `catalog251` 2 of 2, `persistent264` 1 of 1. `google251` 4 of 5: `google251_plan_requests` differs
+    only in prompt and tool texts other batches port (question tool description and harness line, `read.limit`'s
+    `exclusiveMinimum`, the `execute` description); `google251_signed_in` lists Helium first in both.
+  - Left for later: S7, subagents not inheriting a `persistent` variant on any provider (oc-tools `tools/subagent.rs`
+    still drops it only for `openai`; upstream's `subagent.ts` drops the openai check); S11, the Azure and Vertex
+    decision request side (`decision_model` arms; the package names are listed here), the empty-catalog rule (#74828,
+    `isSnapshotArray` with `length > 0`); S18, the catalog groups' docstrings and the COMPATIBILITY/README counts it
+    re-baselines. `needsSpeeds` (#74836) is a performance refactor with no observable change and is not ported.
+- **S9** (done): GUI plugins: `plugin.gui` `include=files`/`revision` and watched `./gui-experimental` folders
+  (tools-codemode-plugins rows 15–16, #73679, #73905).
+  - Helper: upstream's `packages/core/src/plugin/gui.ts` (`readGuiFiles`) is now bundled into host.js unchanged
+    (build.ts resolves its `@opencode/util/fs-util` import to src/fs-util.ts, upstream's `FSUtil.contains` alone, so
+    the globbing and Effect nodes stay out). loader.ts follows 2.6.7's `loadGui`: a local plugin's GUI revision is
+    `sha256(JSON.stringify([revision, manifestHash, guiFiles]))` and the folder is watched with `[".git",
+    "node_modules", "target"]` (the `watch` notification now carries `ignore`). A new `gui.files` request runs 2.6.7's
+    `Plugin.gui` file branch (read → `filesError` with the base revision, else `sha256(JSON.stringify([revision,
+    files]))`, files left out when the caller's revision matches). host.js rebuilt at the 2.6.7 pin with
+    scripts/build-plugin-host.sh; two builds give identical bytes (sha256 `70190880…992161da1`).
+  - Rust: `HostEvent::Watch` gains `ignore`; oc-core `Plugins` watches such a folder as a tree (`gui_trees`), every
+    folder below it except the ignored entries of the folder itself (parcel resolves literal `ignore` paths against
+    the watched folder, so a nested `node_modules` is still watched, as upstream), new subfolders included; a change
+    there reloads the locations whose local targets hold it (compared through the real path too). `Plugins::gui` is
+    async and takes `include_files`/`known`; backend.rs passes `include=files` and `revision` (an empty `revision`
+    counts as none, like upstream's truthiness check). If the helper call fails the answer carries its message in
+    `filesError` (ocd only; upstream's reader never fails).
+  - User-visible: `GET /api/plugin/gui?include=files` returns the folder's UTF-8 source and asset files (Rune Web
+    2.6.6+ and remote clients need it), with the 512-file / 2 MiB / 16 MiB limits and upstream's three `filesError`
+    texts; any GUI file edit in a local plugin announces `plugin.updated` without restarting the server entry. Every
+    GUI revision changes once on upgrade (the hash input gains the files).
+  - Tests: oc-backend tests/plugins.rs `local_plugin_gui_manifest_is_served_and_reloads_alone` (upstream's
+    plugin.test.ts additions: files with `plugin.toml`, matching revision without files, 2 MiB `filesError`, the GUI
+    script edit publishing `plugin.updated` without restarting) and new `gui_files_are_filtered_sorted_and_capped`
+    (kept filter, links, invalid UTF-8, UTF-16 sort, the hash byte for byte, all three limits at their boundaries);
+    oc-plugin tests/sidecar.rs `gui_only_and_tui_only_packages` (the watch with `ignore`, `gui.files` with and without
+    a known revision); oc-core unit test `a_gui_folder_watch_leaves_out_its_vcs_dependency_and_build_folders`.
+  - Side by side against the 2.6.7 binary: new group `gui267` **3 of 3 identical** (`gui267_files`, `gui267_limits`,
+    `gui267_watch`); `foundation267_plugin_gui` and `server264_plugin_gui` identical. PARITY.md: row, results
+    paragraph, `## Scenarios (609)`. COMPATIBILITY.md: Server plugins row.
+  - Left for later: nothing in S9's scope. (The permission-list guard in the same report's T5 suggestion, row 17, is
+    not S9's row.)
+  - Full fenced suite (after clearing the workspace crates' fingerprints left by the reused S16 target): 5,313 passed,
+    3 failed under load, all three passing alone (oc-core `browser::stream_mux::…a_silent_peer_times_out…`, oc-core
+    automation_event `moves_an_open_watchs_expiry…`, oc-tui `perf_frame_cost_independent_of_transcript_length`). The
+    side-by-side runs above were repeated with the rebuilt binary: still identical.
+- **S7** (done): Code Mode and tool fixes.
+  - Code Mode: an empty enum renders `never` in signatures (#74435, oc-codemode tool_schema.rs); an UnknownTool
+    diagnostic whose suggestion would read the same as the attempted name quotes the attempt as an expression
+    (`Unknown tool 'tools.tools.shop.show'. Did you mean tools.shop.show?`, #74479, tool_runtime.rs); execute's
+    description uses 2.6.7's `fetch` line, plain and full (#74742, execute_tool.rs). The `wait` variants are left as
+    they are for the removals batch.
+  - `read`: `limit` has `exclusiveMinimum: 0` in schemas/read.json (#73502), so `limit: 0` fails validation ("Invalid
+    arguments for tool \"read\": - limit: Expected a value greater than 0 …") before any permission; the Code Mode
+    signature says `@integer @exclusiveMinimum 0`. The in-execute check stays (upstream keeps it too).
+  - `websearch` (#70497): no provider (none at all, or the consent form's choice not listed) gives "No web search
+    provider is configured. Connect a provider or set a search API key (https://opencode.ai/docs/websearch).";
+    disabled (selection `false`, a disabled `default()`, or the consent form's "Disable web search") gives "Web search
+    is disabled. Set websearch.provider or choose a provider to enable it.", both `tool.execution`. A 402 from the
+    hosted `opencode` provider gives 2.6.0's "OpenCode Web Search requires payment (HTTP 402). Check workspace credits
+    in Console → Settings → Billing or choose another websearch.provider." (#71400, missed in 2.6.0).
+  - `subagent`: a new child never inherits its parent's `persistent` variant, whatever the provider (#74258; the
+    `provider_id == "openai"` check is gone from subagent.rs).
+  - Tests: oc-codemode tests/tools_2_6_7.rs (signature.test.ts "renders an empty enum as never", tool-paths.test.ts "a
+    display-prefixed walk points to the extra tools segment"); oc-tools tests.rs `read_rejects_a_zero_limit_before_
+    reading` (now the schema's validation message and definition), `websearch_reports_safe_http_failures_with_the_
+    attempted_provider` (the 402 table), `websearch_explains_disabled_and_missing_provider_configuration` (both new
+    tool-websearch tests plus the consent "disable"), `subagents_do_not_inherit_a_persistent_variant`
+    (tool-subagent.test.ts, across providers); oc-core codemode.rs and full_codemode.rs (execute wording, read's Code
+    Mode signature).
+  - Side by side: new `tools267` group (scripts/parity/tools267.py; fake_mcp.py gains `--never`), **5 of 5 identical**
+    against the 2.6.7 binary; against 2.6.4 the definitions, Code Mode and consent scenarios differ where 2.6.7
+    changed. "No web search provider…" isn't reachable through the API (the tool is hidden without providers; the
+    consent form accepts only listed providers), and the 402 text and subagent variant need a Console sign-in or a
+    model with a `persistent` variant: unit tests cover those. PARITY.md row, results paragraph and `## Scenarios
+    (611)`; COMPATIBILITY.md Built-in tools, Code Mode and Subagents rows.
+  - Full fenced suite: 5,317 passed, 2 failed, 15 ignored; both failures are timing tests under load (oc-core
+    codemode_225 `progress_is_sent_at_most_every_100_ms`, oc-tui `perf_frame_cost_independent_of_transcript_length`,
+    load average about 12) and pass alone.
+  - Left for later: nothing in S7's scope. S10 owns Persistent on the provider/variant layer (the subagent change here
+    only drops the openai gate).
