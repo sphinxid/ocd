@@ -7,10 +7,11 @@
 //! sessions), permission requests, form elicitation, usage updates, history replay, additional
 //! directories, MCP registration and the JSON-RPC error mapping.
 //! File diffs on permission requests and completed edit/patch calls (`acp/permission.ts`).
-//! Child sessions still running when the root turn ends (or is cancelled) are followed in the background after the
-//! prompt's response: their child updates and asks keep reaching the client, and so do the root's own turns that
-//! their `<subagent>` reports start, until a root turn ends with no child open (`turn.ts` `handoff`/`followChildren`,
-//! 2.3.0). The next prompt takes over the follower's children.
+//! After the prompt's response the session's event subscription stays open and a background consumer keeps
+//! streaming it until the next prompt takes it over (`turn.ts` `handoff`/`followBackground`, 2.6.7): child updates and
+//! asks, and every turn that wakes the session (subagent reports, shell notices, MCP events, media completions). A
+//! registry of pending asks per subscription holds a prompt's response only for its own tool calls' asks; only the
+//! closest attached listener asks a descendant's permissions and forms, once (2.6.7, #74441).
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
@@ -74,6 +75,10 @@ impl AcpError {
         }
         if let Some(n) = name {
             data.insert("errorName".into(), json!(n));
+        }
+        // An exhausted provider quota gets its own code and the bare message (2.6.7, #73743).
+        if service == Some("session") && name == Some("provider.quota") {
+            return AcpError { code: -32003, message: safe.to_string(), data: Value::Object(data) };
         }
         Self::internal(safe, Value::Object(data))
     }
@@ -143,7 +148,7 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
 // connection
 
 struct Conn {
-    out: Mutex<std::io::Stdout>,
+    out: Mutex<Box<dyn Write + Send>>,
     next_id: AtomicI64,
     pending: Mutex<HashMap<i64, oneshot::Sender<Result<Value, Value>>>>,
 }
@@ -1025,7 +1030,7 @@ impl Attached {
 }
 
 struct TurnCtl {
-    cancel: watch::Sender<bool>,
+    cancel: Arc<watch::Sender<bool>>,
     done: watch::Receiver<bool>,
 }
 
@@ -1044,11 +1049,19 @@ struct Agent {
     /// Sessions `session/new` created that were not prompted yet: clients often open a session and close it
     /// without prompting, and closing removes those instead of keeping an empty session.
     unprompted: Mutex<HashSet<String>>,
-    /// Per attached session (`backgrounds`, keyed by the attachment's scope): the children the last turn left, and
-    /// the follower still streaming them, which the next prompt takes over.
+    /// Per attached session (`backgrounds`, keyed by the attachment's scope): the state the last turn left, and the
+    /// background consumer still reading its subscription, which the next prompt takes over.
     backgrounds: Mutex<HashMap<String, Background>>,
+    /// Per open subscription (`listeners`): the depth of each session below the attached one (zero), so only the
+    /// closest listener asks a descendant's permissions and forms.
+    listeners: Mutex<HashMap<u64, HashMap<String, i64>>>,
+    /// Permission and form IDs some listener already asked (`seen`).
+    seen: Mutex<HashSet<String>>,
+    serial: AtomicI64,
     /// Set once a prompt request's response was written (`ACPConnection.Responded`), by request ID.
     responded: Mutex<HashMap<String, watch::Sender<bool>>>,
+    /// Updates sent after the response of new/load/resume/fork has been written, by request ID.
+    after: Mutex<HashMap<String, (String, Catalog)>>,
 }
 
 #[derive(Default)]
@@ -1059,11 +1072,35 @@ struct McpState {
 
 struct Background {
     scope: Arc<watch::Sender<bool>>,
+    /// The state the next prompt inherits when it opens a new subscription.
     state: Arc<Mutex<TurnState>>,
-    follower: Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)>,
+    /// The background consumer and the task running it, which the next prompt takes over.
+    active: Option<(Turn, tokio::task::JoinHandle<()>)>,
+    serial: u64,
 }
 
 impl Agent {
+    fn new(conn: Arc<Conn>, client: Client) -> Arc<Agent> {
+        Arc::new(Agent {
+            conn,
+            client,
+            caps: Mutex::new(Caps::default()),
+            catalogs: tokio::sync::Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+            mcp: Mutex::new(HashMap::new()),
+            next_switch: AtomicI64::new(0),
+            turns: Mutex::new(HashMap::new()),
+            prompt_requests: Mutex::new(HashMap::new()),
+            unprompted: Mutex::new(HashSet::new()),
+            backgrounds: Mutex::new(HashMap::new()),
+            listeners: Mutex::new(HashMap::new()),
+            seen: Mutex::new(HashSet::new()),
+            serial: AtomicI64::new(0),
+            responded: Mutex::new(HashMap::new()),
+            after: Mutex::new(HashMap::new()),
+        })
+    }
+
     async fn read_catalog(&self, cwd: &str) -> R<Catalog> {
         let dir = cwd.to_string();
         let c = &self.client;
@@ -1247,11 +1284,12 @@ impl Agent {
         let attached = Attached { cwd: cwd.to_string(), confirmed: selection.clone(), selection, pending: vec![], scope: Arc::new(watch::channel(false).0) };
         let replaced = self.sessions.lock().insert(id.clone(), attached);
         if let Some(old) = replaced {
-            let _ = old.scope.send(true);
+            old.scope.send_replace(true);
+            self.drop_background(&id);
         }
         if let Err(e) = self.register_mcp(&id, cwd, servers).await {
             if let Some(a) = self.sessions.lock().remove(&id) {
-                let _ = a.scope.send(true);
+                a.scope.send_replace(true);
             }
             return Err(e);
         }
@@ -1264,8 +1302,9 @@ impl Agent {
 
     fn detach(&self, id: &str) {
         if let Some(a) = self.sessions.lock().remove(id) {
-            let _ = a.scope.send(true);
+            a.scope.send_replace(true);
         }
+        self.drop_background(id);
         self.mcp.lock().remove(id);
     }
 
@@ -1333,7 +1372,7 @@ impl Agent {
     async fn cancel_turn(&self, id: &str, wait: bool) -> bool {
         let ctl = self.turns.lock().get(id).cloned();
         let Some(ctl) = ctl else { return false };
-        let _ = ctl.cancel.send(true);
+        ctl.cancel.send_replace(true);
         if wait {
             let mut done = ctl.done.clone();
             while !*done.borrow() {
@@ -1558,7 +1597,7 @@ impl Agent {
 
     /// Updates sent after the response of new/load/resume/fork has been written.
     fn pending_after(&self, request_id: &Value, id: String, catalog: Catalog) {
-        AFTER.lock().insert(request_id.to_string(), (id, catalog));
+        self.after.lock().insert(request_id.to_string(), (id, catalog));
     }
 
     async fn replay(&self, id: &str, cwd: &str) -> R<()> {
@@ -1614,7 +1653,6 @@ fn listed_session(session: &Value) -> Value {
     Value::Object(o)
 }
 
-static AFTER: std::sync::LazyLock<Mutex<HashMap<String, (String, Catalog)>>> = std::sync::LazyLock::new(Default::default);
 
 fn compaction_update(status: &str, message_id: &str, reason: &Value, summary: Option<&str>, error: Option<&Value>, standard: bool) -> Value {
     if !standard {
@@ -2160,37 +2198,139 @@ fn abandon(st: &mut TurnState, ctx: &Ctx) -> Vec<Out> {
     out
 }
 
-/// One queued ask (permission or form) with its fallback.
-enum Ask {
-    Permission { event: Value, tool: Option<Tracked>, child: Option<Child> },
-    Form { form: Value, child: Option<Child>, schema: Value },
-    Barrier(oneshot::Sender<()>),
+/// What a subscription's queue carries (`turn.ts` `Event`): the server's events, and the markers `open` and the ask
+/// worker put between them.
+enum Ev {
+    Event(Value),
+    /// The next prompt takes the subscription over: the background consumer stops here.
+    Prompt,
+    /// One of a prompt's own asks was answered, so its consumer checks again whether it may respond.
+    Replied,
+    /// The feed ended or failed.
+    End,
 }
 
-struct AskShared {
-    settled: Mutex<HashSet<String>>,
-    notify: tokio::sync::Notify,
+/// An ask in a subscription's registry (`turn.ts` `Ask`).
+struct Pending {
+    session: String,
+    /// The tool call that raised it, while that call runs in the foreground.
+    tool: Option<String>,
+    /// The prompt whose response waits for it: set for an ask of the prompt's own session that no completed call
+    /// raised.
+    prompt: Option<String>,
+    settled: watch::Sender<bool>,
+}
+
+/// An attached session's event subscription (`turn.ts` `Subscription`), kept across its prompts (2.6.7, #74441).
+/// Its queue is read by one consumer at a time: the prompt's turn, or the background consumer between prompts. The
+/// asks raised on it are registered here and asked one at a time by its worker.
+struct Sub {
+    tx: mpsc::UnboundedSender<Ev>,
+    rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Ev>>,
+    ended: std::sync::atomic::AtomicBool,
+    asks: Mutex<HashMap<String, Pending>>,
+    ask_tx: mpsc::UnboundedSender<Queued>,
+    /// The subscription's scope: closing it stops the feed and the worker (the ask in progress gets its fallback).
+    closed: watch::Sender<bool>,
+    /// Its entry in `Agent::listeners`.
+    listener: u64,
+}
+
+impl Sub {
+    /// `take`: the next event or marker; a feed that ended means the server is unavailable.
+    async fn take(&self) -> R<Ev> {
+        if self.ended.load(Ordering::SeqCst) {
+            return Err(AcpError::server_unavailable());
+        }
+        let next = self.rx.lock().await.recv().await;
+        match next {
+            Some(Ev::End) | None => {
+                self.ended.store(true, Ordering::SeqCst);
+                Err(AcpError::server_unavailable())
+            }
+            Some(ev) => Ok(ev),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        *self.closed.borrow()
+    }
+
+    /// `withdraw`: the ask was settled elsewhere, so it is not asked, or its request is cancelled.
+    fn withdraw(&self, id: &str) {
+        if let Some(pending) = self.asks.lock().remove(id) {
+            pending.settled.send_replace(true);
+        }
+    }
+}
+
+/// One consumer of a subscription (`turn.ts` `Turn`): a prompt's, or the background consumer's (no start ID).
+#[derive(Clone)]
+struct Turn {
+    ctx: Ctx,
+    state: Arc<Mutex<TurnState>>,
+    sub: Arc<Sub>,
+    /// The turn's cancellation (`cancelled`); never set for a background consumer.
+    cancel: Arc<watch::Sender<bool>>,
+}
+
+/// How a prompt's execution ended.
+enum Exit {
+    Done(&'static str),
+    Interrupted,
+    Failed(AcpError),
+}
+
+/// An ask waiting for the worker.
+struct Queued {
+    id: String,
+    kind: AskKind,
+    ctx: Ctx,
+    cancel: watch::Receiver<bool>,
+    settled: watch::Receiver<bool>,
+}
+
+enum AskKind {
+    Permission { event: Value, tool: Option<Tracked>, child: Option<Child> },
+    Form { form: Value, child: Option<Child>, schema: Value },
+}
+
+enum Outcome {
+    Settled,
+    Fallback,
+    Answer(Option<Value>),
+}
+
+/// `CancelDrainTimeout`: core acknowledges an interrupt before its cleanup settles, and its shell tool waits 3s
+/// before SIGKILL.
+const CANCEL_DRAIN: Duration = Duration::from_secs(5);
+
+/// Waits until the flag is set: true once it is, false if it never can be (its sender is gone).
+async fn raised(rx: &mut watch::Receiver<bool>) -> bool {
+    rx.wait_for(|v| *v).await.is_ok()
 }
 
 impl Agent {
     async fn prompt(self: Arc<Self>, id: &str, blocks: Vec<Value>, responded: watch::Receiver<bool>) -> R<Value> {
         let (cwd, sel) = self.selection(id)?;
         let scope = self.sessions.lock().get(id).map(|a| a.scope.clone()).ok_or_else(|| AcpError::session_not_found(id))?;
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let cancel = Arc::new(watch::channel(false).0);
         let (done_tx, done_rx) = watch::channel(false);
         {
             let mut turns = self.turns.lock();
             if turns.contains_key(id) {
                 return Err(AcpError::service_failure(&format!("Session already has an active ACP prompt: {id}"), Some("session"), None));
             }
-            turns.insert(id.to_string(), Arc::new(TurnCtl { cancel: cancel_tx, done: done_rx }));
+            turns.insert(id.to_string(), Arc::new(TurnCtl { cancel: cancel.clone(), done: done_rx }));
         }
-        let result = self.clone().run_turn(id, &cwd, &sel, &scope, blocks, cancel_rx, responded).await;
+        let result = self.clone().run_turn(id, &cwd, &sel, &scope, blocks, cancel, responded).await;
         self.turns.lock().remove(id);
         let _ = done_tx.send(true);
         result
     }
 
+    /// `run`: prepares the prompt, opens (or takes over) the session's subscription, executes the prompt, hands the
+    /// subscription to the background consumer and settles the response.
     #[allow(clippy::too_many_arguments)]
     async fn run_turn(
         self: Arc<Self>,
@@ -2199,37 +2339,143 @@ impl Agent {
         sel: &Selection,
         scope: &Arc<watch::Sender<bool>>,
         blocks: Vec<Value>,
-        mut cancelled: watch::Receiver<bool>,
+        cancel: Arc<watch::Sender<bool>>,
         responded: watch::Receiver<bool>,
     ) -> R<Value> {
+        let mut cancelled = cancel.subscribe();
         self.restore_mcp(id, cwd).await?;
         let catalog = self.catalog(cwd).await?;
         let prepared = prepare(&catalog, &blocks)?;
         let caps = *self.caps.lock();
-        let cancelled_result = || Ok(json!({"stopReason": "cancelled", "_meta": {}}));
-        if *cancelled.borrow() {
-            return cancelled_result();
-        }
-        let mut stream: EventStream = self.client.subscribe().await.map_err(|_| AcpError::server_unavailable())?;
-        match stream.next().await {
-            Some(Ok(e)) if s(&e, "type") == "server.connected" => {}
-            Some(Ok(e)) => {
-                tracing::warn!(kind = s(&e, "type"), "expected server.connected");
-                return Err(AcpError::defect());
-            }
-            _ => return Err(AcpError::server_unavailable()),
-        }
-        if *cancelled.borrow() {
-            return cancelled_result();
+        // Commands don't have a matching inbox delivery. Leave the existing consumer running.
+        let active = self.backgrounds.lock().get(id).is_some_and(|b| b.active.is_some() && Arc::ptr_eq(&b.scope, scope));
+        if prepared.command.is_some() && active {
+            let exit = tokio::select! {
+                r = self.submit(id, &prepared) => match r {
+                    Ok(()) => Exit::Done("succeeded"),
+                    Err(e) => Exit::Failed(e),
+                },
+                _ = raised(&mut cancelled) => {
+                    self.interrupt(id).await;
+                    Exit::Interrupted
+                }
+            };
+            return self.settle(id, &catalog, sel, &TurnState::default(), exit).await;
         }
         let ctx = Ctx { session: id.to_string(), cwd: cwd.to_string(), start: Some(prepared.start_id.clone()), caps };
-        // `open`: a follower left by the previous turn stops, and this turn inherits its children and shells.
-        let mut st = self.take_background(id, scope).await;
-        // ask worker
-        let shared = Arc::new(AskShared { settled: Mutex::new(HashSet::new()), notify: tokio::sync::Notify::new() });
-        let (ask_tx, ask_rx) = mpsc::unbounded_channel::<Ask>();
-        let worker = tokio::spawn(self.clone().ask_worker(id.to_string(), cwd.to_string(), ask_rx, shared.clone(), cancelled.clone(), ctx.clone(), false));
-        // submit
+        let state = Arc::new(Mutex::new(TurnState::default()));
+        let (turn, background) = self.open(id, scope, ctx, state.clone(), cancel.clone()).await?;
+        let background = Mutex::new(background);
+        let exit = self.execute(&turn, &background, &prepared, &mut cancelled).await;
+        self.handoff(id, scope, &turn, background.into_inner(), &exit, responded);
+        let st = state.lock().clone();
+        self.settle(id, &catalog, sel, &st, exit).await
+    }
+
+    /// `open`: takes over the subscription the background consumer of this attachment is reading, which drains it
+    /// up to the prompt's marker and stops; its queued events, asks and ask worker stay. Without one, opens a new
+    /// subscription and inherits the previous turn's children, shells, asks and tools.
+    async fn open(self: &Arc<Self>, id: &str, scope: &Arc<watch::Sender<bool>>, ctx: Ctx, state: Arc<Mutex<TurnState>>, cancel: Arc<watch::Sender<bool>>) -> R<(Turn, Option<Turn>)> {
+        let previous = {
+            let mut backgrounds = self.backgrounds.lock();
+            match backgrounds.remove(id) {
+                Some(b) if Arc::ptr_eq(&b.scope, scope) => Some(b),
+                _ => None,
+            }
+        };
+        if let Some(previous) = previous {
+            if let Some((turn, handle)) = previous.active {
+                let _ = turn.sub.tx.send(Ev::Prompt);
+                let _ = handle.await;
+                if !turn.sub.is_closed() {
+                    return Ok((Turn { ctx, state, sub: turn.sub.clone(), cancel }, Some(turn)));
+                }
+            }
+            let inherited = inherit(&previous.state.lock());
+            *state.lock() = inherited;
+        }
+        let stream = self.client.subscribe().await.map_err(|_| AcpError::server_unavailable())?;
+        let listener = self.serial.fetch_add(1, Ordering::SeqCst) as u64;
+        let mut depth = HashMap::from([(id.to_string(), 0)]);
+        for child in state.lock().children.values() {
+            depth.insert(child.id.clone(), child.depth);
+        }
+        self.listeners.lock().insert(listener, depth);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (ask_tx, ask_rx) = mpsc::unbounded_channel();
+        let sub = Arc::new(Sub {
+            tx: tx.clone(),
+            rx: tokio::sync::Mutex::new(rx),
+            ended: std::sync::atomic::AtomicBool::new(false),
+            asks: Mutex::new(HashMap::new()),
+            ask_tx,
+            closed: watch::channel(false).0,
+            listener,
+        });
+        tokio::spawn(self.clone().pump(stream, tx, sub.closed.subscribe()));
+        tokio::spawn(self.clone().ask_worker(sub.clone(), ask_rx));
+        Ok((Turn { ctx, state, sub, cancel }, None))
+    }
+
+    /// Feeds the subscription's queue. Every listener sees a new descendant before any consumer can handle its asks,
+    /// even while the closer listener is still sending tool updates.
+    async fn pump(self: Arc<Self>, mut stream: EventStream, tx: mpsc::UnboundedSender<Ev>, mut closed: watch::Receiver<bool>) {
+        loop {
+            let next = tokio::select! {
+                next = stream.next() => next,
+                _ = raised(&mut closed) => return,
+            };
+            match next {
+                Some(Ok(event)) => {
+                    self.index(&event);
+                    if tx.send(Ev::Event(event)).is_err() {
+                        return;
+                    }
+                }
+                _ => {
+                    let _ = tx.send(Ev::End);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Records a new session's depth below every listener that knows its parent.
+    fn index(&self, event: &Value) {
+        if s(event, "type") != "session.created" {
+            return;
+        }
+        let Some(parent) = event.pointer("/data/parentID").and_then(Value::as_str) else { return };
+        let child = event.pointer("/data/sessionID").and_then(Value::as_str).unwrap_or("");
+        for listener in self.listeners.lock().values_mut() {
+            if let Some(depth) = listener.get(parent).copied() {
+                listener.insert(child.to_string(), depth + 1);
+            }
+        }
+    }
+
+    fn close_sub(&self, sub: &Sub) {
+        sub.closed.send_replace(true);
+        self.listeners.lock().remove(&sub.listener);
+    }
+
+    /// Stops what the background consumer of a session that is detached or attached again was doing, before the
+    /// request that did it responds, so a closer listener gone no longer holds back the others.
+    fn drop_background(&self, id: &str) {
+        let removed = self.backgrounds.lock().remove(id);
+        if let Some((turn, handle)) = removed.and_then(|b| b.active) {
+            self.close_sub(&turn.sub);
+            handle.abort();
+        }
+    }
+
+    async fn interrupt(&self, id: &str) {
+        if let Err(e) = self.client.call("session.interrupt", Req::new().path("sessionID", id)).await {
+            tracing::warn!(cause = %e, "ACP server interrupt failed");
+        }
+    }
+
+    async fn submit(&self, id: &str, prepared: &Prepared) -> R<()> {
         let c = &self.client;
         if !prepared.synthetic.is_empty() {
             c.call("session.synthetic", Req::new().path("sessionID", id).body(json!({"text": prepared.synthetic.join("\n\n"), "description": "ACP embedded context", "delivery": "steer", "resume": false})))
@@ -2243,55 +2489,227 @@ impl Agent {
             c.call("session.command", Req::new().path("sessionID", id).body(json!({"name": cmd.get("name"), "text": args, "files": prepared.files, "delivery": "steer"})))
                 .await
                 .map_err(classify)?;
-            drop(ask_tx);
-            let _ = worker.await;
-            return Ok(json!({"stopReason": "end_turn", "_meta": {}}));
         } else {
             c.call("session.prompt", Req::new().path("sessionID", id).body(prepared.prompt_body(None))).await.map_err(classify)?;
         }
-        let emit = |outs: Vec<Out>, st_asks: &AskShared| self.emit(&ctx, outs, &ask_tx, st_asks);
-        let mut interrupted = false;
-        let terminal: &str = loop {
-            tokio::select! {
-                next = stream.next() => match next {
-                    Some(Ok(event)) => {
-                        let (outs, term) = fold(&mut st, &event, &ctx);
-                        emit(outs, &shared);
-                        if let Some(t) = term { break t; }
-                    }
-                    _ => return Err(AcpError::server_unavailable()),
-                },
-                _ = cancelled.changed() => {
-                    interrupted = true;
-                    if let Err(e) = self.client.call("session.interrupt", Req::new().path("sessionID", id)).await {
-                        tracing::warn!(cause = %e, "ACP server interrupt failed");
-                    }
-                    if !st.started { break "interrupted"; }
-                    let drained = tokio::time::timeout(Duration::from_secs(5), async {
-                        while let Some(Ok(event)) = stream.next().await {
-                            let (outs, term) = fold(&mut st, &event, &ctx);
-                            emit(outs, &shared);
-                            if term.is_some() { return true; }
-                        }
-                        false
-                    }).await;
-                    if !matches!(drained, Ok(true)) {
-                        let outs = abandon(&mut st, &ctx);
-                        emit(outs, &shared);
-                    }
-                    break "interrupted";
+        Ok(())
+    }
+
+    /// `execute`: the feed opens with `server.connected`, so every event the submission causes comes after it. A
+    /// command responds once submitted; a prompt once its execution ended and its own asks were answered.
+    async fn execute(&self, turn: &Turn, background: &Mutex<Option<Turn>>, prepared: &Prepared, cancelled: &mut watch::Receiver<bool>) -> Exit {
+        if *cancelled.borrow() {
+            return Exit::Interrupted;
+        }
+        if background.lock().is_none() {
+            let first = tokio::select! {
+                first = turn.sub.take() => first,
+                _ = raised(cancelled) => return Exit::Interrupted,
+            };
+            match first {
+                Ok(Ev::Event(e)) if s(&e, "type") == "server.connected" => {}
+                Ok(_) => {
+                    tracing::warn!("expected server.connected");
+                    return Exit::Failed(AcpError::defect());
                 }
+                Err(e) => return Exit::Failed(e),
+            }
+        }
+        let consume = self.consume(turn, background);
+        tokio::pin!(consume);
+        let submit = self.submit(&turn.ctx.session, prepared);
+        tokio::pin!(submit);
+        let mut consumed: Option<R<&'static str>> = None;
+        let submitted = loop {
+            tokio::select! {
+                biased;
+                _ = raised(cancelled) => return self.wind_down(turn, consume.as_mut(), consumed).await,
+                r = &mut submit => break r,
+                r = &mut consume, if consumed.is_none() => consumed = Some(r),
             }
         };
-        // every queued ask answers before the prompt responds
-        let (btx, brx) = oneshot::channel();
-        let _ = ask_tx.send(Ask::Barrier(btx));
-        let _ = brx.await;
-        drop(ask_tx);
-        // `handoff`: children and background shells outlive the turn (and a cancelled one), so their updates, asks and
-        // the turns their reports and notices wake still reach the client.
-        self.hand_off(id, scope, stream, st.clone(), ctx.clone(), responded);
-        let terminal = if interrupted { "interrupted" } else { terminal };
+        if let Err(e) = submitted {
+            return Exit::Failed(e);
+        }
+        if prepared.command.is_some() {
+            return Exit::Done("succeeded");
+        }
+        let result = match consumed {
+            Some(r) => r,
+            None => tokio::select! {
+                biased;
+                _ = raised(cancelled) => return self.wind_down(turn, consume.as_mut(), None).await,
+                r = &mut consume => r,
+            },
+        };
+        match result {
+            Ok(terminal) => Exit::Done(terminal),
+            Err(e) => Exit::Failed(e),
+        }
+    }
+
+    /// `windDown`: interrupts the session; a started turn gets a moment to reach its terminal, after which its open
+    /// tool calls and compaction are failed for the client.
+    async fn wind_down(&self, turn: &Turn, consume: std::pin::Pin<&mut impl std::future::Future<Output = R<&'static str>>>, consumed: Option<R<&'static str>>) -> Exit {
+        self.interrupt(&turn.ctx.session).await;
+        if !turn.state.lock().started {
+            return Exit::Interrupted;
+        }
+        let drained = match consumed {
+            Some(r) => r.is_ok(),
+            None => matches!(tokio::time::timeout(CANCEL_DRAIN, consume).await, Ok(Ok(_))),
+        };
+        if !drained {
+            let outs = abandon(&mut turn.state.lock(), &turn.ctx);
+            self.emit(turn, outs);
+        }
+        Exit::Interrupted
+    }
+
+    /// `consume`: an idle session can wake even after the prompt was submitted, so until the prompt's own delivery
+    /// its events go to the background consumer it took over. After the terminal, the turn keeps reading (for the
+    /// background) until every ask of this prompt is answered.
+    async fn consume(&self, turn: &Turn, background: &Mutex<Option<Turn>>) -> R<&'static str> {
+        loop {
+            let Ev::Event(event) = turn.sub.take().await? else { continue };
+            let previous = background.lock().clone();
+            if let Some(previous) = previous {
+                let delivered = s(&event, "type") == "session.inbox.delivered"
+                    && event.pointer("/data/sessionID").and_then(Value::as_str) == Some(turn.ctx.session.as_str())
+                    && event.pointer("/data/inboxID").and_then(Value::as_str) == turn.ctx.start.as_deref();
+                if !delivered {
+                    self.advance(&previous, &event);
+                    continue;
+                }
+                let inherited = inherit(&previous.state.lock());
+                *turn.state.lock() = inherited;
+                *background.lock() = None;
+            }
+            let Some(terminal) = self.advance(turn, &event) else { continue };
+            // Keep reading settlements even when a foreground reply is queued behind a child's dialog.
+            let next = self.background_turn(turn);
+            *background.lock() = Some(next.clone());
+            while turn.sub.asks.lock().values().any(|a| a.prompt.is_some() && a.prompt == turn.ctx.start) {
+                if let Ev::Event(event) = turn.sub.take().await? {
+                    self.advance(&next, &event);
+                }
+            }
+            return Ok(terminal);
+        }
+    }
+
+    /// The background consumer that follows a prompt: no start ID, so it streams every turn that wakes the session.
+    fn background_turn(&self, turn: &Turn) -> Turn {
+        let state = TurnState { started: false, ..turn.state.lock().clone() };
+        Turn { ctx: Ctx { start: None, ..turn.ctx.clone() }, state: Arc::new(Mutex::new(state)), sub: turn.sub.clone(), cancel: Arc::new(watch::channel(false).0) }
+    }
+
+    /// `advance`: folds one event and sends its outputs. A script moved to the background stops holding the prompt
+    /// with its pending permissions; an interrupted execution withdraws its tools' permissions (`Permission.assert`
+    /// drops them silently) while other sessions can still be running.
+    fn advance(&self, turn: &Turn, event: &Value) -> Option<&'static str> {
+        let ty = s(event, "type");
+        let data = event.get("data").unwrap_or(&Value::Null);
+        let sid = s(data, "sessionID");
+        if ty == "session.tool.success" && data.pointer("/metadata/jobID").is_some_and(Value::is_string) {
+            for ask in turn.sub.asks.lock().values_mut() {
+                if ask.session == sid && ask.tool.as_deref() == Some(s(data, "id")) {
+                    ask.tool = None;
+                    ask.prompt = None;
+                }
+            }
+        }
+        if ty == "session.execution.interrupted" {
+            let ids: Vec<String> = turn.sub.asks.lock().iter().filter(|(_, a)| a.tool.is_some() && a.session == sid).map(|(id, _)| id.clone()).collect();
+            for id in ids {
+                turn.sub.withdraw(&id);
+                turn.state.lock().asks.remove(&id);
+            }
+        }
+        let (outs, terminal) = {
+            let mut st = turn.state.lock();
+            fold(&mut st, event, &turn.ctx)
+        };
+        self.emit(turn, outs);
+        terminal
+    }
+
+    /// `followBackground`: keeps folding the feed after the prompt's response, so wakes (MCP events, media and job
+    /// completions, subagent reports, shell notices) and child asks reach the client, until the next prompt's marker.
+    async fn follow(&self, turn: &Turn) -> R<()> {
+        loop {
+            match turn.sub.take().await? {
+                Ev::Prompt => return Ok(()),
+                Ev::Event(event) => {
+                    self.advance(turn, &event);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The background consumer: after the prompt's response, follows until the next prompt takes the subscription
+    /// over. The feed ending or the session's scope closing (close, delete, attached again) closes the subscription.
+    async fn run_background(self: Arc<Self>, id: String, serial: u64, turn: Turn, mut scope: watch::Receiver<bool>, mut responded: watch::Receiver<bool>) {
+        let followed = tokio::select! {
+            r = async {
+                let _ = responded.wait_for(|r| *r).await;
+                self.follow(&turn).await
+            } => r.is_ok(),
+            _ = raised(&mut scope) => false,
+        };
+        if !followed {
+            {
+                let mut backgrounds = self.backgrounds.lock();
+                if backgrounds.get(&id).is_some_and(|b| b.serial == serial) {
+                    backgrounds.remove(&id);
+                }
+            }
+            self.close_sub(&turn.sub);
+        }
+    }
+
+    /// `handoff`: after the prompt (or with its execution failed after taking over a background consumer), the
+    /// subscription goes to a background consumer once the response was sent, since MCP events and job completions
+    /// can wake an idle session again and again without a known child or shell. A failed execution closes it, and so
+    /// does a prompt cancelled before anything started with no work pending (keeping its children for the next
+    /// prompt).
+    fn handoff(self: &Arc<Self>, id: &str, scope: &Arc<watch::Sender<bool>>, turn: &Turn, background: Option<Turn>, exit: &Exit, responded: watch::Receiver<bool>) {
+        let current = self.sessions.lock().get(id).is_some_and(|a| Arc::ptr_eq(&a.scope, scope)) && !*scope.borrow();
+        if background.is_none() {
+            if matches!(exit, Exit::Failed(_)) {
+                return self.close_sub(&turn.sub);
+            }
+            let (idle, children) = {
+                let st = turn.state.lock();
+                (!st.started && !pending(&st), !st.children.is_empty())
+            };
+            // A cancelled prompt may already have scheduled work that will wake this session.
+            if matches!(exit, Exit::Interrupted) && idle {
+                if children && current {
+                    let serial = self.serial.fetch_add(1, Ordering::SeqCst) as u64;
+                    self.backgrounds.lock().insert(id.into(), Background { scope: scope.clone(), state: turn.state.clone(), active: None, serial });
+                }
+                return self.close_sub(&turn.sub);
+            }
+        }
+        if !current {
+            return self.close_sub(&turn.sub);
+        }
+        let next = background.unwrap_or_else(|| self.background_turn(turn));
+        let serial = self.serial.fetch_add(1, Ordering::SeqCst) as u64;
+        let mut backgrounds = self.backgrounds.lock();
+        let handle = tokio::spawn(self.clone().run_background(id.to_string(), serial, next.clone(), scope.subscribe(), responded));
+        backgrounds.insert(id.into(), Background { scope: scope.clone(), state: next.state.clone(), active: Some((next, handle)), serial });
+    }
+
+    /// `settle`: the response, or the turn's failure.
+    async fn settle(&self, id: &str, catalog: &Catalog, sel: &Selection, st: &TurnState, exit: Exit) -> R<Value> {
+        let terminal = match exit {
+            Exit::Failed(e) => return Err(e),
+            Exit::Interrupted => "interrupted",
+            Exit::Done(terminal) => terminal,
+        };
         if terminal != "interrupted"
             && let Some(error) = st.step_error.clone().or(st.execution_error.clone())
         {
@@ -2308,7 +2726,7 @@ impl Agent {
         if let Some(last) = st.usage_last {
             let used: i64 = last.iter().sum();
             let model = sel.model.clone().or_else(|| self.selection(id).ok().and_then(|(_, s)| s.model)).unwrap_or(catalog.default_model.clone());
-            let size = find_model(&catalog, s(&model, "providerID"), s(&model, "id")).and_then(|m| m.pointer("/limit/context")).and_then(Value::as_f64).filter(|c| *c > 0.0);
+            let size = find_model(catalog, s(&model, "providerID"), s(&model, "id")).and_then(|m| m.pointer("/limit/context")).and_then(Value::as_f64).filter(|c| *c > 0.0);
             if used > 0
                 && let Some(size) = size
             {
@@ -2355,189 +2773,145 @@ impl Agent {
         Ok(response)
     }
 
-    /// `interpret`: sends a fold's outputs.
-    fn emit(&self, ctx: &Ctx, outs: Vec<Out>, ask_tx: &mpsc::UnboundedSender<Ask>, shared: &AskShared) {
+    /// `interpret`: sends a fold's outputs. Only the closest attached listener asks a descendant's permission or form
+    /// (a directly attached session is at depth zero), and only once across listeners.
+    fn emit(&self, turn: &Turn, outs: Vec<Out>) {
         for o in outs {
             match o {
-                Out::Update(u) => self.conn.update(&ctx.session, u),
+                Out::Update(u) => self.conn.update(&turn.ctx.session, u),
                 Out::Child(u) => self.conn.notify(CHILD_UPDATE_METHOD, u),
                 Out::Permission { event, tool, child } => {
-                    let _ = ask_tx.send(Ask::Permission { event, tool, child });
-                }
-                Out::Form { form, child } => match form_schema(&form, ctx.caps) {
-                    Some(schema) => {
-                        let _ = ask_tx.send(Ask::Form { form, child, schema });
-                    }
-                    None => {
-                        let client = self.client.clone();
-                        tokio::spawn(async move { cancel_form(&client, &form, form.pointer("/metadata/kind").and_then(Value::as_str) == Some("question")).await });
-                    }
-                },
-                Out::Settled(sid) => {
-                    shared.settled.lock().insert(sid);
-                    shared.notify.notify_waiters();
-                }
-            }
-        }
-    }
-
-    /// `open`: take over what the previous turn of this attachment left: stop its follower and inherit its
-    /// children, open children and background shells.
-    async fn take_background(&self, id: &str, scope: &Arc<watch::Sender<bool>>) -> TurnState {
-        let previous = {
-            let mut backgrounds = self.backgrounds.lock();
-            match backgrounds.get(id) {
-                Some(b) if Arc::ptr_eq(&b.scope, scope) => backgrounds.remove(id),
-                Some(_) => {
-                    backgrounds.remove(id);
-                    None
-                }
-                None => None,
-            }
-        };
-        let Some(previous) = previous else { return TurnState::default() };
-        if let Some((stop, handle)) = previous.follower {
-            let _ = stop.send(true);
-            let _ = handle.await;
-        }
-        let inherited = previous.state.lock();
-        inherit(&inherited)
-    }
-
-    /// `handoff`: with children or background shells still pending, forks the follower into the session's scope once
-    /// the prompt's response was sent; otherwise keeps the turn's children for the next prompt. Nothing is kept for a
-    /// session that was detached or attached again.
-    fn hand_off(self: &Arc<Self>, id: &str, scope: &Arc<watch::Sender<bool>>, stream: EventStream, st: TurnState, ctx: Ctx, responded: watch::Receiver<bool>) {
-        let current = self.sessions.lock().get(id).is_some_and(|a| Arc::ptr_eq(&a.scope, scope));
-        if !current || *scope.borrow() {
-            return;
-        }
-        if !pending(&st) {
-            if !st.children.is_empty() {
-                self.backgrounds.lock().insert(id.into(), Background { scope: scope.clone(), state: Arc::new(Mutex::new(st)), follower: None });
-            }
-            return;
-        }
-        let state = Arc::new(Mutex::new(TurnState { started: false, ..st }));
-        let (stop_tx, stop) = watch::channel(false);
-        let ctx = Ctx { start: None, ..ctx };
-        let handle = tokio::spawn(self.clone().follow_background(stream, state.clone(), ctx, scope.subscribe(), stop, responded));
-        self.backgrounds.lock().insert(id.into(), Background { scope: scope.clone(), state, follower: Some((stop_tx, handle)) });
-    }
-
-    /// `followBackground`: after the prompt's response, folds the feed (children, and root turns their reports or
-    /// background shells' notices start) until a root turn ends with nothing pending, then waits for the asks. Stops
-    /// early when the session's scope closes (close, delete, attached again), the next prompt takes over, or the feed
-    /// ends.
-    async fn follow_background(
-        self: Arc<Self>,
-        mut stream: EventStream,
-        state: Arc<Mutex<TurnState>>,
-        ctx: Ctx,
-        mut scope: watch::Receiver<bool>,
-        mut stop: watch::Receiver<bool>,
-        mut responded: watch::Receiver<bool>,
-    ) {
-        tokio::select! {
-            _ = responded.wait_for(|r| *r) => {}
-            _ = scope.wait_for(|closed| *closed) => return,
-            _ = stop.wait_for(|s| *s) => return,
-        }
-        let shared = Arc::new(AskShared { settled: Mutex::new(HashSet::new()), notify: tokio::sync::Notify::new() });
-        let (ask_tx, ask_rx) = mpsc::unbounded_channel::<Ask>();
-        let mut closed = scope.clone();
-        let (cancel_tx, cancel) = watch::channel(false);
-        let worker = tokio::spawn(self.clone().ask_worker(ctx.session.clone(), ctx.cwd.clone(), ask_rx, shared.clone(), cancel, ctx.clone(), true));
-        loop {
-            let event = tokio::select! {
-                next = stream.next() => match next {
-                    Some(Ok(event)) => event,
-                    _ => break,
-                },
-                _ = closed.wait_for(|closed| *closed) => break,
-                _ = stop.wait_for(|s| *s) => break,
-            };
-            let (outs, terminal, waiting) = {
-                let mut st = state.lock();
-                let (outs, terminal) = fold(&mut st, &event, &ctx);
-                (outs, terminal, pending(&st))
-            };
-            self.emit(&ctx, outs, &ask_tx, &shared);
-            if terminal.is_some() && !waiting {
-                let (btx, brx) = oneshot::channel();
-                let _ = ask_tx.send(Ask::Barrier(btx));
-                tokio::select! {
-                    _ = brx => {}
-                    _ = closed.wait_for(|closed| *closed) => {}
-                    _ = stop.wait_for(|s| *s) => {}
-                }
-                break;
-            }
-        }
-        // Interrupted followers answer the ask in progress with its fallback and drop the rest.
-        let _ = cancel_tx.send(*scope.borrow() || *stop.borrow());
-        drop(ask_tx);
-        let _ = worker.await;
-    }
-
-    /// Answers queued asks one at a time. `cancelled` is the turn's cancellation, or for a background follower the
-    /// session's scope: closing it answers the ask in progress with its fallback and drops the rest.
-    #[allow(clippy::too_many_arguments)]
-    async fn ask_worker(self: Arc<Self>, root: String, cwd: String, mut rx: mpsc::UnboundedReceiver<Ask>, shared: Arc<AskShared>, cancelled: watch::Receiver<bool>, ctx: Ctx, background: bool) {
-        while let Some(ask) = rx.recv().await {
-            if background && *cancelled.borrow() {
-                break;
-            }
-            let (ask_id, fallback, method, params) = match &ask {
-                Ask::Barrier(_) => {
-                    if let Ask::Barrier(tx) = ask {
-                        let _ = tx.send(());
-                    }
-                    continue;
-                }
-                Ask::Permission { event, tool, child } => {
                     let data = event.get("data").cloned().unwrap_or(Value::Null);
-                    (s(&data, "id").to_string(), "reject", "session/request_permission", permission_params(&root, &cwd, &data, tool.as_ref(), child.as_ref()))
-                }
-                Ask::Form { form, child, schema } => {
-                    let tool_sent = child.as_ref().is_none_or(|c| project_child(&ctx, c));
-                    let mut p = json!({"mode": "form", "sessionId": root});
-                    if tool_sent && let Some(t) = form.pointer("/metadata/tool/id").and_then(Value::as_str) {
-                        p["toolCallId"] = json!(match child { Some(c) => format!("{}:{t}", c.id), None => t.to_string() });
+                    let id = s(&data, "id");
+                    if !self.claim(id, child.as_ref()) {
+                        continue;
                     }
-                    let title = s(form, "title");
-                    p["message"] = json!(match child.as_ref().and_then(|c| c.title.as_ref()).filter(|t| !t.is_empty()) { Some(ct) => format!("{ct}: {title}"), None => title.to_string() });
-                    p["requestedSchema"] = schema.clone();
-                    (s(form, "id").to_string(), "cancel", "elicitation/create", p)
+                    let source = data.get("source").is_some_and(|s| !s.is_null());
+                    let tool_id = tool.as_ref().map(|t| t.id.clone());
+                    self.queue_ask(turn, id, s(&data, "sessionID"), source, tool_id, AskKind::Permission { event: event.clone(), tool, child });
                 }
-            };
-            let is_settled = || shared.settled.lock().contains(&ask_id);
-            let outcome: Option<Value> = if *cancelled.borrow() {
-                None
-            } else if is_settled() {
-                continue;
-            } else {
-                let (rid, response) = self.conn.request(method, params);
-                let mut c2 = cancelled.clone();
-                let notified = shared.notify.notified();
-                tokio::pin!(notified);
-                let mut response = response;
-                loop {
-                    tokio::select! {
-                        r = &mut response => break r.ok().and_then(|r| r.ok()),
-                        _ = c2.changed() => { self.conn.cancel_request(rid); break None; }
-                        _ = &mut notified => {
-                            if is_settled() { self.conn.cancel_request(rid); break Some(json!({"__settled": true})); }
-                            notified.set(shared.notify.notified());
+                Out::Form { form, child } => {
+                    if !self.claim(s(&form, "id"), child.as_ref()) {
+                        continue;
+                    }
+                    match form_schema(&form, turn.ctx.caps) {
+                        Some(schema) => {
+                            let (id, session) = (s(&form, "id").to_string(), s(&form, "sessionID").to_string());
+                            self.queue_ask(turn, &id, &session, false, None, AskKind::Form { form, child, schema });
+                        }
+                        None => {
+                            let client = self.client.clone();
+                            tokio::spawn(async move { cancel_form(&client, &form, form.pointer("/metadata/kind").and_then(Value::as_str) == Some("question")).await });
                         }
                     }
                 }
-            };
-            if outcome.as_ref().is_some_and(|o| o.get("__settled").is_some()) {
-                continue;
+                Out::Settled(id) => turn.sub.withdraw(&id),
             }
-            match ask {
-                Ask::Permission { event, .. } => {
+        }
+    }
+
+    /// Whether this listener asks: no closer listener has the session, and no listener asked it yet.
+    fn claim(&self, id: &str, child: Option<&Child>) -> bool {
+        if let Some(c) = child
+            && self.listeners.lock().values().any(|l| l.get(&c.id).is_some_and(|depth| *depth < c.depth))
+        {
+            return false;
+        }
+        self.seen.lock().insert(id.to_string())
+    }
+
+    /// `queueAsk`: registers the ask and queues it for the worker. A root ask holds the prompt's response unless a
+    /// completed call raised it: such a call can still ask from its background job, even during another prompt.
+    fn queue_ask(&self, turn: &Turn, id: &str, session: &str, source: bool, tool: Option<String>, kind: AskKind) {
+        let root = session == turn.ctx.session && (!source || tool.is_some());
+        let prompt = if root { turn.ctx.start.clone() } else { None };
+        let (settled, settled_rx) = watch::channel(false);
+        turn.sub.asks.lock().insert(id.to_string(), Pending { session: session.to_string(), tool, prompt, settled });
+        let _ = turn.sub.ask_tx.send(Queued { id: id.to_string(), kind, ctx: turn.ctx.clone(), cancel: turn.cancel.subscribe(), settled: settled_rx });
+    }
+
+    /// Asks the client one ask at a time, until the subscription closes; the ask in progress then gets its fallback
+    /// and the rest are dropped.
+    async fn ask_worker(self: Arc<Self>, sub: Arc<Sub>, mut rx: mpsc::UnboundedReceiver<Queued>) {
+        let mut closed = sub.closed.subscribe();
+        loop {
+            let queued = tokio::select! {
+                q = rx.recv() => match q {
+                    Some(q) => q,
+                    None => return,
+                },
+                _ = raised(&mut closed) => return,
+            };
+            self.answer(&sub, queued, &mut closed).await;
+            if sub.is_closed() {
+                return;
+            }
+        }
+    }
+
+    /// One ask: not asked once settled elsewhere, or once its prompt was cancelled (the fallback answers it), which
+    /// also cancels a request in progress. A settled ask's request is cancelled without a reply.
+    async fn answer(&self, sub: &Sub, queued: Queued, closed: &mut watch::Receiver<bool>) {
+        let Queued { id, kind, ctx, mut cancel, mut settled } = queued;
+        let for_prompt = || sub.asks.lock().get(&id).is_some_and(|p| p.prompt.is_some());
+        let (fallback, method, params) = match &kind {
+            AskKind::Permission { event, tool, child } => {
+                let data = event.get("data").cloned().unwrap_or(Value::Null);
+                ("reject", "session/request_permission", permission_params(&ctx.session, &ctx.cwd, &data, tool.as_ref(), child.as_ref()))
+            }
+            AskKind::Form { form, child, schema } => {
+                let tool_sent = child.as_ref().is_none_or(|c| project_child(&ctx, c));
+                let mut p = json!({"mode": "form", "sessionId": ctx.session});
+                if tool_sent && let Some(t) = form.pointer("/metadata/tool/id").and_then(Value::as_str) {
+                    p["toolCallId"] = json!(match child { Some(c) => format!("{}:{t}", c.id), None => t.to_string() });
+                }
+                let title = s(form, "title");
+                p["message"] = json!(match child.as_ref().and_then(|c| c.title.as_ref()).filter(|t| !t.is_empty()) { Some(ct) => format!("{ct}: {title}"), None => title.to_string() });
+                p["requestedSchema"] = schema.clone();
+                ("cancel", "elicitation/create", p)
+            }
+        };
+        let outcome = if *settled.borrow() {
+            Outcome::Settled
+        } else if *cancel.borrow() && for_prompt() {
+            Outcome::Fallback
+        } else {
+            let (rid, mut response) = self.conn.request(method, params);
+            let (mut watch_settled, mut watch_cancel) = (true, true);
+            loop {
+                tokio::select! {
+                    biased;
+                    r = raised(&mut settled), if watch_settled => match r {
+                        true => {
+                            self.conn.cancel_request(rid);
+                            break Outcome::Settled;
+                        }
+                        false => watch_settled = false,
+                    },
+                    _ = raised(closed) => {
+                        self.conn.cancel_request(rid);
+                        break Outcome::Fallback;
+                    }
+                    r = raised(&mut cancel), if watch_cancel => {
+                        // Only the prompt's own asks end with it.
+                        if r && for_prompt() {
+                            self.conn.cancel_request(rid);
+                            break Outcome::Fallback;
+                        }
+                        watch_cancel = false;
+                    }
+                    r = &mut response => break Outcome::Answer(r.ok().and_then(|r| r.ok())),
+                }
+            }
+        };
+        let answer = match outcome {
+            Outcome::Settled => None,
+            Outcome::Fallback => Some(None),
+            Outcome::Answer(v) => Some(v),
+        };
+        if let Some(outcome) = answer {
+            match kind {
+                AskKind::Permission { event, .. } => {
                     let data = event.get("data").cloned().unwrap_or(Value::Null);
                     let decision = outcome
                         .as_ref()
@@ -2550,7 +2924,7 @@ impl Agent {
                         .call("session.permission.reply", Req::new().path("sessionID", s(&data, "sessionID")).path("requestID", s(&data, "id")).body(json!({"decision": decision})))
                         .await;
                 }
-                Ask::Form { form, .. } => {
+                AskKind::Form { form, .. } => {
                     let answer = outcome.as_ref().filter(|o| s(o, "action") == "accept").and_then(|o| form_answer(&form, o.get("content").unwrap_or(&json!({}))));
                     match answer {
                         Some(a) => {
@@ -2568,8 +2942,11 @@ impl Agent {
                         None => cancel_form(&self.client, &form, false).await,
                     }
                 }
-                Ask::Barrier(_) => {}
             }
+        }
+        let removed = sub.asks.lock().remove(&id);
+        if removed.is_some_and(|p| p.prompt.is_some()) {
+            let _ = sub.tx.send(Ev::Replied);
         }
     }
 }
@@ -2956,6 +3333,61 @@ async fn watch_events(agent: Arc<Agent>) {
     }
 }
 
+/// Handles one incoming JSON-RPC message: a request runs in its own task and is answered when done, a notification
+/// cancels, a response settles the agent's own request.
+fn dispatch(agent: &Arc<Agent>, msg: Value) {
+    let method = msg.get("method").and_then(Value::as_str).map(String::from);
+    let id = msg.get("id").cloned();
+    match (method, id) {
+        (Some(method), Some(id)) => {
+            let agent = agent.clone();
+            let params = msg.get("params").cloned().unwrap_or(json!({}));
+            tokio::spawn(async move {
+                let result = agent.handle(&method, params, &id).await;
+                let ok = result.is_ok();
+                agent.conn.respond(&id, result);
+                if let Some(responded) = agent.responded.lock().remove(&id.to_string()) {
+                    let _ = responded.send(true);
+                }
+                let after = agent.after.lock().remove(&id.to_string());
+                if ok && let Some((sid, catalog)) = after {
+                    agent.after_attach(&sid, &catalog);
+                }
+            });
+        }
+        (Some(method), None) => {
+            let params = msg.get("params").cloned().unwrap_or(Value::Null);
+            match method.as_str() {
+                "session/cancel" => {
+                    let a = agent.clone();
+                    let sid = s(&params, "sessionId").to_string();
+                    tokio::spawn(async move { a.cancel_turn(&sid, false).await });
+                }
+                "$/cancel_request" => {
+                    let rid = params.get("requestId").cloned().unwrap_or(Value::Null).to_string();
+                    let sid = agent.prompt_requests.lock().get(&rid).cloned();
+                    if let Some(sid) = sid {
+                        let a = agent.clone();
+                        tokio::spawn(async move { a.cancel_turn(&sid, false).await });
+                    }
+                }
+                _ => {}
+            }
+        }
+        (None, Some(id)) => {
+            if let Some(n) = id.as_i64()
+                && let Some(tx) = agent.conn.pending.lock().remove(&n)
+            {
+                let _ = tx.send(match msg.get("error") {
+                    Some(e) => Err(e.clone()),
+                    None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
+                });
+            }
+        }
+        (None, None) => {}
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // entry (`handlers/acp.ts`)
 
@@ -2968,21 +3400,8 @@ pub async fn run(global: &Global, input: &Input) -> anyhow::Result<i32> {
     unsafe { std::env::set_var("OPENCODE_CLIENT", "acp") };
     let (standalone, endpoint) = Standalone::start(&crate::connection::startup_dir())?;
     let standalone = Arc::new(Mutex::new(standalone));
-    let conn = Arc::new(Conn { out: Mutex::new(std::io::stdout()), next_id: AtomicI64::new(0), pending: Mutex::new(HashMap::new()) });
-    let agent = Arc::new(Agent {
-        conn: conn.clone(),
-        client: Client::new(&endpoint),
-        caps: Mutex::new(Caps::default()),
-        catalogs: tokio::sync::Mutex::new(HashMap::new()),
-        sessions: Mutex::new(HashMap::new()),
-        mcp: Mutex::new(HashMap::new()),
-        next_switch: AtomicI64::new(0),
-        turns: Mutex::new(HashMap::new()),
-        prompt_requests: Mutex::new(HashMap::new()),
-        unprompted: Mutex::new(HashSet::new()),
-        backgrounds: Mutex::new(HashMap::new()),
-        responded: Mutex::new(HashMap::new()),
-    });
+    let conn = Arc::new(Conn { out: Mutex::new(Box::new(std::io::stdout())), next_id: AtomicI64::new(0), pending: Mutex::new(HashMap::new()) });
+    let agent = Agent::new(conn.clone(), Client::new(&endpoint));
     tokio::spawn(watch_events(agent.clone()));
 
     // stdin reader (blocking thread)
@@ -3042,56 +3461,7 @@ pub async fn run(global: &Global, input: &Input) -> anyhow::Result<i32> {
                 conn.send(&json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "Parse error"}}));
                 continue;
             };
-            let method = msg.get("method").and_then(Value::as_str).map(String::from);
-            let id = msg.get("id").cloned();
-            match (method, id) {
-                (Some(method), Some(id)) => {
-                    let agent = agent.clone();
-                    let params = msg.get("params").cloned().unwrap_or(json!({}));
-                    tokio::spawn(async move {
-                        let result = agent.handle(&method, params, &id).await;
-                        let ok = result.is_ok();
-                        agent.conn.respond(&id, result);
-                        if let Some(responded) = agent.responded.lock().remove(&id.to_string()) {
-                            let _ = responded.send(true);
-                        }
-                        let after = AFTER.lock().remove(&id.to_string());
-                        if ok && let Some((sid, catalog)) = after {
-                            agent.after_attach(&sid, &catalog);
-                        }
-                    });
-                }
-                (Some(method), None) => {
-                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
-                    match method.as_str() {
-                        "session/cancel" => {
-                            let a = agent.clone();
-                            let sid = s(&params, "sessionId").to_string();
-                            tokio::spawn(async move { a.cancel_turn(&sid, false).await });
-                        }
-                        "$/cancel_request" => {
-                            let rid = params.get("requestId").cloned().unwrap_or(Value::Null).to_string();
-                            let sid = agent.prompt_requests.lock().get(&rid).cloned();
-                            if let Some(sid) = sid {
-                                let a = agent.clone();
-                                tokio::spawn(async move { a.cancel_turn(&sid, false).await });
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                (None, Some(id)) => {
-                    if let Some(n) = id.as_i64()
-                        && let Some(tx) = conn.pending.lock().remove(&n)
-                    {
-                        let _ = tx.send(match msg.get("error") {
-                            Some(e) => Err(e.clone()),
-                            None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
-                        });
-                    }
-                }
-                (None, None) => {}
-            }
+            dispatch(&agent, msg);
         }
         None
     };
@@ -3105,6 +3475,10 @@ pub async fn run(global: &Global, input: &Input) -> anyhow::Result<i32> {
     }
     std::process::exit(0);
 }
+
+#[cfg(test)]
+#[path = "acp_wire.rs"]
+mod wire;
 
 #[cfg(test)]
 mod tests {
@@ -3318,8 +3692,8 @@ mod tests {
     /// turn.test.ts "shows nested and background child work and routes its permissions" (2.3.0): the turn folds the
     /// nested child's work; once it ends with `ses_background` still open, the follower takes over the same feed after
     /// the response. It sends that child's updates (none without the child capability) and asks; an ask after the
-    /// child ended is not routed. The root's own turn, started by the child's report, is streamed, and its end with no
-    /// child open stops the follower.
+    /// child ended is not routed. The root's own turn, started by the child's report, is streamed and ends with no
+    /// child open (until 2.6.7 that stopped the follower; it now follows until the next prompt).
     #[test]
     fn background_follower_after_turn() {
         let ev = |ty: &str, data: Value| json!({"id": "", "type": ty, "data": data});
