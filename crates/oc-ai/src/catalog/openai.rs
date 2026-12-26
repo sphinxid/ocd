@@ -314,8 +314,7 @@ impl CatalogPlugin for OpenAi {
     fn models(&mut self, editor: &mut ModelEditor<'_>) {
         let codex = matches!(self.sign_in, SignIn::Codex { .. });
         // ChatGPT-plan tokens only authorize codex-eligible models, and the subscription covers
-        // usage, so hide the rest and zero the cost.
-        // Persistent mode's variant moved to `super::persistent` (2.6.7, #74258).
+        // usage, so hide the rest and zero the cost. (Persistent mode's variant moved to `super::persistent`, 2.6.7.)
         if !codex {
             return;
         }

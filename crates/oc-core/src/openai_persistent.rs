@@ -8,11 +8,12 @@
 //! - **Instruction**: a prompt, and every model or agent selection, syncs the session's `openai.persistent-mode`
 //!   instruction entry: [`INSTRUCTIONS`] while Persistent mode is selected (the session's model, else its agent's),
 //!   removed otherwise. Turning it on or off reaches the model as a durable, in-order instruction update.
-//! - **Reminders**: before each step of a root session with the instruction, its `experimental.step` hook records a 24-hour deadline and the time as hidden synthetic messages
-//!   with `openai.persistent-reminder` metadata (the state after them: `{clock, budget: {deadline, renewed}}`). The
-//!   deadline is renewed after 12 hours, the time is told at most once a second, and both are shown again once a
-//!   compaction hides them. Turning it off tells the model once that the budget no longer applies. Its `context`,
-//!   `compaction` and `generate` hooks send those messages as system (developer) text ([`as_developer`]).
+//! - **Reminders**: before each step of a root session with the instruction, its `experimental.step` hook records a
+//!   24-hour deadline and the time as hidden synthetic messages with `openai.persistent-reminder` metadata (the state
+//!   after them: `{clock, budget: {deadline, renewed}}`). The deadline is renewed after 12 hours, the time is told at
+//!   most once a second, and both are shown again once a compaction hides them. Turning it off tells the model once
+//!   that the budget no longer applies. Its `context`, `compaction` and `generate` hooks send those messages as system
+//!   (developer) text ([`as_developer`]).
 
 use oc_ai::types::{ContentPart, Message as LlmMessage, Role};
 use oc_schema::types::{Metadata, ModelRef, SessionInfo};
