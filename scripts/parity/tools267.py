@@ -2,11 +2,13 @@
 schema (`exclusiveMinimum: 0`, #73502), so `limit: 0` fails validation before permissions; the reworded `fetch`
 line of `execute`'s description, plain and full (#74742); an empty enum renders `never` in a signature (#74435); an
 UnknownTool diagnostic never suggests the very name it rejects (#74479); and web search's configuration errors
-(#70497): no provider ("No web search provider is configured…") and disabled ("Web search is disabled…").
+(#70497), here "Web search is disabled…" after the consent form's "Disable web search".
 
-Compared against the official 2.6.7 binary. Not observable here: the hosted provider's 402 text (it needs a Console
-sign-in; unit-tested) and subagents not inheriting a `persistent` variant (the mock provider declares none;
-unit-tested). No scenario turns on `all` or `machines`."""
+Compared against the official 2.6.7 binary. Not observable here: "No web search provider is configured…" (with no
+provider, or with web search off, the tool isn't offered and a call fails as an unknown tool, as the two
+`websearch_*` scenarios record; the consent form only accepts listed providers), the hosted provider's 402 text (it
+needs a Console sign-in) and subagents not inheriting a `persistent` variant (the mock provider declares none): ocd's
+own tests cover those. No scenario turns on `all` or `machines`."""
 import json
 import os
 import sys
@@ -76,12 +78,12 @@ def tools267_codemode(ctx):
     server = os.path.join(HERE, "fake_mcp.py")
     mcp = {"fake": {"type": "local", "command": [sys.executable, server, "--never"], "timeout": {"startup": 10000}}}
     code = "\n".join([
-        "const signature = (path) => search(path).items.find((item) => item.path === path)?.signature",
+        "const found = (query) => search(query).items.slice(0, 3).map((item) => [item.path, item.signature])",
         "const zero = await tools.read({ path: 'a.txt', limit: 0 }).then(() => 'ran', (e) => e.message)",
         "let fn = tools",
         "for (const segment of 'tools.read'.split('.')) fn = fn[segment]",
         "const walk = await Promise.resolve().then(() => fn({ path: 'a.txt' })).then(() => 'ran', (e) => e.message)",
-        "return { read: signature('read'), pick: signature('fake.pick'), zero, walk }",
+        "return { read: found('read'), pick: found('pick'), zero, walk }",
     ])
 
     def connected(ctx, sid, mark):
@@ -100,7 +102,7 @@ def tools267_codemode(ctx):
 @scenario("tools267", hold_for_title=0)
 def tools267_websearch_none(ctx):
     """No web search provider (a `websearch.use` policy denies them all): the tool isn't offered, and a call the
-    model makes anyway reports that none is configured."""
+    model makes anyway fails as an unknown tool."""
     sid = _run(ctx, [
         {"tools": [{"name": "websearch", "id": "call_search", "args": {"query": "effect"}}]},
         {"text": "Done."},
@@ -113,7 +115,7 @@ def tools267_websearch_none(ctx):
 
 @scenario("tools267", hold_for_title=0)
 def tools267_websearch_disabled(ctx):
-    """`websearch: false`: the tool isn't offered, and a call the model makes anyway reports web search disabled."""
+    """`websearch: false`: the tool isn't offered, and a call the model makes anyway fails as an unknown tool."""
     sid = _run(ctx, [
         {"tools": [{"name": "websearch", "id": "call_search", "args": {"query": "effect"}}]},
         {"text": "Done."},
