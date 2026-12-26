@@ -1,5 +1,5 @@
 //! Cross-checks ocd's models.dev normalization against upstream's `ModelsDev.decodeSnapshot`, run with
-//! Bun on the upstream checkout. Needs `OCD_SCRATCH` (with `src/opencode-2.6.4`, dependencies installed)
+//! Bun on the upstream checkout. Needs `OCD_SCRATCH` (with `src/opencode-2.6.7`, dependencies installed)
 //! and `OCD_BUN_PATH`; skipped otherwise.
 
 #![recursion_limit = "256"]
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 fn upstream_core() -> Option<(PathBuf, PathBuf)> {
     let scratch = std::env::var("OCD_SCRATCH").ok()?;
     let bun = PathBuf::from(std::env::var("OCD_BUN_PATH").ok()?);
-    let core = PathBuf::from(scratch).join("src/opencode-2.6.4/packages/core/src");
+    let core = PathBuf::from(scratch).join("src/opencode-2.6.7/packages/core/src");
     (core.join("models-dev.ts").is_file() && bun.is_file()).then_some((core, bun))
 }
 
@@ -77,7 +77,7 @@ fn ours(data: &[Snapshot]) -> Value {
 
 fn compare(catalog: &str) {
     let Some((core, bun)) = upstream_core() else {
-        eprintln!("upstream 2.6.4 checkout or bun not found (set OCD_SCRATCH and OCD_BUN_PATH); skipping");
+        eprintln!("upstream 2.6.7 checkout or bun not found (set OCD_SCRATCH and OCD_BUN_PATH); skipping");
         return;
     };
     let expected = numbers(upstream_normalize(&core, &bun, catalog, false));
@@ -154,18 +154,18 @@ writeFileSync(process.argv[3], JSON.stringify(result))
     serde_json::from_slice(&std::fs::read(dir.path().join("out.json")).unwrap()).unwrap()
 }
 
-/// The bundled catalog is the compiled snapshot the 2.6.4 release binary embeds (#67369, one flat `dateCosts` list
+/// The bundled catalog is the compiled snapshot the 2.6.7 release binary embeds (#67369, one flat `dateCosts` list
 /// since #68766, each provider's speeds list and the promotions since #69456): ocd decodes it and applies the dated
 /// prices and promotions exactly as upstream's `decodeCompiledSnapshot`, on a day before and a day after an
 /// introductory price ends, and on one before a promotion that has already ended.
 #[test]
 fn bundled_compiled_snapshot_decodes_like_upstream() {
     let Some((core, bun)) = upstream_core() else {
-        eprintln!("upstream 2.6.4 checkout or bun not found (set OCD_SCRATCH and OCD_BUN_PATH); skipping");
+        eprintln!("upstream 2.6.7 checkout or bun not found (set OCD_SCRATCH and OCD_BUN_PATH); skipping");
         return;
     };
     let compiled: CompiledSnapshot = serde_json::from_str(COMPILED).unwrap();
-    for today in ["2026-11-30", "2026-12-10", "2027-03-01"] {
+    for today in ["2026-11-30", "2026-12-10", "2027-01-15", "2027-03-01"] {
         let expected = numbers(upstream_compiled(&core, &bun, today));
         let actual = numbers(ours(&decode_compiled_snapshot(&compiled, today).unwrap()));
         let (a, e) = (actual.as_array().unwrap(), expected.as_array().unwrap());
@@ -515,6 +515,54 @@ fn v9_cases_normalize_like_upstream() {
             "experimental": {"modes": {"fast": {}}}
         }))})),
         "openai-chatgpt": list("openai-chatgpt", json!({"gpt-6": model("gpt-6", json!({}))}))
+    })
+    .to_string();
+    compare(&catalog);
+}
+
+/// 2.6.7's models.dev v10 cases (#74258): each API's own `capabilities.reasoning` decides the variants and the default
+/// variant (a Responses route's `disabled` effort is the Persistent variant, a Chat Completions route offers fewer
+/// efforts), also on speeds and on the gateways' Responses packages; an API whose reasoning doesn't decode is skipped.
+#[test]
+fn v10_cases_normalize_like_upstream() {
+    let model = |id: &str, extra: Value| {
+        let mut m = json!({
+            "id": id, "type": "chat", "name": id, "release_date": "2026-01-01",
+            "modalities": {"input": ["text"], "output": ["text"]},
+            "capabilities": {"tools": {"supported": true}, "reasoning": {"supported": true, "effort": ["low", "medium", "high", "max"],
+                "default": {"type": "effort", "value": "max"}}},
+            "limit": {"context": 128000, "output": 8192},
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            m[k] = v.clone();
+        }
+        m
+    };
+    let api = |package: &str, reasoning: Value| {
+        let mut entry = json!({"base_url": "https://api.acme.test/v1", "sdk": {"opencodeai": package}});
+        if !reasoning.is_null() {
+            entry["capabilities"] = json!({"reasoning": reasoning});
+        }
+        entry
+    };
+    let disabled = json!({"supported": true, "effort": ["low", "high", "disabled"], "default": {"type": "effort", "value": "high"}});
+    let catalog = json!({
+        "acme": {"id": "acme", "name": "Acme", "env": ["ACME_KEY"], "models": {
+            "responses": model("responses", json!({"api": {"responses": api("@opencode/ai/providers/openai/responses", disabled.clone())}})),
+            "open": model("open", json!({"api": {"responses": api("@opencode/ai/providers/openai-compatible/responses", disabled.clone())}})),
+            "chat": model("chat", json!({"api": {"chat-completions": api("@opencode/ai/providers/openai/chat", json!({"supported": true, "effort": ["low", "high"]}))}})),
+            "inherits": model("inherits", json!({"api": {"responses": api("@opencode/ai/providers/openai/responses", Value::Null)}})),
+            "off": model("off", json!({"api": {"responses": api("@opencode/ai/providers/openai/responses", json!({"supported": false}))}})),
+            "broken": model("broken", json!({"api": {
+                "responses": api("@opencode/ai/providers/openai/responses", json!({"supported": "yes"})),
+                "chat-completions": api("@opencode/ai/providers/openai/chat", json!({"supported": true, "effort": ["medium"]}))
+            }})),
+            "tiers": model("tiers", json!({
+                "capabilities": {"tools": {"supported": true}, "reasoning": {"supported": true, "effort": ["low"]}, "service_tier": ["priority", "flex"]},
+                "api": {"responses": api("@opencode/ai/providers/openai/responses", disabled.clone())}
+            })),
+            "messages": model("messages", json!({"api": {"messages": api("@opencode/ai/providers/anthropic", json!({"supported": true, "effort": ["low", "disabled"]}))}}))
+        }}
     })
     .to_string();
     compare(&catalog);

@@ -9,7 +9,7 @@
 
 use super::models_dev::SubscriptionModel;
 use super::registry::{CatalogPlugin, ModelEditor, ProviderEditor};
-use super::types::{HeaderMap, Limit, ModelInfo, PartialCapabilities, Variant, merge_capabilities, merge_headers, merge_overlay};
+use super::types::{HeaderMap, Limit, ModelInfo, PartialCapabilities, merge_capabilities, merge_headers, merge_overlay};
 use crate::credentials::CredentialValue;
 use crate::credentials::flows::{chatgpt, codex};
 use crate::json::Object;
@@ -63,27 +63,6 @@ pub const FALLBACK_MODELS: &[&str] = &[
     "gpt-6.3-astra",
     "gpt-6.3-astra-fast",
 ];
-
-/// The model Persistent mode runs on (2.6.4, #70452): its `persistent` variant turns reasoning effort off.
-pub const PERSISTENT_MODEL: &str = "gpt-6.3-astra";
-/// The variant that turns Persistent mode on.
-pub const PERSISTENT_VARIANT: &str = "persistent";
-
-/// The `persistent` variant every `openai` provider's [`PERSISTENT_MODEL`] gets, whatever the sign-in.
-pub fn persistent_variant() -> Variant {
-    Variant {
-        id: PERSISTENT_VARIANT.into(),
-        settings: json!({
-            "reasoningEffort": "disabled",
-            "reasoningSummary": "auto",
-            "include": ["reasoning.encrypted_content"],
-        })
-        .as_object()
-        .cloned(),
-        headers: None,
-        body: None,
-    }
-}
 
 /// A plan's models by ID with their modalities (`OpenAISubscriptionModels.track`'s `current`, 2.6.4).
 fn plan_modalities<'a>(plan: &'a [SubscriptionModel], id: &str) -> Option<Option<&'a super::models_dev::Modalities>> {
@@ -336,22 +315,12 @@ impl CatalogPlugin for OpenAi {
         let codex = matches!(self.sign_in, SignIn::Codex { .. });
         // ChatGPT-plan tokens only authorize codex-eligible models, and the subscription covers
         // usage, so hide the rest and zero the cost.
+        // Persistent mode's variant moved to `super::persistent` (2.6.7, #74258).
+        if !codex {
+            return;
+        }
         for (pid, mid) in editor.list(Some(PROVIDER_ID)) {
-            let persistent = editor.get(&pid, &mid).is_some_and(|model| {
-                let api_id = if model.model_id.is_empty() { &model.id } else { &model.model_id };
-                api_id == PERSISTENT_MODEL && !model.variants.iter().any(|v| v.id == PERSISTENT_VARIANT)
-            });
-            if !codex && !persistent {
-                continue;
-            }
             editor.update(&pid, &mid, |model| {
-                // Persistent mode (2.6.4): on any sign-in, the model it runs on offers it as a variant.
-                if persistent {
-                    model.variants.push(persistent_variant());
-                }
-                if !codex {
-                    return;
-                }
                 if let Some(plan) = &self.plan {
                     match plan_modalities(plan, &model.id) {
                         None => model.enabled = false,

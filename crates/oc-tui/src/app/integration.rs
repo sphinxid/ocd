@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 /// `INTEGRATION_PRIORITY`: the "Popular" integrations, in this order.
 const PRIORITY: [&str; 8] = ["opencode", "opencode-go", "google-ai-plan", "openai", "anthropic", "claude-agent", "github-copilot", "google"];
 /// `signInDefaults`: the model (and variant) a sign-in selects right away instead of listing the models.
-const SIGN_IN_DEFAULTS: [(&str, &str, &str); 1] = [("google-ai-plan", "gemini-4-hydrogen", "high")];
+const SIGN_IN_DEFAULTS: [(&str, &str, &str); 1] = [("google-ai-plan", "gemini-helium", "high")];
 /// Device-flow codes such as "R283-GOUEO"; when present they are copied instead of the URL.
 const OAUTH_CODE: &str = r"[A-Z0-9]{4}-[A-Z0-9]{4,5}";
 const PURPOSE: &str = "integration";

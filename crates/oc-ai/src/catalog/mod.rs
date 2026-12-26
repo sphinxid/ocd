@@ -35,6 +35,7 @@ pub mod models_dev_v1;
 pub mod native;
 pub mod native_options;
 pub mod openai;
+pub mod persistent;
 pub mod plugins;
 pub mod portkey;
 pub mod registry;

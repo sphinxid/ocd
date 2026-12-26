@@ -689,10 +689,11 @@ fn plan_catalog(models: Vec<(&'static str, f64, Vec<&'static str>)>, signed_in: 
 }
 
 #[test]
-fn lists_the_plan_models_with_hydrogen_first_whatever_the_catalogs_order() {
+fn lists_the_plan_models_with_helium_first_whatever_the_catalogs_order() {
     let catalog = plan_catalog(
         vec![
             ("gemini-4-neon", 0.0, vec![]),
+            ("gemini-helium", 0.0, vec![]),
             ("gemini-2.5-pro", 0.0, vec![]),
             ("gemini-4-hydrogen", 0.0, vec!["low", "high"]),
             ("gemini-4-carbon", 0.0, vec![]),
@@ -702,7 +703,7 @@ fn lists_the_plan_models_with_hydrogen_first_whatever_the_catalogs_order() {
         None,
     );
     let record = catalog.record("google-ai-plan").unwrap();
-    assert_eq!(record.models.keys().collect::<Vec<_>>(), ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite"]);
+    assert_eq!(record.models.keys().collect::<Vec<_>>(), ["gemini-helium", "gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite"]);
     // Title models are picked by family (Model.small), so the family stays.
     assert_eq!(record.models["gemini-3.5-flash-lite"].family.as_deref(), Some("gemini-flash-lite"));
     let provider = &record.provider;
@@ -735,12 +736,12 @@ fn lists_the_plan_models_with_hydrogen_first_whatever_the_catalogs_order() {
 }
 
 #[test]
-fn defaults_new_sessions_to_hydrogen_with_thinking_summaries() {
+fn defaults_new_sessions_to_helium_with_thinking_summaries() {
     // Neon is newer, so release order alone would make it the default.
-    let models = || vec![("gemini-4-neon", 2.0, vec![]), ("gemini-4-hydrogen", 1.0, vec![])];
+    let models = || vec![("gemini-4-neon", 2.0, vec![]), ("gemini-4-hydrogen", 1.0, vec![]), ("gemini-helium", 1.0, vec![])];
     let catalog = plan_catalog(models(), true, None);
     let model = catalog.default_model().unwrap();
-    assert_eq!((model.provider_id.as_str(), model.id.as_str()), ("google-ai-plan", "gemini-4-hydrogen"));
+    assert_eq!((model.provider_id.as_str(), model.id.as_str()), ("google-ai-plan", "gemini-helium"));
     assert_eq!(model.settings.as_ref().unwrap()["thinkingSummaries"], "auto");
     let neon = catalog.model("google-ai-plan", "gemini-4-neon").unwrap();
     assert_eq!(neon.settings.as_ref().unwrap()["thinkingSummaries"], "auto");

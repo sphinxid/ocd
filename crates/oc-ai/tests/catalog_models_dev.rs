@@ -305,11 +305,24 @@ async fn takes_each_models_package_from_its_first_api_and_skips_urls_packages_bu
         json!({protocol: {"base_url": "https://${AZURE_RESOURCE_NAME}.openai.azure.com/openai/v1", "sdk": {"aisdk": "@ai-sdk/azure", "opencodeai": opencodeai}}})
     };
     let mut acme = fixture()["acme"].clone();
-    acme["models"]["acme-responses"] = source_model("acme-responses", json!({"api": {
-        "responses": {"base_url": "https://api.acme.test/v1", "sdk": {"aisdk": "@ai-sdk/openai", "opencodeai": "@opencode/ai/providers/openai/responses"},
-            "capabilities": {"tools": {"freeform": ["text", "future-grammar", "lark"]}}},
-        "chat-completions": {"base_url": "https://other.acme.test/v1", "sdk": {"aisdk": "@ai-sdk/openai"}, "capabilities": {"tools": {"freeform": ["regex"]}}}
-    }}));
+    acme["models"]["acme-responses"] = source_model("acme-responses", json!({
+        "capabilities": {"tools": {"supported": true}, "reasoning": {"supported": true, "effort": ["low"]}},
+        "api": {
+            "responses": {"base_url": "https://api.acme.test/v1", "sdk": {"aisdk": "@ai-sdk/openai", "opencodeai": "@opencode/ai/providers/openai/responses"},
+                "capabilities": {"tools": {"freeform": ["text", "future-grammar", "lark"]}, "reasoning": {"supported": true, "effort": ["high", "disabled"]}}},
+            "chat-completions": {"base_url": "https://other.acme.test/v1", "sdk": {"aisdk": "@ai-sdk/openai"}, "capabilities": {"tools": {"freeform": ["regex"]}}}
+        }
+    }));
+    // 2.6.7 (#74258): each API's own efforts; the first one with a package is used.
+    acme["models"]["acme-chat"] = source_model("acme-chat", json!({
+        "capabilities": {"tools": {"supported": true}, "reasoning": {"supported": true, "effort": ["low", "max"]}},
+        "api": {
+            "chat-completions": {"base_url": "https://api.acme.test/v1", "sdk": {"opencodeai": "@opencode/ai/providers/openai/chat"},
+                "capabilities": {"reasoning": {"supported": true, "effort": ["low"]}}},
+            "responses": {"sdk": {"opencodeai": "@opencode/ai/providers/openai/responses"},
+                "capabilities": {"reasoning": {"supported": true, "effort": ["max", "disabled"]}}}
+        }
+    }));
     acme["models"]["acme-fallback"] = source_model("acme-fallback", json!({"api": {"messages": {
         "base_url": "https://claude.acme.test/v1", "sdk": {"aisdk": "@ai-sdk/anthropic"}, "capabilities": {"tools": {"freeform": ["future-grammar"]}}
     }}}));
@@ -325,6 +338,11 @@ async fn takes_each_models_package_from_its_first_api_and_skips_urls_packages_bu
     let model = |p: usize, id: &str| result[p].models.iter().find(|m| m.id == id).unwrap().clone();
     assert_eq!(model(0, "acme-responses").package.as_deref(), Some("@opencode/ai/providers/openai/responses"));
     assert!(model(0, "acme-responses").settings.is_none());
+    // A Responses API that declares `disabled` effort offers Persistent mode (2.6.7, #74258).
+    let variants = |id: &str| model(0, id).variants.iter().map(|v| v.id.clone()).collect::<Vec<_>>();
+    assert_eq!(variants("acme-responses"), ["high", "persistent"]);
+    assert_eq!(model(0, "acme-responses").variants[1].settings.as_ref().unwrap()["reasoningEffort"], "disabled");
+    assert_eq!(variants("acme-chat"), ["low"]);
     // The selected API's freeform formats, without the ones this version doesn't know (2.3.0).
     assert_eq!(model(0, "acme-responses").capabilities.freeform, Some(vec![FreeformFormat::Text, FreeformFormat::Lark]));
     assert_eq!(model(0, "acme-1").capabilities.freeform, None);
@@ -1062,15 +1080,15 @@ fn bundled_snapshot_normalizes() {
     let anthropic = data.iter().find(|s| s.info.id == "anthropic").unwrap();
     assert_eq!(anthropic.info.package, "@opencode/ai/providers/anthropic");
     assert_eq!(anthropic.info.base_url(), Some("https://api.anthropic.com/v1"));
-    // The compiled catalog the 2.6.4 release binary embeds (a release build fetches models.dev when it is built and
-    // normalizes it then); `bundled_compiled_snapshot_decodes_like_upstream` checks the decoding against the 2.6.4
+    // The compiled catalog the 2.6.7 release binary embeds (a release build fetches models.dev when it is built and
+    // normalizes it then); `bundled_compiled_snapshot_decodes_like_upstream` checks the decoding against the 2.6.7
     // source.
     assert_eq!(data.len(), 332);
-    assert_eq!(data.iter().map(|s| s.models.len()).sum::<usize>(), 11014);
+    assert_eq!(data.iter().map(|s| s.models.len()).sum::<usize>(), 11507);
     assert!(data.iter().all(|s| s.info.id != "openai-codex" && s.info.id != "openai-chatgpt"));
     let codex = Snapshot::subscription(&data, "openai-codex").unwrap();
     assert_eq!(codex.len(), 23);
-    assert_eq!(codex[0].id, "gpt-6-astra");
+    assert_eq!(codex[0].id, "gpt-6-luna");
     // v9: each subscription model carries its modalities.
     let modalities = codex[0].modalities.as_ref().unwrap();
     assert_eq!(modalities.input, ["text", "image", "pdf"]);
@@ -1083,6 +1101,27 @@ fn bundled_snapshot_normalizes() {
     let openrouter = data.iter().find(|s| s.info.id == "openrouter").unwrap();
     assert_eq!(openrouter.info.package, "@opencode/ai/providers/openrouter");
     assert!(anthropic.models.iter().any(|m| !m.variants.is_empty()));
+    // v10 (2.6.7, #74258): the Responses routes that declare `disabled` effort offer Persistent mode, and the OpenAI
+    // GPT models' Chat Completions routes their own efforts.
+    let persistent: Vec<String> = data
+        .iter()
+        .flat_map(|s| s.models.iter())
+        .filter(|m| m.variants.iter().any(|v| v.id == "persistent"))
+        .map(|m| format!("{}/{}", m.provider_id, m.id))
+        .collect();
+    assert_eq!(
+        persistent,
+        [
+            "azure/gpt-6.3-astra",
+            "openai/gpt-6.3-astra",
+            "openai/gpt-6.3-astra-fast",
+            "openai/gpt-6.3-astra-healthcare",
+            "openai/gpt-6.3-astra-healthcare-fast",
+            "opencode/gpt-6.3-astra"
+        ]
+    );
+    let google = data.iter().find(|s| s.info.id == "google").unwrap();
+    assert!(google.models.iter().any(|m| m.id == "gemini-helium"));
     for snapshot in data.iter() {
         for model in snapshot.models.iter() {
             assert_eq!(model.provider_id, snapshot.info.id);
@@ -1848,13 +1887,13 @@ async fn one_cached_catalog_serves_every_view() {
     assert!(Arc::ptr_eq(&plain, &cold.get().await.unwrap()));
 }
 
-/// The bundled catalog is 2.6.4's: its second list and its promotions are kept, and a read without the flags sees
+/// The bundled catalog is 2.6.7's: its second list and its promotions are kept, and a read without the flags sees
 /// neither (a model's declared default variant stays).
 #[test]
 fn the_bundled_catalog_carries_the_speeds_list_and_promotions() {
     let data = bundled();
     assert_eq!(data.len(), 332);
-    assert_eq!(data.iter().filter(|s| s.speeds.is_some()).count(), 30);
+    assert_eq!(data.iter().filter(|s| s.speeds.is_some()).count(), 32);
     let openai = data.iter().find(|s| s.info.id == "openai").unwrap();
     let speeds = openai.speeds.as_ref().unwrap();
     assert!(speeds.iter().any(|m| m.experimental.as_ref().and_then(|e| e.speed.as_ref()).is_some()));
@@ -1862,7 +1901,7 @@ fn the_bundled_catalog_carries_the_speeds_list_and_promotions() {
     assert!(plain.iter().all(|s| s.speeds.is_none()
         && s.models.iter().all(|m| m.experimental.as_ref().is_none_or(|e| e.speed.is_none() && e.promotion.is_none()))));
     assert!(plain.iter().any(|s| s.models.iter().any(|m| m.experimental.as_ref().is_some_and(|e| e.default_variant.is_some()))));
-    assert_eq!(plain.iter().map(|s| s.models.len()).sum::<usize>(), 11_014);
+    assert_eq!(plain.iter().map(|s| s.models.len()).sum::<usize>(), 11_507);
     // Decoded once and shared, with no spare capacity left in the lists: the catalog is tens of megabytes.
     assert!(Arc::ptr_eq(&data, &bundled()));
     assert!(data.iter().all(|s| s.models.capacity() == s.models.len()));

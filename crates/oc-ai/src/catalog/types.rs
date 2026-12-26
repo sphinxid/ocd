@@ -157,6 +157,8 @@ pub const CATALOG_PACKAGES: &[&str] = &[
     "@opencode/ai/providers/anthropic-compatible",
     "@opencode/ai/providers/azure",
     "@opencode/ai/providers/azure/chat",
+    // 2.6.7 (#74378): the Azure and Vertex decision entrypoints (133 generated entrypoints).
+    "@opencode/ai/providers/azure/decisions",
     "@opencode/ai/providers/azure/responses",
     "@opencode/ai/providers/azure/images",
     "@opencode/ai/providers/azure/messages",
@@ -196,6 +198,7 @@ pub const CATALOG_PACKAGES: &[&str] = &[
     "@opencode/ai/providers/google/embeddings",
     "@opencode/ai/providers/google-vertex",
     "@opencode/ai/providers/google-vertex/chat",
+    "@opencode/ai/providers/google-vertex/decisions",
     "@opencode/ai/providers/google-vertex/gemini",
     "@opencode/ai/providers/google-vertex/interactions",
     "@opencode/ai/providers/google-vertex/interactions-images",

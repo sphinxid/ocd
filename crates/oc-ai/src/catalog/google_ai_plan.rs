@@ -3,7 +3,7 @@
 //!
 //! When the catalog has Google's provider, a `google-ai-plan` provider serves the plan's models from it on Google's
 //! Interactions package, through the per-user quota endpoint (whose requests may take up to 60 minutes). It is
-//! available once a sign-in connects its integration. New sessions default to Gemini 4 Hydrogen, Google's
+//! available once a sign-in connects its integration. New sessions default to Gemini Helium, Google's
 //! recommendation, unless the configuration names a default.
 
 use serde_json::{Value, json};
@@ -31,7 +31,7 @@ impl CatalogPlugin for GoogleAiPlan {
                 .cloned()
                 .unwrap_or_default(),
         );
-        // In the order of `MODELS`, so Hydrogen, Google's recommended default, is the first choice after sign-in.
+        // In the order of `MODELS`, so Helium, Google's recommended default, is the first choice after sign-in.
         let models: Vec<ModelInfo> = MODELS
             .iter()
             .filter_map(|(id, display)| {

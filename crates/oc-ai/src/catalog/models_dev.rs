@@ -379,6 +379,19 @@ fn d_cost(value: Option<&Value>, path: &str) -> Decoded<Option<SourceCost>> {
     Ok(Some(out))
 }
 
+/// `capabilities.reasoning.default` (2.6.4, #71509): the provider's default effort, read only when reasoning is
+/// supported.
+fn reasoning_default(reasoning: Option<&Value>) -> Option<Value> {
+    reasoning.filter(|r| r.get("supported") == Some(&Value::Bool(true))).and_then(|r| r.get("default")).cloned()
+}
+
+/// `SourceReasoning` (2.6.7, #74258): a model's or an API's reasoning, with the declared default beside it.
+#[derive(Debug, Clone, Default)]
+struct SourceReasoning {
+    reasoning: ConfigReasoning,
+    default: Option<Value>,
+}
+
 /// `ConfigProvider.Reasoning`: `{supported: false}` or `{supported: true, toggle?, effort?, budget?}`.
 fn d_reasoning(value: Option<&Value>, path: &str) -> Decoded<ConfigReasoning> {
     let o = d_record(value, path)?;
@@ -467,11 +480,7 @@ fn d_model(value: &Value) -> Decoded<SourceModel> {
         output: d_strings(modalities.get("output"), "[\"modalities\"][\"output\"]")?,
         tools: d_bool(tools.get("supported"), "[\"capabilities\"][\"tools\"][\"supported\"]")?,
         reasoning: d_reasoning(capabilities.get("reasoning"), "[\"capabilities\"][\"reasoning\"]")?,
-        reasoning_default: capabilities
-            .get("reasoning")
-            .filter(|r| r.get("supported") == Some(&Value::Bool(true)))
-            .and_then(|r| r.get("default"))
-            .cloned(),
+        reasoning_default: reasoning_default(capabilities.get("reasoning")),
         temperature: d_opt_bool(capabilities.get("temperature"), "[\"capabilities\"][\"temperature\"]")?,
         service_tier: match capabilities.get("service_tier") {
             None => None,
@@ -500,6 +509,9 @@ struct SourceApi {
     /// prompt cache.
     effort_updates: Option<bool>,
     system_updates: Option<bool>,
+    /// `capabilities.reasoning` (2.6.7, #74258): what this API offers, when it differs from the model's (a Responses
+    /// route that takes `disabled` effort, a Chat Completions route without `max`).
+    reasoning: Option<SourceReasoning>,
 }
 
 fn d_api(value: &Value) -> Option<SourceApi> {
@@ -510,6 +522,10 @@ fn d_api(value: &Value) -> Option<SourceApi> {
             if let Some(tools) = d_opt_record(capabilities.get("tools"), "")? {
                 out.freeform = tools.get("freeform").map(|f| d_strings(Some(f), "")).transpose()?;
             }
+            out.reasoning = match capabilities.get("reasoning") {
+                None => None,
+                Some(value) => Some(SourceReasoning { reasoning: d_reasoning(Some(value), "")?, default: reasoning_default(Some(value)) }),
+            };
             out.effort_updates = d_opt_bool(capabilities.get("effort_updates"), "")?;
             out.system_updates = d_opt_bool(capabilities.get("system_updates"), "")?;
         }
@@ -583,6 +599,8 @@ struct Route {
     freeform: Option<Vec<FreeformFormat>>,
     base_url: Option<String>,
     compatibility: Option<Compatibility>,
+    /// The route's own `capabilities.reasoning` (2.6.7, #74258), which wins over the model's.
+    reasoning: Option<SourceReasoning>,
 }
 
 /// These packages build their URL from provider settings (region, resource, account, project…), which
@@ -590,6 +608,8 @@ struct Route {
 pub const BUILDS_OWN_URL: &[&str] = &[
     "@opencode/ai/providers/amazon-bedrock",
     "@opencode/ai/providers/azure/chat",
+    // 2.6.7 (#74378): the Azure and Vertex decision entrypoints.
+    "@opencode/ai/providers/azure/decisions",
     "@opencode/ai/providers/azure/images",
     "@opencode/ai/providers/azure/messages",
     "@opencode/ai/providers/azure/responses",
@@ -598,6 +618,7 @@ pub const BUILDS_OWN_URL: &[&str] = &[
     "@opencode/ai/providers/cloudflare-workers-ai",
     "@opencode/ai/providers/cloudflare-workers-ai/decisions",
     "@opencode/ai/providers/cloudflare-workers-ai/images",
+    "@opencode/ai/providers/google-vertex/decisions",
     "@opencode/ai/providers/google-vertex/gemini",
     "@opencode/ai/providers/google-vertex/images",
     "@opencode/ai/providers/google-vertex/interactions-images",
@@ -659,6 +680,7 @@ fn route(provider_id: &str, model: &SourceModel, unknown: &mut IndexSet<String>)
             freeform: None,
             base_url: api.base_url.clone().filter(|u| !u.is_empty()),
             compatibility: None,
+            reasoning: None,
         });
     }
     if model.kind == "transcription" {
@@ -669,6 +691,7 @@ fn route(provider_id: &str, model: &SourceModel, unknown: &mut IndexSet<String>)
                 freeform: None,
                 base_url: api.base_url.clone().filter(|u| !u.is_empty()),
                 compatibility: None,
+                reasoning: None,
             });
         }
         let (_, api, package) = apis.iter().find(|(protocol, _, o)| protocol == "chat-completions" && truthy(o))?;
@@ -679,6 +702,7 @@ fn route(provider_id: &str, model: &SourceModel, unknown: &mut IndexSet<String>)
             package: Some(package),
             freeform: None,
             compatibility: route_compatibility(api),
+            reasoning: None,
         });
     }
     // An entrypoint is named for its type's plural, but speech is its own plural (`providers/<P>/speech`).
@@ -715,7 +739,14 @@ fn route(provider_id: &str, model: &SourceModel, unknown: &mut IndexSet<String>)
         return None;
     }
     let freeform = api.freeform.as_ref().map(|names| names.iter().filter_map(|name| FreeformFormat::parse(name)).collect());
-    Some(Route { base_url: url(&package, &api), compatibility: route_compatibility(&api), protocol, package: Some(package), freeform })
+    Some(Route {
+        base_url: url(&package, &api),
+        compatibility: route_compatibility(&api),
+        reasoning: api.reasoning.clone(),
+        protocol,
+        package: Some(package),
+        freeform,
+    })
 }
 
 /// `routeCompatibility(api)`: what an API's `compatibility` and `capabilities` say about requests, when anything.
@@ -1158,11 +1189,11 @@ struct ModelInput {
 /// `defaultVariant(reasoning, variants)` (2.6.4, #71509): a catalog can declare a default the selected API doesn't
 /// expose, so only a variant the model offers is advertised. An effort default names its variant; a toggle default is
 /// `thinking` or `none`.
-fn default_variant(model: &SourceModel, variants: &[Variant]) -> Option<String> {
-    if !model.reasoning.supported {
+fn default_variant(reasoning: &ConfigReasoning, default: Option<&Value>, variants: &[Variant]) -> Option<String> {
+    if !reasoning.supported {
         return None;
     }
-    let default = model.reasoning_default.as_ref()?.as_object()?;
+    let default = default?.as_object()?;
     let id = match (default.get("type").and_then(Value::as_str)?, default.get("value")?) {
         ("effort", Value::String(value)) => value.as_str(),
         ("toggle", Value::Bool(true)) => "thinking",
@@ -1234,17 +1265,21 @@ fn model_info(provider_id: &str, provider: &ProviderDefaults<'_>, id: String, mo
         return info;
     };
     // A model with a package has variants: the ones it was given (a speed or mode takes its base model's), else those
-    // its reasoning resolves to for that package.
+    // its reasoning resolves to for that package. The route's own reasoning wins over the model's (2.6.7, #74258).
+    let (reasoning, default) = match &route.reasoning {
+        Some(own) => (&own.reasoning, own.default.as_ref()),
+        None => (&model.reasoning, model.reasoning_default.as_ref()),
+    };
     info.variants = match input.variants {
         Some(variants) => variants,
         None => {
             let own = std::mem::replace(&mut info.package, Some(package.clone()));
-            let variants = variant::resolve(&info, &variant::supports(&model.reasoning));
+            let variants = variant::resolve(&info, &variant::supports(reasoning));
             info.package = own;
             variants
         }
     };
-    info.experimental = experimental(default_variant(model, &info.variants));
+    info.experimental = experimental(default_variant(reasoning, default, &info.variants));
     info
 }
 

@@ -114,7 +114,7 @@ Some tests need the upstream checkout, the upstream binary or Bun 1.4.4. They fi
 by `OCD_SCRATCH`, and are skipped when it isn't set:
 
 ```
-$OCD_SCRATCH/src/opencode-2.6.4                   upstream checkout at the pin (`bun install` done)
+$OCD_SCRATCH/src/opencode-2.6.7                   upstream checkout at the pin (`bun install` done)
 $OCD_SCRATCH/up-dist/cli-linux-x64/bin/opencode   upstream binary built from that checkout
 $OCD_SCRATCH/bun144/bun-linux-x64/bun             Bun 1.4.4
 ```

@@ -1021,6 +1021,7 @@ impl Models {
             builtin(catalog::openai::OPENAI_PLUGIN_ID),
             builtin(catalog::openai::CONTEXT_CAPS_PLUGIN_ID),
         );
+        let persistent_on = builtin(catalog::persistent::PLUGIN_ID);
         if chatgpt_on {
             self.migrate_chatgpt_credentials().await;
         }
@@ -1138,7 +1139,7 @@ impl Models {
             format!("{gateways:?}").hash(&mut fingerprint);
             plugin_state.hash(&mut fingerprint);
             serde_json::to_string(&claude.as_ref().map(|c| &c.catalog)).unwrap_or_default().hash(&mut fingerprint);
-            (&sign_in, chatgpt_on, openai_on, caps_on, google_ai_plan_on, claude_caps_on).hash(&mut fingerprint);
+            (&sign_in, chatgpt_on, openai_on, caps_on, google_ai_plan_on, claude_caps_on, persistent_on).hash(&mut fingerprint);
             serde_json::to_string(&policies).unwrap_or_default().hash(&mut fingerprint);
             accounts.hash(&mut fingerprint);
             format!("{local:?}").hash(&mut fingerprint);
@@ -1240,6 +1241,10 @@ impl Models {
                     sections: sections.clone(),
                     plan: catalog::models_dev::Snapshot::subscription(&snapshots, catalog::openai::CODEX_LIST),
                 }));
+            }
+            // opencode.provider.openai.persistent-reminders (2.6.7): the original Persistent picker for older catalogs.
+            if persistent_on {
+                plugins.push(Box::new(catalog::persistent::LegacyPicker));
             }
             if caps_on {
                 plugins.push(Box::new(catalog::openai::OpenAiContextCaps { sign_in: sign_in.clone() }));

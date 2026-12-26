@@ -1,13 +1,14 @@
-//! OpenAI Persistent mode's session side (`plugin/provider/openai.ts`, 2.6.4 #70452 #70814 #70824). It is on
-//! whenever the selected model is provider `openai` with variant `persistent` (the variant `oc_ai::catalog::openai`
-//! gives `gpt-6.3-astra`):
+//! Persistent mode's session side (`plugin/persistent.ts`, 2.6.7 #74258; 2.6.4 #70452 #70814 #70824). It is on
+//! whenever the selected model's variant is `persistent` and either the provider is `openai` or the model's own
+//! `persistent` variant turns reasoning effort off (`disabled`): the variant the catalog gives a Responses model whose
+//! API declares `disabled` effort (`oc_ai::catalog::variant`), and older catalogs' `gpt-6.3-astra`
+//! (`oc_ai::catalog::persistent`). Everything here belongs to one plugin, `opencode.provider.openai.persistent-reminders`
+//! ([`PLUGIN_ID`]):
 //!
-//! - **Instruction** (`opencode.provider.openai`): a prompt, and every model or agent selection, syncs the session's
-//!   `openai.persistent-mode` instruction entry: [`INSTRUCTIONS`] while Persistent mode is selected (the session's
-//!   model, else its agent's), removed otherwise. Turning it on or off reaches the model as a durable, in-order
-//!   instruction update.
-//! - **Reminders** (`opencode.provider.openai.persistent-reminders`): before each step of a root session with the
-//!   instruction, its `experimental.step` hook records a 24-hour deadline and the time as hidden synthetic messages
+//! - **Instruction**: a prompt, and every model or agent selection, syncs the session's `openai.persistent-mode`
+//!   instruction entry: [`INSTRUCTIONS`] while Persistent mode is selected (the session's model, else its agent's),
+//!   removed otherwise. Turning it on or off reaches the model as a durable, in-order instruction update.
+//! - **Reminders**: before each step of a root session with the instruction, its `experimental.step` hook records a 24-hour deadline and the time as hidden synthetic messages
 //!   with `openai.persistent-reminder` metadata (the state after them: `{clock, budget: {deadline, renewed}}`). The
 //!   deadline is renewed after 12 hours, the time is told at most once a second, and both are shown again once a
 //!   compaction hides them. Turning it off tells the model once that the budget no longer applies. Its `context`,
@@ -19,10 +20,8 @@ use oc_schema::Message;
 use oc_storage::Database;
 use serde_json::{json, Value};
 
-/// The plugin with the instruction sync (and the rest of the OpenAI provider's hooks).
-pub const OPENAI_PLUGIN_ID: &str = oc_ai::catalog::openai::OPENAI_PLUGIN_ID;
-/// The plugin that records and sends the reminders.
-pub const PLUGIN_ID: &str = "opencode.provider.openai.persistent-reminders";
+/// The plugin with the instruction sync, the reminders and the catalog's legacy picker.
+pub const PLUGIN_ID: &str = oc_ai::catalog::persistent::PLUGIN_ID;
 
 /// The session instruction entry's key.
 pub const KEY: &str = "openai.persistent-mode";
@@ -50,9 +49,19 @@ pub const OFF: &str = "The previous reasoning budget and deadline no longer appl
 /// `sessions.messages({type: "synthetic", order: "desc", limit: 20})`'s page.
 const PAGE: usize = 20;
 
-/// `isPersistent(model)`.
-pub fn is_persistent(model: Option<&ModelRef>) -> bool {
-    model.is_some_and(|m| m.provider_id == oc_ai::catalog::openai::PROVIDER_ID && m.variant.as_deref() == Some("persistent"))
+/// `isPersistent(ref)`: the `persistent` variant, on `openai` or on a model whose variant of that name turns effort off.
+/// The model is looked up in `catalog` (`Model.get`) only when the provider isn't `openai`.
+pub fn is_persistent(model: Option<&ModelRef>, catalog: Option<&oc_ai::catalog::Catalog>) -> bool {
+    use oc_ai::catalog::persistent::{PROVIDER_ID, VARIANT};
+    let Some(model) = model.filter(|m| m.variant.as_deref() == Some(VARIANT)) else { return false };
+    if model.provider_id == PROVIDER_ID {
+        return true;
+    }
+    catalog.and_then(|c| c.model(&model.provider_id, &model.id)).is_some_and(|info| {
+        info.variants.iter().any(|v| {
+            v.id == VARIANT && v.settings.as_ref().and_then(|s| s.get("reasoningEffort")).and_then(Value::as_str) == Some("disabled")
+        })
+    })
 }
 
 /// `syncPersistent`'s write: the entry is put while `active` and removed otherwise, each only when it changes.
@@ -220,7 +229,7 @@ pub fn as_developer(messages: &mut [LlmMessage]) {
 }
 
 impl crate::runner::Engine {
-    /// The OpenAI plugin's `prompt` hook and its `session.model.selected` / `session.agent.selected` subscription
+    /// The plugin's `prompt` hook and its `session.model.selected` / `session.agent.selected` subscription
     /// (`syncPersistent`): a session without its own model runs its agent's (the default agent when it names none), so
     /// the agent decides then. A failure is logged, never the caller's.
     pub async fn persistent_sync(&self, session_id: &str) {
@@ -235,7 +244,7 @@ impl crate::runner::Engine {
         // prompt after a restart) a disabled plugin would still look enabled, and its hook would run.
         let location = self.location(&session.location.directory).await?;
         self.app.plugins.await_activation(&location.key).await;
-        if !self.app.plugins.builtin_enabled(&location.key, OPENAI_PLUGIN_ID) {
+        if !self.app.plugins.builtin_enabled(&location.key, PLUGIN_ID) {
             return Ok(());
         }
         let model = match &session.model {
@@ -245,7 +254,14 @@ impl crate::runner::Engine {
                 agents.select(session.agent.as_deref()).and_then(|agent| agent.model.clone())
             }
         };
-        sync(&self.app.db, session_id, is_persistent(model.as_ref()))
+        let catalog = match model.as_ref() {
+            Some(m) if m.variant.as_deref() == Some("persistent") && m.provider_id != oc_ai::catalog::persistent::PROVIDER_ID => {
+                Some(self.models.catalog_at(&location.entries, Some(&location.key)).await?)
+            }
+            _ => None,
+        };
+        let active = is_persistent(model.as_ref(), catalog.as_ref());
+        sync(&self.app.db, session_id, active)
     }
 
     /// Installs the sync: as a prompt is prepared, and after each model or agent selection (switching mid-turn

@@ -57,15 +57,16 @@ pub const NOTICE: &str = "Requests on your Google AI Ultra plan follow Google's 
 pub const INSTRUCTIONS: &str = "Complete Google sign-in in your browser.";
 /// The release models with Google's official names, Google's default first. Other IDs fail on the per-user quota
 /// endpoint.
-pub const MODELS: [(&str, &str); 5] = [
+pub const MODELS: [(&str, &str); 6] = [
+    ("gemini-helium", "Gemini Helium"),
     ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
     ("gemini-4-neon", "Gemini 4 Neon"),
     ("gemini-4-carbon", "Gemini 4 Carbon"),
     ("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite"),
     ("gemini-flash-lite-latest", "Gemini Flash-Lite Latest"),
 ];
-/// Google's recommended default for new sessions.
-pub const DEFAULT_MODEL: &str = "gemini-4-hydrogen";
+/// Google's recommended default for new sessions (2.6.7, #73058).
+pub const DEFAULT_MODEL: &str = "gemini-helium";
 /// The `google` integration's name and key label beside the plan sign-in (Google's naming).
 pub const GEMINI_API_KEY: &str = "Gemini API key";
 

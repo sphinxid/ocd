@@ -207,14 +207,24 @@ fn responses_effort(effort: &str) -> Overlay {
     settings(json!({"reasoningEffort": effort, "reasoningSummary": "auto", "include": encrypted_reasoning()}))
 }
 
+/// `Variant.persistent()` (2.6.7, #74258): the Persistent variant, a Responses request with effort `disabled`.
+pub fn persistent() -> Variant {
+    variant("persistent", responses_effort("disabled"))
+}
+
+/// `responseVariants(values)`: each effort a variant of its own, `disabled` named Persistent.
+fn response_variants(values: &[String]) -> Variants {
+    values.iter().map(|value| if value == "disabled" { persistent() } else { variant(value, responses_effort(value)) }).collect()
+}
+
 fn openai_responses(_: &ModelInfo, support: &Support) -> Variants {
     let Support::Effort { values } = support else { return vec![] };
-    efforts(&values.clone().unwrap_or_else(|| strs(&["none", "minimal", "low", "medium", "high", "xhigh"])), responses_effort)
+    response_variants(&values.clone().unwrap_or_else(|| strs(&["none", "minimal", "low", "medium", "high", "xhigh"])))
 }
 
 fn open_responses(_: &ModelInfo, support: &Support) -> Variants {
     let Support::Effort { values } = support else { return vec![] };
-    efforts(&values.clone().unwrap_or_else(|| strs(EFFORTS)), responses_effort)
+    response_variants(&values.clone().unwrap_or_else(|| strs(EFFORTS)))
 }
 
 /// `googleInteractions(model, {type: "toggle"}, supports)` with every support a toggle.

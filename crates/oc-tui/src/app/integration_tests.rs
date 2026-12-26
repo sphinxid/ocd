@@ -950,20 +950,20 @@ async fn a_completed_sign_in_continues_to_the_models() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn selects_gemini_4_hydrogen_at_high_right_after_a_google_ai_plan_sign_in() {
+async fn selects_gemini_helium_at_high_right_after_a_google_ai_plan_sign_in() {
     let model = |id: &str| json!({ "id": id, "providerID": "google-ai-plan", "name": id, "variants": [{ "id": "low" }, { "id": "high" }] });
     let state: Shared = Arc::new(Mutex::new(MockState {
         oauth_mode: "auto".into(),
         oauth: vec![json!({ "status": "pending" }), json!({ "status": "complete" })],
         extra: vec![json!({ "id": "google-ai-plan", "name": "Google AI Ultra plan", "methods": [{ "type": "oauth", "id": "google", "label": "Sign in with Google (AI Ultra)" }], "connections": [] })],
-        models: vec![model("gemini-4-neon"), model("gemini-4-hydrogen")],
+        models: vec![model("gemini-4-neon"), model("gemini-4-hydrogen"), model("gemini-helium")],
         ..Default::default()
     }));
     let (mut a, mut rx) = flow_app(&state).await;
     a.open_integrations(true, Some("google-ai-plan".into()), true);
     drive_until(&mut a, &mut rx, 4000, |a| a.toast.as_ref().is_some_and(|t| t.message == "Connected Google AI Ultra plan")).await;
     let current = a.current_model().unwrap();
-    assert_eq!((current.provider_id.as_str(), current.id.as_str()), ("google-ai-plan", "gemini-4-hydrogen"));
+    assert_eq!((current.provider_id.as_str(), current.id.as_str()), ("google-ai-plan", "gemini-helium"));
     assert_eq!(a.current_variant().as_deref(), Some("high"));
     assert!(a.dialogs.is_empty());
 
