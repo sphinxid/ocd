@@ -214,3 +214,138 @@ Batch entries are added here as they merge.
     `scripts/parity/scenarios.py`.
   - Left for later: nothing in ACP. The `run` 2 s inbox grace (#74358, `run/noninteractive.ts`) is not ACP and is left
     to S15 (its plan row).
+- **S16** (done): TUI live sync (#74465) and permission reads replacing the list (#72910), in `crates/oc-tui` only.
+  - Store (`store/mod.rs`, new `store/live.rs`): `Event` gains `durable` (`aggregateID`, `seq`, `version`). Each
+    session's transcript read in flight is a `MessageRead` (token, rows added/updated, parts changed, compaction
+    fallback, missed/again). `message_read_begin`/`message_read_end` replace the app's direct `apply_read`: a read in
+    flight is followed by one more when invalidated (`sync.run` semantics), and only the read whose token is current
+    publishes, so evict and delete (`clear_transcript`) retire the active and the queued read. The publish merges live
+    changes (`mergeAssistant` by tool ID or text/reasoning ordinal, newer/older retry attempts, running compaction,
+    the compaction fallback that keeps the start's identity, rows added during the read kept beside the answer and
+    outside the history window); streams of an open assistant updated during the read keep their prefixes, the rest
+    become `reloaded` and wait for their full text. Events: text/reasoning addressed by ordinal (replayed starts
+    ignored, gaps and missing parts re-read once, deltas only to the last open part of a streaming assistant);
+    `tool.input.started` deduped, `tool.called` only from streaming, `tool.success` while streaming re-reads, a
+    durable tool event for an unknown call re-reads; step starts ignored for a completed assistant or an older/equal
+    `started`; compaction `ended`/`failed` deduped by `durable.seq`; a durable event naming an assistant the
+    transcript lacks re-reads during a read; `clearRetry` marks the row changed. Older pages carry a request token
+    (`OlderPage`), so a page taken from the same cursor before an eviction or delete cannot publish into the
+    replacement (`owns()`).
+  - Moves and forms: `session_read_begin`/`end` + `remember_read` (a `session.moved` during a session or family read
+    wins over its answer); `form_read_begin`/`end` merge forms created, answered or cancelled while the list was in
+    flight (an empty answer over none stores nothing).
+  - Permissions (#72910): a session's permission read now replaces its list (`apply_permission_list`); before, ocd
+    added to it, so a request answered elsewhere never cleared. An empty read over no list stores nothing.
+  - App (`app/mod.rs`): `fetch_messages` goes through the read token (re-reads once when asked), `fetch_session` and
+    the family children read apply racing moves, the per-session permission and form reads use the new store calls.
+    `app/commands.rs` (timeline paging) passes the `OlderPage`.
+  - User-visible: a transcript re-read (reconnect, revert, stuck tool) no longer drops text, tool results, retries or
+    compaction settlements that streamed while it was in flight; replayed events no longer duplicate or rewind parts;
+    a permission answered elsewhere disappears on the next read (route open or reconnect).
+  - Tests: new `store/live_tests.rs`, 29 tests porting the 2.6.7 cases of `solid-data.test.ts` (22, with the
+    text/reasoning and outcome variants as loops), `solid-compaction.test.ts` (1), `solid-eviction.test.ts` (5) and
+    the TUI's `data.test.tsx` family permission/form sync (1). A mutation check (no live merge, no compaction seq)
+    fails 10 of them. Updated: `streaming_assistant` and busy `retry_compaction_and_attention` (a restart needs a
+    later `started`), the find fixture's streamed answer left open (upstream's own session-find fixture change), the
+    fuzz event generator (random `durable`), reread tests (`OlderPage`).
+  - Perf (debug, shared machine, `perf_bench`/`perf_flood_bench --ignored`): on_event throughput 94k deltas/s (main
+    61k on the same machine), frame after delta 11–20 ms both (noise), flood key latency p95 89 ms (main 114 ms), all
+    24 keys shown; `perf_frame_cost_independent_of_transcript_length` and `perf_flood_keys_responsive` pass.
+  - Side by side (pty, `scripts/tui_capture.py` through the guard, 100x34, against the official 2.6.7 binary): a
+    prompt typed into a new session (streamed reasoning, text and a `read` call, then reasoning and Markdown text
+    after a stall), and the same turn reopened from a seeded session with `--session`: identical transcripts apart
+    from durations, the work directory's name and the tab dot 2.6.7 puts before a reopened session (docs/PARITY.md).
+    The races themselves cannot be set up in a capture.
+  - Suite (fenced, `cargo test --workspace --no-fail-fast`, debug): 339 test binaries, 5316 passed, 0 failed, 15
+    ignored (oc-tui lib 803 passed, 5 ignored). A first run while three other suites shared the machine failed four
+    timing-bound tests outside this change (`local_providers` discovery, `account_models`, `stream`
+    `default_port_counts_up_when_busy`, `perf_frame_cost_independent_of_transcript_length` at load ~18); each passed
+    alone (perf frame: 16 msgs 12.9 ms, 1500 msgs 30.2 ms, budget 40 ms) and the clean rerun above had none.
+  - Left: the location-wide permission and form lists (`sync_location`, ocd's own) still add to the store; the races
+    themselves (a read overtaken by events, a missed `permission.replied`) are not reproducible in a pty capture, so
+    they rest on the ported tests.
+- **S15** (done): `terminal.copy` `primary`/`both`, Mini `!` output and wrapping (#74381), and the `run` inbox grace
+  (#74358).
+  - TUI (#32370, #75019): `terminal.copy` takes `manual`, `select`, `primary` or `both`; unset it is `both` on Linux,
+    `manual` on Windows, `select` elsewhere (`config::default_copy_mode`). A drag release copies to the mode's
+    selections (`select` clipboard, `primary` the primary selection, `both` clipboard then primary); Ctrl+C/Esc only
+    dismiss and right-click doesn't copy under `select`/`both`, while `primary` keeps the manual right-click and
+    Ctrl+C clipboard copies. `clipboard::write_to(text, selections)`: every selection's OSC 52 goes out at once (`p`
+    target for primary), host tools `wl-copy --primary`, `xclip -selection primary`, `xsel --primary --input` (none on
+    macOS/Windows); the first selection decides success, a primary-only copy is silent, and later selections' host
+    tools run on a thread of their own so `both` doesn't stall the UI. Explicit copies stay clipboard-only. Settings
+    row lists the four values with the platform default and the new keywords. Tests: `clipboard` tests (first
+    selection decides, primary host tools, OSC 52 `p`), `app::catchup267_tests` (four values and default, release
+    routing and reporting per mode with and without failures, primary/both right-click and Ctrl+C, explicit copies).
+    Tests use the `TEST_WRITES`/`TEST_FAIL` seam; nothing touches the host clipboard.
+  - Mini (#74381): `!` commands stay visible with tools hidden (`tool_transcript`); an entry after a pending spacer
+    starts on a new line, so a reply's first line gets the full width; streamed text rows end their lines (`hithere`
+    fixed); with tools hidden a finished reply renders whole, once, whether settlement reads it before or after its
+    live text (`quiet_rendered`). Tests: footer `hiding_tools_keeps_shell_commands`, scrollback
+    `a_reply_after_a_prompt_row_gets_the_full_width_for_its_first_line` and
+    `text_streamed_in_several_commits_keeps_each_row_on_its_own_line` (vt100 terminal text),
+    `mini_renders_a_quiet_reply_once_whichever_comes_first` (before/after); three scrollback goldens (`stream-md`,
+    `quiet-full-reasoning-first`, `r9-reasoning-w60`) recaptured from 2.6.7's `RunScrollbackStream` (only
+    `startOnNewLine` changes).
+  - `run` (#74358): a job session's `session.execution.started` counts as movement; `background()` checks active
+    before inbox and, with only queued inbox items, waits up to `INBOX_GRACE` (2 s) for an execution to start or end
+    before giving up. Tests: `run::tests::an_inbox_item_nothing_wakes_stops_holding_the_run_after_the_grace`,
+    `an_inbox_item_whose_execution_starts_during_the_grace_is_waited_on` (fake API, configurable grace).
+  - Side by side (2.6.7 binary): new `run267` group 1/1 identical (pre-batch build hung until killed); `run227` 6/7
+    with the known `run227_signal` timing. pty checks with `scripts/tui_capture.py` (no DISPLAY, no clipboard tools):
+    OSC 52 writes and toasts identical for every copy mode; Mini `!` output, streamed rows and wrapping identical but
+    for version and duration.
+  - Docs: COMPATIBILITY (new "Copy on select and Mini (2.6.7)" row, "Scripted runs"), PARITY (`run267` row, results),
+    spec 01/07.
+  - Left: T2 (`gemini-helium` sign-in default) is S10's; nothing else.
+- **S1** (done): removes the three experiments 2.6.7 drops (#74135 `env_secrets`, #74413
+  `idle_compaction`, #74716 `codemode_wait` and its `wait` tool) and adds migration `20261220221803_clear_env_secret`.
+  - Changes: the flag registry goes from 29 to 26 keys, in upstream's order and with its texts. `subagent_join` now
+    reads "Let subagent work join before it reports: mark a shell persistent to keep it running after its session
+    reports."; `ui` is [full_codemode, mcp_apps, sidebar_multi_select, no_project] and the opt-in-only list is [todo,
+    model_speeds]. Gone with `env_secrets`:
+    - the `opencode.tool.env-secret` plugin, `request_secret`, the shell environment, the redactor and the shell
+      output scrubbing;
+    - the `core/secrets` instructions, `Config.Patch.env_secrets` and the three `experimental.secret.*` routes;
+    - `env_secret.updated` (109 event types); `assets/openapi.json` is now upstream's (214 operations, 628 schemas)
+      and `generated.rs` is regenerated. Gone with `idle_compaction`: the idle timers, windows and resume, the step's
+      cache window, usage `cache_ttl`, the AI SDK's raw cache-write lifetimes and the local agent CLI's `creation`
+      usage. The runner's `Idle` keeps only the session clock that `core/date`, Persistent reminders and the summary
+      cache-age guard read. Gone with `codemode_wait`: the `opencode.tool.wait` plugin and tool, the wait guidance,
+      job collect, deliver and annotate, `ToolConfig.wait_offered` and the wait-only texts. The shell, image, video,
+      subagent and Code Mode texts are always the non-wait ones. Migration 80 runs `DELETE FROM env_secret` and keeps
+      the table, which brings the count to 79 without S2's doorbell migration.
+  - User-visible: 2.6.7 treats these keys as unknown, and ocd now does the same.
+    - A config or `OPENCODE_FLAGS` that names any of the three flags drops it silently.
+    - `PATCH /api/experimental/config` doesn't write `env_secrets`.
+    - `/api/experimental/secret` answers an empty 404.
+    - Stored secrets are deleted on first start. The `env_secret` table stays.
+    - No `wait` tool, and no idle summary.
+  - Tests:
+    - oc-config: registry order, count and texts, the ui and opt-in lists; the 2.6.4, 2.6.7 and 2.5.1 normalize tests
+      (the removed keys are dropped without a diagnostic); `update_sets_and_clears_the_mcp_apps_flag`.
+    - oc-storage: `clear_env_secret_empties_the_retained_table`, ported from `database-migration.test.ts`. Migration
+      counts are 79, and the 2.6.4 schema fixture test adds the new id.
+    - oc-backend: `the_secret_routes_are_gone` (GET, PUT and DELETE give 404 with or without `env_secrets` in config;
+      a PATCH writes nothing), plus the v2_4_3 and v2_6_4 flag route data.
+    - oc-server: op count 214, validate.
+    - restart_daemon: the second part is `BACKGROUND_INSTRUCTION`, from `session-execution.test.ts`.
+    - Deleted: `env_secrets.rs`, `tool_wait.rs`, `idle_compaction.rs`, and the wait-wording, redaction and idle unit
+      tests. Full fenced suite: 5,287 passed, 4 failed, 15 ignored (336 result lines). All 4 failures were plugin
+      counts and the pre/post split after the two removed built-ins (`POST_START` 96 -> 94, 118 -> 116 built-ins, 117
+      -> 115 listed). After the fix, and after clearing stale fingerprints, the three targets pass when rerun alone:
+      oc-backend `plugins` 32/32, oc-core lib 438/438, `openai_sign_in` 9/9.
+  - Side by side with the official 2.6.7 binary: `foundation267` is **5 of 5 identical** with S0's masks dropped. That
+    includes the new `foundation267_removed`: the secret routes' empty 404 (also with `env_secrets` on in a
+    directory), a config naming the removed keys, booleans or not, and four PATCH calls naming them. `secrets251` (6)
+    and `wait264` (4) are retired, bringing the suite to 596 scenarios; optin264 never compared idle compaction and
+    keeps 3. COMPATIBILITY, PARITY and the README are updated.
+  - Left for later:
+    - Whoever owns #73160 (`hasConfigPath`: a null delete of a missing key is a no-op) should port upstream's "ignores
+      null deletions for missing keys when updating an empty config" test.
+    - Migration 79 `20261218030000_session_doorbell` is S2's. Its id goes before mine in `migration_ids.txt`, and the
+      counts become 80.
+    - Upstream's "ShellTool.notify persistent shells" reattach test is not ported. ocd's reattach never gated on a
+      subagent's report or added `persistent` to the notice, so the behaviour already matches.
+    - `foundation251`, `config251_patch_flags` and `foundation264` still exercise the removed flags against their own
+      binaries, so they now differ there.
