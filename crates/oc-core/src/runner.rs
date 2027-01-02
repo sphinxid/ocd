@@ -173,7 +173,7 @@ impl Engine {
         models.set_lock_root(app.global.locks());
         app.plugins.add_websearch(services.websearch.clone());
         let automations = crate::automation::Automations::new(&app);
-        Arc::new_cyclic(|me| Engine {
+        let engine = Arc::new_cyclic(|me| Engine {
             app,
             models,
             client: Client::new(),
@@ -198,7 +198,17 @@ impl Engine {
             extra_tools: Mutex::new(Vec::new()),
             persistent_sync_off: std::sync::atomic::AtomicBool::new(false),
             me: me.clone(),
-        })
+        });
+        // Permission requests made before a location's first step load its agents here.
+        let me = Arc::downgrade(&engine);
+        engine.app.agents.write().set_loader(Arc::new(move |directory: String| {
+            let engine = me.upgrade();
+            Box::pin(async move {
+                let engine = engine.ok_or("the server is shutting down")?;
+                engine.use_location_agents(&directory).await.map_err(|e| e.to_string())
+            })
+        }));
+        engine
     }
 
     /// Install this engine as the app's execution driver.
@@ -848,7 +858,7 @@ impl Engine {
         let location = self.location(&session.location.directory).await?;
         self.app.plugins.await_activation(&location.key).await;
         let agents = self.app.plugins.agents(&location, &self.app.global.home).await;
-        *self.app.agents.write() = agents.clone();
+        self.app.agents.write().set(&session.location.directory, agents.clone());
         let agent_id = session.agent.clone();
         let agent = agents.select(agent_id.as_deref()).cloned().ok_or_else(|| agent_not_found(agent_id.as_deref().unwrap_or("build")))?;
         let permissions = crate::permission::merge(&[&agent.permissions, session.permissions.as_deref().unwrap_or(&[])]);
@@ -2263,13 +2273,13 @@ impl CheckEnv {
 }
 
 impl Engine {
-    /// Makes the agents of the location at `directory` (its config's permissions included) the ones permission asks
+    /// Loads the agents of the location at `directory` (its config's permissions included), which its permission asks
     /// evaluate against, for an ask made outside a session's step, such as an MCP App view's (2.5.1).
     pub async fn use_location_agents(&self, directory: &str) -> anyhow::Result<()> {
         let location = self.location(directory).await?;
         self.app.plugins.await_activation(&location.key).await;
         let agents = self.app.plugins.agents(&location, &self.app.global.home).await;
-        *self.app.agents.write() = agents;
+        self.app.agents.write().set(directory, agents);
         Ok(())
     }
 
@@ -2279,7 +2289,7 @@ impl Engine {
         let location = self.location(directory).await?;
         self.app.plugins.await_activation(&location.key).await;
         let agents = self.app.plugins.agents(&location, &self.app.global.home).await;
-        *self.app.agents.write() = agents.clone();
+        self.app.agents.write().set(directory, agents.clone());
         let agent = agents.select(session.agent.as_deref()).cloned();
         let agent_id = agent
             .as_ref()

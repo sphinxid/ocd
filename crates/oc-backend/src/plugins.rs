@@ -246,6 +246,7 @@ impl BackendApi {
             metadata: input.get("metadata").and_then(Value::as_object).cloned(),
             source: input.get("source").cloned().and_then(|s| serde_json::from_value(s).ok()),
             agent: string("agent"),
+            location: None,
         };
         match engine.app.permissions.assert(assert).await {
             Ok(()) => Ok(Value::Null),

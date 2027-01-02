@@ -47,6 +47,7 @@ async fn always_reply_saves_rule_for_session_project() {
         metadata: None,
         source: None,
         agent: Some("build".into()),
+        location: None,
     };
     let perms = app.permissions.clone();
     let first = input("per_000000000001aaaaaaaaaaaaaa");

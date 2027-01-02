@@ -10,7 +10,7 @@ use oc_schema::types::{Effect, PermissionRule, Ruleset};
 use oc_storage::Database;
 use oc_util::Global;
 
-use crate::agent::Agents;
+use crate::agent::{Agents, LocationAgents};
 use crate::bus::Bus;
 use crate::coordinator::Coordinator;
 use crate::permission::{PermissionContext, Permissions};
@@ -22,7 +22,8 @@ pub struct App {
     pub bus: Bus,
     pub sessions: Sessions,
     pub permissions: Arc<Permissions>,
-    pub agents: Arc<RwLock<Agents>>,
+    /// Each location's agents, whose rules decide the permission requests made there.
+    pub agents: Arc<RwLock<LocationAgents>>,
     pub coordinator: OnceLock<Coordinator>,
     pub jobs: Arc<crate::job::Jobs>,
     pub forms: crate::form::Forms,
@@ -60,10 +61,14 @@ pub struct App {
 pub type SessionMover =
     Arc<dyn Fn(String, String) -> futures::future::BoxFuture<'static, Result<(), String>> + Send + Sync>;
 
+/// How long a permission request waits for its location's config and plugins to load before it is denied: a plugin
+/// that asks while its own location activates would otherwise wait for itself.
+const AGENTS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 struct PermCtx {
     db: Database,
     bus: Bus,
-    agents: Arc<RwLock<Agents>>,
+    agents: Arc<RwLock<LocationAgents>>,
     plugins: Arc<crate::plugins::Plugins>,
 }
 
@@ -75,11 +80,26 @@ impl PermCtx {
 }
 
 impl PermissionContext for PermCtx {
-    fn configured(&self, session_id: &str, agent: Option<&str>) -> Option<Ruleset> {
+    fn prepare(&self, session_id: &str, location: Option<&str>) -> futures::future::BoxFuture<'static, ()> {
+        let session = || self.db.session_get(session_id).ok().flatten().map(|s| s.location.directory);
+        let Some(directory) = location.map(str::to_string).or_else(session) else { return Box::pin(async {}) };
+        let Some(loader) = self.agents.read().missing(&directory) else { return Box::pin(async {}) };
+        Box::pin(async move {
+            let error = match tokio::time::timeout(AGENTS_TIMEOUT, loader(directory.clone())).await {
+                Ok(Ok(())) => return,
+                Ok(Err(error)) => error,
+                Err(_) => "timed out".to_string(),
+            };
+            tracing::warn!(%directory, %error, "permission rules could not be loaded; the request is denied");
+        })
+    }
+
+    fn configured(&self, session_id: &str, agent: Option<&str>, location: Option<&str>) -> Option<Ruleset> {
         let session = self.db.session_get(session_id).ok().flatten()?;
         let agents = self.agents.read();
         let id = agent.map(str::to_string).or(session.agent.clone());
-        let base = agents.select(id.as_deref()).map(|a| a.permissions.clone()).unwrap_or_else(crate::permission::missing_agent_permissions);
+        let agents = agents.at(location.unwrap_or(&session.location.directory));
+        let base = agents.and_then(|agents| agents.select(id.as_deref())).map(|a| a.permissions.clone()).unwrap_or_else(crate::permission::missing_agent_permissions);
         Some(crate::permission::merge(&[&base, session.permissions.as_deref().unwrap_or(&[])]))
     }
 
@@ -188,7 +208,7 @@ impl App {
         if db.blob_files().is_none_or(|files| files.dir() != global.data.join(oc_storage::blob_files::DIRECTORY)) {
             db.set_blob_dir(&global.data);
         }
-        let agents = Arc::new(RwLock::new(Agents::builtin(&global.home)));
+        let agents = Arc::new(RwLock::new(LocationAgents::new(Agents::builtin(&global.home))));
         let global = Arc::new(global);
         let plugins = crate::plugins::Plugins::new(global.clone(), db.clone(), bus.clone(), &version);
         {
@@ -197,7 +217,7 @@ impl App {
                 let session = db.session_get(session_id).ok().flatten()?;
                 let agents = agents.read();
                 let id = agent.map(str::to_string).or(session.agent.clone()).unwrap_or_default();
-                let rules = agents.items.get(&id).map(|a| a.permissions.as_slice());
+                let rules = agents.at(&session.location.directory).and_then(|agents| agents.items.get(&id)).map(|a| a.permissions.as_slice());
                 Some(crate::browser::configured_rules(rules, session.permissions.as_deref().unwrap_or(&[])))
             }));
         }

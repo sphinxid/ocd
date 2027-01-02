@@ -93,6 +93,47 @@ impl Agent {
     }
 }
 
+/// Loads the agents of the location at a directory into the [`LocationAgents`] of the app.
+pub type AgentsLoader =
+    std::sync::Arc<dyn Fn(String) -> futures::future::BoxFuture<'static, Result<(), String>> + Send + Sync>;
+
+/// The agents of every location in use (`Agent.Service` is a location's own), so that what a session may do comes from
+/// the config of its own project, whatever other projects the server works in at the same time.
+pub struct LocationAgents {
+    /// For an app nothing loads locations for.
+    builtin: Agents,
+    locations: std::collections::HashMap<String, Agents>,
+    loader: Option<AgentsLoader>,
+}
+
+impl LocationAgents {
+    pub fn new(builtin: Agents) -> Self {
+        LocationAgents { builtin, locations: Default::default(), loader: None }
+    }
+
+    pub fn set_loader(&mut self, loader: AgentsLoader) {
+        self.loader = Some(loader);
+    }
+
+    pub fn set(&mut self, directory: &str, agents: Agents) {
+        self.locations.insert(crate::location::canonical_directory(directory), agents);
+    }
+
+    /// The agents of the location at `directory`. `None` until they are loaded: never another location's or the
+    /// built-in ones, whose rules may allow what its don't.
+    pub fn at(&self, directory: &str) -> Option<&Agents> {
+        match self.locations.get(&crate::location::canonical_directory(directory)) {
+            None if self.loader.is_none() => Some(&self.builtin),
+            found => found,
+        }
+    }
+
+    /// The loader, when the agents at `directory` still have to be loaded.
+    pub fn missing(&self, directory: &str) -> Option<AgentsLoader> {
+        if self.at(directory).is_some() { None } else { self.loader.clone() }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Agents {
     pub items: IndexMap<String, Agent>,
@@ -233,6 +274,23 @@ pub fn plan_selected(home: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A location never gets the agents of another one, nor the built-in ones once locations are loaded.
+    #[test]
+    fn each_location_has_its_own_agents() {
+        let builtin = Agents::builtin(std::path::Path::new("/home/locations"));
+        let mut agents = LocationAgents::new(builtin.clone());
+        let with_default = |name: &str| Agents { default: Some(name.into()), ..builtin.clone() };
+        assert!(agents.at("/work/a").is_some() && agents.missing("/work/a").is_none());
+        agents.set_loader(std::sync::Arc::new(|_| Box::pin(async { Ok(()) })));
+        assert!(agents.at("/work/a").is_none() && agents.missing("/work/a").is_some());
+        agents.set("/work/a", with_default("plan"));
+        agents.set("/work/b/", with_default("general"));
+        assert_eq!(agents.at("/work/a/").unwrap().default.as_deref(), Some("plan"));
+        assert_eq!(agents.at("/work/b").unwrap().default.as_deref(), Some("general"));
+        assert!(agents.missing("/work/b").is_none());
+        assert!(agents.at("/work/c").is_none());
+    }
 
     /// plan.test.ts "gives the plan agent its own enter and leave texts without replacing its prompt" (2.4.3, #63669).
     #[test]

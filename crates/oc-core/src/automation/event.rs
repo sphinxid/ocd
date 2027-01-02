@@ -188,6 +188,7 @@ impl Automations {
                 metadata: Some(metadata),
                 source: Some(invocation.source.clone()),
                 agent: Some(invocation.agent.clone()),
+                location: Some(directory.to_string()),
             })
             .await
             .map_err(AutomationError::from_permission)?;
@@ -234,6 +235,7 @@ impl Automations {
             metadata: None,
             source: None,
             agent: Some(agent.id.clone()),
+            location: Some(record.directory.clone()),
         };
         let allow = vec![oc_schema::types::PermissionRule {
             action: crate::mcp_events::WATCH_ACTION.into(),

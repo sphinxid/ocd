@@ -1180,6 +1180,7 @@ impl Automations {
             metadata: None,
             source: invocation.map(|i| i.source.clone()),
             agent: Some(invocation.map(|i| i.agent.clone()).unwrap_or_else(|| creator.id.clone())),
+            location: Some(owner.location.directory.clone()),
         };
         // Only consulted for an ask. Never borrow an ambient grant, even if a hook turned a config allow into an ask.
         let deny = vec![oc_schema::types::PermissionRule {

@@ -220,6 +220,7 @@ fn assert_input(
     action: &str,
     resources: Vec<String>,
     metadata: Option<Map<String, Value>>,
+    directory: &str,
 ) -> AssertInput {
     AssertInput {
         id: None,
@@ -230,6 +231,7 @@ fn assert_input(
         metadata,
         source: invocation.map(|i| i.source.clone()),
         agent: Some(invocation.map(|i| i.agent.clone()).unwrap_or_else(|| agent.to_string())),
+        location: Some(directory.to_string()),
     }
 }
 
@@ -263,7 +265,7 @@ pub async fn authorize(
     let resources = |item: &str| -> Vec<String> {
         dedupe(std::iter::once("*".to_string()).chain(scoped_rules(&rules, item).into_iter().filter(|r| r.effect == Effect::Ask).map(|r| r.resource)))
     };
-    let request = |item: &str, metadata: Option<Map<String, Value>>| assert_input(session, &env.agent_id, invocation, item, resources(item), metadata);
+    let request = |item: &str, metadata: Option<Map<String, Value>>| assert_input(session, &env.agent_id, invocation, item, resources(item), metadata, directory);
     let mut all = vec!["execute".to_string()];
     all.extend(actions.iter().cloned());
     // Fail fast on any explicit deny before asking the user to approve earlier tools.
@@ -407,7 +409,7 @@ async fn run_once(automations: &Automations, session: &SessionInfo, action: &Val
     // A deny added to config after creation still wins.
     let not_denied = crate::permission::unattended(unattended.clone(), async {
         for item in &actions {
-            app.permissions.assert_not_denied(assert_input(session, &agent.id, None, item, vec!["*".into()], None)).await?;
+            app.permissions.assert_not_denied(assert_input(session, &agent.id, None, item, vec!["*".into()], None, directory)).await?;
         }
         Ok::<(), PermissionError>(())
     })

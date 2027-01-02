@@ -1320,6 +1320,7 @@ impl Backend for Engine {
                 metadata: Some(metadata),
                 source: None,
                 agent: None,
+                location: Some(ctx.location.directory.clone()),
             })
             .await?;
         }
@@ -1355,6 +1356,7 @@ impl Backend for Engine {
             metadata: Some(serde_json::Map::from_iter([("input".to_string(), args.clone()), ("app".to_string(), json!(true))])),
             source: None,
             agent: None,
+            location: Some(ctx.location.directory.clone()),
         })
         .await?;
         match m.call_tool(&tool.server, &tool.name, Some(args), Some(&session_id)).await {
@@ -1632,6 +1634,7 @@ impl Backend for Engine {
             metadata: b.metadata.map(conv).transpose()?,
             source: b.source.map(conv).transpose()?,
             agent: b.agent,
+            location: None,
         };
         let (id, effect) = self.app.permissions.ask(input).await.map_err(|e| {
             let message = e.to_string();

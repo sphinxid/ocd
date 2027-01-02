@@ -151,6 +151,7 @@ impl ToolHost for CoreHost {
             metadata: r.metadata,
             source: Some(Source { kind: "tool".into(), message_id: r.source.message_id, id: r.source.call_id }),
             agent: r.agent,
+            location: self.location.clone(),
         };
         self.app.permissions.assert_not_denied(input).await.map_err(|e| match e {
             CoreError::Declined => PermissionError::Declined,
@@ -161,7 +162,7 @@ impl ToolHost for CoreHost {
     }
 
     async fn permission_rules(&self, session_id: &str, agent: &str) -> Vec<oc_schema::types::PermissionRule> {
-        self.app.permissions.configured_rules(session_id, Some(agent))
+        self.app.permissions.configured_rules(session_id, Some(agent), self.location.as_deref()).await
     }
 
     async fn permission_allows(&self, r: PermissionRequest) -> bool {
@@ -174,6 +175,7 @@ impl ToolHost for CoreHost {
             metadata: r.metadata,
             source: Some(Source { kind: "tool".into(), message_id: r.source.message_id, id: r.source.call_id }),
             agent: r.agent,
+            location: self.location.clone(),
         };
         self.app.permissions.allows(input).await
     }
@@ -188,6 +190,7 @@ impl ToolHost for CoreHost {
             metadata: r.metadata,
             source: Some(Source { kind: "tool".into(), message_id: r.source.message_id, id: r.source.call_id }),
             agent: r.agent,
+            location: self.location.clone(),
         };
         // A running step still borrows its location after a reload: only a new prompt needs the location open.
         let location_closed = self.location_closed.clone();
@@ -531,7 +534,7 @@ impl ToolHost for CoreHost {
 
     async fn agent_resolve(&self, name: &str) -> Result<Option<AgentSummary>, String> {
         let agents = self.app.agents.read();
-        Ok(agents.items.get(name).map(|a| AgentSummary {
+        Ok(agents.at(self.location.as_deref().unwrap_or_default()).and_then(|agents| agents.items.get(name)).map(|a| AgentSummary {
             id: a.id.clone(),
             name: a.name.clone(),
             mode: serde_json::to_value(a.mode).unwrap().as_str().unwrap_or("primary").to_string(),

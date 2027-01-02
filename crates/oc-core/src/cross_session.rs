@@ -166,7 +166,7 @@ impl Tool for CreateTool {
             return Err(ToolError::new(format!("Directory does not exist: {}", directory.display())));
         }
         let wanted = non_empty(&input, "agent")?;
-        let agent = app.agents.read().select(wanted.as_deref()).cloned();
+        let agent = app.agents.read().at(&from.location.directory).and_then(|agents| agents.select(wanted.as_deref())).cloned();
         let Some(agent) = agent.filter(|a| !a.hidden && a.mode != crate::agent::Mode::Subagent) else {
             return Err(ToolError::new(format!("Agent {} can't run a session.", wanted.as_deref().unwrap_or("default"))));
         };

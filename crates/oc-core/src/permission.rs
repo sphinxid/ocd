@@ -172,12 +172,20 @@ pub struct AssertInput {
     pub metadata: Option<serde_json::Map<String, Value>>,
     pub source: Option<Source>,
     pub agent: Option<String>,
+    /// The directory of the location the request is made from, whose agents' rules decide it (`Permission.Service` is
+    /// a location's own). The session's own location by default.
+    pub location: Option<String>,
 }
 
 /// What the permission service needs from the rest of core.
 pub trait PermissionContext: Send + Sync {
-    /// Agent + session rules (`configured`), or `None` if the session does not exist.
-    fn configured(&self, session_id: &str, agent: Option<&str>) -> Option<Ruleset>;
+    /// Loads the agents whose rules decide a session's requests from `location` (by default its own), if they aren't yet.
+    fn prepare(&self, _session_id: &str, _location: Option<&str>) -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(async {})
+    }
+    /// Agent + session rules (`configured`) at `location` (by default the session's own), or `None` if the session does
+    /// not exist. Rules that aren't loaded deny everything.
+    fn configured(&self, session_id: &str, agent: Option<&str>, location: Option<&str>) -> Option<Ruleset>;
     /// Saved "always" rules for the project of `session_id`.
     fn saved(&self, session_id: &str) -> Vec<PermissionRule>;
     /// Save "always" rules for the project of `session_id`.
@@ -203,6 +211,7 @@ pub trait PermissionContext: Send + Sync {
 struct Pending {
     request: Request,
     agent: Option<String>,
+    location: Option<String>,
     tx: oneshot::Sender<Result<(), PermissionError>>,
 }
 
@@ -262,7 +271,8 @@ impl Permissions {
     /// `experimental.permission.save` drops saved approvals and Allow always, 2.4.5 #67687), then the
     /// `permission.evaluate` hook (not run for denies before it), then the unattended rules.
     async fn evaluate_hooked(&self, input: &AssertInput) -> Option<Hooked> {
-        let base = self.ctx.configured(&input.session_id, input.agent.as_deref())?;
+        self.ctx.prepare(&input.session_id, input.location.as_deref()).await;
+        let base = self.ctx.configured(&input.session_id, input.agent.as_deref(), input.location.as_deref())?;
         if input.resources.iter().any(|r| evaluate(&input.action, r, &base).effect == Effect::Deny) {
             return Some(Hooked::new(Evaluated::Deny(base), None));
         }
@@ -318,7 +328,7 @@ impl Permissions {
         // to `ask`, they must allow the request themselves rather than inherit the pre-hook `allow` (2.4.3, #65945).
         if let (Evaluated::Ask(rules), Some(unattended)) = (&evaluated, unattended) {
             let asked = effect == "ask";
-            let base = if asked { self.ctx.configured(&input.session_id, input.agent.as_deref()).unwrap_or_default() } else { vec![] };
+            let base = if asked { self.ctx.configured(&input.session_id, input.agent.as_deref(), input.location.as_deref()).unwrap_or_default() } else { vec![] };
             let saved = if asked && !save_denied { self.ctx.saved(&input.session_id) } else { vec![] };
             // `override(effective, unattended)`: the last matching unattended rule, else the configured and saved ones.
             let settled = |r: &str| match unattended.iter().rev().find(|u| {
@@ -363,8 +373,13 @@ impl Permissions {
     }
 
     /// `create`: fails with `Permission.AlreadyExistsError` (the request's ID) while a request with its ID is pending.
-    fn create(&self, request: Request, agent: Option<String>) -> Result<oneshot::Receiver<Result<(), PermissionError>>, AlreadyExists> {
-        self.create_at(request, agent, false)
+    fn create(
+        &self,
+        request: Request,
+        agent: Option<String>,
+        location: Option<String>,
+    ) -> Result<oneshot::Receiver<Result<(), PermissionError>>, AlreadyExists> {
+        self.create_at(request, agent, location, false)
     }
 
     /// [`Self::create`] for a caller whose location may have closed (`location_closed`): only creating a prompt needs
@@ -373,6 +388,7 @@ impl Permissions {
         &self,
         request: Request,
         agent: Option<String>,
+        location: Option<String>,
         location_closed: bool,
     ) -> Result<oneshot::Receiver<Result<(), PermissionError>>, AlreadyExists> {
         let (tx, rx) = oneshot::channel();
@@ -388,7 +404,7 @@ impl Permissions {
             if pending.contains_key(&request.id) {
                 return Err(AlreadyExists { request_id: request.id });
             }
-            pending.insert(request.id.clone(), Pending { request, agent, tx });
+            pending.insert(request.id.clone(), Pending { request, agent, location, tx });
         }
         self.ctx.publish("permission.asked", event);
         Ok(rx)
@@ -423,7 +439,7 @@ impl Permissions {
             Evaluated::Ask(_) => {
                 let id = request.id.clone();
                 // Internal callers never supply a request ID, so a duplicate is a defect here, not caller input.
-                let rx = match self.create_at(request, input.agent.clone(), location_closed()) {
+                let rx = match self.create_at(request, input.agent.clone(), input.location.clone(), location_closed()) {
                     Ok(rx) => rx,
                     Err(error) => {
                         tracing::error!(%error, "permission request ID reused");
@@ -463,8 +479,9 @@ impl Permissions {
     /// `allows`: true only when the rules (and the `permission.evaluate` hook) already allow the
     /// request; never asks the user.
     /// The agent's and session's configured rules (no saved approvals); empty for an unknown session.
-    pub fn configured_rules(&self, session_id: &str, agent: Option<&str>) -> Ruleset {
-        self.ctx.configured(session_id, agent).unwrap_or_default()
+    pub async fn configured_rules(&self, session_id: &str, agent: Option<&str>, location: Option<&str>) -> Ruleset {
+        self.ctx.prepare(session_id, location).await;
+        self.ctx.configured(session_id, agent, location).unwrap_or_default()
     }
 
     pub async fn allows(&self, input: AssertInput) -> bool {
@@ -487,7 +504,7 @@ impl Permissions {
         };
         Ok(match evaluated.map(|hooked| hooked.evaluated) {
             Some(Evaluated::Ask(_)) => {
-                drop(self.create(request, input.agent.clone())?);
+                drop(self.create(request, input.agent.clone(), input.location.clone())?);
                 (id, Effect::Ask)
             }
             Some(Evaluated::Allow(_)) => (id, Effect::Allow),
@@ -555,6 +572,7 @@ impl Permissions {
                             metadata: item.request.metadata.clone(),
                             source: item.request.source.clone(),
                             agent: item.agent.clone(),
+                            location: item.location.clone(),
                         },
                     )
                 })
@@ -748,6 +766,7 @@ mod tests {
             metadata: None,
             source: None,
             agent: None,
+            location: None,
         };
         assert!(!permissions.allows(publish()).await);
         ctx.saved.lock().push(PermissionRule { action: "artifact_publish".into(), resource: "console:org_1:private".into(), effect: Effect::Allow });
@@ -758,7 +777,7 @@ mod tests {
     struct Downgraded;
 
     impl PermissionContext for Downgraded {
-        fn configured(&self, _session_id: &str, _agent: Option<&str>) -> Option<Ruleset> {
+        fn configured(&self, _session_id: &str, _agent: Option<&str>, _location: Option<&str>) -> Option<Ruleset> {
             Some(vec![PermissionRule { action: "read".into(), resource: "*".into(), effect: Effect::Allow }])
         }
         fn saved(&self, _session_id: &str) -> Vec<PermissionRule> {
@@ -792,7 +811,7 @@ mod tests {
     }
 
     impl PermissionContext for Ctx {
-        fn configured(&self, session_id: &str, _agent: Option<&str>) -> Option<Ruleset> {
+        fn configured(&self, session_id: &str, _agent: Option<&str>, _location: Option<&str>) -> Option<Ruleset> {
             let effect = if session_id == "ses_deny" { Effect::Deny } else { Effect::Ask };
             (session_id != "ses_gone").then(|| vec![PermissionRule { action: "*".into(), resource: "*".into(), effect }])
         }
@@ -832,6 +851,7 @@ mod tests {
             metadata: Some(metadata),
             source: None,
             agent: Some("build".into()),
+            location: None,
         }
     }
 
@@ -844,7 +864,7 @@ mod tests {
     }
 
     impl PermissionContext for PolicyCtx {
-        fn configured(&self, _session_id: &str, _agent: Option<&str>) -> Option<Ruleset> {
+        fn configured(&self, _session_id: &str, _agent: Option<&str>, _location: Option<&str>) -> Option<Ruleset> {
             Some(self.rules.lock().clone())
         }
         fn saved(&self, _session_id: &str) -> Vec<PermissionRule> {
@@ -888,6 +908,7 @@ mod tests {
             }),
             source: None,
             agent: None,
+            location: None,
         }
     }
 
@@ -1119,7 +1140,7 @@ mod tests {
             if session == "ses_gone" {
                 // A pending request whose session disappeared is skipped by the re-check.
                 let request = Permissions::request(&input(id, session, resource, save));
-                waits.push(perms.create(request, Some("build".into())).unwrap());
+                waits.push(perms.create(request, Some("build".into()), None).unwrap());
                 continue;
             }
             let p = perms.clone();

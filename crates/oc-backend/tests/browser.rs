@@ -536,6 +536,7 @@ async fn the_evaluate_hook_applies_the_sessions_rules_over_the_grant() {
         metadata: None,
         source: None,
         agent: Some("build".into()),
+        location: None,
     };
     let denied = h.app.permissions.assert(assert("evaluate")).await.unwrap_err();
     assert_eq!(

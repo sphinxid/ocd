@@ -120,6 +120,7 @@ pub async fn authorize(
             metadata: Some(metadata.clone()),
             source: invocation.map(|i| i.source.clone()),
             agent: Some(invocation.map(|i| i.agent.clone()).unwrap_or_else(|| env.agent_id.clone())),
+            location: Some(directory.clone()),
         };
         app.permissions.assert(input).await.map_err(AutomationError::from_permission)?;
     }
