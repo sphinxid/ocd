@@ -1,4 +1,5 @@
 """Session lifecycle, permissions and forms."""
+import json
 import time
 
 from parity.registry import scenario
@@ -272,6 +273,25 @@ def permission_api(ctx):
              {"decision": "once"})
     time.sleep(0.3)
     ctx.record_events()
+
+
+@scenario("permission", hold_for_title=0)
+def permission_two_projects(ctx):
+    """sessions in two projects, one of which allows what the other denies: each is decided by its own rules."""
+    provider = {"name": "Mock", "package": "@opencode/ai/providers/openai-compatible",
+                "settings": {"baseURL": f"http://127.0.0.1:{ctx.mock.port}/v1", "apiKey": "test"},
+                "models": {"m1": {"name": "Mock One", "limit": {"context": 100000, "output": 4096}}}}
+    files = {f"{name}/opencode.json": json.dumps({
+        "model": "mock/m1", "providers": {"mock": provider}, "permission": {"*": "allow", "shell": shell},
+    }) for name, shell in (("open", "allow"), ("closed", "deny"))}
+    boot(ctx, [TEXT("Hi."), TEXT("Hi."), TEXT("Hi.")], files=files)
+    ids = {name: ctx.create_session(title=name, location={"directory": ctx.project + "/" + name}) for name in ("open", "closed")}
+    ctx.prompt(ids["closed"], "hello")  # upstream denies everything in a project that hasn't loaded yet
+    for last in ("open", "closed"):
+        ctx.prompt(ids[last], "hello")
+        for name in ("open", "closed"):
+            ctx.call(f"{name}.after_{last}", "POST", f"/api/session/{ids[name]}/permission",
+                     {"action": "shell", "resources": ["rm build"], "save": ["rm *"]})
 
 
 FORM = {"title": "Pick", "fields": [
